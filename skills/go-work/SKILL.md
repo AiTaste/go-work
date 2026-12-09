@@ -43,7 +43,7 @@ Read `~/.config/go-work/config.json` (and merge optional project overrides from 
 
 ### 3. Mandatory Prerequisite Checks
 1. **Mode A guards**:
-   - If `config.json` specifies an `mcp_bridge` (or running on a read-only orchestrator expecting an MCP worker bridge), verify its tools (`<engine>_task_start`, `<engine>_task_status`, `<engine>_task_cancel`, `<engine>_review`, and `worktree_cleanup` [or `codex_worktree_cleanup` alias]) are loaded; if absent, never silently downgrade or improvise:
+   - If `config.json` specifies an `mcp_bridge` (or running on a read-only orchestrator expecting an MCP worker bridge), verify its tools (`<engine>_ask`, `<engine>_task_start`, `<engine>_task_status`, `<engine>_task_cancel`, `<engine>_review`, and `worktree_cleanup` [or `codex_worktree_cleanup` alias]) are loaded; if absent, never silently downgrade or improvise:
      - First check whether the bridge is **already registered** in the host (e.g., `agy mcp list` / `codex mcp list` / `claude mcp list`). If already registered, simply ask the user to **restart the AI session once** so the tools load—do not dump setup commands again.
      - If **not registered yet** and shell execution is available, offer in one sentence to install & register it automatically right now (or run it immediately if the user already confirmed setup this turn) following [references/workflow-templates.md](./references/workflow-templates.md) §0b, run self-checks, and then ask the user to restart once. Only display manual copy-paste commands if shell execution is unavailable or automated setup fails.
    - Verify the repo is **Git** (`*_task_start` uses `git worktree`). On an **SVN-only** repo, report this constraint and switch to Mode B.
@@ -93,7 +93,9 @@ Run the matching VCS baseline check above.
    - If the previous Leader's handoff prompt specifies clear goals, verify them against Tables 2–4.
    - If the mission is missing, vague, or has unresolved product decisions, **ask the user immediately** before decomposing or dispatching.
 2. **Decompose every task before dispatch** (using the built-in rules in [references/workflow-templates.md](./references/workflow-templates.md) §2, or locally installed `ask-matt` skills if present):
-   - **Fast-start without heavy pre-research**: when the 5 tables and handoff prompt already identify target modules/paths, decompose directly from them (at most 1–2 quick targeted reads) and let Workers do deep code/log inspection inside their own isolated contexts—do not fan out multi-minute `research` subagents before dispatching.
+   - **Fast-start & delegate deep forensics to Workers (protect Leader tokens)**:
+     - *Routine rounds* (5 tables already identify target modules/paths): after reading the 5 tables, do at most **1–2 quick targeted reads** to confirm boundaries, then ask the call cap and dispatch coding Workers directly—let Workers read deep code/logs inside their own workspaces.
+     - *When deep root-cause diagnosis is genuinely required before splitting tracks* (unknown cross-module bug or large raw log/artifact forensics): **never** fan out multi-minute Leader-model `research` subagents and **never** spend 10+ Leader turns reading thousands of lines or running log-parsing scripts. Confirm the round call cap first, then delegate read-only forensics to **1× Worker read-only call** (**Mode A**: `<engine>_ask`, e.g., `codex_ask` returning a `<= 25`-line `file:line` root-cause brief; **Mode B**: 1 bounded read-only subagent)—or fold diagnosis + RED→GREEN fix directly into one focused Worker track when the directory boundary is already clear.
    - Complex feature/architecture → interview to resolve decisions → spec → tracer-bullet vertical slices with explicit **blocking edges**.
    - Hard bug/regression → **tight red feedback loop** reproducing the failure first, then fix + regression test.
    - Module/concurrency change → deep module boundary with minimal interface + RED → GREEN tests.
@@ -101,7 +103,7 @@ Run the matching VCS baseline check above.
    - **Dynamic concurrency & right-sized slices (~10–15 min target)**: scale from **1 focused track** (single tightly coupled path) up to **4–6+ parallel tracks** when truly independent modules and machine/API headroom support it. Avoid packing multiple heavy concurrency/architecture refactors into one timeout-prone job.
 3. **Mandatory per-round budget prompt before any dispatch (default from `default_call_cap`, typically 15, hard cap — never a quota to burn)**:
    - **Always ask the user** before launching the first Worker (via the host's interactive selector UI when available): *"How many Worker/review calls max for this round? (default from config)"* — **never skip this question** and wait for confirmation.
-   - **Counting unit**: 1 call = 1 Worker task launch or 1 independent second review. Reserve headroom for planned reviews and 1 remediation pass before launching all tracks. (Local reads, status polls, and cleanup do not count; call count is an operational cap, not an exact token bill.)
+   - **Counting unit**: 1 call = 1 Worker task launch, 1 read-only diagnostic `<engine>_ask`, or 1 independent second review. Reserve headroom for planned reviews and 1 remediation pass before launching all tracks. (Local reads, status polls, and cleanup do not count; call count is an operational cap, not an exact token bill.)
    - **Done early → review & stop early**: as soon as planned tracks finish, stop dispatching new tracks and proceed to **Step 4 review**—never pad extra work to use remaining calls.
    - **Stuck → try multiple approaches, then escalate**: try distinct approaches first; if unresolved or requiring human decision/privilege, stop immediately, report what was tried, and ask the user.
 
