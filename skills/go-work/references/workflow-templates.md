@@ -17,8 +17,40 @@ Persist per-machine defaults once so subsequent rounds never re-ask model/tool c
 }
 ```
 - `mode`: `"auto"` (detect MCP bridge vs native), `"mcp"` (force Mode A), or `"native"` (force Mode B).
-- `mcp_bridge`: `"none"` for native standalone agents, or `"ai-codex"` / `"ai-agy"` when using `ai-bridge-mcp`.
+- `mcp_bridge`: `"none"` for native standalone agents, or `"ai-codex"` / `"ai-claude"` / `"ai-agy"` when using `ai-bridge-mcp`.
 - `svn_isolation`: `"auto"`, `"zfs-clone"`, `"btrfs-snapshot"`, `"reflink-clone"`, `"single-wc"`, or `"sparse"`.
+
+### 0b. Guided `ai-bridge-mcp` & `ai-bridge-watch` Setup (Cross-Model Pairing)
+When a user chooses cross-model pairing and the MCP bridge is not yet registered, give them these exact copy-pasteable commands:
+
+1. **Fetch `ai-bridge-mcp`** *(macOS/Linux, Python >= 3.9, Git >= 2.30)*:
+   ```bash
+   git clone https://github.com/AiTaste/go-work.git ~/.local/share/go-work
+   ```
+2. **Register the MCP bridge** *(pick the bridge you want to pair with)*:
+   ```bash
+   # Example 1: Antigravity planning + Codex coding/reviewing (offline sandbox by default)
+   agy mcp add ai-codex -- python3 ~/.local/share/go-work/mcp/ai-bridge-mcp/server.py --mode codex
+
+   # If Worker tests need loopback sockets (e.g. Go net.Listen 127.0.0.1, Playwright), opt in explicitly
+   # (note: Codex's sandbox flag also permits outbound network):
+   agy mcp add ai-codex -- env AI_BRIDGE_CODEX_WRITE_NETWORK=1 python3 ~/.local/share/go-work/mcp/ai-bridge-mcp/server.py --mode codex
+
+   # Example 2: Codex planning + Antigravity assisting
+   codex mcp add ai-agy -- python3 ~/.local/share/go-work/mcp/ai-bridge-mcp/server.py --mode agy
+
+   # Example 3: Expose Tier 1 sealed engines (Codex + Claude Code)
+   python3 ~/.local/share/go-work/mcp/ai-bridge-mcp/server.py --mode codex,claude
+   ```
+   *(Optional: if your CLI runs behind a custom wrapper script or proxy, set `AI_BRIDGE_<ENGINE>_BIN`, `AI_BRIDGE_PATH`, or `AI_BRIDGE_REQUIRED_PROCESS` in the MCP server's `env`.)*
+3. **(Optional) Install the `ai-bridge-watch` live dashboard command**:
+   ```bash
+   mkdir -p ~/.local/bin
+   ln -sf ~/.local/share/go-work/mcp/ai-bridge-mcp/watch.py ~/.local/bin/ai-bridge-watch
+   chmod +x ~/.local/share/go-work/mcp/ai-bridge-mcp/watch.py
+   ```
+   *(Ensure `~/.local/bin` is on your `PATH`, then run `ai-bridge-watch` in any terminal.)*
+4. **Restart your AI session** so the newly registered MCP tools load, then invoke `/go-work` again.
 
 ## 1. Five-Table Handoff Architecture, Initializer & Immutable Phase Criteria
 

@@ -30,21 +30,24 @@ Zero-dependency (Python 3.9+ standard library only; **POSIX / macOS / Linux** â€
 ### Register as an MCP Server
 
 ```bash
-# Expose Tier 1 sealed OS-sandboxed engines:
-python3 /path/to/go-work/mcp/ai-bridge-mcp/server.py --mode codex,claude
+# 1. Clone the repository once (if you only ran `npx skills add AiTaste/go-work`):
+git clone https://github.com/AiTaste/go-work.git ~/.local/share/go-work
+
+# 2. Expose Tier 1 sealed OS-sandboxed engines:
+python3 ~/.local/share/go-work/mcp/ai-bridge-mcp/server.py --mode codex,claude
 
 # Expose Tier 1 + Tier 1.5 (includes agy for trusted repos):
-python3 /path/to/go-work/mcp/ai-bridge-mcp/server.py --mode codex,claude,agy
+python3 ~/.local/share/go-work/mcp/ai-bridge-mcp/server.py --mode codex,claude,agy
 
 # Expose all 5 engines (Tier 2 write/profile guards stay fail-closed unless opted in):
-python3 /path/to/go-work/mcp/ai-bridge-mcp/server.py --mode all
+python3 ~/.local/share/go-work/mcp/ai-bridge-mcp/server.py --mode all
 
 # Or register specific bridges:
-agy mcp add ai-codex -- python3 /path/to/go-work/mcp/ai-bridge-mcp/server.py --mode codex
+agy mcp add ai-codex -- python3 ~/.local/share/go-work/mcp/ai-bridge-mcp/server.py --mode codex
 # If your project's Worker tests need loopback sockets (e.g. Go net.Listen 127.0.0.1, Playwright),
 # opt in explicitly (note: Codex's sandbox flag also permits outbound network):
-agy mcp add ai-codex -- env AI_BRIDGE_CODEX_WRITE_NETWORK=1 python3 /path/to/go-work/mcp/ai-bridge-mcp/server.py --mode codex
-codex mcp add ai-agy -- python3 /path/to/go-work/mcp/ai-bridge-mcp/server.py --mode agy
+agy mcp add ai-codex -- env AI_BRIDGE_CODEX_WRITE_NETWORK=1 python3 ~/.local/share/go-work/mcp/ai-bridge-mcp/server.py --mode codex
+codex mcp add ai-agy -- python3 ~/.local/share/go-work/mcp/ai-bridge-mcp/server.py --mode agy
 ```
 
 ### Exposed Tools (Per Enabled Engine `<e>`)
@@ -75,9 +78,14 @@ codex mcp add ai-agy -- python3 /path/to/go-work/mcp/ai-bridge-mcp/server.py --m
 ## Live Dashboard
 
 ```bash
-python3 /path/to/go-work/mcp/ai-bridge-mcp/watch.py
-# Or snapshot once:
-python3 /path/to/go-work/mcp/ai-bridge-mcp/watch.py --once
+# Install `ai-bridge-watch` command once (ensure ~/.local/bin is in PATH):
+mkdir -p ~/.local/bin
+ln -sf ~/.local/share/go-work/mcp/ai-bridge-mcp/watch.py ~/.local/bin/ai-bridge-watch
+chmod +x ~/.local/share/go-work/mcp/ai-bridge-mcp/watch.py
+
+# Run live dashboard (or snapshot once):
+ai-bridge-watch
+ai-bridge-watch --once
 ```
 
 ## Security & Privacy Boundaries (Honest Scope)

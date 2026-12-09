@@ -42,9 +42,21 @@
 npx skills@latest add mattpocock/skills
 ```
 
-### 3. (Optional) Enable Cross-Model Mode A with `ai-bridge-mcp`
+### 3. (Optional) Enable Cross-Model Pairing with `ai-bridge-mcp` + Live Dashboard
 
-See [`mcp/ai-bridge-mcp/README.md`](mcp/ai-bridge-mcp/README.md) to register `server.py` in your MCP config and run the live dashboard (`watch.py`).
+`npx skills add` installs only the `skills/go-work/` skill (sufficient for single-tool native mode). To pair two AI tools across models (e.g., Antigravity planning + Codex coding/reviewing), clone the bridge and register it once:
+
+```bash
+git clone https://github.com/AiTaste/go-work.git ~/.local/share/go-work
+agy mcp add ai-codex -- python3 ~/.local/share/go-work/mcp/ai-bridge-mcp/server.py --mode codex
+
+# Optional: install the `ai-bridge-watch` terminal dashboard command
+mkdir -p ~/.local/bin
+ln -sf ~/.local/share/go-work/mcp/ai-bridge-mcp/watch.py ~/.local/bin/ai-bridge-watch
+chmod +x ~/.local/share/go-work/mcp/ai-bridge-mcp/watch.py
+```
+
+See [`mcp/ai-bridge-mcp/README.md`](mcp/ai-bridge-mcp/README.md) for all 5 engines, `AI_BRIDGE_CODEX_WRITE_NETWORK=1` (for loopback socket tests), and security boundaries.
 
 ### 4. Start Your First Session
 

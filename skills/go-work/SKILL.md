@@ -21,7 +21,15 @@ Own goal clarity, `ask-matt` decomposition, parallel zero-conflict execution, pr
 ### 1. Load or Initialize Local Config (Ask Once, Reuse Forever)
 Read `~/.config/go-work/config.json` (and merge optional project overrides from `local/go-work.json` if present):
 - **If config exists**: load `mode`, `leader_model`, `worker_model`, `worker_reasoning`, `worker_timeout_sec`, `default_call_cap`, `mcp_bridge`, and `svn_isolation` directly—**never re-ask model/tool selection on subsequent rounds**.
-- **First run only (no config file yet)**: ask the user once for their preferred Leader model, Worker model/reasoning effort, external MCP bridge (if any, e.g., `ai-codex` from `ai-bridge-mcp`), default per-round call cap (default `15`), and SVN isolation preference (if applicable), then save to `~/.config/go-work/config.json` (schema in [references/workflow-templates.md](./references/workflow-templates.md) §0).
+- **First run only (no config file yet) — Plain-Language Onboarding**:
+  - **Never expose internal jargon or raw config keys** (never say "Mode A", "Mode B", `mode=auto`, `mcp_bridge=none`, `timeout=1680s`, or `svn_isolation`) when asking the user. Speak in plain everyday words in the user's language.
+  - Ask at most **2 short questions**:
+    1. **How do you want to work?**
+       - **Use my current AI tool directly** *(simplest, ready right now, zero extra setup)* — current AI plans, delegates to native subagents/workspaces, and reviews → saves `mode: "native"`, `mcp_bridge: "none"`.
+       - **Pair two AI tools across models** *(e.g., current AI plans & reviews, while Codex / Claude Code / Antigravity / OpenCode / DeepSeek writes code in isolated Git worktrees via `ai-bridge-mcp`)* → saves `mode: "mcp"` and the chosen bridge (e.g., `ai-codex`, `ai-claude`, `ai-agy`).
+    2. **Preferred models** *(show sensible defaults so the user can accept in one click)*: planning/review model (`leader_model`) and coding worker model (`worker_model` / `worker_reasoning`).
+  - Silently populate defaults for `worker_timeout_sec: 1680` (28 min), `default_call_cap: 15`, and `svn_isolation: "auto"` (**only ask about SVN isolation if the active repository is actually an SVN repo**—never mention SVN on a Git repo!).
+  - Save to `~/.config/go-work/config.json` (schema in [references/workflow-templates.md](./references/workflow-templates.md) §0). If the user chose cross-model pairing and the MCP bridge tools are not loaded yet, immediately show the step-by-step setup commands in [references/workflow-templates.md](./references/workflow-templates.md) §0b (clone, register MCP, optional `ai-bridge-watch`, restart session).
 
 ### 2. Host Runtime Auto-Selection
 | Active Environment | Selected Mode | Leader | Workers & Review Transport |
@@ -31,7 +39,7 @@ Read `~/.config/go-work/config.json` (and merge optional project overrides from 
 
 ### 3. Mandatory Prerequisite Checks
 1. **Mode A guards**:
-   - If `config.json` specifies an `mcp_bridge` (or running on a read-only orchestrator expecting an MCP worker bridge), verify its tools (`<engine>_task_start`, `<engine>_task_status`, `<engine>_task_cancel`, `<engine>_review`, and `worktree_cleanup` [or `codex_worktree_cleanup` alias]) are loaded; if absent, report the missing MCP setup (see the `ai-bridge-mcp` README in the `go-work` repository) and stop—never silently improvise.
+   - If `config.json` specifies an `mcp_bridge` (or running on a read-only orchestrator expecting an MCP worker bridge), verify its tools (`<engine>_task_start`, `<engine>_task_status`, `<engine>_task_cancel`, `<engine>_review`, and `worktree_cleanup` [or `codex_worktree_cleanup` alias]) are loaded; if absent, display the self-contained setup commands from [references/workflow-templates.md](./references/workflow-templates.md) §0b (install `ai-bridge-mcp`, register MCP, optional `ai-bridge-watch`, restart session) and stop—never silently improvise.
    - Verify the repo is **Git** (`*_task_start` uses `git worktree`). On an **SVN-only** repo, report this constraint and switch to Mode B.
    - Plan for sandbox lock boundary: isolated Worker sandboxes may be unable to write shared `.git/worktrees/.../index.lock`; Workers leave clean uncommitted edits in their worktrees and final commit/merge/push runs via Block 2 (Privileged Host Prompt).
    - **Codex write network boundary**: `ai-bridge-mcp` runs Codex write sandboxes **offline by default**. If a project's Worker tests require loopback sockets (e.g., `127.0.0.1` HTTP/RPC/Playwright tests), guide the user to register the MCP bridge with `AI_BRIDGE_CODEX_WRITE_NETWORK=1` (explicitly noting this also permits outbound network inside the Codex sandbox).
