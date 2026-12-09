@@ -92,7 +92,7 @@ Run the matching VCS baseline check above.
    - If the previous Leader's handoff prompt specifies clear goals, verify them against Tables 2–4.
    - If the mission is missing, vague, or has unresolved product decisions, **ask the user immediately** before decomposing or dispatching.
 2. **Decompose every task with `ask-matt`** (installed via Pre-Flight Guard #4):
-   - **Keep Leader context clean during research**: for broad codebase or log exploration, delegate read-only reconnaissance to a fresh read-only subagent returning concise `file:line` findings before decomposing tracks.
+   - **Fast-start without heavy pre-research**: when the 5 tables and handoff prompt already identify target modules/paths, decompose directly from them (at most 1–2 quick targeted reads) and let Workers do deep code/log inspection inside their own isolated contexts—do not fan out multi-minute `research` subagents before dispatching.
    - Complex feature/architecture → interview to resolve decisions → spec → tracer-bullet vertical slices with explicit **blocking edges**.
    - Hard bug/regression → **tight red feedback loop** reproducing the failure first, then fix + regression test.
    - Module/concurrency change → deep module boundary with minimal interface + RED → GREEN tests.
