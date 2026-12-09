@@ -20,37 +20,54 @@ Persist per-machine defaults once so subsequent rounds never re-ask model/tool c
 - `mcp_bridge`: `"none"` for native standalone agents, or `"ai-codex"` / `"ai-claude"` / `"ai-agy"` when using `ai-bridge-mcp`.
 - `svn_isolation`: `"auto"`, `"zfs-clone"`, `"btrfs-snapshot"`, `"reflink-clone"`, `"single-wc"`, or `"sparse"`.
 
-### 0b. Guided `ai-bridge-mcp` & `ai-bridge-watch` Setup (Cross-Model Pairing)
-When a user chooses cross-model pairing and the MCP bridge is not yet registered, give them these exact copy-pasteable commands:
+### 0b. Automated `ai-bridge-mcp` & `ai-bridge-watch` Setup (AI-Executed First)
+**Never dump shell commands for the user to copy-paste when you have shell execution capability.** Once the user chooses cross-model pairing during onboarding (or confirms automated setup on a later run), execute the entire setup yourself, self-check every piece, and leave the user with only **one** step: restart the AI session once so the newly registered MCP tools load.
 
-1. **Fetch `ai-bridge-mcp`** *(macOS/Linux, Python >= 3.9, Git >= 2.30)*:
+Execute these steps in order:
+1. **Check existing registration first**: run the active host's list command (`agy mcp list`, `codex mcp list`, or `claude mcp list`). If the chosen bridge (e.g., `ai-codex`, `ai-claude`, `ai-agy`) is already registered and points to an existing `server.py`, skip installation and simply tell the user to **restart the AI session once** to load it.
+2. **Fetch `ai-bridge-mcp` into a stable user path** *(macOS/Linux, Python >= 3.9, Git >= 2.30)*:
+   - If `$HOME/.local/share/go-work/mcp/ai-bridge-mcp/server.py` does not exist, run:
+     ```bash
+     git clone https://github.com/AiTaste/go-work.git "$HOME/.local/share/go-work"
+     ```
+   - *(Always install to `$HOME/.local/share/go-work` by default—do not point the MCP config at a temporary project checkout unless the user explicitly asks to develop against a local checkout.)*
+3. **Auto-detect target CLI & non-standard `PATH`**:
+   - Locate the target CLI (`command -v codex` / `claude` / `agy` / `opencode` / `dsh`) and its runtime (e.g., `node` for `codex`).
+   - If the binary or its runtime lives outside `/usr/bin:/bin:/usr/sbin:/sbin` (such as `~/.nvm/...`, `/opt/homebrew/bin`, `/usr/local/bin`, or `~/.local/bin`), automatically pass `--env AI_BRIDGE_PATH="<detected_dirs>:/usr/bin:/bin:/usr/sbin:/sbin"` during MCP registration so non-interactive MCP processes always find both the CLI and its runtime after restart.
+   - Apply optional user-requested env vars only when the user asks for them:
+     - Custom wrapper/proxy script: `--env AI_BRIDGE_<ENGINE>_BIN="/path/to/wrapper"`
+     - Required background process check: `--env AI_BRIDGE_REQUIRED_PROCESS="<process_name>"`
+     - Codex write loopback/network opt-in (keep **OFF** by default unless the user explicitly opts in, and note it also enables outbound network in Codex's sandbox): `--env AI_BRIDGE_CODEX_WRITE_NETWORK=1`
+4. **Register the MCP bridge using the active host's verified native syntax**:
+   - **Antigravity (`agy`)** *(flags MUST come before `<name>`, `--` before `python3`)*:
+     ```bash
+     agy mcp add [--env KEY=VAL ...] ai-codex -- python3 "$HOME/.local/share/go-work/mcp/ai-bridge-mcp/server.py" --mode codex
+     ```
+   - **Codex (`codex`)**:
+     ```bash
+     codex mcp add [--env KEY=VAL ...] ai-agy -- python3 "$HOME/.local/share/go-work/mcp/ai-bridge-mcp/server.py" --mode agy
+     ```
+   - **Claude Code (`claude`)** *(`-e` flags after `<name>`, `--` before `python3`)*:
+     ```bash
+     claude mcp add ai-codex [-e KEY=VAL ...] -- python3 "$HOME/.local/share/go-work/mcp/ai-bridge-mcp/server.py" --mode codex
+     ```
+   - **Other hosts without an `mcp add` CLI**: if the host's MCP config file path is known, back it up and add the stdio server entry (`python3 "$HOME/.local/share/go-work/mcp/ai-bridge-mcp/server.py" --mode <engine>`) directly; otherwise display the minimal JSON/TOML snippet.
+5. **Install the `ai-bridge-watch` live dashboard automatically**:
    ```bash
-   git clone https://github.com/AiTaste/go-work.git ~/.local/share/go-work
+   mkdir -p "$HOME/.local/bin"
+   ln -sf "$HOME/.local/share/go-work/mcp/ai-bridge-mcp/watch.py" "$HOME/.local/bin/ai-bridge-watch"
+   chmod +x "$HOME/.local/share/go-work/mcp/ai-bridge-mcp/watch.py"
    ```
-2. **Register the MCP bridge** *(pick the bridge you want to pair with)*:
-   ```bash
-   # Example 1: Antigravity planning + Codex coding/reviewing (offline sandbox by default)
-   agy mcp add ai-codex -- python3 ~/.local/share/go-work/mcp/ai-bridge-mcp/server.py --mode codex
+   *(Check whether `$HOME/.local/bin` is on `$PATH`; mention it in one short line only if missing.)*
+6. **Check `ask-matt` in the same pass + run read-only self-checks**:
+   - If `ask-matt` is missing, install it right now via §2 so the user never has to restart twice.
+   - Verify:
+     1. Host `mcp list` shows the newly registered bridge.
+     2. `python3 "$HOME/.local/share/go-work/mcp/ai-bridge-mcp/server.py" --help` exits 0.
+     3. `$HOME/.local/bin/ai-bridge-watch` resolves to an executable file.
+   - Report a concise ✅ summary of what was configured and verified, and give the user the **only** remaining step: **restart the AI session once** so the newly registered MCP tools load, then re-send their `/go-work` request.
 
-   # If Worker tests need loopback sockets (e.g. Go net.Listen 127.0.0.1, Playwright), opt in explicitly
-   # (note: Codex's sandbox flag also permits outbound network):
-   agy mcp add ai-codex -- env AI_BRIDGE_CODEX_WRITE_NETWORK=1 python3 ~/.local/share/go-work/mcp/ai-bridge-mcp/server.py --mode codex
-
-   # Example 2: Codex planning + Antigravity assisting
-   codex mcp add ai-agy -- python3 ~/.local/share/go-work/mcp/ai-bridge-mcp/server.py --mode agy
-
-   # Example 3: Expose Tier 1 sealed engines (Codex + Claude Code)
-   python3 ~/.local/share/go-work/mcp/ai-bridge-mcp/server.py --mode codex,claude
-   ```
-   *(Optional: if your CLI runs behind a custom wrapper script or proxy, set `AI_BRIDGE_<ENGINE>_BIN`, `AI_BRIDGE_PATH`, or `AI_BRIDGE_REQUIRED_PROCESS` in the MCP server's `env`.)*
-3. **(Optional) Install the `ai-bridge-watch` live dashboard command**:
-   ```bash
-   mkdir -p ~/.local/bin
-   ln -sf ~/.local/share/go-work/mcp/ai-bridge-mcp/watch.py ~/.local/bin/ai-bridge-watch
-   chmod +x ~/.local/share/go-work/mcp/ai-bridge-mcp/watch.py
-   ```
-   *(Ensure `~/.local/bin` is on your `PATH`, then run `ai-bridge-watch` in any terminal.)*
-4. **Restart your AI session** so the newly registered MCP tools load, then invoke `/go-work` again.
+> **Manual Fallback (only when shell execution is unavailable or an automated step fails)**: report the exact error concisely and show only the remaining command(s) needed to finish setup.
 
 ## 1. Five-Table Handoff Architecture, Initializer & Immutable Phase Criteria
 
@@ -110,10 +127,10 @@ When all phase criteria are `passing` (with fresh evidence) or explicitly `waive
 ## 2. `ask-matt` Installation Guide & Pre-Dispatch Decomposition
 
 ### Installing `ask-matt` (`mattpocock/skills`) When Missing
-If `ask-matt` is not found in the active agent, stop and guide the user to install it first:
+If `ask-matt` is not found in the active agent, **install it automatically via shell once the user confirms** (or in the same pass as §0b setup)—only print manual commands if shell execution is unavailable:
 - **Universal (`skills.sh`, works with Claude Code, Cursor, Codex, Antigravity, Copilot, etc.)**:
   ```bash
-  npx skills@latest add mattpocock/skills
+  npx skills@latest add mattpocock/skills -y
   ```
 - **On Codex**:
   ```bash
@@ -122,9 +139,9 @@ If `ask-matt` is not found in the active agent, stop and guide the user to insta
   ```
 - **On Antigravity (AGY)**:
   ```bash
-  git clone https://github.com/mattpocock/skills.git ~/.gemini/config/plugins/mattpocock-skills
+  git clone https://github.com/mattpocock/skills.git "$HOME/.gemini/config/plugins/mattpocock-skills"
   ```
-After installing, restart/reload the session (and run `/setup-matt-pocock-skills` once if configuring a new project).
+After installing, ask the user to restart/reload the session once (if not already restarting for MCP setup).
 
 ### Pre-Dispatch Decomposition Rules (Active `ask-matt` + Offline Fallback)
 Use the installed `ask-matt` skills (`/grill-with-docs`, `/to-spec`, `/to-tickets`, `/diagnosing-bugs`, `/codebase-design`, `/tdd`). Only if the user explicitly asks to proceed offline without installing, apply these equivalent rules directly:
