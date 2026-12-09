@@ -7,8 +7,8 @@ Persist per-machine defaults once so subsequent rounds never re-ask model/tool c
 ```json
 {
   "mode": "auto",
-  "leader_model": "<your-top-reasoning-model>",
-  "worker_model": "<your-coding-worker-model>",
+  "leader_model": "gemini-4-neon-high",
+  "worker_model": "gpt-6.1-sol",
   "worker_reasoning": "high",
   "worker_timeout_sec": 1680,
   "default_call_cap": 15,
@@ -16,8 +16,16 @@ Persist per-machine defaults once so subsequent rounds never re-ask model/tool c
   "svn_isolation": "auto"
 }
 ```
+- **Default flagship model presets** *(aligned with `ai-bridge-mcp` `runner.py`; always present these exact defaults during onboarding—never guess outdated model names from memory)*:
+  | Engine | Default Bridge | Default Model | Default Effort |
+  |---|---|---|---|
+  | **Codex** | `ai-codex` | `gpt-6.1-sol` | `high` |
+  | **Antigravity (`agy`)** | `ai-agy` | `gemini-4-neon-high` | `high` |
+  | **Claude Code (`claude`)** | `ai-claude` | `claude-opus-5-5` | `high` |
+  | **OpenCode (`opencode`)** | `ai-opencode` | `anthropic/claude-opus-5-5` | `high` |
+  | **DeepSeek Harness (`dsh`)** | `ai-deepseek` | `deepseek-flash-max` | `high` |
 - `mode`: `"auto"` (detect MCP bridge vs native), `"mcp"` (force Mode A), or `"native"` (force Mode B).
-- `mcp_bridge`: `"none"` for native standalone agents, or `"ai-codex"` / `"ai-claude"` / `"ai-agy"` when using `ai-bridge-mcp`.
+- `mcp_bridge`: `"none"` for native standalone agents, or `"ai-codex"` / `"ai-claude"` / `"ai-agy"` / `"ai-opencode"` / `"ai-deepseek"` when using `ai-bridge-mcp`.
 - `svn_isolation`: `"auto"`, `"zfs-clone"`, `"btrfs-snapshot"`, `"reflink-clone"`, `"single-wc"`, or `"sparse"`.
 
 ### 0b. Automated `ai-bridge-mcp` & `ai-bridge-watch` Setup (AI-Executed First)
