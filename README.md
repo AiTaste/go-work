@@ -36,7 +36,9 @@
   - Antigravity: `mkdir -p ~/.gemini/config/skills && cp -R skills/go-work ~/.gemini/config/skills/go-work`
   - Codex: `mkdir -p ~/.codex/skills && cp -R skills/go-work ~/.codex/skills/go-work`
 
-### 2. Install Recommended Companion (`ask-matt`)
+### 2. (Optional) Companion Skills (`ask-matt`)
+
+`go-work` works 100% standalone with built-in vertical-slice decomposition rules. If you also like using Matt Pocock's engineering skills, you can optionally install them yourself:
 
 ```bash
 npx skills@latest add mattpocock/skills
@@ -44,12 +46,12 @@ npx skills@latest add mattpocock/skills
 
 ### 3. (Optional) Enable Cross-Model Pairing with `ai-bridge-mcp` + Live Dashboard
 
-`npx skills add` installs only the `skills/go-work/` skill (sufficient for single-tool native mode). To pair two AI tools across models (e.g., Antigravity planning + Codex coding/reviewing), **you can simply run `/go-work`, choose cross-model pairing, and let your AI agent clone, detect your CLI `PATH`, register the MCP bridge, and install `ai-bridge-watch` automatically** (then restart once).
+`npx skills add` installs only the `skills/go-work/` skill (sufficient for single-tool native mode). To pair two AI tools across models (e.g., Antigravity planning + Codex coding/reviewing), **you can simply run `/go-work`, choose cross-model pairing, and approve the guided setup** (clones pinned release `v1.0.0`, detects your CLI `PATH`, registers the MCP bridge, and installs `ai-bridge-watch` — then restart once).
 
 Or set it up manually in your terminal:
 
 ```bash
-git clone https://github.com/AiTaste/go-work.git "$HOME/.local/share/go-work"
+git clone --branch v1.0.0 --depth 1 https://github.com/AiTaste/go-work.git "$HOME/.local/share/go-work"
 agy mcp add ai-codex -- python3 "$HOME/.local/share/go-work/mcp/ai-bridge-mcp/server.py" --mode codex
 
 # Optional: install the `ai-bridge-watch` terminal dashboard command

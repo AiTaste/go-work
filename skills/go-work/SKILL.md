@@ -1,16 +1,17 @@
 ---
 name: go-work
 description: >-
-  Run a Leader-Worker workflow with 5-table handoff, ask-matt decomposition,
-  parallel isolated execution (Git or SVN), primary + risk-triggered second
-  review, and perpetual 3-block closeout. Auto-selects Mode A (external MCP
-  worker bridge such as ai-bridge-mcp) or Mode B (native agent tools) and
-  persists user model/tool preferences in ~/.config/go-work/config.json.
+  Run a Leader-Worker workflow with 5-table handoff, vertical-slice task
+  decomposition, parallel isolated execution (Git or SVN), primary +
+  risk-triggered second review, and perpetual 3-block closeout. Auto-selects
+  Mode A (external MCP worker bridge such as ai-bridge-mcp) or Mode B (native
+  agent tools) and persists user model/tool preferences in
+  ~/.config/go-work/config.json.
 ---
 
 # Go-Work (Leader-Worker Workflow)
 
-Own goal clarity, `ask-matt` decomposition, parallel zero-conflict execution, primary diff review, and lossless session handoff. Automatically adapts to your saved local config, host agent (**Mode A / Mode B**), and repository VCS (**Git / SVN**).
+Own goal clarity, vertical-slice decomposition, parallel zero-conflict execution, primary diff review, and lossless session handoff. Automatically adapts to your saved local config, host agent (**Mode A / Mode B**), and repository VCS (**Git / SVN**).
 
 > **Start Simple & Precedence**:
 > - For a single-file fix, quick question, or isolated task finishable in under ~10 minutes, do it directly in one session instead of spinning up multi-track orchestration.
@@ -32,7 +33,7 @@ Read `~/.config/go-work/config.json` (and merge optional project overrides from 
        - Planning/review (`leader_model`): current active high-reasoning session model (e.g., `gemini-4-neon-high` on Antigravity, `gpt-6.1-sol` (`high`) on Codex, `claude-opus-5-5` (`high`) on Claude Code).
        - Coding worker (`worker_model` / `worker_reasoning`, default effort `high`): **Codex → `gpt-6.1-sol` (`high`)**, **Claude Code → `claude-opus-5-5` (`high`)**, **Antigravity → `gemini-4-neon-high` (`high`)**, **OpenCode → `anthropic/claude-opus-5-5` (`high`)**, **DeepSeek → `deepseek-flash-max` (`high`)** (full preset table in [references/workflow-templates.md](./references/workflow-templates.md) §0).
   - Silently populate defaults for `worker_timeout_sec: 1680` (28 min), `default_call_cap: 15`, and `svn_isolation: "auto"` (**only ask about SVN isolation if the active repository is actually an SVN repo**—never mention SVN on a Git repo!).
-  - Save to `~/.config/go-work/config.json` (schema in [references/workflow-templates.md](./references/workflow-templates.md) §0). If the user chose cross-model pairing and the MCP bridge tools are not loaded yet, **do NOT dump shell commands for the user to run manually**—execute the automated setup in [references/workflow-templates.md](./references/workflow-templates.md) §0b yourself (clone `ai-bridge-mcp`, detect CLI/PATH, register MCP, install `ai-bridge-watch`, install `ask-matt` if missing, and run self-checks), then ask the user for the single remaining action: **restart the AI session once**. Only show manual commands as a fallback if shell execution is unavailable or fails.
+  - Save to `~/.config/go-work/config.json` (schema in [references/workflow-templates.md](./references/workflow-templates.md) §0). If the user chose cross-model pairing and the MCP bridge tools are not loaded yet, confirm once before modifying host MCP config, then execute the pinned-release setup in [references/workflow-templates.md](./references/workflow-templates.md) §0b (clone pinned release tag `v1.0.0`, detect CLI/PATH, register MCP, symlink `ai-bridge-watch`, and run self-checks), leaving the user with only **one** step: **restart the AI session once**. Only show manual commands as a fallback if shell execution is unavailable or fails.
 
 ### 2. Host Runtime Auto-Selection
 | Active Environment | Selected Mode | Leader | Workers & Review Transport |
@@ -52,8 +53,8 @@ Read `~/.config/go-work/config.json` (and merge optional project overrides from 
    - Check whether native multi-agent/subagent tools are enabled. If available, run disjoint tracks in parallel; if unavailable, state the fallback explicitly and run tracks sequentially in isolated workspaces.
 3. **Model availability guard**:
    - If the configured model is unavailable in the current account/environment, ask the user to confirm a substitute (and update `~/.config/go-work/config.json` if permanent) rather than silently downgrading.
-4. **`ask-matt` availability guard**:
-   - Check whether `ask-matt` (`mattpocock/skills`) is installed in the active agent. If **missing** and shell execution is available, ask for one-word confirmation (or install automatically alongside §0b setup) and run the matching install command in [references/workflow-templates.md](./references/workflow-templates.md) §2 yourself rather than making the user run it manually (only show manual commands if shell execution is unavailable, or use the offline checklist if the user explicitly opts to continue without installing).
+4. **Decomposition toolkit (built-in standalone, optional `ask-matt` companion)**:
+   - `go-work` works 100% standalone using its built-in vertical-slice decomposition rules in [references/workflow-templates.md](./references/workflow-templates.md) §2. If the user already has `ask-matt` skills installed locally, leverage them seamlessly; never require or auto-install external third-party skill repositories.
 
 ### 4. VCS Adaptation (Git vs SVN — Discover Root & Target Branch Dynamically)
 | Operation | Git (`git rev-parse --show-toplevel`) | SVN (`svn info`) |
@@ -86,12 +87,12 @@ Read the **5-table handoff set** (4 fixed tables + 1 active phase table) before 
 Run the matching VCS baseline check above.
 **Done when**: config & pre-flight checks pass, host mode & VCS root/branch are locked, `local/` ignore is verified, 5-table state is read, and milestone status (continue vs propose sign-off) is checked.
 
-## Step 2 — Confirm Mission, Decompose with `ask-matt` & Confirm Budget
+## Step 2 — Confirm Mission, Decompose Vertically & Confirm Budget
 
 1. **Confirm mission**:
    - If the previous Leader's handoff prompt specifies clear goals, verify them against Tables 2–4.
    - If the mission is missing, vague, or has unresolved product decisions, **ask the user immediately** before decomposing or dispatching.
-2. **Decompose every task with `ask-matt`** (installed via Pre-Flight Guard #4):
+2. **Decompose every task before dispatch** (using the built-in rules in [references/workflow-templates.md](./references/workflow-templates.md) §2, or locally installed `ask-matt` skills if present):
    - **Fast-start without heavy pre-research**: when the 5 tables and handoff prompt already identify target modules/paths, decompose directly from them (at most 1–2 quick targeted reads) and let Workers do deep code/log inspection inside their own isolated contexts—do not fan out multi-minute `research` subagents before dispatching.
    - Complex feature/architecture → interview to resolve decisions → spec → tracer-bullet vertical slices with explicit **blocking edges**.
    - Hard bug/regression → **tight red feedback loop** reproducing the failure first, then fix + regression test.
@@ -149,6 +150,6 @@ Read [references/workflow-templates.md](./references/workflow-templates.md) befo
 4. Output the **3 required blocks in strict order** — clearly distinguishing **round handoff complete** (reviewed code + refreshed Table 4 + handoff prompts) from **final delivery complete** (Host merge, post-merge joint verification, deploy/device acceptance written into `docs/CURRENT-STATUS.md`):
    1. **【Plain-Language Summary / 简明汇报】** — what was done, measured numbers, review verdicts, honest unverified boundaries, and optional `/retro` nudge.
    2. **【Privileged Host Landing Prompt / 宿主收尾 Prompt】** — exact track/workspace paths, per-track native tests, VCS commit/merge instructions, **mandatory post-merge joint verification & integration-edit review**, deploy/packaging/device checks, post-merge workspace cleanup, and refreshing `docs/CURRENT-STATUS.md` & `docs/TODO.md` *(in Mode B, omit steps already completed with host privileges)*.
-   3. **【Next Leader Handoff Prompt / 下一任总控接力 Prompt】** — updated baseline commit/revision, VCS root/branch, next-round priorities, 5-table paths (including current Table 5 & criteria JSON), config pointer (`~/.config/go-work/config.json`), `ask-matt` decomposition, per-round call cap prompt, Leader primary + risk-triggered second review, **and verbatim carry-forward of this 3-block closeout requirement** for perpetual handoff.
+   3. **【Next Leader Handoff Prompt / 下一任总控接力 Prompt】** — updated baseline commit/revision, VCS root/branch, next-round priorities, 5-table paths (including current Table 5 & criteria JSON), config pointer (`~/.config/go-work/config.json`), vertical-slice decomposition, per-round call cap prompt, Leader primary + risk-triggered second review, **and verbatim carry-forward of this 3-block closeout requirement** for perpetual handoff.
 
 **Done when**: Table 4 is written and all 3 handoff blocks are delivered in order (final user delivery closes only after Host landing & verification receipts).

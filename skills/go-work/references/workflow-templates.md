@@ -28,17 +28,17 @@ Persist per-machine defaults once so subsequent rounds never re-ask model/tool c
 - `mcp_bridge`: `"none"` for native standalone agents, or `"ai-codex"` / `"ai-claude"` / `"ai-agy"` / `"ai-opencode"` / `"ai-deepseek"` when using `ai-bridge-mcp`.
 - `svn_isolation`: `"auto"`, `"zfs-clone"`, `"btrfs-snapshot"`, `"reflink-clone"`, `"single-wc"`, or `"sparse"`.
 
-### 0b. Automated `ai-bridge-mcp` & `ai-bridge-watch` Setup (AI-Executed First)
-**Never dump shell commands for the user to copy-paste when you have shell execution capability.** Once the user chooses cross-model pairing during onboarding (or confirms automated setup on a later run), execute the entire setup yourself, self-check every piece, and leave the user with only **one** step: restart the AI session once so the newly registered MCP tools load.
+### 0b. Guided `ai-bridge-mcp` & `ai-bridge-watch` Setup (With Explicit User Approval & Pinned Release)
+Only run host setup **after the user explicitly chooses cross-model pairing and approves the local changes** (cloning a pinned release tag into `$HOME/.local/share/go-work`, registering the MCP bridge in the host agent, and optionally symlinking `$HOME/.local/bin/ai-bridge-watch`). Once approved, execute the steps cleanly yourself and self-check every piece so the user only needs to **restart the AI session once** to load the MCP tools.
 
 Execute these steps in order:
 1. **Check existing registration first**: run the active host's list command (`agy mcp list`, `codex mcp list`, or `claude mcp list`). If the chosen bridge (e.g., `ai-codex`, `ai-claude`, `ai-agy`) is already registered and points to an existing `server.py`, skip installation and simply tell the user to **restart the AI session once** to load it.
-2. **Fetch `ai-bridge-mcp` into a stable user path** *(macOS/Linux, Python >= 3.9, Git >= 2.30)*:
-   - If `$HOME/.local/share/go-work/mcp/ai-bridge-mcp/server.py` does not exist, run:
+2. **Fetch a pinned release of `ai-bridge-mcp` into a stable user path** *(macOS/Linux, Python >= 3.9, Git >= 2.30)*:
+   - If `$HOME/.local/share/go-work/mcp/ai-bridge-mcp/server.py` does not exist, clone the pinned release tag (never an unpinned floating branch without user consent):
      ```bash
-     git clone https://github.com/AiTaste/go-work.git "$HOME/.local/share/go-work"
+     git clone --branch v1.0.0 --depth 1 https://github.com/AiTaste/go-work.git "$HOME/.local/share/go-work"
      ```
-   - *(Always install to `$HOME/.local/share/go-work` by default—do not point the MCP config at a temporary project checkout unless the user explicitly asks to develop against a local checkout.)*
+   - *(Always install to `$HOME/.local/share/go-work` by default—do not point the MCP config at a temporary project checkout unless the user explicitly asks to develop against a local checkout. Users who want a specific commit or newer release tag can verify and switch tags explicitly.)*
 3. **Auto-detect target CLI & non-standard `PATH`**:
    - Locate the target CLI (`command -v codex` / `claude` / `agy` / `opencode` / `dsh`) and its runtime (e.g., `node` for `codex`).
    - If the binary or its runtime lives outside `/usr/bin:/bin:/usr/sbin:/sbin` (such as `~/.nvm/...`, `/opt/homebrew/bin`, `/usr/local/bin`, or `~/.local/bin`), automatically pass `--env AI_BRIDGE_PATH="<detected_dirs>:/usr/bin:/bin:/usr/sbin:/sbin"` during MCP registration so non-interactive MCP processes always find both the CLI and its runtime after restart.
@@ -67,13 +67,12 @@ Execute these steps in order:
    chmod +x "$HOME/.local/share/go-work/mcp/ai-bridge-mcp/watch.py"
    ```
    *(Check whether `$HOME/.local/bin` is on `$PATH`; mention it in one short line only if missing.)*
-6. **Check `ask-matt` in the same pass + run read-only self-checks**:
-   - If `ask-matt` is missing, install it right now via §2 so the user never has to restart twice.
+6. **Run read-only self-checks**:
    - Verify:
      1. Host `mcp list` shows the newly registered bridge.
      2. `python3 "$HOME/.local/share/go-work/mcp/ai-bridge-mcp/server.py" --help` exits 0.
      3. `$HOME/.local/bin/ai-bridge-watch` resolves to an executable file.
-   - Report a concise ✅ summary of what was configured and verified, and give the user the **only** remaining step: **restart the AI session once** so the newly registered MCP tools load, then re-send their `/go-work` request.
+   - Report a concise ✅ summary of what was configured and verified (including the checked-out commit SHA), and give the user the **only** remaining step: **restart the AI session once** so the newly registered MCP tools load, then re-send their `/go-work` request.
 
 > **Manual Fallback (only when shell execution is unavailable or an automated step fails)**: report the exact error concisely and show only the remaining command(s) needed to finish setup.
 
@@ -132,35 +131,17 @@ When all phase criteria are `passing` (with fresh evidence) or explicitly `waive
 1. Mark the old Table 5 and its criteria JSON archived/completed in Table 4;
 2. If another milestone is authorized, create the next Table 5 (and criteria JSON if multi-round) and point the next handoff to it; **if all user goals are complete**, record `No active milestone — awaiting new goal` in Table 4 and end cleanly without inventing a next phase.
 
-## 2. `ask-matt` Installation Guide & Pre-Dispatch Decomposition
+## 2. Pre-Dispatch Vertical-Slice Decomposition Rules (Built-In Standalone)
 
-### Installing `ask-matt` (`mattpocock/skills`) When Missing
-If `ask-matt` is not found in the active agent, **install it automatically via shell once the user confirms** (or in the same pass as §0b setup)—only print manual commands if shell execution is unavailable:
-- **Universal (`skills.sh`, works with Claude Code, Cursor, Codex, Antigravity, Copilot, etc.)**:
-  ```bash
-  npx skills@latest add mattpocock/skills -y
-  ```
-- **On Codex**:
-  ```bash
-  codex plugin marketplace add mattpocock/skills
-  codex plugin add mattpocock-skills@mattpocock
-  ```
-- **On Antigravity (AGY)**:
-  ```bash
-  git clone https://github.com/mattpocock/skills.git "$HOME/.gemini/config/plugins/mattpocock-skills"
-  ```
-After installing, ask the user to restart/reload the session once (if not already restarting for MCP setup).
+Apply these built-in first-party rules before dispatching any Worker (if the user already has optional companion skills such as `ask-matt` installed locally, you may also leverage them, but never require or auto-install external third-party repositories):
 
-### Pre-Dispatch Decomposition Rules (Active `ask-matt` + Offline Fallback)
-Use the installed `ask-matt` skills (`/grill-with-docs`, `/to-spec`, `/to-tickets`, `/diagnosing-bugs`, `/codebase-design`, `/tdd`). Only if the user explicitly asks to proceed offline without installing, apply these equivalent rules directly:
-
-1. **Unclear scope or unmade trade-offs** *(fallback for `/grill-with-docs`)*:
+1. **Unclear scope or unmade trade-offs**:
    - Inspect existing docs/code for facts first; interview the user only on genuine decisions (one focused decision at a time) until acceptance criteria and non-goals are unambiguous.
-2. **Multi-track build** *(fallback for `/to-spec` → `/to-tickets`)*:
+2. **Multi-track build**:
    - Break work into **tracer-bullet vertical slices** (each slice independently testable end-to-end), declare explicit **blocking edges** (what must land before what), and separate both **directory write boundaries** and **logical/protocol/schema dependencies**.
-3. **Bug or regression** *(fallback for `/diagnosing-bugs`)*:
+3. **Bug or regression**:
    - Refuse to patch blindly; require the Worker to build a **tight red feedback loop** (one deterministic command/test that fails on the bug) first, then apply the minimal root-cause fix and prove RED → GREEN.
-4. **Module or hot-path refactor** *(fallback for `/codebase-design` + `/tdd`)*:
+4. **Module or hot-path refactor**:
    - Keep interfaces small and seams clean (deep modules), verify baseline health before editing, write failing behavioral/concurrency/benchmark tests before changing production logic, and avoid speculative abstractions.
 5. **Privileged / human-only steps**:
    - Separate out commits/pushes, production deploys, credentials, and physical-device checks into Block 2 (Host Prompt) rather than leaking them into Worker sandboxes.
@@ -186,7 +167,7 @@ Must include:
 - Activation cue: follow `go-work` skill (load `~/.config/go-work/config.json` + optional `local/go-work.json`, auto-select Mode A / Mode B, discover Git / SVN root & target branch dynamically).
 - Exact 5-table read list (Tables 1–4 + current Table 5 path, plus `local/<phase>-criteria.json` if active) and matching VCS baseline verification command.
 - Handoff readiness note: explicitly state any pending Host-landing tracks in Table 4 so the next Leader checks for Host receipts before dispatching overlapping or dependent work.
-- Requirement to confirm/clarify mission if unclear, decompose all Worker tasks with `ask-matt` (guide installation if missing), and **always ask the user for the session Worker/review call cap (default from config) before dispatching** — treat it strictly as an upper cap (stop dispatching early → still run Step 4 review; on blockers, try multiple distinct approaches and escalate to the user if unresolved).
+- Requirement to confirm/clarify mission if unclear, decompose all Worker tasks into vertical slices (using built-in rules or locally installed `ask-matt` skills), and **always ask the user for the session Worker/review call cap (default from config) before dispatching** — treat it strictly as an upper cap (stop dispatching early → still run Step 4 review; on blockers, try multiple distinct approaches and escalate to the user if unresolved).
 - Review policy: full-surface review (committed + staged + unstaged + untracked), Leader primary Candidate GO review on all tracks + 1× risk-triggered independent second review (~40% typical share; gate on in-scope acceptance criteria + P0/P1, log P2, default max 1 remediation cycle).
 - **Verbatim perpetual handoff rule**:
   > Before ending this session, refresh Table 4 and output the 3 closeout blocks in strict order: (1) Plain-Language Summary, (2) Privileged Host Landing Prompt, and (3) Next Leader Handoff Prompt—carrying this exact 3-block closeout rule forward verbatim into Block 3 for perpetual handoff.

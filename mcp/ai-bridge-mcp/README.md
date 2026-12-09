@@ -30,8 +30,8 @@ Zero-dependency (Python 3.9+ standard library only; **POSIX / macOS / Linux** â€
 ### Register as an MCP Server
 
 ```bash
-# 1. Clone the repository once (if you only ran `npx skills add AiTaste/go-work`):
-git clone https://github.com/AiTaste/go-work.git "$HOME/.local/share/go-work"
+# 1. Clone a pinned release once (if you only ran `npx skills add AiTaste/go-work`):
+git clone --branch v1.0.0 --depth 1 https://github.com/AiTaste/go-work.git "$HOME/.local/share/go-work"
 
 # 2. Expose Tier 1 sealed OS-sandboxed engines:
 python3 "$HOME/.local/share/go-work/mcp/ai-bridge-mcp/server.py" --mode codex,claude
