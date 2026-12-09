@@ -10,15 +10,68 @@ import stat
 import subprocess
 import tempfile
 import uuid
-from runner import BridgeError, STATE, cwd_path, depth, private_dir
+from runner import BridgeError, STATE, _sanitize_path, cwd_path, depth, private_dir
 
 SAFE_BRANCH = re.compile(r'ai-bridge(?:/|-)[A-Za-z0-9][A-Za-z0-9._/-]{0,150}\Z')
+SAFE_GIT_CONFIG = (
+    '-c', 'core.hooksPath=/dev/null',
+    '-c', 'core.fsmonitor=false',
+    '-c', 'core.sshCommand=/usr/bin/false',
+    '-c', 'core.askPass=/usr/bin/false',
+    '-c', 'core.attributesFile=/dev/null',
+    '-c', 'core.pager=cat',
+    '-c', 'diff.external=',
+    '-c', 'credential.helper=',
+    '-c', 'protocol.allow=never',
+)
+UNSAFE_GIT_EXEC_KEYS = r'^(filter\..+\.(smudge|clean|process|required)|diff\..+\.(command|textconv)|merge\..+\.driver)$'
+
+
+def safe_git_env():
+    """Minimal environment for local git operations, isolating system/global config and untrusted GIT_* overrides."""
+    git_path = _sanitize_path(os.environ.get('PATH', '')) or '/usr/local/bin:/opt/homebrew/bin:/usr/bin:/bin:/usr/sbin:/sbin'
+    env = {
+        'PATH': git_path,
+        'HOME': str(Path.home()),
+        'LANG': os.environ.get('LANG', 'en_US.UTF-8'),
+        'LC_ALL': 'C',
+        'GIT_TERMINAL_PROMPT': '0',
+        'GIT_OPTIONAL_LOCKS': '0',
+        'GIT_CONFIG_NOSYSTEM': '1',
+        'GIT_CONFIG_GLOBAL': '/dev/null',
+        'GIT_ATTR_NOSYSTEM': '1',
+        'GIT_ALLOW_PROTOCOL': '',
+    }
+    if 'TMPDIR' in os.environ:
+        env['TMPDIR'] = os.environ['TMPDIR']
+    return env
+
+
+def git_config_args(repo=None):
+    """Return SAFE_GIT_CONFIG plus explicit CLI overrides neutralizing any repo/included filter/diff/merge executors."""
+    args = list(SAFE_GIT_CONFIG)
+    if repo is None:
+        return args
+    try:
+        probe = subprocess.run(
+            ['git', *SAFE_GIT_CONFIG, '-C', str(repo), 'config', '--includes', '--name-only',
+             '--get-regexp', UNSAFE_GIT_EXEC_KEYS],
+            text=True, stdout=subprocess.PIPE, stderr=subprocess.PIPE,
+            env=safe_git_env(), timeout=10)
+    except (OSError, subprocess.TimeoutExpired):
+        raise BridgeError('unable to inspect repository git config safely')
+    if probe.returncode not in (0, 1):
+        raise BridgeError('unable to inspect repository git config safely')
+    if probe.returncode == 0:
+        for key in sorted({line.strip() for line in probe.stdout.splitlines() if line.strip()}):
+            args += ['-c', key + ('=false' if key.lower().endswith('.required') else '=')]
+    return args
 
 
 def git(repo, *args):
-    env = dict(os.environ, GIT_TERMINAL_PROMPT='0', GIT_OPTIONAL_LOCKS='0')
-    result = subprocess.run(['git', '-c', 'core.hooksPath=/dev/null', '-C', str(repo)] + list(args),
-                            text=True, stdout=subprocess.PIPE, stderr=subprocess.PIPE, env=env, timeout=30)
+    result = subprocess.run(['git', *git_config_args(repo), '-C', str(repo)] + list(args),
+                            text=True, stdout=subprocess.PIPE, stderr=subprocess.PIPE,
+                            env=safe_git_env(), timeout=30)
     if result.returncode:
         raise BridgeError('git ' + args[0] + ' failed (exit ' + str(result.returncode) + ')')
     return result.stdout.rstrip('\n')
@@ -34,8 +87,9 @@ def repository(value):
 def branch(value):
     if not isinstance(value, str) or not SAFE_BRANCH.fullmatch(value) or '..' in value or '@{' in value:
         raise BridgeError('branch must use owned ai-bridge/ or ai-bridge- prefix and safe characters')
-    if subprocess.run(['git', 'check-ref-format', '--branch', value], stdout=subprocess.DEVNULL,
-                      stderr=subprocess.DEVNULL).returncode:
+    if subprocess.run(['git', *SAFE_GIT_CONFIG, 'check-ref-format', '--branch', value],
+                      stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL,
+                      env=safe_git_env(), timeout=10).returncode:
         raise BridgeError('invalid branch_name')
     return value
 
@@ -92,9 +146,26 @@ def default_worktree_root(repo):
             raise BridgeError('AI_BRIDGE_WORKTREE_ROOT must be absolute')
         return Path(env_root)
     candidate = Path(repo) / 'local/worktrees.noindex'
-    if subprocess.run(['git', '-C', repo, 'check-ignore', '-q', '--', str(candidate)]).returncode == 0:
+    if subprocess.run(['git', *SAFE_GIT_CONFIG, '-C', repo, 'check-ignore', '-q', '--', str(candidate)],
+                      env=safe_git_env(), timeout=10).returncode == 0:
         return candidate
     return uid_tmp_root()
+
+
+def _reject_symlink_components(raw_path):
+    """Reject '..' and any user-level symlink along raw_path before resolving (allow only top-level OS links like /var, /tmp)."""
+    raw_path = Path(raw_path)
+    if '..' in raw_path.parts:
+        raise BridgeError('worktree path must not contain ..')
+    cur = Path(raw_path.anchor)
+    for part in raw_path.parts[1:]:
+        cur = cur / part
+        if os.path.lexists(str(cur)):
+            if stat.S_ISLNK(os.lstat(str(cur)).st_mode):
+                if len(cur.parts) > 2:
+                    raise BridgeError('worktree root must not traverse symlinks')
+                cur = Path(os.path.realpath(str(cur)))
+    return cur
 
 
 def _reject_symlink_suffix(base, target):
@@ -122,8 +193,7 @@ def create(repo_path, base_ref='HEAD', branch_name=None, worktree_root=None, che
         if not isinstance(worktree_root, str) or not Path(worktree_root).is_absolute():
             raise BridgeError('worktree_root must be absolute')
         raw_root = Path(worktree_root)
-    if os.path.lexists(str(raw_root)) and stat.S_ISLNK(os.lstat(str(raw_root)).st_mode):
-        raise BridgeError('worktree_root must not be a symlink')
+    _reject_symlink_components(raw_root)
     root = raw_root.resolve()
     tmp_root = uid_tmp_root()
     path = root / ('ai-bridge-' + run_id)
@@ -132,7 +202,8 @@ def create(repo_path, base_ref='HEAD', branch_name=None, worktree_root=None, che
     try:
         path.relative_to(Path(repo))
         _reject_symlink_suffix(Path(repo), root)
-        ignored = subprocess.run(['git', '-C', repo, 'check-ignore', '-q', '--', str(path)]).returncode == 0
+        ignored = subprocess.run(['git', *SAFE_GIT_CONFIG, '-C', repo, 'check-ignore', '-q', '--', str(path)],
+                                 env=safe_git_env(), timeout=10).returncode == 0
         if not ignored:
             raise BridgeError('worktree target inside repo must be ignored')
     except ValueError:
@@ -149,7 +220,11 @@ def create(repo_path, base_ref='HEAD', branch_name=None, worktree_root=None, che
     with os.fdopen(fd, 'w') as f:
         json.dump(record, f)
     try:
-        git(repo, 'worktree', 'add', *([] if checkout else ['--no-checkout']), '-b', name, str(path), base_sha)
+        # Always add with --no-checkout first so includeIf.onbranch / includeIf.gitdir rules
+        # cannot execute filters before we inspect the new worktree's own config context.
+        git(repo, 'worktree', 'add', '--no-checkout', '-b', name, str(path), base_sha)
+        if checkout:
+            git(str(path), 'reset', '--hard', 'HEAD')
     except Exception:
         record['state'] = 'create_failed'
         mp.write_text(json.dumps(record))
@@ -165,7 +240,7 @@ def stats(record):
     head = git(path, 'rev-parse', 'HEAD')
     commits = git(path, 'log', '--format=%H %s', base + '..' + head).splitlines()
     return {'head_sha': head, 'commits': commits, 'commits_since_base': commits,
-            'diff_stat': git(path, 'diff', '--stat', base, '--'),
+            'diff_stat': git(path, 'diff', '--no-ext-diff', '--no-textconv', '--stat', base, '--'),
             'status_short': git(path, 'status', '--short')}
 
 
@@ -176,8 +251,7 @@ def cleanup(repo_path, worktree_path, branch_name, allow_active_job=False):
     if not isinstance(worktree_path, str) or not Path(worktree_path).is_absolute():
         raise BridgeError('worktree_path must be absolute')
     raw = Path(worktree_path)
-    if os.path.lexists(str(raw)) and stat.S_ISLNK(os.lstat(str(raw)).st_mode):
-        raise BridgeError('cleanup refuses symlinked worktree_path')
+    _reject_symlink_components(raw)
     path = raw.resolve()
     if not path.name.startswith('ai-bridge-') or path == Path(repo):
         raise BridgeError('cleanup only accepts owned ai-bridge- worktrees')
@@ -202,8 +276,12 @@ def cleanup(repo_path, worktree_path, branch_name, allow_active_job=False):
                 raise BridgeError('worktree has active or unsettled job ' + active + '; cancel and settle first')
         inventory = git(repo, 'worktree', 'list', '--porcelain').split('\n\n')
         entry = next((x for x in inventory if x.splitlines()[0] == 'worktree ' + str(path)), None)
-        if not entry or 'branch refs/heads/' + name not in entry.splitlines():
-            raise BridgeError('worktree registration/branch identity mismatch')
+        if not entry:
+            raise BridgeError('worktree not registered in git (may have already been removed by host; '
+                              'use git worktree prune / git branch -d to finish cleanup)')
+        if 'branch refs/heads/' + name not in entry.splitlines():
+            raise BridgeError('worktree branch identity mismatch (detached HEAD or switched branch; '
+                              'verify branch before manual removal)')
         if git(path, 'rev-parse', '--show-toplevel') != str(path):
             raise BridgeError('worktree identity mismatch')
         git(repo, 'worktree', 'remove', '--force', str(path))

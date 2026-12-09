@@ -57,14 +57,22 @@ class BridgeError(ValueError):
     pass
 
 
+def _sanitize_path(raw):
+    """Keep only non-empty absolute directories to prevent relative/cwd binary hijacking."""
+    return os.pathsep.join(entry for entry in str(raw).split(os.pathsep) if entry and os.path.isabs(entry))
+
+
 def default_path():
+    fallback = str(HOME / '.local/bin') + ':/usr/local/bin:/usr/bin:/bin:/usr/sbin:/sbin'
     custom = os.environ.get('AI_BRIDGE_PATH')
     if custom:
-        return custom
+        cleaned = _sanitize_path(custom)
+        if not cleaned:
+            raise BridgeError('AI_BRIDGE_PATH must contain at least one absolute directory')
+        return cleaned
     current = os.environ.get('PATH', '')
-    if current:
-        return current
-    return str(HOME / '.local/bin') + ':/usr/local/bin:/usr/bin:/bin:/usr/sbin:/sbin'
+    cleaned = _sanitize_path(current)
+    return cleaned or fallback
 
 
 def resolve_binary(engine):
@@ -206,7 +214,15 @@ def stop_group(proc, grace=3):
     try:
         os.killpg(proc.pid, signal.SIGKILL)
     except ProcessLookupError:
-        pass
+        return
+    kill_deadline = time.monotonic() + 2
+    while time.monotonic() < kill_deadline:
+        proc.poll()
+        try:
+            os.killpg(proc.pid, 0)
+        except ProcessLookupError:
+            return
+        time.sleep(0.05)
 
 
 def _execute(argv, cwd, timeout, env, stdin='', cancel=None, progress=None, on_spawn=None):
@@ -405,7 +421,7 @@ def agy_exec(prompt, cwd, timeout, model=None, effort=None, write=False, cancel=
     settings = {'agentMode': 'accept-edits' if write else 'plan',
                 'permissions': {'deny': deny}, 'allowNonWorkspaceAccess': False,
                 'enableTerminalSandbox': True,
-                'toolPermission': 'proceed-in-sandbox' if write else 'always-proceed'}
+                'toolPermission': 'proceed-in-sandbox'}
     args += ['--settings', json.dumps(settings), '--model', model, '--effort', effort, '-p=' + prompt]
     kw = {'on_spawn': on_spawn} if on_spawn else {}
     result, output = run_cli('agy', args, cwd, timeout, cancel=cancel, **kw)

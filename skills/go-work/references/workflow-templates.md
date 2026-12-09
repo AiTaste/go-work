@@ -36,7 +36,7 @@ Execute these steps in order:
 2. **Fetch a pinned release of `ai-bridge-mcp` into a stable user path** *(macOS/Linux, Python >= 3.9, Git >= 2.30)*:
    - If `$HOME/.local/share/go-work/mcp/ai-bridge-mcp/server.py` does not exist, clone the pinned release tag (never an unpinned floating branch without user consent):
      ```bash
-     git clone --branch v1.0.0 --depth 1 https://github.com/AiTaste/go-work.git "$HOME/.local/share/go-work"
+     git clone --branch v1.1.0 --depth 1 https://github.com/AiTaste/go-work.git "$HOME/.local/share/go-work"
      ```
    - *(Always install to `$HOME/.local/share/go-work` by default—do not point the MCP config at a temporary project checkout unless the user explicitly asks to develop against a local checkout. Users who want a specific commit or newer release tag can verify and switch tags explicitly.)*
 3. **Auto-detect target CLI & non-standard `PATH`**:
@@ -86,18 +86,17 @@ Execute these steps in order:
 | 4 | Local (VCS-ignored) | Fixed (refresh every closeout) | `local/master-handoff-YYYYMMDD.md` | Leader handoff memo: strategic progress, key metrics/hotspots, runtime/VCS rules, ready tracks, `rounds_since_retro`, next priorities |
 | 5 | Local (VCS-ignored) | **Phase-specific** (replace when milestone ends) | `local/<phase-table>.md` *(e.g. `local/load-nodes.md`, `local/release-matrix.md`)* | Current milestone ops table: environment topology, non-secret connection commands, phase checklists & node redlines |
 
-### Cold-Start Initializer Procedure (New Project Without Tables)
-On a brand-new repository, run a lightweight **Initializer pass** before heavy coding so every future session boots in seconds:
+### Cold-Start Initializer Procedure (New or Unconfigured Project)
+Adapt to the user's intent so one-off reviews never pollute an existing repository:
 1. **Verify `local/` is VCS-ignored AND contains no already-tracked files**:
    - Git: run `git check-ignore -q local/ && [ -z "$(git ls-files local/)" ]`. If ignored fails or any tracked file exists under `local/`, stop and fix before writing Table 4, Table 5, or criteria JSON.
    - SVN: verify `svn propget svn:ignore <repo-root>` contains `local` and `local/` has no versioned entries before writing private files.
-2. **Ensure an initial baseline commit exists (empty repo guard)**:
-   - On an unborn Git repo without `HEAD`, create an initial baseline commit via an authorized writer before creating any worktrees.
-3. **Map or scaffold Tables 1–3**:
-   - If the project already uses equivalent docs under different paths, confirm and record the mapping in Table 4.
-   - If missing completely, confirm with the user before scaffolding minimal stubs (in Mode A, delegate creation to a Worker or Host Prompt; in Mode B, create directly once confirmed).
-4. **Record canonical verification commands**:
-   - Capture the repo's exact build, unit-test, race/lint, and smoke-check commands in Table 1 (`AGENTS.md`) or Table 4 so subsequent Leaders never waste turns rediscovering them.
+2. **Choose scope — One-Off Task vs Ongoing Multi-Round Project**:
+   - **One-off audit / read-only review / temporary evaluation**: default to keeping notes strictly under VCS-ignored `local/`—do **not** recommend scaffolding `AGENTS.md` / `docs/CURRENT-STATUS.md` / `docs/TODO.md` into Git/SVN history.
+   - **Ongoing multi-round engineering repo**:
+     - On an unborn Git repo without `HEAD`, create an initial baseline commit via an authorized writer before creating any worktrees.
+     - If the project already uses equivalent docs under different paths, confirm and record the mapping in Table 4; if missing completely, confirm with the user before scaffolding minimal Tables 1–3.
+     - Capture canonical build, unit-test, race/lint, and smoke-check commands in Table 1 (`AGENTS.md`) or Table 4—separating **sandbox-safe test subsets** from **full Host verification commands** whenever OS sandboxes block tests (e.g., `ps` under macOS Seatbelt or loopback sockets).
 
 ### Immutable Phase Criteria (`local/<phase>-criteria.json` — Required for Multi-Round Milestones)
 To prevent premature completion ("early victory") and stop the 5 tables from turning into an endless log, **require** a strict JSON acceptance checklist in `local/` for any milestone spanning **more than one round** (optional for single-round tasks), agreed with the user at milestone kickoff:
@@ -146,28 +145,31 @@ Apply these built-in first-party rules before dispatching any Worker (if the use
 5. **Privileged / human-only steps**:
    - Separate out commits/pushes, production deploys, credentials, and physical-device checks into Block 2 (Host Prompt) rather than leaking them into Worker sandboxes.
 
-## 3. Mandatory 3-Block Closeout Skeleton
+## 3. Closeout Skeleton (3-Block Perpetual Handoff vs Single-Round Complete)
+
+> **Single-Round Complete Fast Closeout**: if the task is fully finished in one round with no remaining backlog/milestone work (e.g., a read-only audit or single-round delivery), output **Block 1** (plus **Block 2** only if code/worktrees still need Host landing), skip **Block 3**, and end with: *"Single-round task complete — no next Leader handoff required."* Use all 3 blocks whenever work continues across rounds.
 
 ### Block 1 — 【Plain-Language Summary / 简明汇报】
 - Baseline & total real Worker/review calls used vs cap.
-- Per-track plain-language summary: root cause / change, measured numbers (before → after), review verdict (Leader primary + independent second review if run; acceptance completeness, P0/P1 status & any logged P2), and explicit unverified boundaries.
-- Clear status note: this closes **round handoff**, not final delivery until Host landing & verification finish.
+- Per-track plain-language summary: root cause / change, measured numbers (before → after), review verdict (Leader primary + independent second review if run; acceptance completeness, P0/P1 status & any logged P2), and explicit unverified boundaries (tagging sandbox-only test failures clearly as `[sandbox-boundary]`, never as broken code baselines).
+- Clear status note: this closes **round handoff** (or **single-round complete** when no Host landing or follow-up remains), not final delivery until Host landing & verification finish.
 - Optional 1-line `/retro` nudge (only when triggered: milestone sign-off, round hit timeout/blocker/avoidable friction, `rounds_since_retro >= 5`, or major model upgrade).
 
 ### Block 2 — 【Privileged Host Landing Prompt / 宿主收尾 Prompt】
-- Exact list of ready track/workspace paths, branch names (if any), and non-overlapping directories.
-- Exact per-track native verification commands (unit/integration/race/E2E/lint/diff checks).
+- **Multi-window mutex warning (first line)**: *"While running Host Landing (Block 2), do not execute parallel cleanup or reset commands in the original Leader window."*
+- Exact list of ready track/workspace paths, branch names (if any), non-overlapping directories, and **any target-branch base-drift commits** (`git -C <repo_root> log --oneline <base_sha>..<target_ref>`, re-checked by the Host right before merge) detected during Step 4.
+- Exact per-track native verification commands (unit/integration/race/E2E/lint/diff checks, explicitly covering any `[sandbox-boundary]` checks that could not run in Worker sandboxes).
 - VCS landing instructions: **Git** (commit per branch, merge into target branch, non-force `push`) **or SVN** (`svn update`, serialize `svn add/rm` & verify `svn status`/`svn diff --cl <track>`, apply patches if ZFS/Btrfs/CoW/sparse clones were used, `svn commit`).
 - **Mandatory post-merge joint verification & integration-edit review**: after integrating all kept tracks together, run cross-module / shared-path build & regression tests before any deploy, packaging, or release step. If conflict resolution or integration introduces new edits beyond the reviewed candidates, record and review/verify those integration edits specifically.
-- Deployment, packaging, or real-device verification checklist + project safety redlines + **post-merge** workspace/clone/snapshot cleanup.
-- Instruction to refresh `docs/CURRENT-STATUS.md` top table and `docs/TODO.md` with actual receipts.
+- Deployment, packaging, or real-device verification checklist + project safety redlines + **post-merge cleanup** (for Git worktrees committed and merged by the Host, remove directly via `git worktree remove <path> && git branch -d <branch>`; reserve MCP `worktree_cleanup` for unmerged/discarded worktrees).
+- Instruction to refresh `docs/CURRENT-STATUS.md` top table and `docs/TODO.md` with actual receipts (when those tables are tracked for this project).
 
 ### Block 3 — 【Next Leader Handoff Prompt / 下一任总控接力 Prompt】
 Must include:
 - Activation cue: follow `go-work` skill (load `~/.config/go-work/config.json` + optional `local/go-work.json`, auto-select Mode A / Mode B, discover Git / SVN root & target branch dynamically).
 - Exact 5-table read list (Tables 1–4 + current Table 5 path, plus `local/<phase>-criteria.json` if active) and matching VCS baseline verification command.
 - Handoff readiness note: explicitly state any pending Host-landing tracks in Table 4 so the next Leader checks for Host receipts before dispatching overlapping or dependent work.
-- Requirement to confirm/clarify mission if unclear, decompose all Worker tasks into vertical slices (using built-in rules or locally installed `ask-matt` skills), and **always ask the user for the session Worker/review call cap (default from config) before dispatching** — treat it strictly as an upper cap (stop dispatching early → still run Step 4 review; on blockers, try multiple distinct approaches and escalate to the user if unresolved).
+- Requirement to confirm/clarify mission if unclear, decompose all Worker tasks into vertical slices (using built-in rules or locally installed `ask-matt` skills), and **always ask the user once for the session/round Worker/review call cap (default from config) before dispatching** — all waves in that session share this single cumulative upper cap (never re-ask or reset per wave; stop dispatching early → still run Step 4 review; on blockers, try multiple distinct approaches and escalate to the user if unresolved).
 - Review policy: full-surface review (committed + staged + unstaged + untracked), Leader primary Candidate GO review on all tracks + 1× risk-triggered independent second review (~40% typical share; gate on in-scope acceptance criteria + P0/P1, log P2, default max 1 remediation cycle).
-- **Verbatim perpetual handoff rule**:
-  > Before ending this session, refresh Table 4 and output the 3 closeout blocks in strict order: (1) Plain-Language Summary, (2) Privileged Host Landing Prompt, and (3) Next Leader Handoff Prompt—carrying this exact 3-block closeout rule forward verbatim into Block 3 for perpetual handoff.
+- **Verbatim perpetual handoff rule (with single-round completion exception)**:
+  > Before ending this session, refresh Table 4 (if active) and output the closeout blocks in strict order: for ongoing/multi-round work, output all 3 blocks—(1) Plain-Language Summary, (2) Privileged Host Landing Prompt, and (3) Next Leader Handoff Prompt—carrying this exact closeout rule forward verbatim into Block 3 for perpetual handoff; if the final goal is fully complete in this round with no remaining follow-up, output Block 1 (plus Block 2 only if code/worktrees await Host landing), omit Block 3, and state that no next Leader handoff is required.
