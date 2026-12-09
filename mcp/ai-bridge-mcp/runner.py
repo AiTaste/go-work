@@ -1,0 +1,614 @@
+"""Bounded subprocess lifecycle for multi-engine local coding agent bridges.
+
+Supported engines:
+  Tier 1 (OS-sandboxed & sealed configs): codex, claude (Claude Code)
+  Tier 1.5 (OS-sandboxed, unsealed workspace/user hooks): agy
+  Tier 2 (opt-in / profile-gated): opencode, deepseek (DeepSeek Harness)
+
+Logs contain safe metadata only—never prompts, raw CLI output, or environment dumps.
+Zero third-party dependencies (Python 3.9+ standard library only; POSIX only).
+"""
+import json
+import os
+from pathlib import Path
+import re
+import shutil
+import signal
+import stat
+import subprocess
+import tempfile
+import threading
+import time
+import uuid
+
+HOME = Path.home()
+STATE = Path(os.environ.get('AI_BRIDGE_STATE_DIR', str(HOME / '.local/state/ai-bridge-mcp')))
+MAX_OUTPUT = 4 * 1024 * 1024
+EFFORTS = ('low', 'medium', 'high', 'xhigh')
+MODEL_PATTERN = re.compile(r'[A-Za-z0-9][A-Za-z0-9._/:#-]{0,127}\Z')
+SAFE_TOKEN = re.compile(r'[A-Za-z0-9._-]{1,64}\Z')
+
+ENGINES = ('codex', 'agy', 'claude', 'opencode', 'deepseek')
+DEFAULT_MODELS = {
+    'codex': 'gpt-6.1-sol',
+    'agy': 'gemini-4-neon-high',
+    'claude': 'claude-opus-5-5',
+    'opencode': 'anthropic/claude-opus-5-5',
+    'deepseek': 'deepseek-flash-max',
+}
+DEFAULT_BINARIES = {
+    'codex': ('codex',),
+    'agy': ('agy',),
+    'claude': ('claude',),
+    'opencode': ('opencode',),
+    'deepseek': ('dsh', 'deepseekharness'),
+}
+ENGINE_ENV_ALLOWLIST = {
+    'codex': ('OPENAI_API_KEY', 'OPENAI_BASE_URL', 'CODEX_HOME'),
+    'agy': ('GEMINI_API_KEY', 'GOOGLE_API_KEY'),
+    'claude': ('ANTHROPIC_API_KEY', 'ANTHROPIC_BASE_URL', 'CLAUDE_CODE_USE_BEDROCK', 'CLAUDE_CODE_USE_VERTEX'),
+    'opencode': ('ANTHROPIC_API_KEY', 'OPENAI_API_KEY', 'DEEPSEEK_API_KEY', 'GEMINI_API_KEY',
+                 'OPENROUTER_API_KEY'),
+    'deepseek': ('DEEPSEEK_API_KEY', 'DEEPSEEK_BASE_URL'),
+}
+
+
+class BridgeError(ValueError):
+    pass
+
+
+def default_path():
+    custom = os.environ.get('AI_BRIDGE_PATH')
+    if custom:
+        return custom
+    current = os.environ.get('PATH', '')
+    if current:
+        return current
+    return str(HOME / '.local/bin') + ':/usr/local/bin:/usr/bin:/bin:/usr/sbin:/sbin'
+
+
+def resolve_binary(engine):
+    if engine not in ENGINES:
+        raise BridgeError('unknown engine')
+    override = os.environ.get('AI_BRIDGE_' + engine.upper() + '_BIN')
+    if override:
+        path = Path(override).expanduser()
+        if not path.is_file() or not os.access(str(path), os.X_OK):
+            raise BridgeError('configured ' + engine + ' binary is not executable')
+        return str(path.resolve())
+    search_path = default_path()
+    for candidate in DEFAULT_BINARIES[engine]:
+        found = shutil.which(candidate, path=search_path)
+        if found:
+            return found
+    names = ' / '.join(DEFAULT_BINARIES[engine])
+    raise BridgeError(engine + ' CLI (' + names + ') not found in PATH (or set AI_BRIDGE_' + engine.upper() + '_BIN)')
+
+
+def selection(engine, model=None, effort=None):
+    if engine not in ENGINES:
+        raise BridgeError('unknown engine')
+    prefix = 'AI_BRIDGE_' + engine.upper()
+    if model is None:
+        env_model = os.environ.get(prefix + '_MODEL', '').strip()
+        model = env_model or DEFAULT_MODELS[engine]
+    if effort is None:
+        effort = os.environ.get(prefix + '_EFFORT', 'high').strip()
+    if (not isinstance(model, str) or not MODEL_PATTERN.fullmatch(model)
+            or '..' in model or '//' in model):
+        raise BridgeError('model must match [A-Za-z0-9][A-Za-z0-9._/:#-]{0,127} without .. or //')
+    if effort not in EFFORTS:
+        raise BridgeError('effort must be low, medium, high or xhigh')
+    if engine == 'agy':
+        families = {'gemini-4-neon': EFFORTS, 'gemini-4-hydrogen': EFFORTS,
+                    'gemini-4-carbon': EFFORTS[:3], 'claude-opus-5-5': EFFORTS[:3],
+                    'claude-sonnet-5-5': EFFORTS[:3]}
+        for family, supported in families.items():
+            if model in [family + '-' + suffix for suffix in EFFORTS]:
+                if effort not in supported:
+                    raise BridgeError('selected AGY model family does not support that effort')
+                model = family + '-' + effort
+                break
+    return model, effort
+
+
+def codex_options(model, effort):
+    return ['--ignore-user-config', '--ignore-rules',
+            '-c', 'model=' + json.dumps(model),
+            '-c', 'model_reasoning_effort=' + json.dumps(effort)]
+
+
+def depth():
+    value = os.environ.get('AI_BRIDGE_DEPTH', '0')
+    if not value.isascii() or not value.isdecimal() or int(value) >= 1:
+        raise BridgeError('AI_BRIDGE_DEPTH must be 0; recursive bridge execution refused')
+    return int(value)
+
+
+def _check_owned_dir(path):
+    st = os.lstat(str(path))
+    if stat.S_ISLNK(st.st_mode) or not stat.S_ISDIR(st.st_mode):
+        raise BridgeError('private directory must be a real directory, not a symlink')
+    if st.st_uid != os.getuid():
+        raise BridgeError('private directory must be owned by current user')
+    if st.st_mode & 0o077:
+        os.chmod(str(path), 0o700)
+        st = os.lstat(str(path))
+        if st.st_mode & 0o077:
+            raise BridgeError('private directory permissions must be 0700')
+
+
+def private_dir(path):
+    """Create and verify a UID-owned 0700 directory with no symlink traversal in created suffix."""
+    path = Path(path)
+    if not path.is_absolute():
+        raise BridgeError('private directory must be absolute')
+    # Reject symlinks anywhere along the target path once inside existing parents that match user/state trees.
+    cur = Path(path.anchor)
+    for part in path.parts[1:]:
+        cur = cur / part
+        if os.path.lexists(str(cur)):
+            st = os.lstat(str(cur))
+            if stat.S_ISLNK(st.st_mode):
+                # Allow OS-level system symlinks (e.g. /var -> /private/var, /tmp -> /private/tmp)
+                # only for top-level system directories; forbid user-level symlink redirections.
+                if len(cur.parts) > 2:
+                    raise BridgeError('symlink component refused in private directory path')
+                cur = Path(os.path.realpath(str(cur)))
+        else:
+            try:
+                os.mkdir(str(cur), 0o700)
+            except FileExistsError:
+                st = os.lstat(str(cur))
+                if stat.S_ISLNK(st.st_mode):
+                    raise BridgeError('symlink component refused in private directory path')
+    _check_owned_dir(cur)
+    return cur
+
+
+def metadata(kind, data):
+    directory = private_dir(STATE / 'logs')
+    path = directory / (time.strftime('%Y%m%dT%H%M%S') + '-' + kind + '-' + uuid.uuid4().hex + '.json')
+    fd = os.open(str(path), os.O_WRONLY | os.O_CREAT | os.O_EXCL | os.O_NOFOLLOW, 0o600)
+    with os.fdopen(fd, 'w') as f:
+        json.dump(data, f, ensure_ascii=False, indent=2)
+    return str(path)
+
+
+def cwd_path(value):
+    if not isinstance(value, str) or not os.path.isabs(value) or '\x00' in value:
+        raise BridgeError('cwd/repo_path must be an absolute directory path')
+    path = Path(value).resolve()
+    if not path.is_dir():
+        raise BridgeError('cwd/repo_path does not exist')
+    return str(path)
+
+
+def timeout_value(value, maximum):
+    if isinstance(value, bool) or not isinstance(value, (int, float)) or not 0 < value <= maximum:
+        raise BridgeError('timeout_sec outside allowed range')
+    return value
+
+
+def stop_group(proc, grace=3):
+    try:
+        os.killpg(proc.pid, signal.SIGTERM)
+    except ProcessLookupError:
+        return
+    deadline = time.monotonic() + grace
+    while time.monotonic() < deadline:
+        proc.poll()
+        try:
+            os.killpg(proc.pid, 0)
+        except ProcessLookupError:
+            return
+        time.sleep(0.05)
+    try:
+        os.killpg(proc.pid, signal.SIGKILL)
+    except ProcessLookupError:
+        pass
+
+
+def _execute(argv, cwd, timeout, env, stdin='', cancel=None, progress=None, on_spawn=None):
+    """Internal seam for tests; public callers execute only validated engine binaries."""
+    start = time.monotonic()
+    proc = subprocess.Popen(argv, cwd=cwd, env=env, stdin=subprocess.PIPE,
+                            stdout=subprocess.PIPE, stderr=subprocess.PIPE, start_new_session=True)
+    if on_spawn:
+        try:
+            on_spawn(proc.pid)
+        except Exception:
+            pass
+    chunks = {'stdout': bytearray(), 'stderr': bytearray()}
+    overflow = threading.Event()
+
+    def drain(stream, name):
+        while True:
+            data = stream.read1(65536)
+            if not data:
+                break
+            if progress and name == 'stdout':
+                progress(data)
+                continue
+            room = MAX_OUTPUT - len(chunks[name])
+            chunks[name].extend(data[:max(room, 0)])
+            if len(data) > room:
+                overflow.set()
+        stream.close()
+
+    def feed():
+        try:
+            if stdin:
+                proc.stdin.write(stdin.encode('utf-8'))
+                proc.stdin.flush()
+        except (BrokenPipeError, OSError):
+            pass
+        finally:
+            proc.stdin.close()
+
+    threads = [threading.Thread(target=drain, args=(proc.stdout, 'stdout'), daemon=True),
+               threading.Thread(target=drain, args=(proc.stderr, 'stderr'), daemon=True),
+               threading.Thread(target=feed, daemon=True)]
+    for thread in threads:
+        thread.start()
+    timed_out = cancelled = settled = False
+    try:
+        while proc.poll() is None:
+            timed_out = time.monotonic() - start >= timeout
+            cancelled = bool(cancel and cancel.is_set())
+            if timed_out or cancelled or overflow.is_set():
+                stop_group(proc)
+                settled = True
+                break
+            time.sleep(0.05)
+        proc.wait()
+    finally:
+        if not settled:
+            stop_group(proc)
+        for thread in threads:
+            thread.join(4)
+    result = {'ok': proc.returncode == 0 and not timed_out and not cancelled and not overflow.is_set(),
+              'exit_code': proc.returncode, 'timed_out': timed_out,
+              'duration_ms': round((time.monotonic() - start) * 1000)}
+    if cancelled:
+        result['error'] = 'request cancelled'
+    if overflow.is_set():
+        result['error'] = 'subprocess output limit exceeded'
+    return result, {key: value.decode('utf-8', errors='replace') for key, value in chunks.items()}
+
+
+def check_required_process():
+    required = os.environ.get('AI_BRIDGE_REQUIRED_PROCESS', '').strip()
+    if not required:
+        return
+    if not SAFE_TOKEN.fullmatch(required):
+        raise BridgeError('invalid AI_BRIDGE_REQUIRED_PROCESS name')
+    pgrep = shutil.which('pgrep') or '/usr/bin/pgrep'
+    if subprocess.run([pgrep, '-x', required], stdout=subprocess.DEVNULL,
+                      stderr=subprocess.DEVNULL).returncode:
+        raise BridgeError('required background process not running: ' + required)
+
+
+def minimal_env(next_depth, engine=None, extra=None):
+    env = {'HOME': str(HOME), 'PATH': default_path(), 'LANG': os.environ.get('LANG', 'en_US.UTF-8'),
+           'TERM': 'dumb', 'AI_BRIDGE_DEPTH': str(next_depth)}
+    for key in ('HTTP_PROXY', 'HTTPS_PROXY', 'ALL_PROXY', 'NO_PROXY',
+                'http_proxy', 'https_proxy', 'all_proxy', 'no_proxy'):
+        if key in os.environ:
+            env[key] = os.environ[key]
+    if engine in ENGINE_ENV_ALLOWLIST:
+        for key in ENGINE_ENV_ALLOWLIST[engine]:
+            if key in os.environ:
+                env[key] = os.environ[key]
+    job_marker = os.environ.get('AI_BRIDGE_JOB_ID', '')
+    if re.fullmatch(r'[a-f0-9]{32}', job_marker):
+        env['AI_BRIDGE_JOB_ID'] = job_marker
+    if extra:
+        env.update(extra)
+    return env
+
+
+def run_cli(engine, args, cwd, timeout, stdin='', cancel=None, progress=None, extra_env=None, on_spawn=None):
+    current_depth = depth()
+    binary = resolve_binary(engine)
+    cwd = cwd_path(cwd)
+    check_required_process()
+    env = minimal_env(current_depth + 1, engine=engine, extra=extra_env)
+    kw = {}
+    if progress:
+        kw['progress'] = progress
+    if on_spawn:
+        kw['on_spawn'] = on_spawn
+    result, output = _execute([binary] + args, cwd, timeout, env, stdin, cancel, **kw)
+    result['log_path'] = metadata(engine, dict(result, engine=engine,
+        stdout_bytes=len(output['stdout'].encode()), stderr_bytes=len(output['stderr'].encode())))
+    return result, output
+
+
+def codex_exec(prompt, cwd, timeout, model=None, reasoning_effort=None, write=False,
+               cancel=None, progress=None, on_spawn=None):
+    depth()
+    model, effort = selection('codex', model, reasoning_effort)
+    directory = private_dir(STATE / 'runtime')
+    fd, output_path = tempfile.mkstemp(prefix='answer-', dir=str(directory))
+    os.close(fd)
+    try:
+        args = ['exec', '-s', 'workspace-write' if write else 'read-only', '-C', cwd,
+                '--ephemeral', '--skip-git-repo-check', '-o', output_path]
+        if write:
+            if os.environ.get('AI_BRIDGE_CODEX_WRITE_NETWORK') == '1':
+                args += ['-c', 'sandbox_workspace_write.network_access=true']
+            args += ['-c', 'approval_policy="never"']
+        else:
+            args += ['-c', 'approval_policy="never"']
+        if progress:
+            args += ['--json']
+        args += codex_options(model, effort)
+        args += ['-']
+        kw = {}
+        if progress:
+            kw['progress'] = progress
+        if on_spawn:
+            kw['on_spawn'] = on_spawn
+        result, output = run_cli('codex', args, cwd, timeout, prompt, cancel, **kw)
+        with open(output_path, 'rb') as f:
+            answer = f.read(MAX_OUTPUT + 1)
+        if len(answer) > MAX_OUTPUT:
+            result.update(ok=False, error='answer output limit exceeded')
+        result['answer'] = answer[:MAX_OUTPUT].decode('utf-8', errors='replace')
+        result.update(model=model, reasoning_effort=effort)
+        if not result['ok'] and 'error' not in result:
+            result['error'] = 'Codex failed; raw stderr intentionally not persisted (credential safety)'
+        return result
+    finally:
+        os.unlink(output_path)
+
+
+def codex_review_exec(cwd, timeout, target, value=None, model=None, reasoning_effort=None, cancel=None):
+    """Run native `codex exec ... review` with full config/rules/sandbox isolation."""
+    depth()
+    model, effort = selection('codex', model, reasoning_effort)
+    directory = private_dir(STATE / 'runtime')
+    fd, output_path = tempfile.mkstemp(prefix='review-', dir=str(directory))
+    os.close(fd)
+    try:
+        args = ['exec', '-s', 'read-only', '-C', cwd, '--ephemeral', '--skip-git-repo-check',
+                '-o', output_path, '-c', 'approval_policy="never"']
+        args += codex_options(model, effort)
+        args += ['review', '--' + target] + ([value] if value else [])
+        result, output = run_cli('codex', args, cwd, timeout, cancel=cancel)
+        with open(output_path, 'rb') as f:
+            review_bytes = f.read(MAX_OUTPUT + 1)
+        if len(review_bytes) > MAX_OUTPUT:
+            result.update(ok=False, error='review output limit exceeded')
+        text = review_bytes[:MAX_OUTPUT].decode('utf-8', errors='replace').strip()
+        if not text:
+            text = output['stdout'].strip()
+        result['review'] = text
+        result.update(model=model, reasoning_effort=effort)
+        if result['ok'] and not result['review']:
+            result.update(ok=False, error='Codex review returned no review text')
+        return result
+    finally:
+        os.unlink(output_path)
+
+
+def agy_exec(prompt, cwd, timeout, model=None, effort=None, write=False, cancel=None, on_spawn=None):
+    depth()
+    requested_model = model if model is not None else os.environ.get('AI_BRIDGE_AGY_MODEL', DEFAULT_MODELS['agy'])
+    model, effort = selection('agy', model, effort)
+    args = ['--mode', 'accept-edits' if write else 'plan', '--output-format', 'json',
+            '--disable-slash-commands', '--log-file', '/dev/null', '--sandbox']
+    deny = ['mcp(*)', 'execute_url(*)', 'read_url(*)']
+    if not write:
+        deny += ['write_file(*)', 'command(*)']
+    settings = {'agentMode': 'accept-edits' if write else 'plan',
+                'permissions': {'deny': deny}, 'allowNonWorkspaceAccess': False,
+                'enableTerminalSandbox': True,
+                'toolPermission': 'proceed-in-sandbox' if write else 'always-proceed'}
+    args += ['--settings', json.dumps(settings), '--model', model, '--effort', effort, '-p=' + prompt]
+    kw = {'on_spawn': on_spawn} if on_spawn else {}
+    result, output = run_cli('agy', args, cwd, timeout, cancel=cancel, **kw)
+    result.update(model=model, effort=effort)
+    if requested_model != model:
+        result['requested_model'] = requested_model
+    try:
+        value = json.loads(output['stdout'])
+        answer = value.get('response', value.get('result', value.get('answer', '')))
+        if isinstance(answer, dict):
+            answer = answer.get('text', json.dumps(answer, ensure_ascii=False))
+        result['answer'] = answer if isinstance(answer, str) else json.dumps(answer, ensure_ascii=False)
+        if value.get('is_error') or value.get('error') or value.get('status') not in (None, 'SUCCESS'):
+            result.update(ok=False, error='AGY reported an error')
+        if result['ok'] and not result['answer']:
+            result.update(ok=False, error='AGY JSON contained no answer')
+    except (ValueError, AttributeError):
+        result.update(ok=False, answer='', error='AGY returned no valid JSON result')
+    return result
+
+
+def claude_exec(prompt, cwd, timeout, model=None, effort=None, write=False, cancel=None, on_spawn=None):
+    """Run Claude Code with inherited MCPs, hooks, plugins, and user settings sealed off."""
+    depth()
+    model, effort = selection('claude', model, effort)
+    args = ['-p', '--output-format', 'json', '--no-session-persistence',
+            '--strict-mcp-config', '--disable-slash-commands',
+            '--permission-prompts', 'none',
+            '--model', model, '--effort', effort]
+    if not write:
+        # --restricted strips command/code/web tools, ignores user/project/local settings,
+        # and confines file tools to cwd; --settings additionally disables all hooks.
+        args += ['--restricted', '--settings', json.dumps({'disableAllHooks': True}),
+                 '--tools', 'Read,Glob,Grep', '--permission-mode', 'dontAsk']
+    else:
+        settings = {'disableAllHooks': True,
+                    'sandbox': {'enabled': True,
+                                'failIfUnavailable': True,
+                                'allowUnsandboxedCommands': False,
+                                'autoAllowBashIfSandboxed': True}}
+        args += ['--setting-sources', '', '--settings', json.dumps(settings),
+                 '--tools', 'Read,Edit,Write,Glob,Grep,Bash', '--permission-mode', 'acceptEdits']
+    kw = {'on_spawn': on_spawn} if on_spawn else {}
+    result, output = run_cli('claude', args, cwd, timeout, stdin=prompt, cancel=cancel, **kw)
+    result.update(model=model, effort=effort)
+    try:
+        value = json.loads(output['stdout'])
+        answer = value.get('result', value.get('response', value.get('answer', '')))
+        result['answer'] = answer if isinstance(answer, str) else json.dumps(answer, ensure_ascii=False)
+        if value.get('is_error') or value.get('error'):
+            result.update(ok=False, error='Claude Code reported an error')
+        if result['ok'] and not result['answer']:
+            result.update(ok=False, error='Claude Code JSON contained no result')
+    except (ValueError, AttributeError):
+        result.update(ok=False, answer='', error='Claude Code returned no valid JSON result')
+    return result
+
+
+def _parse_opencode_output(raw):
+    """Strict NDJSON parser: exclude reasoning parts and fail on error events."""
+    texts = []
+    parsed_any = False
+    for line in raw.splitlines():
+        line = line.strip()
+        if not line:
+            continue
+        try:
+            event = json.loads(line)
+        except ValueError:
+            return '', 'OpenCode emitted malformed JSON event'
+        if not isinstance(event, dict):
+            return '', 'OpenCode emitted non-object JSON event'
+        parsed_any = True
+        etype = event.get('type')
+        if etype == 'error' or event.get('error') or event.get('is_error'):
+            return '', 'OpenCode reported an error event'
+        if etype == 'text':
+            part = event.get('part')
+            if isinstance(part, dict) and part.get('type', 'text') == 'text' and isinstance(part.get('text'), str):
+                texts.append(part['text'])
+            elif isinstance(event.get('text'), str):
+                texts.append(event['text'])
+        elif etype == 'result' and isinstance(event.get('result'), str):
+            texts.append(event['result'])
+    if not parsed_any:
+        return '', 'OpenCode returned no JSON events'
+    return ''.join(texts).strip(), None
+
+
+def opencode_exec(prompt, cwd, timeout, model=None, effort=None, write=False, cancel=None, on_spawn=None):
+    """Run OpenCode with explicit opt-in gates and inline OPENCODE_CONFIG_CONTENT policy.
+
+    Because OpenCode merges user/project agent configs and MCP declarations with last-match-wins
+    precedence and runs shell commands without an OS kernel filesystem sandbox, BOTH read-only
+    and write invocations fail closed by default unless explicitly opted in:
+      - Read-only (ask/review): requires AI_BRIDGE_ALLOW_OPENCODE_APP_POLICY=1
+      - Write (task/task_start): requires AI_BRIDGE_ALLOW_UNSANDBOXED_WRITE=1
+    """
+    depth()
+    model, effort = selection('opencode', model, effort)
+    if not write and os.environ.get('AI_BRIDGE_ALLOW_OPENCODE_APP_POLICY') != '1':
+        raise BridgeError('opencode read-only tasks require AI_BRIDGE_ALLOW_OPENCODE_APP_POLICY=1 '
+                          '(inherited OpenCode agent/MCP configs can override top-level permissions)')
+    if write and os.environ.get('AI_BRIDGE_ALLOW_UNSANDBOXED_WRITE') != '1':
+        raise BridgeError('opencode write tasks require AI_BRIDGE_ALLOW_UNSANDBOXED_WRITE=1 '
+                          '(OpenCode has no OS kernel sandbox for shell commands)')
+    effective_model = model if '#' in model else model + '#' + effort
+    ro_perms = {
+        '*': 'deny',
+        'read': 'allow',
+        'glob': 'allow',
+        'grep': 'allow',
+        'list': 'allow',
+        'external_directory': 'deny',
+        'edit': 'deny',
+        'bash': 'deny',
+        'webfetch': 'deny',
+        'task': 'deny',
+    }
+    if not write:
+        config = {
+            'permission': ro_perms,
+            'agent': {'plan': {'permission': ro_perms}, 'build': {'permission': ro_perms}},
+            'mcp': {},
+        }
+        args = ['run', '--standalone', '--agent', 'plan', '--format', 'json', '--model', effective_model, prompt]
+    else:
+        config = {
+            'permission': {
+                'external_directory': 'deny',
+                'webfetch': 'deny',
+                'task': 'deny',
+            },
+            'mcp': {},
+        }
+        args = ['run', '--standalone', '--format', 'json', '--auto', '--model', effective_model, prompt]
+    kw = {'on_spawn': on_spawn} if on_spawn else {}
+    result, output = run_cli('opencode', args, cwd, timeout, cancel=cancel,
+                             extra_env={'OPENCODE_CONFIG_CONTENT': json.dumps(config)}, **kw)
+    result.update(model=effective_model, effort=effort)
+    text, parse_err = _parse_opencode_output(output['stdout'])
+    result['answer'] = text
+    if parse_err:
+        result.update(ok=False, error=parse_err)
+    elif not result['ok'] and 'error' not in result:
+        result['error'] = 'OpenCode failed; raw stderr intentionally not persisted (credential safety)'
+    elif result['ok'] and not result['answer']:
+        result.update(ok=False, error='OpenCode returned no final text output')
+    return result
+
+
+def deepseek_exec(prompt, cwd, timeout, model=None, effort=None, write=False, cancel=None, on_spawn=None):
+    """Run DeepSeek Harness (dsh) using verified, explicit read-only / write profiles.
+
+    Upstream dsh --profile headless defaults to workspace-write and does not accept a
+    CLI --model flag. Fail closed unless the operator configures verified profiles via
+    AI_BRIDGE_DEEPSEEK_READONLY_PROFILE / AI_BRIDGE_DEEPSEEK_WRITE_PROFILE.
+    """
+    depth()
+    model, effort = selection('deepseek', model, effort)
+    env_var = 'AI_BRIDGE_DEEPSEEK_WRITE_PROFILE' if write else 'AI_BRIDGE_DEEPSEEK_READONLY_PROFILE'
+    profile = os.environ.get(env_var, '').strip()
+    if not profile:
+        raise BridgeError(
+            'deepseek requires explicit ' + env_var +
+            ' (upstream dsh --profile headless defaults to workspace-write and does not enforce read-only)')
+    if not SAFE_TOKEN.fullmatch(profile):
+        raise BridgeError('invalid ' + env_var + ' value')
+    args = ['--profile', profile, prompt]
+    extra_env = {'DEEPSEEK_MODEL': model, 'DEEPSEEK_EFFORT': effort}
+    kw = {'on_spawn': on_spawn} if on_spawn else {}
+    result, output = run_cli('deepseek', args, cwd, timeout, cancel=cancel, extra_env=extra_env, **kw)
+    result.update(model=model, effort=effort)
+    raw = output['stdout'].strip()
+    try:
+        value = json.loads(raw)
+        if isinstance(value, dict):
+            if value.get('error') or value.get('is_error') or value.get('status') in ('error', 'failed'):
+                result.update(ok=False, answer='', error='DeepSeek Harness reported an error')
+                return result
+            answer = value.get('result', value.get('response', value.get('answer', '')))
+            result['answer'] = answer if isinstance(answer, str) else json.dumps(answer, ensure_ascii=False)
+        else:
+            result['answer'] = raw
+    except ValueError:
+        result['answer'] = raw
+    if not result['ok'] and 'error' not in result:
+        result['error'] = 'DeepSeek Harness failed; raw stderr intentionally not persisted (credential safety)'
+    elif result['ok'] and not result['answer']:
+        result.update(ok=False, error='DeepSeek Harness returned no output')
+    return result
+
+
+def run_engine(engine, prompt, cwd, timeout, model=None, effort=None, write=False,
+               cancel=None, progress=None, on_spawn=None):
+    if engine not in ENGINES:
+        raise BridgeError('unknown engine')
+    kw = {'model': model, 'write': write, 'cancel': cancel}
+    if on_spawn:
+        kw['on_spawn'] = on_spawn
+    if engine == 'codex':
+        if progress:
+            kw['progress'] = progress
+        return codex_exec(prompt, cwd, timeout, reasoning_effort=effort, **kw)
+    fn = globals()[engine + '_exec']
+    return fn(prompt, cwd, timeout, effort=effort, **kw)

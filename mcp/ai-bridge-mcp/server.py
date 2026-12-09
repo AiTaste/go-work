@@ -1,0 +1,451 @@
+#!/usr/bin/env python3
+"""Pure stdio JSON-RPC 2.0 MCP bridge for multi-engine local coding agents.
+
+Supports: codex, agy, claude (Claude Code), opencode, deepseek (DeepSeek Harness).
+Zero third-party dependencies (Python 3.9+ standard library only).
+"""
+import argparse
+import json
+import math
+import os
+import re
+import signal
+import sys
+import threading
+import time
+import jobs
+import runner
+import worktree
+
+VERSIONS = ('2025-11-25', '2025-06-18', '2025-03-26', '2024-11-05')
+MAX_FRAME = 1024 * 1024
+CONTRACT = ('Local isolated bridge task. Never git push, access remote SSH/hosts, start a non-loopback network listener, '
+            'modify system or proxy services, read credentials, or modify another worktree. Do not invoke other AI tools, '
+            'spawn agents, or use MCP bridges. Only write tasks may bind loopback sockets for local tests; '
+            'close test sockets when done. Read-only requests must not edit files or start listeners. ')
+
+
+def prop(kind, **extra):
+    return dict(type=kind, **extra)
+
+
+COMMON = {'prompt': prop('string', minLength=1, maxLength=131072),
+          'model': prop('string', minLength=1, maxLength=128, pattern=r'^[A-Za-z0-9][A-Za-z0-9._/:#-]{0,127}$'),
+          'effort': prop('string', enum=list(runner.EFFORTS)),
+          'reasoning_effort': prop('string', enum=list(runner.EFFORTS))}
+PATH_PROP = prop('string', minLength=1, description='Existing absolute directory path')
+TASK = dict(COMMON, repo_path=PATH_PROP, base_ref=prop('string', default='HEAD'),
+            branch_name=prop('string', description='Owned ai-bridge/ or ai-bridge- branch'),
+            worktree_root=PATH_PROP, keep_worktree=prop('boolean', default=True),
+            timeout_sec=prop('number', exclusiveMinimum=0, maximum=1800, default=600))
+ASK = dict(COMMON, cwd=PATH_PROP,
+           timeout_sec=prop('number', exclusiveMinimum=0, maximum=900, default=180))
+
+
+def tool(name, description, properties, required, readonly=False):
+    return {'name': name, 'description': description,
+            'inputSchema': {'type': 'object', 'properties': properties, 'required': required,
+                            'additionalProperties': False},
+            'annotations': {'readOnlyHint': readonly, 'destructiveHint': not readonly,
+                            'openWorldHint': False}}
+
+
+def effort_key(engine):
+    return 'reasoning_effort' if engine == 'codex' else 'effort'
+
+
+TOOLS = [
+    tool('worktree_cleanup', 'Remove only a worktree and branch verified by a bridge ownership manifest.',
+         {'repo_path': PATH_PROP, 'worktree_path': PATH_PROP, 'branch_name': prop('string')},
+         ['repo_path', 'worktree_path', 'branch_name']),
+    tool('codex_worktree_cleanup', 'Alias of worktree_cleanup (retained for backwards compatibility).',
+         {'repo_path': PATH_PROP, 'worktree_path': PATH_PROP, 'branch_name': prop('string')},
+         ['repo_path', 'worktree_path', 'branch_name']),
+]
+
+for _engine in runner.ENGINES:
+    _ek = effort_key(_engine)
+    _drop = 'effort' if _engine == 'codex' else 'reasoning_effort'
+    _ask_props = {k: v for k, v in ASK.items() if k != _drop}
+    _task_props = {k: v for k, v in TASK.items() if k != _drop}
+    _start_props = dict(_task_props,
+                        title=prop('string', minLength=1, maxLength=200,
+                                   description='Optional short dashboard task title; defaults to neutral <engine>-task-<id> when omitted'),
+                        timeout_sec=prop('number', exclusiveMinimum=0, maximum=1800, default=900))
+    _review_props = {'cwd': PATH_PROP, 'base': prop('string'), 'commit': prop('string'),
+                     'uncommitted': prop('boolean'), 'model': COMMON['model'], _ek: COMMON[_ek],
+                     'instructions': prop('string', maxLength=131072),
+                     'timeout_sec': prop('number', exclusiveMinimum=0, maximum=900, default=240)}
+    TOOLS.extend([
+        tool(_engine + '_ask', f'Ask {_engine} in a read-only sandbox. Recursive bridge calls are refused.',
+             _ask_props, ['prompt', 'cwd'], True),
+        tool(_engine + '_review', f'Independent read-only review via {_engine}. Choose at most one of base/commit/uncommitted.',
+             _review_props, ['cwd'], True),
+        tool(_engine + '_task', f'Run {_engine} synchronously in an owned isolated Git worktree. Never push or edit main workspace.',
+             _task_props, ['prompt', 'repo_path']),
+        tool(_engine + '_task_start', f'Start detached {_engine} task; returns immediately. Poll status; use cancel to stop.',
+             _start_props, ['prompt', 'repo_path']),
+        tool(_engine + '_task_status', 'Compact progress and final summary only; no intermediate logs.',
+             {'job_id': prop('string', minLength=1, maxLength=64),
+              'wait_sec': prop('number', minimum=0, maximum=30, default=0)}, ['job_id'], True),
+        tool(_engine + '_task_cancel', f'Cancel owned detached {_engine} task and settle its process group.',
+             {'job_id': prop('string', minLength=1, maxLength=64)}, ['job_id']),
+    ])
+
+
+def parse_mode(mode):
+    if mode == 'all':
+        return list(runner.ENGINES)
+    if mode == 'both':
+        return ['codex', 'agy']
+    engines = [part.strip() for part in mode.split(',') if part.strip()]
+    if not engines or any(e not in runner.ENGINES for e in engines):
+        raise runner.BridgeError('invalid mode; choose all, both, or comma-separated engines from: ' + ','.join(runner.ENGINES))
+    return list(dict.fromkeys(engines))
+
+
+def tools_for(mode):
+    enabled = parse_mode(mode)
+    selected = []
+    for spec in TOOLS:
+        name = spec['name']
+        if name == 'worktree_cleanup':
+            selected.append(spec)
+        elif name == 'codex_worktree_cleanup':
+            if 'codex' in enabled:
+                selected.append(spec)
+        elif name.split('_', 1)[0] in enabled:
+            selected.append(spec)
+    specs = json.loads(json.dumps(selected))
+    for spec in specs:
+        if 'model' not in spec['inputSchema']['properties']:
+            continue
+        engine = spec['name'].split('_')[0]
+        model, effort = runner.selection(engine)
+        properties = spec['inputSchema']['properties']
+        properties['model']['default'] = model
+        properties[effort_key(engine)]['default'] = effort
+    return specs
+
+
+def validate(spec, values):
+    if not isinstance(values, dict):
+        raise runner.BridgeError('arguments must be an object')
+    schema = spec['inputSchema']
+    if set(values) - set(schema['properties']):
+        raise runner.BridgeError('unknown argument')
+    if any(k not in values for k in schema['required']):
+        raise runner.BridgeError('missing required argument')
+    for key, value in values.items():
+        rule = schema['properties'][key]
+        kind = rule['type']
+        if ((kind == 'string' and (not isinstance(value, str) or '\x00' in value)) or
+            (kind == 'boolean' and not isinstance(value, bool)) or
+            (kind == 'number' and (isinstance(value, bool) or not isinstance(value, (int, float))))):
+            raise runner.BridgeError('invalid type for ' + key)
+        if kind == 'string':
+            if len(value) < rule.get('minLength', 0) or len(value) > rule.get('maxLength', 131072):
+                raise runner.BridgeError('invalid length for ' + key)
+            if key in ('model', 'base', 'base_ref', 'commit') and (not value or value.startswith('-') or '\n' in value):
+                raise runner.BridgeError('invalid option value for ' + key)
+        if 'enum' in rule and value not in rule['enum']:
+            raise runner.BridgeError('invalid value for ' + key)
+        if kind == 'number':
+            if key == 'wait_sec':
+                if not math.isfinite(value) or not 0 <= value <= 30:
+                    raise runner.BridgeError('wait_sec outside allowed range')
+            else:
+                runner.timeout_value(value, rule['maximum'])
+
+
+def review(engine, a, cancel):
+    cwd = runner.cwd_path(a['cwd'])
+    targets = [key for key in ('base', 'commit', 'uncommitted') if a.get(key)]
+    if len(targets) > 1:
+        raise runner.BridgeError('base, commit and uncommitted are mutually exclusive')
+    timeout = a.get('timeout_sec', 240)
+    ek = effort_key(engine)
+    model, effort = runner.selection(engine, a.get('model'), a.get(ek))
+    target = targets[0] if targets else 'uncommitted'
+    value = None
+    if target in ('base', 'commit'):
+        if target == 'commit' and not re.fullmatch(r'[a-fA-F0-9]{7,40}', a['commit']):
+            raise runner.BridgeError('commit must be a 7-40 character hex SHA')
+        value = worktree.git(cwd, 'rev-parse', '--verify', '--end-of-options', a[target] + '^{commit}')
+    if engine == 'codex' and not a.get('instructions'):
+        return runner.codex_review_exec(cwd, timeout, target, value=value,
+                                        model=model, reasoning_effort=effort, cancel=cancel)
+    scope = ('changes introduced by commit ' + value if target == 'commit' else
+             'changes compared with base ' + value if target == 'base' else 'uncommitted changes')
+    extra = ('\n' + a['instructions']) if a.get('instructions') else ''
+    prompt = CONTRACT + 'Independently review ' + scope + '. Do not implement fixes.' + extra
+    result = runner.run_engine(engine, prompt, cwd, timeout, model=model, effort=effort, write=False, cancel=cancel)
+    result['review'] = result.pop('answer', '')
+    return result
+
+
+def execute(name, a, cancel=None):
+    runner.depth()
+    spec = next(t for t in TOOLS if t['name'] == name)
+    validate(spec, a)
+    if name in ('worktree_cleanup', 'codex_worktree_cleanup'):
+        return worktree.cleanup(**a)
+    engine, action = name.split('_', 1)
+    if action == 'review':
+        return review(engine, a, cancel)
+    if action == 'task_start':
+        return jobs.start(engine, a, CONTRACT)
+    if action == 'task_status':
+        return jobs.status(a['job_id'], a.get('wait_sec', 0), engine, cancel)
+    if action == 'task_cancel':
+        return jobs.cancel(a['job_id'], engine)
+    ek = effort_key(engine)
+    model, effort = runner.selection(engine, a.get('model'), a.get(ek))
+    prompt = CONTRACT + '\n' + a['prompt']
+    if action == 'ask':
+        return runner.run_engine(engine, prompt, runner.cwd_path(a['cwd']), a.get('timeout_sec', 180),
+                                 model=model, effort=effort, write=False, cancel=cancel)
+    # Pre-check write opt-ins before creating a worktree on synchronous tasks.
+    if engine == 'opencode' and os.environ.get('AI_BRIDGE_ALLOW_UNSANDBOXED_WRITE') != '1':
+        raise runner.BridgeError('opencode write tasks require AI_BRIDGE_ALLOW_UNSANDBOXED_WRITE=1')
+    if engine == 'deepseek' and not os.environ.get('AI_BRIDGE_DEEPSEEK_WRITE_PROFILE', '').strip():
+        raise runner.BridgeError('deepseek write tasks require explicit AI_BRIDGE_DEEPSEEK_WRITE_PROFILE')
+    record = worktree.create(a['repo_path'], a.get('base_ref', 'HEAD'), a.get('branch_name'), a.get('worktree_root'))
+    result = dict(ok=False, exit_code=None, timed_out=False, duration_ms=0,
+                  worktree_path=record['worktree_path'], branch_name=record['branch_name'], base_sha=record['base_sha'])
+    try:
+        with worktree.hold_lease(record['worktree_path']):
+            try:
+                result.update(runner.run_engine(
+                    engine, prompt + '\nOnly edit this isolated worktree: ' + record['worktree_path'],
+                    record['worktree_path'], a.get('timeout_sec', 600),
+                    model=model, effort=effort, write=True, cancel=cancel))
+                result['summary'] = result.pop('answer', '')
+            except Exception:
+                result.update(ok=False, error='task runner failed; worktree identity retained for recovery')
+            try:
+                result.update(worktree.stats(record))
+            except Exception:
+                result.update(ok=False, error='worktree statistics failed; worktree identity retained for recovery')
+    finally:
+        if not a.get('keep_worktree', True):
+            try:
+                worktree.cleanup(record['repo_path'], record['worktree_path'], record['branch_name'])
+                result['cleaned'] = True
+            except Exception:
+                result.update(ok=False, cleaned=False, cleanup_error='cleanup failed; owned worktree retained for recovery')
+    return result
+
+
+class FrameError(ValueError):
+    pass
+
+
+class Transport:
+    def __init__(self, source, sink):
+        self.source, self.sink, self.framing = source, sink, 'ndjson'
+        self.lock = threading.Lock()
+
+    def read(self):
+        line = self.source.readline(MAX_FRAME + 1)
+        if not line:
+            return None
+        if len(line) > MAX_FRAME:
+            raise FrameError('frame too large')
+        if line.lower().startswith(b'content-length:'):
+            self.framing = 'content-length'
+            try:
+                length = int(line.split(b':', 1)[1])
+            except ValueError:
+                raise FrameError('invalid Content-Length')
+            if not 0 < length <= MAX_FRAME:
+                raise FrameError('invalid frame size')
+            total = len(line)
+            while True:
+                header = self.source.readline(8193)
+                total += len(header)
+                if not header or len(header) > 8192 or total > 16384:
+                    raise FrameError('invalid headers')
+                if header in (b'\r\n', b'\n'):
+                    break
+                if header.lower().startswith(b'content-length:'):
+                    raise FrameError('duplicate Content-Length')
+            data = self.source.read(length)
+            if len(data) != length:
+                raise FrameError('truncated frame')
+        else:
+            self.framing = 'ndjson'
+            data = line
+        try:
+            return json.loads(data)
+        except (ValueError, UnicodeDecodeError):
+            raise FrameError('invalid JSON')
+
+    def send(self, message):
+        data = json.dumps(message, ensure_ascii=False, separators=(',', ':'), allow_nan=False).encode('utf-8')
+        with self.lock:
+            if self.framing == 'content-length':
+                self.sink.write(('Content-Length: %d\r\n\r\n' % len(data)).encode())
+                self.sink.write(data)
+            else:
+                self.sink.write(data + b'\n')
+            self.sink.flush()
+
+
+class Server:
+    def __init__(self, mode, transport):
+        parse_mode(mode)
+        self.mode, self.transport = mode, transport
+        self.initialized = False
+        self.ready = False
+        self.active = {}
+        self.lock = threading.RLock()
+        self.threads = []
+
+    def reply(self, rid, result=None, error=None):
+        message = {'jsonrpc': '2.0', 'id': rid}
+        message['error' if error else 'result'] = error if error else result
+        try:
+            self.transport.send(message)
+        except (OSError, ValueError):
+            self.cancel_all()
+
+    def error(self, rid, code, message):
+        self.reply(rid, error={'code': code, 'message': message})
+
+    def cancel_all(self):
+        with self.lock:
+            for event in self.active.values():
+                event.set()
+
+    def call(self, rid, name, arguments, event):
+        started = time.monotonic()
+        try:
+            result = execute(name, arguments, event)
+        except runner.BridgeError as exc:
+            result = {'ok': False, 'error': str(exc)}
+        except Exception:
+            result = {'ok': False, 'error': 'internal bridge error (details suppressed for credential safety)'}
+        try:
+            try:
+                runner.metadata('mcp-call', {'tool': name, 'ok': result.get('ok'),
+                    'duration_ms': round((time.monotonic() - started) * 1000), 'exit_code': result.get('exit_code'),
+                    'log_path': result.get('log_path'), 'timed_out': result.get('timed_out'),
+                    'model': result.get('model'), 'reasoning_effort': result.get('reasoning_effort'),
+                    'effort': result.get('effort')})
+            except Exception:
+                pass
+            self.reply(rid, {'content': [{'type': 'text', 'text': json.dumps(result, ensure_ascii=False)}],
+                             'isError': not result.get('ok', False)})
+        finally:
+            with self.lock:
+                self.active.pop(rid, None)
+
+    def dispatch(self, m):
+        if not isinstance(m, dict) or m.get('jsonrpc') != '2.0' or not isinstance(m.get('method'), str):
+            self.error(None, -32600, 'invalid request')
+            return
+        rid = m.get('id')
+        if 'id' in m and (isinstance(rid, bool) or not isinstance(rid, (str, int))):
+            self.error(None, -32600, 'invalid request id')
+            return
+        method, params = m['method'], m.get('params', {})
+        if not isinstance(params, dict):
+            if 'id' in m:
+                self.error(rid, -32602, 'params must be an object')
+            return
+        if 'id' not in m:
+            if method == 'notifications/initialized' and self.initialized:
+                self.ready = True
+            elif method == 'notifications/cancelled':
+                req_id = params.get('requestId')
+                if isinstance(req_id, (str, int)) and not isinstance(req_id, bool):
+                    with self.lock:
+                        event = self.active.get(req_id)
+                        if event:
+                            event.set()
+            return
+        if method == 'ping':
+            self.reply(rid, {})
+        elif method == 'initialize':
+            if self.initialized or not isinstance(params.get('protocolVersion'), str):
+                self.error(rid, -32602, 'invalid initialize')
+                return
+            version = params['protocolVersion'] if params['protocolVersion'] in VERSIONS else VERSIONS[0]
+            try:
+                runner.metadata('handshake', {'mode': self.mode, 'framing': self.transport.framing,
+                                              'offered': params['protocolVersion'], 'negotiated': version})
+            except (runner.BridgeError, OSError) as exc:
+                self.error(rid, -32000, 'bridge state directory error: ' + str(exc))
+                return
+            self.initialized = True
+            self.reply(rid, {'protocolVersion': version, 'capabilities': {'tools': {'listChanged': False}},
+                             'serverInfo': {'name': 'ai-bridge-mcp', 'version': '2.0.0'},
+                             'instructions': 'Local isolated multi-agent bridge. Never invoke recursively.'})
+        elif method == 'server/discover':
+            self.error(rid, -32601, 'method not found')
+        elif not self.ready:
+            self.error(rid, -32002, 'initialize and notifications/initialized required')
+        elif method == 'tools/list':
+            try:
+                tools = tools_for(self.mode)
+            except runner.BridgeError as exc:
+                self.error(rid, -32000, 'invalid bridge configuration: ' + str(exc))
+                return
+            self.reply(rid, {'tools': tools})
+        elif method == 'tools/call':
+            name, args = params.get('name'), params.get('arguments', {})
+            try:
+                available = [t['name'] for t in tools_for(self.mode)]
+            except runner.BridgeError as exc:
+                self.error(rid, -32000, 'invalid bridge configuration: ' + str(exc))
+                return
+            if name not in available:
+                self.error(rid, -32602, 'tool unavailable in this mode')
+                return
+            with self.lock:
+                if len(self.active) >= 2 or rid in self.active:
+                    self.error(rid, -32000, 'bridge busy or duplicate request id')
+                    return
+                event = threading.Event()
+                self.active[rid] = event
+            self.threads = [t for t in self.threads if t.is_alive()]
+            thread = threading.Thread(target=self.call, args=(rid, name, args, event))
+            self.threads.append(thread)
+            thread.start()
+        else:
+            self.error(rid, -32601, 'method not found')
+
+    def serve(self):
+        try:
+            while True:
+                try:
+                    message = self.transport.read()
+                except FrameError:
+                    self.error(None, -32700, 'invalid JSON or frame')
+                    break
+                if message is None:
+                    break
+                self.dispatch(message)
+        finally:
+            self.cancel_all()
+            for thread in self.threads:
+                thread.join(12)
+
+
+if __name__ == '__main__':
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument('--mode', required=True,
+                        help='Engine mode: all, both (codex+agy), or comma-separated list of ' + ','.join(runner.ENGINES))
+    options = parser.parse_args()
+    parse_mode(options.mode)
+    os.umask(0o077)
+    server = Server(options.mode, Transport(sys.stdin.buffer, sys.stdout.buffer))
+
+    def terminate(signum, frame):
+        server.cancel_all()
+        raise SystemExit(128 + signum)
+
+    signal.signal(signal.SIGTERM, terminate)
+    signal.signal(signal.SIGINT, terminate)
+    server.serve()

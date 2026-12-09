@@ -1,0 +1,750 @@
+"""Detached supervisors and private, atomic progress receipts. Standard library only.
+
+Job JSON contains only neutral metadata and allowlisted event labels. Final answer lives
+in a separate bounded result receipt; prompts travel over a pipe and are never persisted.
+"""
+import contextlib
+import ctypes
+import datetime
+import fcntl
+import json
+import os
+from pathlib import Path
+import re
+import shutil
+import signal
+import struct
+import subprocess
+import sys
+import tempfile
+import threading
+import time
+import uuid
+
+import runner
+import worktree
+
+TERMINAL = {'done', 'failed', 'timed_out', 'cancelled'}
+ACTIVE_OR_UNSETTLED = {'running', 'unsettled'}
+JOB_ID = re.compile(r'[a-f0-9]{32}\Z')
+SUMMARY_LIMIT = 8000
+DEFAULT_MAX_CONCURRENT = 8
+HARD_MAX_CONCURRENT = 32
+RECENT_INDEX_LIMIT = 64
+
+
+def max_concurrent_jobs():
+    raw = os.environ.get('AI_BRIDGE_MAX_CONCURRENT_JOBS', str(DEFAULT_MAX_CONCURRENT)).strip()
+    if not raw.isascii() or not raw.isdecimal():
+        raise runner.BridgeError('AI_BRIDGE_MAX_CONCURRENT_JOBS must be a positive integer')
+    val = int(raw)
+    if not 1 <= val <= HARD_MAX_CONCURRENT:
+        raise runner.BridgeError('AI_BRIDGE_MAX_CONCURRENT_JOBS must be 1..' + str(HARD_MAX_CONCURRENT))
+    return val
+
+
+def sanitize_title(text):
+    """Sanitize an explicitly supplied title; never call on arbitrary prompts by default."""
+    candidate = re.sub(r'\x1b\[[0-?]*[ -/]*[@-~]', '', str(text))
+    candidate = ' '.join(''.join(c if c.isprintable() else ' ' for c in candidate).split())
+    if re.search(r'-----BEGIN .*PRIVATE KEY-----', candidate):
+        return '[redacted-private-key]'
+    candidate = candidate.lstrip('#*- ')
+    candidate = re.sub(r'https?://\S+', '[url]', candidate, flags=re.I)
+    candidate = re.sub(r'(?i)\b(?:Bearer|Basic)\s+\S+', '[redacted-auth]', candidate)
+    candidate = re.sub(r'(?:/Users|/home)/[A-Za-z0-9._-]+(?:/\S*)?', '[path]', candidate)
+    candidate = re.sub(r'\b(?:\d{1,3}\.){3}\d{1,3}\b', '[ip]', candidate)
+    key = r'(?:[A-Za-z0-9_]*(?:token|secret|password|passwd|credential|api[_-]?key|private[_-]?key)[A-Za-z0-9_]*|密码|口令|密钥)'
+    candidate = re.sub(r'(?i)([\"\']?' + key + r'[\"\']?\s*[:=]\s*)(?:\"[^\"]*\"|\'[^\']*\'|[^\s,;]+)',
+                       lambda match: match.group(1) + '[redacted]', candidate)
+    candidate = re.sub(r'\b(?:sk-|ghp_|github_pat_|xox[baprs]-|AKIA)[A-Za-z0-9_-]+', '[redacted]', candidate)
+    return candidate[:120] or 'untitled-task'
+
+
+def task_title(explicit_title, engine='task', job_id=''):
+    """Use a neutral default label unless the caller provides an explicit title."""
+    if explicit_title:
+        return sanitize_title(explicit_title)
+    suffix = job_id[:8] if job_id else 'job'
+    return f'{engine}-task-{suffix}'
+
+
+def directory():
+    runner.private_dir(runner.STATE)
+    return runner.private_dir(runner.STATE / 'jobs')
+
+
+def job_path(job_id):
+    if not isinstance(job_id, str) or not JOB_ID.fullmatch(job_id):
+        raise runner.BridgeError('invalid job_id')
+    return directory() / (job_id + '.json')
+
+
+def atomic(path, data):
+    fd, name = tempfile.mkstemp(prefix='.receipt-', dir=str(path.parent))
+    try:
+        with os.fdopen(fd, 'w') as stream:
+            json.dump(data, stream, ensure_ascii=False, allow_nan=False)
+            stream.flush()
+        os.replace(name, path)
+    finally:
+        if os.path.exists(name):
+            os.unlink(name)
+
+
+@contextlib.contextmanager
+def locked(job_id):
+    path = job_path(job_id).with_suffix('.lock')
+    fd = os.open(str(path), os.O_RDWR | os.O_CREAT | os.O_NOFOLLOW, 0o600)
+    with os.fdopen(fd, 'a') as stream:
+        fcntl.flock(stream, fcntl.LOCK_EX)
+        yield
+
+
+def load(job_id, engine=None):
+    path = job_path(job_id)
+    if path.is_symlink():
+        raise runner.BridgeError('invalid job receipt')
+    try:
+        with path.open() as stream:
+            data = json.load(stream)
+    except (OSError, ValueError):
+        raise runner.BridgeError('unknown or unreadable job_id')
+    if data.get('job_id') != job_id or (engine and data.get('engine') != engine):
+        raise runner.BridgeError('job ownership mismatch')
+    return data
+
+
+def update(job_id, **fields):
+    with locked(job_id):
+        data = load(job_id)
+        if data['status'] in TERMINAL:
+            return data
+        data.update(fields, updated_at=time.time())
+        atomic(job_path(job_id), data)
+        return data
+
+
+def _ps_bin():
+    return shutil.which('ps') or '/bin/ps'
+
+
+def pid_alive(pid):
+    """Return True if process pid exists (even if ps transiently fails)."""
+    if not isinstance(pid, int) or pid <= 1:
+        return False
+    try:
+        os.kill(pid, 0)
+        return True
+    except ProcessLookupError:
+        return False
+    except PermissionError:
+        return True
+
+
+def identity(pid):
+    """UID, PGID, and birth timestamp only (NEVER argv/comm) so exec wrappers & prompts cannot drift or leak."""
+    try:
+        env = dict(os.environ, LC_ALL='C')
+        result = subprocess.run([_ps_bin(), '-p', str(pid), '-o', 'stat=,uid=,pgid=,lstart='],
+                                stdout=subprocess.PIPE, stderr=subprocess.DEVNULL, text=True, timeout=2, env=env)
+        if result.returncode != 0:
+            return ''
+        parts = result.stdout.strip().split()
+        if len(parts) < 8 or parts[0].startswith('Z'):
+            return ''
+        return ' '.join(parts[1:])
+    except (OSError, subprocess.TimeoutExpired):
+        return ''
+
+
+def pgroup_alive(pgid):
+    """Return True if ANY process (leader or surviving descendant) still exists in process group pgid."""
+    if not isinstance(pgid, int) or pgid <= 1:
+        return False
+    try:
+        os.killpg(pgid, 0)
+        return True
+    except ProcessLookupError:
+        return False
+    except PermissionError:
+        return True
+
+
+def recent_index_path():
+    return directory() / 'recent.json'
+
+
+def load_recent_ids():
+    """Return bounded list of recent job IDs from recent.json, or None if no index exists."""
+    path = recent_index_path()
+    if not path.exists() or path.is_symlink():
+        return None
+    try:
+        raw = json.loads(path.read_text())
+    except (OSError, ValueError):
+        return None
+    if not isinstance(raw, list):
+        return None
+    return [jid for jid in raw if isinstance(jid, str) and JOB_ID.fullmatch(jid)][:RECENT_INDEX_LIMIT]
+
+
+def record_recent(job_id):
+    """Prepend job_id into bounded recent.json index (must be called under dispatch_locked)."""
+    existing = load_recent_ids() or []
+    updated = [job_id] + [jid for jid in existing if jid != job_id]
+    atomic(recent_index_path(), updated[:RECENT_INDEX_LIMIT])
+
+
+def _pgroup_live_pids(pgid):
+    """Return live (non-zombie) UID-owned PIDs in process group pgid, or None on ps failure."""
+    if not pgroup_alive(pgid):
+        return []
+    try:
+        env = dict(os.environ, LC_ALL='C')
+        out = subprocess.run([_ps_bin(), '-A', '-o', 'pid=,pgid=,uid=,stat='],
+                             stdout=subprocess.PIPE, stderr=subprocess.DEVNULL, text=True, timeout=2, env=env)
+        if out.returncode != 0:
+            return None
+        uid = os.getuid()
+        pids = []
+        for line in out.stdout.splitlines():
+            parts = line.split()
+            if len(parts) < 4 or not parts[0].isdigit() or not parts[1].isdigit() or not parts[2].isdigit():
+                continue
+            if int(parts[1]) != pgid or int(parts[2]) != uid:
+                continue
+            if parts[3].startswith('Z'):
+                continue
+            pids.append(int(parts[0]))
+        return pids
+    except (OSError, subprocess.TimeoutExpired):
+        return None
+
+
+def _pgroup_has_live_members(pgid):
+    live = _pgroup_live_pids(pgid)
+    return True if live is None else bool(live)
+
+
+def _macos_proc_environ(pid):
+    """Read exact NUL-separated envp entries from macOS KERN_PROCARGS2 (strictly excluding argv)."""
+    try:
+        libc = ctypes.CDLL('/usr/lib/libSystem.B.dylib', use_errno=True)
+        libc.sysctl.argtypes = [ctypes.POINTER(ctypes.c_int), ctypes.c_uint,
+                                ctypes.c_void_p, ctypes.POINTER(ctypes.c_size_t),
+                                ctypes.c_void_p, ctypes.c_size_t]
+        libc.sysctl.restype = ctypes.c_int
+        mib = (ctypes.c_int * 3)(1, 49, int(pid))  # CTL_KERN=1, KERN_PROCARGS2=49
+        size = ctypes.c_size_t(0)
+        if libc.sysctl(mib, 3, None, ctypes.byref(size), None, 0) != 0 or size.value <= 4:
+            return None
+        buf_size = ctypes.c_size_t(size.value + 4096)
+        buf = ctypes.create_string_buffer(buf_size.value)
+        if libc.sysctl(mib, 3, buf, ctypes.byref(buf_size), None, 0) != 0 or buf_size.value <= 4:
+            return None
+        raw = buf.raw[:buf_size.value]
+        argc = struct.unpack_from('i', raw, 0)[0]
+        if argc < 0 or argc > 100000:
+            return None
+        pos = 4
+        # Skip exec_path and trailing NUL alignment padding.
+        nul = raw.find(b'\x00', pos)
+        if nul < 0:
+            return None
+        pos = nul
+        while pos < len(raw) and raw[pos] == 0:
+            pos += 1
+        # Skip exactly argc NUL-terminated argv entries; everything after is envp.
+        for _ in range(argc):
+            nul = raw.find(b'\x00', pos)
+            if nul < 0:
+                return None
+            pos = nul + 1
+        envs = []
+        while pos < len(raw) and raw[pos] != 0:
+            nul = raw.find(b'\x00', pos)
+            if nul < 0:
+                break
+            envs.append(raw[pos:nul])
+            pos = nul + 1
+        return envs
+    except (OSError, ValueError, struct.error):
+        return None
+
+
+def _pid_has_job_marker(pid, job_id):
+    """Verify process pid carries this job's exact AI_BRIDGE_JOB_ID in its real environment (never argv)."""
+    if not JOB_ID.fullmatch(str(job_id)):
+        return False
+    marker = ('AI_BRIDGE_JOB_ID=' + job_id).encode()
+    proc_env = Path('/proc') / str(pid) / 'environ'
+    if proc_env.exists():
+        try:
+            raw = proc_env.read_bytes()
+            return marker in raw.split(b'\x00')
+        except OSError:
+            return False
+    if sys.platform == 'darwin':
+        envs = _macos_proc_environ(pid)
+        return bool(envs is not None and marker in envs)
+    # Other platforms without reliable kernel env separation fail closed -> caller classifies as 'unknown'.
+    return False
+
+
+def cli_group_state(data):
+    """Return 'dead', 'owned', or 'unknown' for a job's CLI process group.
+
+    - 'dead': no cli_pid, no live members in pgid, OR leader PID exists with mismatched birth identity (PID reuse).
+    - 'owned': exact leader birth identity matches, OR leader exited and a live UID-owned descendant in pgid
+      carries this job's AI_BRIDGE_JOB_ID in its real kernel environment (never argv).
+    - 'unknown': cli_pid exists with missing birth identity while pgid is not proven dead, OR leader exited
+      with unverifiable live members / ps failure. Callers MUST block cleanup and REFUSE automatic signals.
+    """
+    pid = data.get('cli_pid')
+    if not pid:
+        return 'dead'
+    cli_ident = data.get('cli_identity')
+    if not cli_ident:
+        if not pgroup_alive(pid):
+            return 'dead'
+        live_pids = _pgroup_live_pids(pid)
+        return 'dead' if live_pids == [] else 'unknown'
+    current_leader = identity(pid)
+    if current_leader:
+        return 'owned' if current_leader == cli_ident else 'dead'
+    live_pids = _pgroup_live_pids(pid)
+    if live_pids is None:
+        return 'unknown'
+    if not live_pids:
+        return 'dead'
+    job_id = data.get('job_id', '')
+    if any(_pid_has_job_marker(member_pid, job_id) for member_pid in live_pids):
+        return 'owned'
+    return 'unknown'
+
+
+@contextlib.contextmanager
+def dispatch_locked():
+    path = directory() / '.dispatch.lock'
+    fd = os.open(str(path), os.O_RDWR | os.O_CREAT | os.O_NOFOLLOW, 0o600)
+    with os.fdopen(fd, 'a') as stream:
+        fcntl.flock(stream, fcntl.LOCK_EX)
+        yield
+
+
+def owned(data, pid_key='worker_pid', id_key='worker_identity'):
+    pid = data.get(pid_key)
+    birth = data.get(id_key)
+    return bool(pid and birth and identity(pid) == birth)
+
+
+def worker_state(data):
+    """Return 'alive', 'dead', or 'unknown' for the background supervisor worker process.
+
+    Distinguishes genuine process exit ('dead') from transient ps failures while the PID
+    still exists ('unknown'), preventing premature 'failed' flips during git-reset prep.
+    """
+    pid = data.get('worker_pid')
+    birth = data.get('worker_identity')
+    if not pid or not birth:
+        return 'dead'
+    current = identity(pid)
+    if current:
+        return 'alive' if current == birth else 'dead'
+    return 'unknown' if pid_alive(pid) else 'dead'
+
+
+def active_job_for_worktree(worktree_path):
+    """Return job_id if any job targeting worktree_path is still running or unsettled."""
+    jobs_dir = runner.STATE / 'jobs'
+    if not jobs_dir.is_dir():
+        return None
+    target = str(Path(worktree_path).resolve())
+    for path in jobs_dir.glob('*.json'):
+        if not JOB_ID.fullmatch(path.stem):
+            continue
+        try:
+            data = reconcile(path.stem)
+        except Exception:
+            continue
+        wt = data.get('worktree_path')
+        if wt and str(Path(wt).resolve()) == target and data.get('status') in ACTIVE_OR_UNSETTLED:
+            return data['job_id']
+    return None
+
+
+def running_count():
+    jobs_dir = runner.STATE / 'jobs'
+    if not jobs_dir.is_dir():
+        return 0
+    count = 0
+    for path in jobs_dir.glob('*.json'):
+        if not JOB_ID.fullmatch(path.stem):
+            continue
+        try:
+            data = reconcile(path.stem)
+        except Exception:
+            continue
+        if data.get('status') in ACTIVE_OR_UNSETTLED:
+            count += 1
+    return count
+
+
+def worker_env(engine=None):
+    env = runner.minimal_env(0, engine=engine)
+    for key in ('AI_BRIDGE_REQUIRED_PROCESS', 'AI_BRIDGE_WORKTREE_ROOT', 'AI_BRIDGE_PATH',
+                'AI_BRIDGE_STATE_DIR', 'AI_BRIDGE_CODEX_WRITE_NETWORK',
+                'AI_BRIDGE_ALLOW_UNSANDBOXED_WRITE', 'AI_BRIDGE_ALLOW_OPENCODE_APP_POLICY',
+                'AI_BRIDGE_DEEPSEEK_READONLY_PROFILE', 'AI_BRIDGE_DEEPSEEK_WRITE_PROFILE',
+                'AI_BRIDGE_MAX_CONCURRENT_JOBS'):
+        if key in os.environ:
+            env[key] = os.environ[key]
+    for eng in runner.ENGINES:
+        prefix = 'AI_BRIDGE_' + eng.upper()
+        for suffix in ('_BIN', '_MODEL', '_EFFORT'):
+            k = prefix + suffix
+            if k in os.environ:
+                env[k] = os.environ[k]
+    return env
+
+
+def start(engine, arguments, contract):
+    runner.depth()
+    model, effort = runner.selection(engine, arguments.get('model'),
+        arguments.get('reasoning_effort' if engine == 'codex' else 'effort'))
+    timeout = runner.timeout_value(arguments.get('timeout_sec', 900), 1800)
+    # Enforce opt-in / profile guards BEFORE creating worktrees or spawning background workers.
+    if engine == 'opencode' and os.environ.get('AI_BRIDGE_ALLOW_UNSANDBOXED_WRITE') != '1':
+        raise runner.BridgeError('opencode write tasks require AI_BRIDGE_ALLOW_UNSANDBOXED_WRITE=1')
+    if engine == 'deepseek' and not os.environ.get('AI_BRIDGE_DEEPSEEK_WRITE_PROFILE', '').strip():
+        raise runner.BridgeError('deepseek write tasks require explicit AI_BRIDGE_DEEPSEEK_WRITE_PROFILE')
+    job_id = uuid.uuid4().hex
+    with dispatch_locked():
+        if running_count() >= max_concurrent_jobs():
+            raise runner.BridgeError('max concurrent jobs reached; wait or cancel active jobs first')
+        record = worktree.create(arguments['repo_path'], arguments.get('base_ref', 'HEAD'),
+                                 arguments.get('branch_name'), arguments.get('worktree_root'), checkout=False)
+        now = time.time()
+        data = dict(job_id=job_id, engine=engine, status='running', phase='preparing',
+                    model=model, reasoning_effort=effort, started_at=datetime.datetime.now(
+                        datetime.timezone.utc).isoformat(), started_epoch=now, updated_at=now,
+                    recent_events=[], changed_files_count=0, timeout_sec=timeout,
+                    title=task_title(arguments.get('title'), engine=engine, job_id=job_id),
+                    **{key: record[key] for key in ('repo_path', 'worktree_path', 'branch_name', 'base_sha')})
+        payload = dict(record=record, prompt=contract + '\n' + arguments['prompt'] +
+                       '\nOnly edit this isolated worktree: ' + record['worktree_path'],
+                       keep_worktree=arguments.get('keep_worktree', True))
+        proc = None
+        try:
+            with locked(job_id):
+                atomic(job_path(job_id), data)
+                proc = subprocess.Popen([sys.executable, str(Path(__file__).resolve()), '--worker', job_id, str(runner.STATE)],
+                    stdin=subprocess.PIPE, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL,
+                    cwd=str(Path(__file__).parent), start_new_session=True, close_fds=True,
+                    env=worker_env(engine))
+                data.update(worker_pid=proc.pid, worker_identity=identity(proc.pid))
+                if not data['worker_identity']:
+                    raise runner.BridgeError('background worker failed to start')
+                atomic(job_path(job_id), data)
+            record_recent(job_id)
+            proc.stdin.write(json.dumps(payload).encode())
+            proc.stdin.close()
+            threading.Thread(target=proc.wait, daemon=True).start()
+        except Exception:
+            if proc:
+                if proc.stdin and not proc.stdin.closed:
+                    proc.stdin.close()
+                if proc.poll() is None:
+                    proc.terminate()
+            update(job_id, status='failed', phase='failed', finished_epoch=time.time())
+            raise runner.BridgeError('background launch failed; owned worktree retained for recovery')
+    return dict(ok=True, **{key: data[key] for key in ('job_id', 'status', 'worktree_path',
+                'branch_name', 'base_sha', 'model', 'reasoning_effort', 'started_at')})
+
+
+class Progress:
+    """Bounded JSONL decoder: never echo arbitrary model text, paths or commands."""
+    def __init__(self, emit):
+        self.emit, self.buffer, self.discarding = emit, bytearray(), False
+
+    def __call__(self, chunk):
+        for piece in chunk.splitlines(keepends=True):
+            end = piece.endswith(b'\n')
+            if not self.discarding:
+                if len(self.buffer) + len(piece) <= 65536:
+                    self.buffer.extend(piece)
+                else:
+                    self.buffer.clear()
+                    self.discarding = True
+            if end:
+                if not self.discarding:
+                    try:
+                        self.event(json.loads(self.buffer))
+                    except (ValueError, TypeError, AttributeError):
+                        pass
+                self.buffer.clear()
+                self.discarding = False
+
+    def event(self, event):
+        kind = event.get('type')
+        if kind in ('thread.started', 'turn.started'):
+            self.emit('thinking', 'thinking')
+        elif kind in ('error', 'turn.failed'):
+            self.emit('failed', 'model reported error (details suppressed)')
+        elif kind == 'turn.completed':
+            self.emit('finishing', 'model completed, finalizing')
+        elif kind in ('item.started', 'item.completed', 'item.updated'):
+            item = event.get('item', {})
+            labels = {'reasoning': ('thinking', 'thinking'),
+                      'command_execution': ('command', 'running command' if kind == 'item.started' else 'command finished'),
+                      'file_change': ('files', 'editing files'),
+                      'mcp_tool_call': ('command', 'calling tool'),
+                      'web_search': ('command', 'searching web'),
+                      'agent_message': ('thinking', 'drafting response')}
+            if item.get('type') in labels:
+                self.emit(*labels[item['type']])
+
+
+def changed_count(record):
+    path, base = record['worktree_path'], record['base_sha']
+    args = (['git', '-c', 'core.hooksPath=/dev/null', '-C', path, 'diff', '--name-only', '-z', base, '--'],
+            ['git', '-c', 'core.hooksPath=/dev/null', '-C', path, 'ls-files', '--others', '--exclude-standard', '-z'])
+    names = set()
+    for argv in args:
+        value = subprocess.run(argv, stdout=subprocess.PIPE, stderr=subprocess.DEVNULL,
+                               timeout=2, env=dict(os.environ, GIT_OPTIONAL_LOCKS='0'))
+        if value.returncode:
+            raise runner.BridgeError('file count unavailable')
+        names.update(name for name in value.stdout.split(b'\0') if name)
+    return len(names)
+
+
+def compact_result(result):
+    limits = {'summary': SUMMARY_LIMIT, 'diff_stat': 4000, 'status_short': 4000}
+    output = {key: result[key] for key in ('head_sha', 'log_path', 'cleaned', 'cleanup_error',
+              'error', 'exit_code', 'timed_out') if key in result}
+    for key, limit in limits.items():
+        output[key] = result.get(key, '')[:limit]
+    output['commits'] = [line[:200] for line in result.get('commits', [])[:20]]
+    return output
+
+
+def worker(job_id, payload, stop):
+    os.environ['AI_BRIDGE_JOB_ID'] = job_id
+    update(job_id, worker_ready=True)
+    data = load(job_id)
+    record = payload['record']
+    deadline = time.monotonic() + max(0, data['timeout_sec'] - (time.time() - data['started_epoch']))
+    result = dict(ok=False, summary='')
+    terminal = 'failed'
+    monitor_stop = threading.Event()
+    event_lock = threading.Lock()
+    events = list(data['recent_events'])
+
+    def emit(phase, label):
+        with event_lock:
+            if not events or events[-1] != label:
+                events.append(label[:100])
+                del events[:-8]
+            update(job_id, phase=phase, recent_events=list(events))
+
+    def record_cli_pid(pid):
+        update(job_id, cli_pid=pid, cli_identity=identity(pid))
+
+    def monitor():
+        while not monitor_stop.wait(1):
+            try:
+                if load(job_id).get('cancel_requested'):
+                    stop.set()
+                update(job_id, changed_files_count=changed_count(record))
+            except Exception:
+                pass
+
+    thread = threading.Thread(target=monitor, daemon=True)
+    try:
+        with worktree.hold_lease(record['worktree_path']):
+            if data.get('cancel_requested'):
+                stop.set()
+            remaining = max(.001, deadline - time.monotonic())
+            prep, _ = runner._execute(['git', '-c', 'core.hooksPath=/dev/null', 'reset', '--hard', 'HEAD'],
+                record['worktree_path'], remaining, dict(os.environ), cancel=stop)
+            if not prep['ok']:
+                result.update(prep)
+            else:
+                thread.start()
+                emit('thinking', 'starting model')
+                remaining = max(.001, deadline - time.monotonic())
+                result = runner.run_engine(
+                    data['engine'], payload['prompt'], record['worktree_path'], remaining,
+                    model=data.get('model'), effort=data['reasoning_effort'], write=True,
+                    cancel=stop, progress=Progress(emit) if data['engine'] == 'codex' else None,
+                    on_spawn=record_cli_pid)
+                result['summary'] = result.pop('answer', '')
+            terminal = ('cancelled' if stop.is_set() else 'timed_out' if result.get('timed_out') else
+                        'done' if result.get('ok') and result.get('summary') else 'failed')
+    except Exception:
+        result.update(ok=False, error='background runner failed; raw details suppressed')
+        terminal = 'cancelled' if stop.is_set() else 'failed'
+    finally:
+        monitor_stop.set()
+        if thread.ident:
+            thread.join(5)
+        update(job_id, phase='finishing')
+        try:
+            result.update(worktree.stats(record))
+            update(job_id, changed_files_count=changed_count(record))
+        except Exception:
+            result.update(error='worktree statistics unavailable; identity retained')
+            if terminal == 'done':
+                terminal = 'failed'
+        if not payload['keep_worktree']:
+            try:
+                worktree.cleanup(record['repo_path'], record['worktree_path'], record['branch_name'],
+                                 allow_active_job=True)
+                result['cleaned'] = True
+            except Exception:
+                result.update(cleaned=False, cleanup_error='cleanup failed; owned worktree retained')
+                if terminal == 'done':
+                    terminal = 'failed'
+        if 'log_path' not in result:
+            result['log_path'] = runner.metadata('background-task', {
+                'job_id': job_id, 'status': terminal, 'engine': data['engine']})
+        with locked(job_id):
+            current = load(job_id)
+            if current.get('cancel_requested') or stop.is_set():
+                terminal = 'cancelled'
+            atomic(job_path(job_id).with_suffix('.result.json'), compact_result(result))
+            current.update(status=terminal, phase=terminal, finished_epoch=time.time(), updated_at=time.time())
+            atomic(job_path(job_id), current)
+
+
+def reconcile(job_id, engine=None):
+    with locked(job_id):
+        data = load(job_id, engine)
+        if data['status'] == 'running':
+            wstate = worker_state(data)
+            if wstate in ('alive', 'unknown'):
+                return data
+            # Supervisor confirmed dead: classify CLI process group as dead / owned / unknown.
+            state = cli_group_state(data)
+            if state == 'dead':
+                new_status = 'failed'
+                note = 'supervisor exited without final receipt'
+            elif state == 'owned':
+                new_status = 'unsettled'
+                note = 'supervisor lost while CLI process group still active; cancel to settle'
+            else:
+                new_status = 'unsettled'
+                note = 'supervisor lost and CLI group ownership unverified; manual settlement required'
+            data.update(status=new_status, phase=new_status,
+                        recent_events=(data['recent_events'] + [note])[-8:],
+                        updated_at=time.time())
+            if new_status == 'failed':
+                data['finished_epoch'] = time.time()
+            atomic(job_path(job_id), data)
+        elif data['status'] == 'unsettled' and worker_state(data) == 'dead' and cli_group_state(data) == 'dead':
+            data.update(status='failed', phase='failed', finished_epoch=time.time(), updated_at=time.time())
+            atomic(job_path(job_id), data)
+        return data
+
+
+def view(data):
+    result = dict(ok=data['status'] in ('running', 'done'), **{key: data[key] for key in
+        ('job_id', 'status', 'phase', 'changed_files_count', 'worktree_path', 'branch_name')})
+    result['elapsed_sec'] = round(max(0, data.get('finished_epoch', time.time()) - data['started_epoch']), 1)
+    result['recent_events'] = data['recent_events'][-5:]
+    if data['status'] in TERMINAL:
+        path = job_path(data['job_id']).with_suffix('.result.json')
+        if path.exists() and not path.is_symlink():
+            result.update(json.loads(path.read_text()))
+    return result
+
+
+def status(job_id, wait_sec=0, engine=None, request_cancel=None):
+    if isinstance(wait_sec, bool) or not isinstance(wait_sec, (int, float)) or not 0 <= wait_sec <= 30:
+        raise runner.BridgeError('wait_sec outside allowed range')
+    deadline = time.monotonic() + wait_sec
+    while True:
+        data = reconcile(job_id, engine)
+        if data['status'] != 'running' or time.monotonic() >= deadline or (request_cancel and request_cancel.is_set()):
+            return view(data)
+        time.sleep(min(.2, max(0, deadline - time.monotonic())))
+
+
+def _settle_cli_group(data):
+    """Settle a verified-owned CLI process group (leader AND descendants ignoring SIGTERM)."""
+    if cli_group_state(data) != 'owned':
+        return False
+    pgid = data['cli_pid']
+    try:
+        os.killpg(pgid, signal.SIGTERM)
+    except ProcessLookupError:
+        return True
+    deadline = time.monotonic() + 3
+    while time.monotonic() < deadline:
+        if not _pgroup_has_live_members(pgid):
+            return True
+        time.sleep(0.05)
+    try:
+        os.killpg(pgid, signal.SIGKILL)
+    except ProcessLookupError:
+        return True
+    deadline = time.monotonic() + 2
+    while time.monotonic() < deadline:
+        if not _pgroup_has_live_members(pgid):
+            return True
+        time.sleep(0.05)
+    return not _pgroup_has_live_members(pgid)
+
+
+def cancel(job_id, engine=None):
+    runner.depth()
+    with locked(job_id):
+        data = load(job_id, engine)
+        if data['status'] in TERMINAL:
+            return view(data)
+        wstate = worker_state(data)
+        if wstate == 'alive':
+            if data['status'] == 'unsettled':
+                data['status'] = 'running'
+            data['cancel_requested'] = True
+            if data.get('worker_ready'):
+                try:
+                    os.kill(data['worker_pid'], signal.SIGTERM)
+                except ProcessLookupError:
+                    pass
+        elif wstate == 'unknown':
+            note = 'supervisor identity temporarily unverified; refusing automatic signal (retry cancel)'
+            data.update(status='unsettled', phase='unsettled',
+                        recent_events=(data['recent_events'] + [note])[-8:])
+        else:
+            state = cli_group_state(data)
+            if state == 'owned':
+                settled = _settle_cli_group(data)
+                if settled:
+                    data.update(status='cancelled', phase='cancelled', finished_epoch=time.time())
+                else:
+                    data.update(status='unsettled', phase='unsettled')
+            elif state == 'unknown':
+                # Ownership cannot be verified: refuse automatic signals and keep unsettled (blocks cleanup).
+                note = 'CLI group ownership unverified; refusing automatic signal (manual settlement required)'
+                data.update(status='unsettled', phase='unsettled',
+                            recent_events=(data['recent_events'] + [note])[-8:])
+            else:
+                data.update(status='failed', phase='failed', finished_epoch=time.time())
+        data['updated_at'] = time.time()
+        atomic(job_path(job_id), data)
+    return status(job_id, 10, engine)
+
+
+if __name__ == '__main__':
+    os.umask(0o077)
+    stop = threading.Event()
+    signal.signal(signal.SIGTERM, lambda *_: stop.set())
+    signal.signal(signal.SIGINT, lambda *_: stop.set())
+    if len(sys.argv) != 4 or sys.argv[1] != '--worker':
+        raise SystemExit('internal worker entry point')
+    runner.STATE = Path(sys.argv[3])
+    worktree.STATE = runner.STATE
+    worker(sys.argv[2], json.load(sys.stdin), stop)

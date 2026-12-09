@@ -1,0 +1,141 @@
+---
+name: go-work
+description: >-
+  Run a Leader-Worker workflow with 5-table handoff, ask-matt decomposition,
+  parallel isolated execution (Git or SVN), primary + risk-triggered second
+  review, and perpetual 3-block closeout. Auto-selects Mode A (external MCP
+  worker bridge such as ai-bridge-mcp) or Mode B (native agent tools) and
+  persists user model/tool preferences in ~/.config/go-work/config.json.
+---
+
+# Go-Work (Leader-Worker Workflow)
+
+Own goal clarity, `ask-matt` decomposition, parallel zero-conflict execution, primary diff review, and lossless session handoff. Automatically adapts to your saved local config, host agent (**Mode A / Mode B**), and repository VCS (**Git / SVN**).
+
+> **Start Simple & Precedence**:
+> - For a single-file fix, quick question, or isolated task finishable in under ~10 minutes, do it directly in one session instead of spinning up multi-track orchestration.
+> - **Rule precedence (highest → lowest)**: explicit user instructions this turn > repository `AGENTS.md` (Table 1) > project `local/go-work.json` > user `~/.config/go-work/config.json` > `go-work` defaults. Never weaken a project's stricter single-agent, audit, or compliance rules. Two invariants never relax: keep `local/` private tables VCS-ignored & untracked, and keep final milestone sign-off with the human.
+
+## Pre-Flight: Load Saved Config, Detect Runtime & VCS (Before Step 1)
+
+### 1. Load or Initialize Local Config (Ask Once, Reuse Forever)
+Read `~/.config/go-work/config.json` (and merge optional project overrides from `local/go-work.json` if present):
+- **If config exists**: load `mode`, `leader_model`, `worker_model`, `worker_reasoning`, `worker_timeout_sec`, `default_call_cap`, `mcp_bridge`, and `svn_isolation` directly—**never re-ask model/tool selection on subsequent rounds**.
+- **First run only (no config file yet)**: ask the user once for their preferred Leader model, Worker model/reasoning effort, external MCP bridge (if any, e.g., `ai-codex` from `ai-bridge-mcp`), default per-round call cap (default `15`), and SVN isolation preference (if applicable), then save to `~/.config/go-work/config.json` (schema in [references/workflow-templates.md](./references/workflow-templates.md) §0).
+
+### 2. Host Runtime Auto-Selection
+| Active Environment | Selected Mode | Leader | Workers & Review Transport |
+|---|---|---|---|
+| **Host with external MCP bridge loaded** *(e.g., Antigravity / Claude Code + `ai-bridge-mcp`)* | **Mode A — Read-Only Leader + MCP Workers** | Configured `leader_model` — strict read-only Leader & Lead Reviewer (no direct business-code edits, builds, or deploys) | Async `<engine>_task_start` (`worker_model`, `worker_reasoning`, `worker_timeout_sec` default `1680` [28 min]) + scheduled polling; 1× independent MCP review (`<engine>_review`) for risk-triggered tracks |
+| **Standalone agent without external MCP bridge** *(e.g., Codex CLI/App, Claude Code, Cursor)* | **Mode B — Native Multi-Agent / Worktree** | Configured `leader_model` (or active session model) — Leader & Lead Reviewer | Native multi-agent/subagent tools (spawn/message/wait) over isolated workspaces—no MCP bridge required; 1× fresh read-only review subagent or native review command for risk-triggered tracks |
+
+### 3. Mandatory Prerequisite Checks
+1. **Mode A guards**:
+   - If `config.json` specifies an `mcp_bridge` (or running on a read-only orchestrator expecting an MCP worker bridge), verify its tools (`<engine>_task_start`, `<engine>_task_status`, `<engine>_task_cancel`, `<engine>_review`, and `worktree_cleanup` [or `codex_worktree_cleanup` alias]) are loaded; if absent, report the missing MCP setup (see the `ai-bridge-mcp` README in the `go-work` repository) and stop—never silently improvise.
+   - Verify the repo is **Git** (`*_task_start` uses `git worktree`). On an **SVN-only** repo, report this constraint and switch to Mode B.
+   - Plan for sandbox lock boundary: isolated Worker sandboxes may be unable to write shared `.git/worktrees/.../index.lock`; Workers leave clean uncommitted edits in their worktrees and final commit/merge/push runs via Block 2 (Privileged Host Prompt).
+   - **Codex write network boundary**: `ai-bridge-mcp` runs Codex write sandboxes **offline by default**. If a project's Worker tests require loopback sockets (e.g., `127.0.0.1` HTTP/RPC/Playwright tests), guide the user to register the MCP bridge with `AI_BRIDGE_CODEX_WRITE_NETWORK=1` (explicitly noting this also permits outbound network inside the Codex sandbox).
+2. **Mode B guards**:
+   - Check whether native multi-agent/subagent tools are enabled. If available, run disjoint tracks in parallel; if unavailable, state the fallback explicitly and run tracks sequentially in isolated workspaces.
+3. **Model availability guard**:
+   - If the configured model is unavailable in the current account/environment, ask the user to confirm a substitute (and update `~/.config/go-work/config.json` if permanent) rather than silently downgrading.
+4. **`ask-matt` availability guard**:
+   - Check whether `ask-matt` (`mattpocock/skills`) is installed in the active agent. If **missing**, stop and guide installation using [references/workflow-templates.md](./references/workflow-templates.md) §2 (only use the offline checklist if the user explicitly opts to continue without installing).
+
+### 4. VCS Adaptation (Git vs SVN — Discover Root & Target Branch Dynamically)
+| Operation | Git (`git rev-parse --show-toplevel`) | SVN (`svn info`) |
+|---|---|---|
+| **Baseline check** | `git status -sb && git log -n 6 --oneline --decorate HEAD && git worktree list` *(identify actual target branch, never assume `main`)* | `svn info && svn status && svn log -l 6` |
+| **Ignore & untracked check for `local/`** | `git check-ignore -q local/ && [ -z "$(git ls-files local/)" ]` | `svn propget svn:ignore <repo-root>` contains `local` and `local/` has no versioned entries |
+| **Parallel isolation** | Isolated `git worktree`s + disjoint directory & semantic ownership | Never full-copy large repos; choose by OS/FS: **(a) Snapshot/CoW clone** (Linux ZFS `zfs snapshot` + `zfs clone` / Btrfs subvolume snapshot = O(1) instant & ~0 disk; macOS APFS `cp -c -R` / XFS `cp --reflink=always -a` — never `--reflink=auto` on ext4), **(b) Single WC + disjoint dirs** (Workers do file edits & isolated-output builds only; serialize `svn add/rm/mv/propset` to avoid `.svn/wc.db` locks; group per-track diffs/commits via `svn changelist <track>`), or **(c) Sparse checkout** (`svn checkout --depth empty` + needed subtrees) |
+| **Full review surface** | `git status --short`, `git diff <base>` (committed + staged + unstaged), **plus every untracked new file** | `svn status`, `svn diff`, **plus every unversioned/added new file** |
+| **Host land & cleanup** | Commit per branch, merge into target branch, run post-merge joint verification, non-force `push`, clean worktrees | `svn update`, verify `svn status`/`svn diff`, run joint verification, `svn commit` / merge, clean extra working copies / clones / snapshots |
+
+## Step 1 — Bootstrap Sync, Initializer & Milestone Check (Read-Only)
+
+Read the **5-table handoff set** (4 fixed tables + 1 active phase table) before taking action:
+
+1. **VCS-tracked tables (committed to Git/SVN, shared across all AI sessions, fixed 1–3)**:
+   - Table 1: `AGENTS.md` — engineering rules, safety redlines, build/install checks, handoff conventions.
+   - Table 2: `docs/CURRENT-STATUS.md` (top summary table) — **single source of truth** for latest baseline commit/revision, live versions/PIDs, and acceptance boundaries.
+   - Table 3: `docs/TODO.md` — open backlog, known issues, release queue, closed items.
+2. **Local private tables (VCS-ignored via `.gitignore` or `svn:ignore`, Leader/ops only, fixed 4 + phase 5)**:
+   - Table 4: latest `local/master-handoff-YYYYMMDD.md` — strategic progress, key metrics/hotspots, runtime rules, pending tracks/workspaces, next-round priorities.
+   - Table 5 (**Phase Table**, evolves per milestone): active milestone operations table (e.g., `local/<phase-name>.md`). For **any multi-round milestone (>1 round)**, **require** a companion acceptance checklist `local/<phase>-criteria.json` established with the user at milestone start (optional for single-round tasks; schema & transition rules in [references/workflow-templates.md](./references/workflow-templates.md) §1).
+
+- **Cold-start Initializer gate**: on a brand-new repo, run a lightweight Initializer pass first—confirm `local/` ignore + zero tracked files under `local/`, establish an initial baseline commit if the repo has no `HEAD` yet (required before worktrees), map or scaffold minimal Tables 1–3, and record canonical build/test commands in Table 1 or Table 4. **Hard anti-leak gate**: never write any file under `local/` until the ignore + untracked check passes.
+- **Host-Handoff Race Guard**: if Table 4 lists pending tracks awaiting Host landing/verification, check whether Table 2 and VCS history reflect actual landing receipts first; before receipts exist, never assume those changes landed and never dispatch overlapping or dependent tracks against the stale base.
+- **Milestone Completion Authority (Checked Every Round)**:
+  - **Privileged Host** supplies real-world evidence (native tests, deploys, real-device/load measurements) into `docs/CURRENT-STATUS.md`.
+  - **Leader (Orchestrator)** audits Table 2 against Table 5 / `local/<phase>-criteria.json` at every Step 1 sync (re-checking for regressions, not blindly trusting stale `passing` flags): if items remain `pending`/`blocked`, decompose the next round; once **all** criteria have fresh verified evidence (`passing` or explicitly `waived`), stop dispatching new work and submit a **Milestone Sign-Off Proposal**.
+  - **Human (Owner)** holds sole final sign-off authority: only after user sign-off is the milestone closed (rotate to a new Table 5 if another milestone is authorized, or archive Table 5 and mark `No active milestone — awaiting new goal` to terminate cleanly).
+
+Run the matching VCS baseline check above.
+**Done when**: config & pre-flight checks pass, host mode & VCS root/branch are locked, `local/` ignore is verified, 5-table state is read, and milestone status (continue vs propose sign-off) is checked.
+
+## Step 2 — Confirm Mission, Decompose with `ask-matt` & Confirm Budget
+
+1. **Confirm mission**:
+   - If the previous Leader's handoff prompt specifies clear goals, verify them against Tables 2–4.
+   - If the mission is missing, vague, or has unresolved product decisions, **ask the user immediately** before decomposing or dispatching.
+2. **Decompose every task with `ask-matt`** (installed via Pre-Flight Guard #4):
+   - **Keep Leader context clean during research**: for broad codebase or log exploration, delegate read-only reconnaissance to a fresh read-only subagent returning concise `file:line` findings before decomposing tracks.
+   - Complex feature/architecture → interview to resolve decisions → spec → tracer-bullet vertical slices with explicit **blocking edges**.
+   - Hard bug/regression → **tight red feedback loop** reproducing the failure first, then fix + regression test.
+   - Module/concurrency change → deep module boundary with minimal interface + RED → GREEN tests.
+   - **File + semantic isolation**: separate both file ownership and logical/protocol/schema coupling. Run semantically dependent slices sequentially from a verified base; parallelize only genuinely independent tracks.
+   - **Dynamic concurrency & right-sized slices (~10–15 min target)**: scale from **1 focused track** (single tightly coupled path) up to **4–6+ parallel tracks** when truly independent modules and machine/API headroom support it. Avoid packing multiple heavy concurrency/architecture refactors into one timeout-prone job.
+3. **Mandatory per-round budget prompt before any dispatch (default from `default_call_cap`, typically 15, hard cap — never a quota to burn)**:
+   - **Always ask the user** before launching the first Worker: *"How many Worker/review calls max for this round? (default from config)"* — **never skip this question** and wait for confirmation.
+   - **Counting unit**: 1 call = 1 Worker task launch or 1 independent second review. Reserve headroom for planned reviews and 1 remediation pass before launching all tracks. (Local reads, status polls, and cleanup do not count; call count is an operational cap, not an exact token bill.)
+   - **Done early → review & stop early**: as soon as planned tracks finish, stop dispatching new tracks and proceed to **Step 4 review**—never pad extra work to use remaining calls.
+   - **Stuck → try multiple approaches, then escalate**: try distinct approaches first; if unresolved or requiring human decision/privilege, stop immediately, report what was tried, and ask the user.
+
+**Done when**: mode, VCS, mission, decomposed tracks, isolation/dependencies, and user-confirmed call cap are agreed.
+
+## Step 3 — Parallel Execution, Async Settlement & Monitoring
+
+Every Worker brief must specify:
+1. Exact decomposed slice objective, starting base revision, and allowed directory boundary;
+2. **Verify-before-editing baseline**: run the affected package's minimal baseline test/build before editing production code (or establish a deterministic RED repro first for bugs), then meet the concrete RED → GREEN / test / benchmark bar;
+3. Reuse external/default package caches (never build read-only dependency caches inside isolated workspaces);
+4. Final Worker summary `<= 15` lines with quantitative results and explicit boundaries.
+
+Execute by active mode (using models/timeout from config):
+- **Mode A (External MCP bridge, Git repos)**: launch ready disjoint tracks via `*_task_start` (`model`, `reasoning_effort`/`effort`, `timeout_sec`, `keep_worktree=true`, `branch_name="ai-bridge/<track>"`); detached jobs have no hard 2–3 cap (respect MCP's concurrent RPC limit when launching/polling batches). Poll via `*_task_status(job_id, wait_sec=25)` + scheduled wakeups.
+- **Mode B (Native tools, Git or SVN)**: isolate parallel tracks via `git worktree` (Git) or the large-SVN strategy above (ZFS/Btrfs snapshot clone, APFS/XFS `--reflink=always` clone, single WC + disjoint dirs + serialized `svn` metadata writes + `svn changelist`, or sparse checkout), coordinating Workers via native multi-agent tools or sequentially if subagents are unavailable.
+
+**Async Settlement & Stop Rules**:
+- **Unknown state → inspect first, never blindly re-dispatch**: before starting a job, record its `branch_name`/workspace identity. If a launch response is lost or status is unknown, recover it via `git worktree list` / job state directory before touching anything; if state remains unconfirmable, report `unknown` and escalate to the user—never fabricate terminal state or blindly re-dispatch.
+- **Cancel / timeout → confirm terminal state before touching workspaces**: explicitly cancel stalled/user-stopped jobs and wait for terminal confirmation; on timeout, inspect existing edited files in the worktree to salvage or hand over cleanly rather than discarding work blindly.
+- **Never skip Step 4**: finishing execution or stopping early moves to **Step 4 review** (or explicit user escalation if blocked)—never jump straight from Worker completion to Step 5 closeout.
+
+**Done when**: every dispatched Worker is in a confirmed terminal state (no orphan/unknown jobs) and ready for Step 4 review (or blocker escalation).
+
+## Step 4 — Full-Surface Review & Candidate Gate (Leader Primary + Risk-Triggered Second Review)
+
+- **Inspect the full candidate surface**: review **every** completed track against its fixed starting base—covering **committed, staged, unstaged, AND untracked/new files** (`git status --short` + `git diff <base>` + reading new files; or `svn status` + `svn diff` + new files). First verify diff scope against each track's declared write boundary—flag any unauthorized edits to existing test files (e.g., weakening existing tests to work around sandbox limits) immediately. Any independent second review must inspect the exact same candidate set.
+- **Candidate GO vs Downstream Delivery**: Step 4 grants **Candidate GO** (ready for Host landing) based on two axes within the track's own code/sandbox scope:
+  1. **In-scope acceptance criteria (Spec completeness)** — missing any promised code/test criterion blocks GO unless explicitly deferred/waived by the user. Downstream Host-owned checks (deploy, packaging, physical-device acceptance) stay `pending` in `criteria.json` and do **not** block Candidate GO or require premature waiver.
+  2. **Code quality & risk rubric** — correctness, security/boundaries, concurrency/resources, compatibility, tests.
+- **Risk-triggered 1× Independent Second Review (~40% typical share, triggered by risk—not a quota)**: run **one** independent review (**Mode A**: `*_review`, keeping `timeout_sec <= 150` within typical 180s MCP RPC ceilings and scoping >8-file new packages to production source files first; **Mode B**: fresh read-only review subagent or native review command) for every track touching core protocol, concurrency/hot-paths, security boundaries, accounting/ledger, cross-platform contracts, cross-OS SSH/PowerShell/ACL/process-control orchestrators, or significant architectural/business logic—whether that is 0 tracks or all tracks in a given round. Standard low-risk tracks (isolated unit tests, pure offline helpers, small UI/docs) go straight to Candidate GO after Leader review + green tests.
+- **Hard Stop Rule (Prevent Nitpick Loops)**:
+  - Reject and request rework for **unmet promised acceptance criteria** or **P0 / P1 defects**; log non-blocking **P2** items honestly as known boundaries (or defer with user consent) without triggering another rework cycle.
+  - Cap remediation to **1 fix-and-reverify cycle per track** by default (allow a 2nd only for unresolved security/data-loss P0). If still unresolved, stop and escalate to the user.
+- **Safe Workspace Cleanup**: clean a superseded workspace **only after** (1) its job is confirmed terminal AND (2) every needed edit, diagnostic log, or failure evidence has been safely carried over or archived. **Never** delete an unmerged GO candidate worktree before the Privileged Host has committed/merged it.
+
+**Done when**: every kept track has an explicit GO (or documented conditional GO / escalation) verified across its full file surface.
+
+## Step 5 — Mandatory 3-Block Closeout & Perpetual Handoff
+
+Read [references/workflow-templates.md](./references/workflow-templates.md) before writing the closeout.
+
+1. Confirm zero running/unknown Workers; keep all unmerged GO workspaces intact for the Host, and clean only safely superseded workspaces that passed the Step 4 transfer check.
+2. Refresh **Table 4** (`local/master-handoff-YYYYMMDD.md`, only after verifying `local/` is VCS-ignored & untracked) with exact baseline commit/revision, ready track paths, verified numbers, review verdicts, active Table 5 pointer, `rounds_since_retro` counter (increment by 1; reset to 0 after `/retro`), and updated `local/<phase>-criteria.json` statuses bound to fresh evidence (reverting `passing` if a regression occurred).
+3. **Harness `/retro` reminder (event + periodic, no nagging)**: add a 1-line `/retro` suggestion in Block 1 whenever **any** trigger fires: (a) a milestone reaches sign-off, (b) this round hit a timeout, unresolved blocker, or avoidable environment/rule friction, or (c) `rounds_since_retro >= 5` (or after a major model upgrade).
+4. Output the **3 required blocks in strict order** — clearly distinguishing **round handoff complete** (reviewed code + refreshed Table 4 + handoff prompts) from **final delivery complete** (Host merge, post-merge joint verification, deploy/device acceptance written into `docs/CURRENT-STATUS.md`):
+   1. **【Plain-Language Summary / 简明汇报】** — what was done, measured numbers, review verdicts, honest unverified boundaries, and optional `/retro` nudge.
+   2. **【Privileged Host Landing Prompt / 宿主收尾 Prompt】** — exact track/workspace paths, per-track native tests, VCS commit/merge instructions, **mandatory post-merge joint verification & integration-edit review**, deploy/packaging/device checks, post-merge workspace cleanup, and refreshing `docs/CURRENT-STATUS.md` & `docs/TODO.md` *(in Mode B, omit steps already completed with host privileges)*.
+   3. **【Next Leader Handoff Prompt / 下一任总控接力 Prompt】** — updated baseline commit/revision, VCS root/branch, next-round priorities, 5-table paths (including current Table 5 & criteria JSON), config pointer (`~/.config/go-work/config.json`), `ask-matt` decomposition, per-round call cap prompt, Leader primary + risk-triggered second review, **and verbatim carry-forward of this 3-block closeout requirement** for perpetual handoff.
+
+**Done when**: Table 4 is written and all 3 handoff blocks are delivered in order (final user delivery closes only after Host landing & verification receipts).
