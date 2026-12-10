@@ -35,7 +35,9 @@ class BridgeTests(unittest.TestCase):
                     'AI_BRIDGE_CODEX_WRITE_NETWORK',
                     'AI_BRIDGE_ALLOW_UNSANDBOXED_WRITE', 'AI_BRIDGE_ALLOW_OPENCODE_APP_POLICY',
                     'AI_BRIDGE_MAX_CONCURRENT_JOBS', 'AI_BRIDGE_JOB_ID',
-                    'AI_BRIDGE_DEEPSEEK_READONLY_PROFILE', 'AI_BRIDGE_DEEPSEEK_WRITE_PROFILE'):
+                    'AI_BRIDGE_DEEPSEEK_READONLY_PROFILE', 'AI_BRIDGE_DEEPSEEK_WRITE_PROFILE',
+                    'AI_BRIDGE_ALLOW_FULL_ACCESS', 'AI_BRIDGE_FULL_ACCESS_PASS_ENV',
+                    'SSH_AUTH_SOCK', 'SSH_AGENT_PID'):
             clean_env[key] = ''
         self.env = mock.patch.dict(os.environ, clean_env, clear=False)
         self.env.start()
@@ -115,6 +117,203 @@ class BridgeTests(unittest.TestCase):
         sink.truncate()
         s.dispatch({'jsonrpc': '2.0', 'id': 2, 'method': 'tools/call', 'params': {'name': 'codex_ask', 'arguments': {}}})
         self.assertEqual(json.loads(sink.getvalue())['error']['code'], -32602)
+
+    def test_full_access_land_tool_hidden_unless_operator_opt_in(self):
+        names = [t['name'] for t in server.tools_for('all')]
+        self.assertFalse(any(n.endswith('_land_full_access') for n in names))
+        self.assertNotIn('candidate_approve', names)
+        repo, _ = self.repo()
+        args = {'prompt': 'land', 'repo_path': str(repo), 'candidate_worktrees': [str(repo)],
+                'expected_digests': ['sha256:' + '0' * 64]}
+        # Direct execute() refuses even if a caller bypasses tools/list filtering.
+        with self.assertRaises(runner.BridgeError):
+            server.execute('codex_land_full_access', args)
+        with self.assertRaises(runner.BridgeError):
+            server.execute('candidate_approve', {'repo_path': str(repo), 'worktree_path': str(repo),
+                                                 'expected_digest': 'sha256:' + '0' * 64, 'note': 'GO'})
+        s, sink = self.handshake('codex')
+        sink.seek(0)
+        sink.truncate()
+        s.dispatch({'jsonrpc': '2.0', 'id': 9, 'method': 'tools/call',
+                    'params': {'name': 'codex_land_full_access', 'arguments': args}})
+        self.assertEqual(json.loads(sink.getvalue())['error']['code'], -32602)
+        # Only the exact operator value '1' enables it.
+        with mock.patch.dict(os.environ, {'AI_BRIDGE_ALLOW_FULL_ACCESS': 'true'}):
+            self.assertFalse(any(t['name'].endswith('_land_full_access') for t in server.tools_for('all')))
+        with mock.patch.dict(os.environ, {'AI_BRIDGE_ALLOW_FULL_ACCESS': '1'}):
+            land = sorted(t['name'] for t in server.tools_for('all') if t['name'].endswith('_land_full_access'))
+            self.assertEqual(land, ['claude_land_full_access', 'codex_land_full_access'])
+            self.assertEqual([t['name'] for t in server.tools_for('agy') if 'land' in t['name']], [])
+            self.assertNotIn('candidate_approve', [t['name'] for t in server.tools_for('agy')])
+            spec = next(t for t in server.tools_for('codex') if t['name'] == 'codex_land_full_access')
+            self.assertTrue(spec['annotations']['openWorldHint'])
+            self.assertTrue(spec['annotations']['destructiveHint'])
+            self.assertIn('NO SANDBOX', spec['description'])
+            self.assertEqual(len(server.tools_for('codex')), 10)
+
+    def test_full_access_runner_arguments_and_env_passthrough(self):
+        captured = {}
+
+        def fake(engine, args, cwd, timeout, stdin='', cancel=None, **kw):
+            captured.update(engine=engine, args=args, kw=kw)
+            if '-o' in args:
+                Path(args[args.index('-o') + 1]).write_text('done')
+            return {'ok': True}, {'stdout': json.dumps({'result': 'ok'}), 'stderr': ''}
+
+        with mock.patch.object(runner, 'run_cli', side_effect=fake) as run_cli:
+            with self.assertRaises(runner.BridgeError):
+                runner.run_engine('codex', 'p', str(self.root), 10, write=True, full_access=True)
+            self.assertFalse(run_cli.called)
+        env = {'AI_BRIDGE_ALLOW_FULL_ACCESS': '1', 'SSH_AUTH_SOCK': '/tmp/agent.sock',
+               'DEPLOY_TOKEN_X': 'v1', 'GITHUB_TOKEN': 'not-forwarded',
+               'AI_BRIDGE_FULL_ACCESS_PASS_ENV': 'DEPLOY_TOKEN_X'}
+        with mock.patch.dict(os.environ, env), mock.patch.object(runner, 'run_cli', side_effect=fake):
+            runner.run_engine('codex', 'p', str(self.root), 10, write=True, full_access=True)
+            args = captured['args']
+            self.assertEqual(args[args.index('-s') + 1], 'danger-full-access')
+            self.assertNotIn('workspace-write', args)
+            self.assertIn('--ignore-user-config', args)
+            self.assertEqual(captured['kw']['extra_env'], {'SSH_AUTH_SOCK': '/tmp/agent.sock', 'DEPLOY_TOKEN_X': 'v1'})
+            with self.assertRaises(runner.BridgeError):
+                runner.run_engine('codex', 'p', str(self.root), 10, write=False, full_access=True)
+            for engine in ('agy', 'opencode', 'deepseek'):
+                with self.assertRaises(runner.BridgeError):
+                    runner.run_engine(engine, 'p', str(self.root), 10, write=True, full_access=True)
+            # Normal sandboxed writes are unchanged even while full access is enabled.
+            runner.run_engine('codex', 'p', str(self.root), 10, write=True)
+            self.assertEqual(captured['args'][captured['args'].index('-s') + 1], 'workspace-write')
+            self.assertNotIn('extra_env', captured['kw'])
+            runner.run_engine('claude', 'p', str(self.root), 10, write=True, full_access=True)
+            args = captured['args']
+            self.assertEqual(args[args.index('--permission-mode') + 1], 'bypassPermissions')
+            self.assertNotIn('--restricted', args)
+            self.assertIn('disableAllHooks', args[args.index('--settings') + 1])
+        for bad in ('AI_BRIDGE_DEPTH', 'bad-name', 'lower'):
+            with mock.patch.dict(os.environ, dict(env, AI_BRIDGE_FULL_ACCESS_PASS_ENV=bad)):
+                with self.assertRaises(runner.BridgeError):
+                    runner.full_access_env_extra()
+
+    def _approve(self, repo, rec, digest, note='GO: full review, no P0/P1'):
+        return server.execute('candidate_approve', {'repo_path': str(repo), 'worktree_path': rec['worktree_path'],
+                                                    'expected_digest': digest, 'note': note})
+
+    def test_land_refuses_unowned_mismatched_unapproved_or_busy_candidates(self):
+        repo, _ = self.repo()
+        rec = worktree.create(str(repo))
+        wt = Path(rec['worktree_path'])
+        (wt / 'original.txt').write_text('candidate\n')
+        digest = worktree.stats(rec)['candidate_digest']
+        base = {'prompt': 'land', 'repo_path': str(repo), 'candidate_worktrees': [rec['worktree_path']],
+                'expected_digests': [digest]}
+        busy_id = 'd' * 32
+
+        def wt_git(*args):
+            subprocess.run(['git', '-C', str(wt)] + list(args), check=True,
+                           stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+
+        try:
+            with mock.patch.dict(os.environ, {'AI_BRIDGE_ALLOW_FULL_ACCESS': '1'}), \
+                 mock.patch.object(jobs, '_launch_worker') as launch:
+                # P1-1: a task digest alone cannot land; an explicit Step 4 GO receipt is required.
+                with self.assertRaises(runner.BridgeError) as ctx:
+                    server.execute('codex_land_full_access', base)
+                self.assertIn('approval', str(ctx.exception))
+                with self.assertRaises(runner.BridgeError):
+                    self._approve(repo, rec, 'sha256:' + '0' * 64)
+                self.assertTrue(self._approve(repo, rec, digest)['approved'])
+                for bad in (dict(base, expected_digests=['sha256:' + '0' * 64]),
+                            dict(base, expected_digests=[digest, digest]),
+                            dict(base, candidate_worktrees=[str(self.root)]),
+                            dict(base, candidate_worktrees=[rec['worktree_path'], rec['worktree_path']],
+                                 expected_digests=[digest, digest]),
+                            dict(base, authorized_actions=['rm-rf']),
+                            dict(base, expected_digests=['not-a-digest'])):
+                    with self.assertRaises(runner.BridgeError):
+                        server.execute('codex_land_full_access', bad)
+                # A candidate that changed after approval is refused.
+                (wt / 'original.txt').write_text('changed after review\n')
+                with self.assertRaises(runner.BridgeError):
+                    server.execute('codex_land_full_access', base)
+                (wt / 'original.txt').write_text('candidate\n')
+                # P1-3: detached HEAD or a switched branch is refused by both approval and landing.
+                wt_git('checkout', '--detach', '-q')
+                with self.assertRaises(runner.BridgeError):
+                    server.execute('codex_land_full_access', base)
+                with self.assertRaises(runner.BridgeError):
+                    self._approve(repo, rec, digest)
+                wt_git('checkout', '-q', '-b', 'ai-bridge/other-branch')
+                with self.assertRaises(runner.BridgeError):
+                    server.execute('codex_land_full_access', base)
+                wt_git('checkout', '-q', rec['branch_name'])
+                wt_git('branch', '-D', 'ai-bridge/other-branch')
+                # A candidate with an active job is refused.
+                jobs.atomic(jobs.job_path(busy_id), dict(
+                    job_id=busy_id, engine='codex', status='running', phase='thinking',
+                    started_epoch=time.time(), updated_at=time.time(), recent_events=[],
+                    changed_files_count=0, worktree_path=rec['worktree_path'],
+                    branch_name=rec['branch_name'], worker_pid=os.getpid(),
+                    worker_identity=jobs.identity(os.getpid())))
+                with self.assertRaises(runner.BridgeError):
+                    server.execute('codex_land_full_access', base)
+                jobs.job_path(busy_id).unlink()
+                self.assertFalse(launch.called)
+                # Positive control: approved, unchanged, idle candidate launches exactly once.
+                started = server.execute('codex_land_full_access', base)
+                self.assertTrue(started['ok'])
+                self.assertEqual(launch.call_count, 1)
+                self.assertEqual(started['candidates'][0]['branch_name'], rec['branch_name'])
+                # The approval is consumed and cannot authorize a second landing.
+                with self.assertRaises(runner.BridgeError) as ctx:
+                    server.execute('codex_land_full_access', base)
+                self.assertIn('already used', str(ctx.exception))
+                # Expired approvals are refused.
+                self._approve(repo, rec, digest)
+                with mock.patch.object(jobs, 'APPROVAL_TTL', 0):
+                    with self.assertRaises(runner.BridgeError) as ctx:
+                        server.execute('codex_land_full_access', base)
+                    self.assertIn('expired', str(ctx.exception))
+                self.assertEqual(launch.call_count, 1)
+        finally:
+            if jobs.job_path(busy_id).exists():
+                jobs.job_path(busy_id).unlink()
+            worktree.cleanup(str(repo), rec['worktree_path'], rec['branch_name'])
+
+    def test_land_holds_candidate_lease_against_concurrent_cleanup(self):
+        repo, _ = self.repo()
+        rec = worktree.create(str(repo))
+        (Path(rec['worktree_path']) / 'original.txt').write_text('candidate\n')
+        digest = worktree.stats(rec)['candidate_digest']
+        base = {'prompt': 'land', 'repo_path': str(repo), 'candidate_worktrees': [rec['worktree_path']],
+                'expected_digests': [digest]}
+        real_verify = jobs._verify_land_candidates
+        seen = {}
+
+        def racing_verify(*args, **kwargs):
+            # P1-2: cleanup attempted inside the verification window must be refused by the lease.
+            with self.assertRaises(runner.BridgeError) as ctx:
+                worktree.cleanup(str(repo), rec['worktree_path'], rec['branch_name'])
+            seen['error'] = str(ctx.exception)
+            return real_verify(*args, **kwargs)
+
+        with mock.patch.dict(os.environ, {'AI_BRIDGE_ALLOW_FULL_ACCESS': '1'}), \
+             mock.patch.object(jobs, '_launch_worker') as launch:
+            self._approve(repo, rec, digest)
+            with mock.patch.object(jobs, '_verify_land_candidates', side_effect=racing_verify):
+                server.execute('codex_land_full_access', base)
+            self.assertIn('leased', seen['error'])
+            self.assertTrue(Path(rec['worktree_path']).exists())
+            self.assertEqual(launch.call_count, 1)
+            # Conversely, a cleanup already holding the lease makes landing refuse before launch.
+            self._approve(repo, rec, digest)
+            stream = worktree._try_exclusive_lease(Path(rec['worktree_path']).resolve())
+            try:
+                with self.assertRaises(runner.BridgeError) as ctx:
+                    server.execute('codex_land_full_access', base)
+                self.assertIn('leased', str(ctx.exception))
+            finally:
+                worktree.release_lease(stream)
+            self.assertEqual(launch.call_count, 1)
+        worktree.cleanup(str(repo), rec['worktree_path'], rec['branch_name'])
 
     def test_ndjson_unicode(self):
         m = {'jsonrpc': '2.0', 'id': 1, 'method': 'ping', 'params': {'x': '中文'}}
@@ -2342,6 +2541,74 @@ server.Server('codex',server.Transport(sys.stdin.buffer,sys.stdout.buffer)).serv
         cleaned = worktree.cleanup(str(repo), record['worktree_path'], record['branch_name'])
         self.assertTrue(cleaned['cleaned'])
         self.assertFalse(Path(record['worktree_path']).exists())
+
+
+    def test_land_full_access_end_to_end_in_repo_root_with_audit(self):
+        repo, git = self.repo()
+        rec = worktree.create(str(repo))
+        (Path(rec['worktree_path']) / 'original.txt').write_text('candidate\n')
+        digest = worktree.stats(rec)['candidate_digest']
+        record = self.root / 'land-record.txt'
+        fake = self.root / 'fake-codex-land'
+        fake.write_text(
+            '#!/bin/sh\nout=""; sb=""; cdir=""\n'
+            'while [ $# -gt 0 ]; do\n'
+            '  case "$1" in\n'
+            '    -o) out="$2"; shift 2; continue;;\n'
+            '    -s) sb="$2"; shift 2; continue;;\n'
+            '    -C) cdir="$2"; shift 2; continue;;\n'
+            '  esac\n'
+            '  shift\n'
+            'done\n'
+            f'cat > "{record}.prompt"\n'
+            f'printf "%s\\n%s\\n%s\\n%s\\n" "$sb" "$cdir" "${{SSH_AUTH_SOCK:-unset}}" "${{GITHUB_TOKEN:-unset}}" > "{record}"\n'
+            'sleep 2\n'
+            'printf "status: landed\\nnew_base_sha: n/a" > "$out"\n')
+        fake.chmod(0o755)
+        args = {'prompt': 'land these candidates', 'repo_path': str(repo),
+                'candidate_worktrees': [rec['worktree_path']], 'expected_digests': [digest],
+                'authorized_actions': ['push'], 'timeout_sec': 60}
+        env = {'AI_BRIDGE_ALLOW_FULL_ACCESS': '1', 'AI_BRIDGE_CODEX_BIN': str(fake),
+               'SSH_AUTH_SOCK': '/tmp/test-agent.sock', 'GITHUB_TOKEN': 'secret-should-not-pass'}
+        with mock.patch.dict(os.environ, env):
+            server.execute('candidate_approve', {'repo_path': str(repo), 'worktree_path': rec['worktree_path'],
+                                                 'expected_digest': digest, 'note': 'GO: full review'})
+            started = server.execute('codex_land_full_access', args)
+            self.assertTrue(started['ok'])
+            self.assertEqual(started['mode'], 'land')
+            self.assertTrue(started['full_access'])
+            self.assertIn('NO SANDBOX', started['warning'])
+            self.assertEqual(started['authorized_actions'], ['push'])
+            # Candidate cleanup and a second landing on the same repo are refused while landing runs.
+            with self.assertRaises(runner.BridgeError):
+                worktree.cleanup(str(repo), rec['worktree_path'], rec['branch_name'])
+            with self.assertRaises(runner.BridgeError):
+                server.execute('codex_land_full_access', args)
+            done = server.execute('codex_task_status', {'job_id': started['job_id'], 'wait_sec': 20})
+            self.assertEqual(done['status'], 'done', done)
+            self.assertEqual(done['mode'], 'land')
+            self.assertIn('status: landed', done['summary'])
+            self.assertEqual(done['head_sha'], git('rev-parse', 'HEAD'))
+            self.assertIn('[FULL-ACCESS]', watch.render())
+        lines = record.read_text().splitlines()
+        self.assertEqual(lines[0], 'danger-full-access')
+        self.assertEqual(Path(lines[1]).resolve(), repo.resolve())
+        self.assertEqual(lines[2], '/tmp/test-agent.sock')
+        self.assertEqual(lines[3], 'unset')
+        prompt_text = Path(str(record) + '.prompt').read_text()
+        self.assertIn('FULL-ACCESS HOST LANDING', prompt_text)
+        self.assertIn(digest, prompt_text)
+        self.assertIn('Authorized external actions: push', prompt_text)
+        logs = list((runner.STATE / 'logs').glob('*-full-access-land*.json'))
+        self.assertGreaterEqual(len(logs), 2)
+        for path in logs:
+            self.assertNotIn('land these candidates', path.read_text())
+        final = [json.loads(p.read_text()) for p in logs if json.loads(p.read_text()).get('status')]
+        self.assertEqual(final[0]['status'], 'done')
+        self.assertEqual(final[0]['candidates'][0]['candidate_digest'], digest)
+        receipt = json.loads(jobs._approval_path(Path(rec['worktree_path']).resolve()).read_text())
+        self.assertEqual(receipt['consumed_by'], started['job_id'])
+        worktree.cleanup(str(repo), rec['worktree_path'], rec['branch_name'])
 
 
 class DashboardTests(unittest.TestCase):

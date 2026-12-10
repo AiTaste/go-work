@@ -23,6 +23,17 @@ CONTRACT = ('Local isolated bridge task. Never git push, access remote SSH/hosts
             'modify system or proxy services, read credentials, or modify another worktree. Do not invoke other AI tools, '
             'spawn agents, or use MCP bridges. Only write tasks may bind loopback sockets for local tests; '
             'close test sockets when done. Read-only requests must not edit files or start listeners. ')
+LAND_CONTRACT = ('FULL-ACCESS HOST LANDING (NO SANDBOX, operator opt-in). Land exactly the reviewed candidate worktrees '
+                 'listed below into the target branch: verify each candidate natively, merge, update any deferred shared '
+                 'manifests, run post-merge joint verification, then remove merged worktrees with git worktree remove '
+                 'and git branch -d. Do not edit candidates except to resolve merge conflicts, and report every '
+                 'integration edit. Only perform external actions listed as authorized below; git push, remote SSH or '
+                 'deploys, load tests, physical-device changes, and credentialed operations are forbidden unless listed. '
+                 'Never print, copy, or exfiltrate secrets or credentials. Do not invoke other AI tools, spawn agents, or '
+                 'use MCP bridges. If verification fails before commit/merge, stop with status blocked and leave the '
+                 'target branch unchanged; if any external change must be undone, roll it back and report rolled_back. '
+                 'Finish with a receipt of at most 20 lines: status, new_base_sha, merged_tracks, shared_manifest_sync, '
+                 'native_verification, key_metrics, artifact_paths, docs_updated, blockers_or_anomalies.')
 
 
 def prop(kind, **extra):
@@ -45,12 +56,12 @@ ASK = dict(COMMON, cwd=PATH_PROP,
            timeout_sec=prop('number', exclusiveMinimum=0, maximum=900, default=180))
 
 
-def tool(name, description, properties, required, readonly=False):
+def tool(name, description, properties, required, readonly=False, open_world=False):
     return {'name': name, 'description': description,
             'inputSchema': {'type': 'object', 'properties': properties, 'required': required,
                             'additionalProperties': False},
             'annotations': {'readOnlyHint': readonly, 'destructiveHint': not readonly,
-                            'openWorldHint': False}}
+                            'openWorldHint': open_world}}
 
 
 def effort_key(engine):
@@ -64,6 +75,15 @@ TOOLS = [
     tool('codex_worktree_cleanup', 'Alias of worktree_cleanup (retained for backwards compatibility).',
          {'repo_path': PATH_PROP, 'worktree_path': PATH_PROP, 'branch_name': prop('string')},
          ['repo_path', 'worktree_path', 'branch_name']),
+    tool('candidate_approve',
+         'Record the Leader\'s explicit Step 4 GO for one exact candidate snapshot. Required before any '
+         '<engine>_land_full_access call; bound to repo, worktree, branch, base, HEAD, and candidate_digest; '
+         'expires after 24h and is consumed by one landing. Exposed only when AI_BRIDGE_ALLOW_FULL_ACCESS=1.',
+         {'repo_path': PATH_PROP, 'worktree_path': PATH_PROP,
+          'expected_digest': prop('string', minLength=71, maxLength=71, pattern=r'^sha256:[a-f0-9]{64}$'),
+          'note': prop('string', minLength=1, maxLength=1000,
+                       description='Short GO verdict, e.g. "GO: full review + codex_review, no P0/P1"')},
+         ['repo_path', 'worktree_path', 'expected_digest', 'note']),
 ]
 
 for _engine in runner.ENGINES:
@@ -97,6 +117,28 @@ for _engine in runner.ENGINES:
         tool(_engine + '_task_cancel', f'Cancel owned detached {_engine} task and settle its process group.',
              {'job_id': prop('string', minLength=1, maxLength=64)}, ['job_id']),
     ])
+    if _engine in runner.FULL_ACCESS_ENGINES:
+        _land_props = {'prompt': COMMON['prompt'], 'model': COMMON['model'], _ek: COMMON[_ek],
+                       'repo_path': PATH_PROP,
+                       'candidate_worktrees': prop('array', minItems=1, maxItems=jobs.LAND_MAX_CANDIDATES,
+                                                   items=prop('string', minLength=1, maxLength=4096),
+                                                   description='Absolute paths of owned candidate worktrees that passed Step 4 review'),
+                       'expected_digests': prop('array', minItems=1, maxItems=jobs.LAND_MAX_CANDIDATES,
+                                                items=prop('string', minLength=71, maxLength=71,
+                                                           pattern=r'^sha256:[a-f0-9]{64}$'),
+                                                description='candidate_digest per candidate, same order; any byte change refuses landing'),
+                       'authorized_actions': prop('array', minItems=0, maxItems=len(jobs.LAND_ACTIONS),
+                                                  items=prop('string', enum=list(jobs.LAND_ACTIONS)),
+                                                  description='External actions the user explicitly authorized this turn (prompt-level contract, not OS-enforced)'),
+                       'title': prop('string', minLength=1, maxLength=200),
+                       'timeout_sec': prop('number', exclusiveMinimum=0, maximum=jobs.LAND_MAX_TIMEOUT, default=3600)}
+        TOOLS.append(tool(
+            _engine + '_land_full_access',
+            f'DANGEROUS, NO SANDBOX: start a detached {_engine} host landing job in the repository root with your '
+            'full user privileges (can run any command, push, or reach the network). Exposed only when the machine '
+            'owner set AI_BRIDGE_ALLOW_FULL_ACCESS=1. Lands only digest-verified reviewed candidates. '
+            f'Poll with {_engine}_task_status; stop with {_engine}_task_cancel.',
+            _land_props, ['prompt', 'repo_path', 'candidate_worktrees', 'expected_digests'], open_world=True))
 
 
 def parse_mode(mode):
@@ -115,6 +157,12 @@ def tools_for(mode):
     selected = []
     for spec in TOOLS:
         name = spec['name']
+        if name.endswith('_land_full_access') and not runner.full_access_enabled():
+            continue
+        if name == 'candidate_approve':
+            if runner.full_access_enabled() and any(e in enabled for e in runner.FULL_ACCESS_ENGINES):
+                selected.append(spec)
+            continue
         if name == 'worktree_cleanup':
             selected.append(spec)
         elif name == 'codex_worktree_cleanup':
@@ -167,6 +215,10 @@ def validate(spec, values):
                         raise runner.BridgeError('invalid element type for ' + key)
                     if len(item) < item_rule.get('minLength', 0) or len(item) > item_rule.get('maxLength', 256):
                         raise runner.BridgeError('invalid element length for ' + key)
+                    if 'pattern' in item_rule and not re.fullmatch(item_rule['pattern'], item):
+                        raise runner.BridgeError('invalid element format for ' + key)
+                    if 'enum' in item_rule and item not in item_rule['enum']:
+                        raise runner.BridgeError('invalid element value for ' + key)
         if 'enum' in rule and value not in rule['enum']:
             raise runner.BridgeError('invalid value for ' + key)
         if kind == 'number':
@@ -224,7 +276,13 @@ def execute(name, a, cancel=None):
     validate(spec, a)
     if name in ('worktree_cleanup', 'codex_worktree_cleanup'):
         return worktree.cleanup(**a)
+    if name == 'candidate_approve':
+        return jobs.approve_candidate(a)
     engine, action = name.split('_', 1)
+    if action == 'land_full_access':
+        # Defense in depth: refuse even if a caller bypasses tools/list filtering.
+        runner.require_full_access(engine)
+        return jobs.start_land(engine, a, LAND_CONTRACT)
     if action == 'review':
         return review(engine, a, cancel)
     if action == 'task_start':
@@ -515,6 +573,10 @@ if __name__ == '__main__':
     options = parser.parse_args()
     parse_mode(options.mode)
     os.umask(0o077)
+    if runner.full_access_enabled():
+        sys.stderr.write('ai-bridge-mcp WARNING: ' + runner.FULL_ACCESS_ENV + '=1 exposes NO-SANDBOX '
+                         '<engine>_land_full_access tools that can run arbitrary commands with your user privileges.\n')
+        sys.stderr.flush()
     server = Server(options.mode, Transport(sys.stdin.buffer, sys.stdout.buffer))
 
     def terminate(signum, frame):

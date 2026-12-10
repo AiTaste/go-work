@@ -29,6 +29,13 @@ MODEL_PATTERN = re.compile(r'[A-Za-z0-9][A-Za-z0-9._/:#-]{0,127}\Z')
 SAFE_TOKEN = re.compile(r'[A-Za-z0-9._-]{1,64}\Z')
 
 ENGINES = ('codex', 'agy', 'claude', 'opencode', 'deepseek')
+# Operator-only opt-in for the no-sandbox host landing tool. Set ONLY in the MCP server
+# registration environment; never read from repository files, config.json, or tool arguments.
+FULL_ACCESS_ENV = 'AI_BRIDGE_ALLOW_FULL_ACCESS'
+FULL_ACCESS_PASS_ENV = 'AI_BRIDGE_FULL_ACCESS_PASS_ENV'
+FULL_ACCESS_ENGINES = ('codex', 'claude')
+FULL_ACCESS_DEFAULT_PASS = ('SSH_AUTH_SOCK', 'SSH_AGENT_PID')
+ENV_NAME = re.compile(r'[A-Z_][A-Z0-9_]{0,63}\Z')
 DEFAULT_MODELS = {
     'codex': 'gpt-6.1-sol',
     'agy': 'gemini-4-neon-high',
@@ -55,6 +62,36 @@ ENGINE_ENV_ALLOWLIST = {
 
 class BridgeError(ValueError):
     pass
+
+
+def full_access_enabled():
+    return os.environ.get(FULL_ACCESS_ENV) == '1'
+
+
+def full_access_pass_names():
+    """Env var names forwarded to full-access runs: SSH agent vars plus operator-listed names."""
+    names = list(FULL_ACCESS_DEFAULT_PASS)
+    raw = os.environ.get(FULL_ACCESS_PASS_ENV, '').strip()
+    for name in (part.strip() for part in raw.split(',') if part.strip()):
+        if not ENV_NAME.fullmatch(name) or name.startswith('AI_BRIDGE_'):
+            raise BridgeError('invalid ' + FULL_ACCESS_PASS_ENV + ' entry')
+        if name not in names:
+            names.append(name)
+    return names
+
+
+def full_access_env_extra():
+    return {name: os.environ[name] for name in full_access_pass_names() if name in os.environ}
+
+
+def require_full_access(engine, write=True):
+    if not full_access_enabled():
+        raise BridgeError('full-access landing is disabled; the machine owner must set '
+                          + FULL_ACCESS_ENV + '=1 when registering the MCP server')
+    if engine not in FULL_ACCESS_ENGINES:
+        raise BridgeError('full-access landing supports only: ' + ', '.join(FULL_ACCESS_ENGINES))
+    if not write:
+        raise BridgeError('full-access mode is only valid for write runs')
 
 
 def _sanitize_path(raw):
@@ -410,21 +447,22 @@ def run_cli(engine, args, cwd, timeout, stdin='', cancel=None, progress=None, ex
 
 
 def codex_exec(prompt, cwd, timeout, model=None, reasoning_effort=None, write=False,
-               cancel=None, progress=None, on_spawn=None):
+               cancel=None, progress=None, on_spawn=None, full_access=False):
     depth()
+    if full_access:
+        require_full_access('codex', write)
     model, effort = selection('codex', model, reasoning_effort)
     directory = private_dir(STATE / 'runtime')
     fd, output_path = tempfile.mkstemp(prefix='answer-', dir=str(directory))
     os.close(fd)
     try:
-        args = ['exec', '-s', 'workspace-write' if write else 'read-only', '-C', cwd,
+        sandbox = 'danger-full-access' if full_access else ('workspace-write' if write else 'read-only')
+        args = ['exec', '-s', sandbox, '-C', cwd,
                 '--ephemeral', '--skip-git-repo-check', '-o', output_path]
-        if write:
+        if write and not full_access:
             if os.environ.get('AI_BRIDGE_CODEX_WRITE_NETWORK') == '1':
                 args += ['-c', 'sandbox_workspace_write.network_access=true']
-            args += ['-c', 'approval_policy="never"']
-        else:
-            args += ['-c', 'approval_policy="never"']
+        args += ['-c', 'approval_policy="never"']
         if progress:
             args += ['--json']
         args += codex_options(model, effort)
@@ -434,6 +472,8 @@ def codex_exec(prompt, cwd, timeout, model=None, reasoning_effort=None, write=Fa
             kw['progress'] = progress
         if on_spawn:
             kw['on_spawn'] = on_spawn
+        if full_access:
+            kw['extra_env'] = full_access_env_extra()
         result, output = run_cli('codex', args, cwd, timeout, prompt, cancel, **kw)
         with open(output_path, 'rb') as f:
             answer = f.read(MAX_OUTPUT + 1)
@@ -511,15 +551,22 @@ def agy_exec(prompt, cwd, timeout, model=None, effort=None, write=False, cancel=
     return result
 
 
-def claude_exec(prompt, cwd, timeout, model=None, effort=None, write=False, cancel=None, on_spawn=None):
+def claude_exec(prompt, cwd, timeout, model=None, effort=None, write=False, cancel=None, on_spawn=None,
+                full_access=False):
     """Run Claude Code with inherited MCPs, hooks, plugins, and user settings sealed off."""
     depth()
+    if full_access:
+        require_full_access('claude', write)
     model, effort = selection('claude', model, effort)
     args = ['-p', '--output-format', 'json', '--no-session-persistence',
             '--strict-mcp-config', '--disable-slash-commands',
             '--permission-prompts', 'none',
             '--model', model, '--effort', effort]
-    if not write:
+    if full_access:
+        # Operator opted into no-sandbox landing: hooks/user settings stay sealed, permissions bypassed.
+        args += ['--setting-sources', '', '--settings', json.dumps({'disableAllHooks': True}),
+                 '--tools', 'Read,Edit,Write,Glob,Grep,Bash', '--permission-mode', 'bypassPermissions']
+    elif not write:
         # --restricted strips command/code/web tools, ignores user/project/local settings,
         # and confines file tools to cwd; --settings additionally disables all hooks.
         args += ['--restricted', '--settings', json.dumps({'disableAllHooks': True}),
@@ -533,6 +580,8 @@ def claude_exec(prompt, cwd, timeout, model=None, effort=None, write=False, canc
         args += ['--setting-sources', '', '--settings', json.dumps(settings),
                  '--tools', 'Read,Edit,Write,Glob,Grep,Bash', '--permission-mode', 'acceptEdits']
     kw = {'on_spawn': on_spawn} if on_spawn else {}
+    if full_access:
+        kw['extra_env'] = full_access_env_extra()
     result, output = run_cli('claude', args, cwd, timeout, stdin=prompt, cancel=cancel, **kw)
     result.update(model=model, effort=effort)
     try:
@@ -684,12 +733,16 @@ def deepseek_exec(prompt, cwd, timeout, model=None, effort=None, write=False, ca
 
 
 def run_engine(engine, prompt, cwd, timeout, model=None, effort=None, write=False,
-               cancel=None, progress=None, on_spawn=None):
+               cancel=None, progress=None, on_spawn=None, full_access=False):
     if engine not in ENGINES:
         raise BridgeError('unknown engine')
+    if full_access:
+        require_full_access(engine, write)
     kw = {'model': model, 'write': write, 'cancel': cancel}
     if on_spawn:
         kw['on_spawn'] = on_spawn
+    if full_access:
+        kw['full_access'] = True
     if engine == 'codex':
         if progress:
             kw['progress'] = progress

@@ -58,6 +58,7 @@ claude mcp add ai-codex -- python3 "$HOME/.local/share/go-work/mcp/ai-bridge-mcp
 - **Read-only Q&A**: `<e>_ask`
 - **Synchronous worktree task**: `<e>_task` (supports optional `allowed_paths` and returns `candidate_digest` + scope verification)
 - **Owned cleanup**: `worktree_cleanup` (plus `codex_worktree_cleanup` compatibility alias when `codex` is enabled)
+- **Full-access host landing (DANGEROUS, off by default; `codex` / `claude` only)**: `candidate_approve` + `<e>_land_full_access` — exposed **only** when the MCP server is registered with `AI_BRIDGE_ALLOW_FULL_ACCESS=1`. See [Optional Full-Access Host Landing](#optional-full-access-host-landing-dangerous-off-by-default).
 
 ### Optional Environment Variables
 
@@ -75,6 +76,8 @@ claude mcp add ai-codex -- python3 "$HOME/.local/share/go-work/mcp/ai-bridge-mcp
 | `AI_BRIDGE_ALLOW_OPENCODE_APP_POLICY` | Set to `1` to opt into `opencode` read-only (`ask`/`review`) app-policy mode | Unset (refused) |
 | `AI_BRIDGE_ALLOW_UNSANDBOXED_WRITE` | Set to `1` to opt into `opencode` write tasks | Unset (refused) |
 | `AI_BRIDGE_DEEPSEEK_READONLY_PROFILE` / `AI_BRIDGE_DEEPSEEK_WRITE_PROFILE` | Verified `dsh` profiles for read-only / write runs | Unset (refused) |
+| `AI_BRIDGE_ALLOW_FULL_ACCESS` | Set to exactly `1` to expose the **no-sandbox** `<e>_land_full_access` tools (`codex`, `claude`) | Unset (tool hidden and refused) |
+| `AI_BRIDGE_FULL_ACCESS_PASS_ENV` | Comma-separated extra env var names forwarded to full-access runs only (uppercase names; `AI_BRIDGE_*` refused). `SSH_AUTH_SOCK` / `SSH_AGENT_PID` are always forwarded when full access is on | Unset |
 
 ## Live Dashboard
 
@@ -89,8 +92,33 @@ ai-bridge-watch
 ai-bridge-watch --once
 ```
 
+## Optional Full-Access Host Landing (Dangerous, Off by Default)
+
+For long unattended runs, a Leader can delegate post-review landing (native tests, merge, deploys, load tests) to another model through `<e>_land_full_access` instead of a native subagent. **This tool runs the CLI with no sandbox** (`codex exec -s danger-full-access` / Claude Code `--permission-mode bypassPermissions`) in the repository root with your full user privileges.
+
+Enable it only on a machine and repositories you trust, by registering the MCP server yourself:
+
+```bash
+agy mcp add --env AI_BRIDGE_ALLOW_FULL_ACCESS=1 ai-codex -- python3 "$HOME/.local/share/go-work/mcp/ai-bridge-mcp/server.py" --mode codex
+```
+
+**What the bridge enforces in code**
+- Hidden from `tools/list` and refused by `execute` unless `AI_BRIDGE_ALLOW_FULL_ACCESS=1`; repository files, `config.json`, and tool arguments cannot enable it. The server prints a warning on startup.
+- **Explicit GO receipt per candidate**: after Step 4 review, the Leader calls `candidate_approve` (repo, worktree, `expected_digest`, short GO note). The bridge re-verifies ownership, registered branch, and digest, then stores a `0600` receipt bound to repo, worktree, branch, base, `HEAD`, and `candidate_digest`. Landing refuses candidates without a matching receipt; receipts expire after 24 h and are consumed by one landing (retries need re-approval).
+- Lands only owned, idle `ai-bridge-*` candidate worktrees that are still checked out on their registered branch (detached `HEAD` or a switched branch is refused) and whose current `candidate_digest` matches both `expected_digests` and the receipt; any byte change, unowned path, busy worktree, or second landing on the same repository is refused before launch.
+- Exclusive candidate leases are held from verification until the landing job record is published, so `worktree_cleanup` cannot race the launch; afterwards the active job blocks MCP cleanup of those worktrees.
+- Runs as a detached job (up to 2 h) with the same lifecycle guards as `*_task_start`: process-group settlement and `unsettled` protection.
+- Forwards only the minimal environment plus `SSH_AUTH_SOCK` / `SSH_AGENT_PID` and names you list in `AI_BRIDGE_FULL_ACCESS_PASS_ENV`.
+- Writes an audit receipt to the state `logs/` directory (job, engine, model, candidates and digests, authorized actions, start/end `HEAD`, exit status, duration) without the prompt or command output. `ai-bridge-watch` marks these jobs `[FULL-ACCESS]`.
+
+**What it does not enforce**
+- The GO receipt proves the Leader explicitly approved this exact snapshot; it cannot judge whether the Leader's review was thorough.
+- `authorized_actions` (`push`, `remote-deploy`, `load-test`, `physical-device`, `credentialed`) is passed to the model as a contract; the OS does not stop other actions.
+- Untrusted text in the repository can attempt prompt injection; without a sandbox, a successful injection can push code, read credentials available to your user, or reach hosts your SSH agent can reach.
+
 ## Security & Privacy Boundaries (Honest Scope)
 
+- **Sandbox scope**: every tool except the opt-in `<e>_land_full_access` keeps the engine sandbox described above; that one tool is the only no-sandbox path and stays disabled unless the machine owner enables it.
 - **Recursion prevention**: `AI_BRIDGE_DEPTH >= 1` refuses execution before creating worktrees or spawning processes.
 - **Owned worktree lifecycle & hardened Git/PATH execution**: UID-owned `0700` roots with pre-resolve intermediate symlink & `..` traversal checks, safe `ai-bridge/` branch validation, fail-closed `0600` ownership manifests (`in_use` before launch → `active` only after confirmed process-group exit, else `unsettled` blocking cleanup), minimal allowlisted Git environment (`GIT_CONFIG_NOSYSTEM=1`, `GIT_CONFIG_GLOBAL=/dev/null`, `GIT_ALLOW_PROTOCOL=`) + static & dynamic CLI config overrides neutralizing hooks, `fsmonitor`, SSH/askPass, external diff/merge drivers, and repository/included `filter.<name>.(smudge|clean|process)` commands, absolute-only `PATH` sanitization (dropping `.`/relative/empty entries), and **cleanup refusal while any synchronous or async task holds the worktree lease or any job/subprocess group is `running` / `unsettled`**.
 - **Scope & digest boundaries**: `candidate_digest` (SHA-256 over binary worktree/index diffs + `dir_fd`/`O_NOFOLLOW`-anchored untracked files) and `allowed_paths` verification intentionally fail closed on `--assume-unchanged` / `--skip-worktree` (including sparse-checkout `S` flags), untracked nested Git repositories, and modified or populated `160000` gitlink/submodule directories (clean, uninitialized empty submodule directories in fresh worktrees pass normally).

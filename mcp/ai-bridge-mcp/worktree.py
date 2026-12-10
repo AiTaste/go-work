@@ -138,6 +138,31 @@ def _try_exclusive_lease(worktree_path):
     return stream
 
 
+def release_lease(stream):
+    try:
+        fcntl.flock(stream, fcntl.LOCK_UN)
+    finally:
+        stream.close()
+
+
+def verify_registered_branch(repo, path, name):
+    """Refuse unless git registers path as a worktree checked out on refs/heads/<name> (not detached)."""
+    inventory = git(repo, 'worktree', 'list', '--porcelain').split('\n\n')
+    entry = next((x for x in inventory if x.splitlines() and x.splitlines()[0] == 'worktree ' + str(path)), None)
+    if not entry:
+        raise BridgeError('candidate worktree is not registered in git')
+    if 'branch refs/heads/' + name not in entry.splitlines():
+        raise BridgeError('candidate worktree branch changed or detached; re-review required')
+    if git(path, 'rev-parse', '--show-toplevel') != str(path):
+        raise BridgeError('candidate worktree identity mismatch')
+    try:
+        current = git(path, 'symbolic-ref', '-q', 'HEAD')
+    except BridgeError:
+        raise BridgeError('candidate worktree HEAD is detached; re-review required')
+    if current != 'refs/heads/' + name:
+        raise BridgeError('candidate worktree branch changed; re-review required')
+
+
 def uid_tmp_root():
     """UID-scoped external root verified against symlink redirection and foreign ownership."""
     base = Path(os.path.realpath(tempfile.gettempdir()))

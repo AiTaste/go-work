@@ -25,6 +25,11 @@ def safe(value):
 
 
 def task_subject(row):
+    marker = '[FULL-ACCESS] ' if row.get('mode') == 'land' else ''
+    return marker + _task_subject(row)
+
+
+def _task_subject(row):
     if row.get('title'):
         title = safe(jobs.sanitize_title(row['title']))
         if row.get('title_source') == 'historical_branch':
