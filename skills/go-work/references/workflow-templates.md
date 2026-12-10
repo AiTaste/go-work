@@ -36,7 +36,7 @@ Execute these steps in order:
 2. **Fetch a pinned release of `ai-bridge-mcp` into a stable user path** *(macOS/Linux, Python >= 3.9, Git >= 2.30)*:
    - If `$HOME/.local/share/go-work/mcp/ai-bridge-mcp/server.py` does not exist, clone the pinned release tag (never an unpinned floating branch without user consent):
      ```bash
-     git clone --branch v1.1.0 --depth 1 https://github.com/AiTaste/go-work.git "$HOME/.local/share/go-work"
+     git clone --branch v1.2.0 --depth 1 https://github.com/AiTaste/go-work.git "$HOME/.local/share/go-work"
      ```
    - *(Always install to `$HOME/.local/share/go-work` by default—do not point the MCP config at a temporary project checkout unless the user explicitly asks to develop against a local checkout. Users who want a specific commit or newer release tag can verify and switch tags explicitly.)*
 3. **Auto-detect target CLI & non-standard `PATH`**:
@@ -76,6 +76,22 @@ Execute these steps in order:
 
 > **Manual Fallback (only when shell execution is unavailable or an automated step fails)**: report the exact error concisely and show only the remaining command(s) needed to finish setup.
 
+### 0c. Runtime Failure & Human-Confirmed Fallback Playbook
+Use this gate immediately whenever a Worker CLI, model, MCP bridge, or native subagent fails due to infrastructure/account issues (**quota exhausted**, **sustained rate limit**, **auth expired**, **model unavailable**, **MCP server disconnected/crashed**, or **required process missing**).
+
+1. **Stop & Preserve First**:
+   - Do not dispatch new tracks or retry in a loop; do **not** silently switch a read-only Leader into editing code directly or silently swap models.
+   - Check the state of any other in-flight tracks and keep all existing worktrees/edits intact.
+2. **Explain Plainly (Zero Jargon)**:
+   - State which tool/model/bridge failed, the exact observed symptom (e.g., Codex quota exhausted / `ai-codex` MCP unreachable), which tracks already finished, and which tracks are still pending.
+3. **Ask the Human via Interactive Selector UI** *(use `ask_question` / `AskUserQuestion` / `request_user_input` whenever available; tailor options to tools actually present on the machine)*:
+   - **Option 1 — Switch to another available Worker engine / model** *(e.g., switch to Claude Code `claude-opus-5-5 (high)` or a substitute model; clarify whether this is for this session only or should also update `~/.config/go-work/config.json`)*.
+   - **Option 2 — Temporarily continue natively with the current AI (this session only)** *(execute remaining tracks in isolated Git worktrees / SVN workspaces directly; **do not** modify `~/.config/go-work/config.json`)*.
+   - **Option 3 — Pause & hand off cleanly** *(run Step 4 review on any already-completed tracks, refresh Table 4, and deliver closeout blocks so work resumes once quota/MCP is restored)*.
+   - **Option 4 — Fix environment & retry** *(pause while the user refreshes login, tops up quota, or restarts proxy/MCP, then retry the same tool)*.
+4. **Independent Review Fallback Variant**:
+   - If only the risk-triggered second review (`*_review`) fails due to quota/MCP outage, ask the user to choose: **(a)** switch to an alternate review engine/subagent, **(b)** accept Leader-only review with the skipped second review logged honestly as a boundary, or **(c)** pause until the reviewer is back.
+
 ## 1. Five-Table Handoff Architecture, Initializer & Immutable Phase Criteria
 
 | # | Visibility | Lifecycle | Conventional Path | Purpose |
@@ -83,7 +99,7 @@ Execute these steps in order:
 | 1 | VCS-tracked (Git/SVN) | Fixed | `AGENTS.md` | Engineering rules, project safety redlines (secrets, live environments, protected hosts), canonical build/test commands, handoff & release checks |
 | 2 | VCS-tracked (Git/SVN) | Fixed | `docs/CURRENT-STATUS.md` (top table) | **Single source of truth**: latest baseline commit/revision, live deployment/client versions & PIDs, acceptance boundaries |
 | 3 | VCS-tracked (Git/SVN) | Fixed | `docs/TODO.md` | Unified backlog, known defects, release queue, closed items |
-| 4 | Local (VCS-ignored) | Fixed (refresh every closeout) | `local/master-handoff-YYYYMMDD.md` | Leader handoff memo: strategic progress, key metrics/hotspots, runtime/VCS rules, ready tracks, `rounds_since_retro`, next priorities |
+| 4 | Local (VCS-ignored) | Fixed (checkpoint on dispatch + refresh at closeout) | `local/master-handoff-YYYYMMDD.md` | Leader handoff memo: strategic progress, dispatched wave checkpoints (`job_id`/`branch`/`base_sha`/`allowed_paths`/deps), key metrics/hotspots, `round_metrics`, runtime/VCS rules, ready tracks & `candidate_digest`s, `rounds_since_retro`, next priorities |
 | 5 | Local (VCS-ignored) | **Phase-specific** (replace when milestone ends) | `local/<phase-table>.md` *(e.g. `local/load-nodes.md`, `local/release-matrix.md`)* | Current milestone ops table: environment topology, non-secret connection commands, phase checklists & node redlines |
 
 ### Cold-Start Initializer Procedure (New or Unconfigured Project)
@@ -145,19 +161,23 @@ Apply these built-in first-party rules before dispatching any Worker (if the use
 5. **Privileged / human-only steps**:
    - Separate out commits/pushes, production deploys, credentials, and physical-device checks into Block 2 (Host Prompt) rather than leaking them into Worker sandboxes.
 
-## 3. Closeout Skeleton (3-Block Perpetual Handoff vs Single-Round Complete)
+## 3. Structured Closeout Skeleton (Perpetual Handoff & Conditional Blocks)
 
-> **Single-Round Complete Fast Closeout**: if the task is fully finished in one round with no remaining backlog/milestone work (e.g., a read-only audit or single-round delivery), output **Block 1** (plus **Block 2** only if code/worktrees still need Host landing), skip **Block 3**, and end with: *"Single-round task complete — no next Leader handoff required."* Use all 3 blocks whenever work continues across rounds.
+> **Conditional Block Rules (consistent across every round)**:
+> - **Block 1** is always required.
+> - **Block 2** is emitted **only** when unmerged code/worktrees remain outside this session's privileges or human-only steps (credentials/physical devices/deploy) remain; omit Block 2 when already landed & verified directly with user approval or on pure read-only audits.
+> - **Block 3** is emitted **only** when multi-round milestone or follow-up work remains; omit Block 3 when the goal is complete and end with: *"Task complete — no next Leader handoff required."*
 
 ### Block 1 — 【Plain-Language Summary / 简明汇报】
-- Baseline & total real Worker/review calls used vs cap.
-- Per-track plain-language summary: root cause / change, measured numbers (before → after), review verdict (Leader primary + independent second review if run; acceptance completeness, P0/P1 status & any logged P2), and explicit unverified boundaries (tagging sandbox-only test failures clearly as `[sandbox-boundary]`, never as broken code baselines).
+- Baseline & lightweight `round_metrics` (`calls_used / cap`, `elapsed`, `rework_count`, `review_p0p1_caught`, `split_conflicts`).
+- Per-track plain-language summary: root cause / change, measured numbers (before → after), machine scope check (`scope_ok` / `out_of_scope_files`), review verdict (Leader primary + `Full` vs `Scoped/Partial` independent review if run, bound `candidate_digest`, acceptance completeness, P0/P1 status & any logged P2), and explicit unverified boundaries (tagging verified sandbox-only failures clearly as `[sandbox-boundary]`, never as broken code baselines).
 - Clear status note: this closes **round handoff** (or **single-round complete** when no Host landing or follow-up remains), not final delivery until Host landing & verification finish.
 - Optional 1-line `/retro` nudge (only when triggered: milestone sign-off, round hit timeout/blocker/avoidable friction, `rounds_since_retro >= 5`, or major model upgrade).
 
 ### Block 2 — 【Privileged Host Landing Prompt / 宿主收尾 Prompt】
+*(Emit only when host write/release privileges live outside this session or human-only steps remain; omit steps already executed directly with user approval.)*
 - **Multi-window mutex warning (first line)**: *"While running Host Landing (Block 2), do not execute parallel cleanup or reset commands in the original Leader window."*
-- Exact list of ready track/workspace paths, branch names (if any), non-overlapping directories, and **any target-branch base-drift commits** (`git -C <repo_root> log --oneline <base_sha>..<target_ref>`, re-checked by the Host right before merge) detected during Step 4.
+- Exact list of ready track/workspace paths, branch names (if any), non-overlapping directories, verified `candidate_digest`s, and **any target-branch base-drift commits** (`git -C <repo_root> log --oneline <base_sha>..<target_ref>`, re-checked by the Host right before merge) detected during Step 4.
 - Exact per-track native verification commands (unit/integration/race/E2E/lint/diff checks, explicitly covering any `[sandbox-boundary]` checks that could not run in Worker sandboxes).
 - VCS landing instructions: **Git** (commit per branch, merge into target branch, non-force `push`) **or SVN** (`svn update`, serialize `svn add/rm` & verify `svn status`/`svn diff --cl <track>`, apply patches if ZFS/Btrfs/CoW/sparse clones were used, `svn commit`).
 - **Mandatory post-merge joint verification & integration-edit review**: after integrating all kept tracks together, run cross-module / shared-path build & regression tests before any deploy, packaging, or release step. If conflict resolution or integration introduces new edits beyond the reviewed candidates, record and review/verify those integration edits specifically.
@@ -171,5 +191,5 @@ Must include:
 - Handoff readiness note: explicitly state any pending Host-landing tracks in Table 4 so the next Leader checks for Host receipts before dispatching overlapping or dependent work.
 - Requirement to confirm/clarify mission if unclear, decompose all Worker tasks into vertical slices (using built-in rules or locally installed `ask-matt` skills), and **always ask the user once for the session/round Worker/review call cap (default from config) before dispatching** — all waves in that session share this single cumulative upper cap (never re-ask or reset per wave; stop dispatching early → still run Step 4 review; on blockers, try multiple distinct approaches and escalate to the user if unresolved).
 - Review policy: full-surface review (committed + staged + unstaged + untracked), Leader primary Candidate GO review on all tracks + 1× risk-triggered independent second review (~40% typical share; gate on in-scope acceptance criteria + P0/P1, log P2, default max 1 remediation cycle).
-- **Verbatim perpetual handoff rule (with single-round completion exception)**:
-  > Before ending this session, refresh Table 4 (if active) and output the closeout blocks in strict order: for ongoing/multi-round work, output all 3 blocks—(1) Plain-Language Summary, (2) Privileged Host Landing Prompt, and (3) Next Leader Handoff Prompt—carrying this exact closeout rule forward verbatim into Block 3 for perpetual handoff; if the final goal is fully complete in this round with no remaining follow-up, output Block 1 (plus Block 2 only if code/worktrees await Host landing), omit Block 3, and state that no next Leader handoff is required.
+- **Verbatim perpetual handoff rule (aligned with conditional Block 2 / Block 3)**:
+  > Before ending this session, refresh Table 4 (if active) and output the applicable closeout blocks in strict order: always output **(1) Plain-Language Summary**; emit **(2) Privileged Host Landing Prompt** only when unmerged code/worktrees await landing outside this session's privileges or human-only steps remain (omit if already landed & verified directly with user approval or on pure read-only audits); emit **(3) Next Leader Handoff Prompt** whenever multi-round or follow-up work remains—carrying this exact conditional closeout rule forward verbatim into Block 3 for perpetual handoff—or omit Block 3 and state *"Task complete — no next Leader handoff required."* when the goal is complete.

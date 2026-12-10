@@ -198,31 +198,84 @@ def timeout_value(value, maximum):
     return value
 
 
-def stop_group(proc, grace=3):
+def _pgroup_live_members(pgid):
+    """Return live non-zombie UID-owned PIDs in process group pgid, or None if ps fails."""
+    ps = shutil.which('ps') or '/bin/ps'
     try:
-        os.killpg(proc.pid, signal.SIGTERM)
+        out = subprocess.run([ps, '-A', '-o', 'pid=,pgid=,uid=,stat='],
+                             stdout=subprocess.PIPE, stderr=subprocess.DEVNULL,
+                             text=True, timeout=2, env={'PATH': '/usr/bin:/bin', 'LC_ALL': 'C'})
+        if out.returncode != 0:
+            return None
+        uid = os.getuid()
+        pids = []
+        for line in out.stdout.splitlines():
+            parts = line.split()
+            if len(parts) < 4 or not parts[0].isdigit() or not parts[1].isdigit() or not parts[2].isdigit():
+                continue
+            if int(parts[1]) != pgid or int(parts[2]) != uid or parts[3].startswith('Z'):
+                continue
+            pids.append(int(parts[0]))
+        return pids
+    except (OSError, subprocess.TimeoutExpired):
+        return None
+
+
+def _pgroup_gone(proc):
+    """Return True ONLY when the entire process group is confirmed to have zero live members."""
+    proc.poll()
+    try:
+        os.killpg(proc.pid, 0)
+        return False
     except ProcessLookupError:
-        return
+        return True
+    except PermissionError:
+        live = _pgroup_live_members(proc.pid)
+        return live == []
+
+
+def _signal_pgroup(pgid, sig):
+    """Signal process group pgid; on EPERM fall back to per-PID signaling only for verified UID members."""
+    try:
+        os.killpg(pgid, sig)
+        return True
+    except ProcessLookupError:
+        return True
+    except PermissionError:
+        live = _pgroup_live_members(pgid)
+        if live is None:
+            return False
+        if not live:
+            return True
+        ok = True
+        for pid in live:
+            try:
+                os.kill(pid, sig)
+            except ProcessLookupError:
+                continue
+            except PermissionError:
+                ok = False
+        return ok
+
+
+def stop_group(proc, grace=3):
+    """Settle the entire process group; raise BridgeError if live members remain or cannot be verified."""
+    _signal_pgroup(proc.pid, signal.SIGTERM)
     deadline = time.monotonic() + grace
     while time.monotonic() < deadline:
-        proc.poll()
-        try:
-            os.killpg(proc.pid, 0)
-        except ProcessLookupError:
+        if _pgroup_gone(proc):
             return
         time.sleep(0.05)
-    try:
-        os.killpg(proc.pid, signal.SIGKILL)
-    except ProcessLookupError:
+    if _pgroup_gone(proc):
         return
+    _signal_pgroup(proc.pid, signal.SIGKILL)
     kill_deadline = time.monotonic() + 2
     while time.monotonic() < kill_deadline:
-        proc.poll()
-        try:
-            os.killpg(proc.pid, 0)
-        except ProcessLookupError:
+        if _pgroup_gone(proc):
             return
         time.sleep(0.05)
+    if not _pgroup_gone(proc):
+        raise BridgeError('failed to settle subprocess group')
 
 
 def _execute(argv, cwd, timeout, env, stdin='', cancel=None, progress=None, on_spawn=None):
@@ -268,28 +321,43 @@ def _execute(argv, cwd, timeout, env, stdin='', cancel=None, progress=None, on_s
     for thread in threads:
         thread.start()
     timed_out = cancelled = settled = False
+    settle_error = None
     try:
         while proc.poll() is None:
             timed_out = time.monotonic() - start >= timeout
             cancelled = bool(cancel and cancel.is_set())
             if timed_out or cancelled or overflow.is_set():
-                stop_group(proc)
+                try:
+                    stop_group(proc)
+                except BridgeError as exc:
+                    settle_error = str(exc)
                 settled = True
                 break
             time.sleep(0.05)
-        proc.wait()
+        try:
+            proc.wait(timeout=5)
+        except subprocess.TimeoutExpired:
+            settle_error = settle_error or 'subprocess did not exit within bounded wait'
     finally:
         if not settled:
-            stop_group(proc)
+            try:
+                stop_group(proc)
+            except BridgeError as exc:
+                settle_error = settle_error or str(exc)
         for thread in threads:
             thread.join(4)
-    result = {'ok': proc.returncode == 0 and not timed_out and not cancelled and not overflow.is_set(),
+    result = {'ok': (proc.returncode == 0 and not timed_out and not cancelled
+                     and not overflow.is_set() and not settle_error),
               'exit_code': proc.returncode, 'timed_out': timed_out,
               'duration_ms': round((time.monotonic() - start) * 1000)}
     if cancelled:
         result['error'] = 'request cancelled'
     if overflow.is_set():
         result['error'] = 'subprocess output limit exceeded'
+    if settle_error:
+        result['error'] = settle_error
+        result['unsettled'] = True
+        result['unsettled_pgid'] = proc.pid
     return result, {key: value.decode('utf-8', errors='replace') for key, value in chunks.items()}
 
 

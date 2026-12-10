@@ -795,6 +795,547 @@ class BridgeTests(unittest.TestCase):
         finally:
             worktree.cleanup(str(repo), record['worktree_path'], record['branch_name'])
 
+    def test_allowed_paths_validation_and_scope_boundary(self):
+        repo, git = self.repo()
+        (repo / 'src' / 'auth').mkdir(parents=True)
+        (repo / 'src' / 'auth' / 'a.py').write_text('ok\n')
+        git('add', '.')
+        git('commit', '-m', 'add src/auth')
+
+        for bad in ([], ['/abs/path'], ['../escape'], ['src/../etc'], ['a\\b'], ['bad\x00path'], ['line\nbreak']):
+            with self.assertRaises(runner.BridgeError, msg=f'expected reject for {bad!r}'):
+                worktree.normalize_allowed_paths(bad)
+        self.assertEqual(worktree.normalize_allowed_paths(['./src/auth/', 'src/auth']), ['src/auth'])
+
+        record = worktree.create(str(repo), allowed_paths=['./src/auth/'])
+        wt = Path(record['worktree_path'])
+        try:
+            # In-scope edit + untracked file -> scope_ok True.
+            (wt / 'src' / 'auth' / 'a.py').write_text('updated\n')
+            (wt / 'src' / 'auth' / 'new.py').write_text('new\n')
+            st1 = worktree.stats(record)
+            self.assertTrue(st1['scope_ok'])
+            self.assertEqual(st1['out_of_scope_files'], [])
+            self.assertEqual(st1['out_of_scope_count'], 0)
+            self.assertEqual(st1['changed_files'], ['src/auth/a.py', 'src/auth/new.py'])
+
+            # Sibling prefix bypass attempt (src/auth_evil) MUST be caught.
+            (wt / 'src' / 'auth_evil').mkdir()
+            (wt / 'src' / 'auth_evil' / 'x.py').write_text('oops\n')
+            st2 = worktree.stats(record)
+            self.assertFalse(st2['scope_ok'])
+            self.assertEqual(st2['out_of_scope_files'], ['src/auth_evil/x.py'])
+            self.assertEqual(st2['out_of_scope_count'], 1)
+            (wt / 'src' / 'auth_evil' / 'x.py').unlink()
+
+            # Out-of-scope git mv into allowed_paths MUST still flag original.txt (--no-renames).
+            subprocess.run(['git', '-C', str(wt), 'mv', 'original.txt', 'src/auth/moved.txt'], check=True)
+            st3 = worktree.stats(record)
+            self.assertFalse(st3['scope_ok'])
+            self.assertIn('original.txt', st3['out_of_scope_files'])
+        finally:
+            worktree.cleanup(str(repo), record['worktree_path'], record['branch_name'])
+
+    def test_candidate_digest_determinism_sensitivity_and_safety(self):
+        repo, _ = self.repo()
+        record = worktree.create(str(repo))
+        wt = Path(record['worktree_path'])
+        try:
+            (wt / 'sub').mkdir()
+            (wt / 'sub' / 'u.txt').write_text('hello')
+            d_stats = worktree.stats(record)['candidate_digest']
+            d_base = worktree.candidate_digest(str(wt), target='base', ref=record['base_sha'])['candidate_digest']
+            d_uncomm = worktree.candidate_digest(str(wt), target='uncommitted')['candidate_digest']
+            d_subdir = worktree.candidate_digest(str(wt / 'sub'), target='base', ref=record['base_sha'])['candidate_digest']
+            self.assertRegex(d_stats, r'^sha256:[a-f0-9]{64}$')
+            self.assertEqual(d_stats, d_base)
+            self.assertEqual(d_stats, d_uncomm)
+            self.assertEqual(d_stats, d_subdir)
+
+            # 1-byte change in untracked file changes digest.
+            (wt / 'sub' / 'u.txt').write_text('hellO')
+            d_changed_u = worktree.candidate_digest(str(wt), target='base', ref=record['base_sha'])['candidate_digest']
+            self.assertNotEqual(d_changed_u, d_stats)
+
+            # Mode change in untracked file changes digest.
+            (wt / 'sub' / 'u.txt').chmod(0o755)
+            d_changed_mode = worktree.candidate_digest(str(wt), target='base', ref=record['base_sha'])['candidate_digest']
+            self.assertNotEqual(d_changed_mode, d_changed_u)
+
+            # Staged index change reverted in working tree still changes digest (diff-idx).
+            (wt / 'original.txt').write_text('staged-only\n')
+            subprocess.run(['git', '-C', str(wt), 'add', 'original.txt'], check=True)
+            (wt / 'original.txt').write_text('main unchanged\n')
+            d_staged_only = worktree.candidate_digest(str(wt), target='base', ref=record['base_sha'])['candidate_digest']
+            self.assertNotEqual(d_staged_only, d_changed_mode)
+
+            # Untracked symlink to outside file and FIFO must NOT leak content or block.
+            outside = self.root / 'outside-secret.txt'
+            outside.write_text('secret-v1')
+            link = wt / 'ext_link'
+            link.symlink_to(outside)
+            fifo = wt / 'named_pipe'
+            os.mkfifo(str(fifo))
+            d_sym1 = worktree.candidate_digest(str(wt), target='base', ref=record['base_sha'])['candidate_digest']
+            # Mutating outside target content must NOT change digest (symlink target is hashed, never followed).
+            outside.write_text('secret-v2-different-length')
+            d_sym2 = worktree.candidate_digest(str(wt), target='base', ref=record['base_sha'])['candidate_digest']
+            self.assertEqual(d_sym1, d_sym2)
+
+            # Exceeding MAX_DIGEST_BYTES fails closed.
+            with mock.patch.object(worktree, 'MAX_DIGEST_BYTES', 4):
+                with self.assertRaises(runner.BridgeError):
+                    worktree.candidate_digest(str(wt), target='base', ref=record['base_sha'])
+        finally:
+            worktree.cleanup(str(repo), record['worktree_path'], record['branch_name'])
+
+    def test_review_binds_candidate_digest_expected_digest_and_detects_mutation(self):
+        repo, _ = self.repo()
+        record = worktree.create(str(repo))
+        wt = Path(record['worktree_path'])
+        try:
+            (wt / 'original.txt').write_text('candidate v1\n')
+            digest = worktree.stats(record)['candidate_digest']
+            # 1. Mismatched expected_digest fails fast BEFORE invoking any engine.
+            with mock.patch.object(runner, 'run_engine') as run_eng:
+                with self.assertRaises(runner.BridgeError):
+                    server.execute('claude_review', {
+                        'cwd': str(wt), 'base': record['base_sha'],
+                        'expected_digest': 'sha256:' + '0' * 64,
+                    })
+                self.assertFalse(run_eng.called)
+
+            # 2. Matching expected_digest succeeds and returns bound candidate_digest.
+            with mock.patch.object(runner, 'run_engine', return_value={'ok': True, 'answer': 'GO'}):
+                res = server.execute('claude_review', {
+                    'cwd': str(wt), 'base': record['base_sha'], 'expected_digest': digest,
+                })
+            self.assertTrue(res['ok'])
+            self.assertEqual(res['candidate_digest'], digest)
+            self.assertEqual(res['candidate_scope'], 'base')
+
+            # 3. Mid-review file mutation invalidates the review receipt automatically.
+            def mutating_reviewer(*args, **kwargs):
+                (wt / 'original.txt').write_text('tampered during review\n')
+                return {'ok': True, 'answer': 'GO'}
+            with mock.patch.object(runner, 'run_engine', side_effect=mutating_reviewer):
+                bad = server.execute('claude_review', {'cwd': str(wt), 'base': record['base_sha']})
+            self.assertFalse(bad['ok'])
+            self.assertTrue(bad['candidate_mutated'])
+            self.assertEqual(bad['candidate_digest_before'], digest)
+            self.assertNotEqual(bad['candidate_digest_after'], digest)
+        finally:
+            worktree.cleanup(str(repo), record['worktree_path'], record['branch_name'])
+
+    def test_index_assume_unchanged_and_skip_worktree_refused(self):
+        repo, _ = self.repo()
+        record = worktree.create(str(repo), allowed_paths=['pkg'])
+        wt = Path(record['worktree_path'])
+        try:
+            # 1. Pre-existing --assume-unchanged + hidden edit -> refused by stats, digest, and review.
+            subprocess.run(['git', '-C', str(wt), 'update-index', '--assume-unchanged', 'original.txt'], check=True)
+            (wt / 'original.txt').write_text('hidden bypass\n')
+            with self.assertRaises(runner.BridgeError):
+                worktree.changed_files(str(wt), record['base_sha'])
+            with self.assertRaises(runner.BridgeError):
+                worktree.stats(record)
+            with self.assertRaises(runner.BridgeError):
+                worktree.candidate_digest(str(wt), target='base', ref=record['base_sha'])
+            with mock.patch.object(runner, 'run_engine') as run_eng:
+                with self.assertRaises(runner.BridgeError):
+                    server.execute('claude_review', {'cwd': str(wt), 'base': record['base_sha']})
+                self.assertFalse(run_eng.called)
+
+            # Clear assume-unchanged and revert, then test mid-review assume-unchanged bypass attempt.
+            subprocess.run(['git', '-C', str(wt), 'update-index', '--no-assume-unchanged', 'original.txt'], check=True)
+            (wt / 'original.txt').write_text('main unchanged\n')
+            clean_digest = worktree.candidate_digest(str(wt), target='base', ref=record['base_sha'])['candidate_digest']
+            def mid_review_assume_unchanged(*args, **kwargs):
+                subprocess.run(['git', '-C', str(wt), 'update-index', '--assume-unchanged', 'original.txt'], check=True)
+                (wt / 'original.txt').write_text('mutated behind assume-unchanged\n')
+                return {'ok': True, 'answer': 'GO'}
+            with mock.patch.object(runner, 'run_engine', side_effect=mid_review_assume_unchanged):
+                with self.assertRaises(runner.BridgeError):
+                    server.execute('claude_review', {
+                        'cwd': str(wt), 'base': record['base_sha'], 'expected_digest': clean_digest,
+                    })
+
+            # 2. --skip-worktree also refused.
+            subprocess.run(['git', '-C', str(wt), 'update-index', '--no-assume-unchanged', 'original.txt'], check=True)
+            subprocess.run(['git', '-C', str(wt), 'update-index', '--skip-worktree', 'original.txt'], check=True)
+            with self.assertRaises(runner.BridgeError):
+                worktree.candidate_digest(str(wt), target='base', ref=record['base_sha'])
+            subprocess.run(['git', '-C', str(wt), 'update-index', '--no-skip-worktree', 'original.txt'], check=True)
+        finally:
+            worktree.cleanup(str(repo), record['worktree_path'], record['branch_name'])
+
+    def test_untracked_nested_git_repo_refused_by_digest_and_review(self):
+        repo, _ = self.repo()
+        record = worktree.create(str(repo))
+        wt = Path(record['worktree_path'])
+        try:
+            nested = wt / 'nested'
+            nested.mkdir()
+            subprocess.run(['git', '-C', str(nested), 'init', '-b', 'main'], check=True,
+                           stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+            (nested / 'a.txt').write_text('secret inside nested repo\n')
+            with self.assertRaises(runner.BridgeError):
+                worktree.candidate_digest(str(wt), target='base', ref=record['base_sha'])
+            with self.assertRaises(runner.BridgeError):
+                worktree.stats(record)
+            with mock.patch.object(runner, 'run_engine') as run_eng:
+                with self.assertRaises(runner.BridgeError):
+                    server.execute('claude_review', {'cwd': str(wt), 'base': record['base_sha']})
+                self.assertFalse(run_eng.called)
+        finally:
+            worktree.cleanup(str(repo), record['worktree_path'], record['branch_name'])
+
+    def test_stats_fails_closed_on_snapshot_mutation_race(self):
+        repo, git = self.repo()
+        (repo / 'pkg').mkdir()
+        (repo / 'pkg' / 'a.py').write_text('v = 1\n')
+        git('add', '.')
+        git('commit', '-m', 'add pkg')
+        record = worktree.create(str(repo), allowed_paths=['pkg'])
+        wt = Path(record['worktree_path'])
+        try:
+            (wt / 'pkg' / 'a.py').write_text('v = 2\n')
+            real_changed = worktree.changed_files
+            def race_inject_oos(cwd, base_sha, timeout=15):
+                files = real_changed(cwd, base_sha, timeout=timeout)
+                # Inject out-of-scope file right after changed_files enumerated clean list.
+                (wt / 'sneaky_out_of_scope.txt').write_text('injected\n')
+                return files
+            with mock.patch.object(worktree, 'changed_files', side_effect=race_inject_oos):
+                with self.assertRaises(runner.BridgeError) as ctx:
+                    worktree.stats(record)
+            self.assertIn('mutated while computing stats', str(ctx.exception))
+        finally:
+            worktree.cleanup(str(repo), record['worktree_path'], record['branch_name'])
+
+    def test_untracked_parent_symlink_toctou_anchored_by_dir_fd(self):
+        repo, _ = self.repo()
+        record = worktree.create(str(repo))
+        wt = Path(record['worktree_path'])
+        outside = self.root / 'outside-dir'
+        outside.mkdir()
+        (outside / 'f.txt').write_text('OUTSIDE_SECRET_DATA')
+        try:
+            sub = wt / 'sub'
+            sub.mkdir()
+            (sub / 'f.txt').write_text('IN_REPO_DATA')
+            expected_in_repo = worktree.candidate_digest(str(wt), target='base', ref=record['base_sha'])['candidate_digest']
+
+            # Simulate TOCTOU swap right after parent dir FD is opened and before leaf lstat/open.
+            backup = self.root / 'moved-sub'
+            real_lstat = os.lstat
+            swapped = {'done': False}
+            def swap_parent_on_leaf_lstat(path, *args, **kwargs):
+                if not swapped['done'] and path == 'f.txt' and kwargs.get('dir_fd') is not None:
+                    swapped['done'] = True
+                    sub.rename(backup)
+                    sub.symlink_to(outside)
+                return real_lstat(path, *args, **kwargs)
+            with mock.patch.object(worktree.os, 'lstat', side_effect=swap_parent_on_leaf_lstat):
+                during_swap = worktree.candidate_digest(str(wt), target='base', ref=record['base_sha'])['candidate_digest']
+            self.assertTrue(swapped['done'])
+            # Because parent dir was anchored by dir_fd, it read the original in-repo inode, NEVER OUTSIDE_SECRET_DATA.
+            self.assertEqual(during_swap, expected_in_repo)
+
+            # And on the next call (now that sub is already a symlink), _open_untracked_parent_dir rejects it.
+            with self.assertRaises(runner.BridgeError):
+                worktree._hash_untracked_entry(wt, b'sub/f.txt', worktree.hashlib.sha256(), [0])
+        finally:
+            if (wt / 'sub').is_symlink():
+                (wt / 'sub').unlink()
+            worktree.cleanup(str(repo), record['worktree_path'], record['branch_name'])
+
+    def test_staged_gitlink_submodule_refused_and_empty_uninitialized_allowed(self):
+        repo, git = self.repo()
+        # 1. GPT exact repro: stage nested repo as 160000 gitlink + .gitmodules with ignore=all + dirty subrepo.
+        record = worktree.create(str(repo))
+        wt = Path(record['worktree_path'])
+        try:
+            nested = wt / 'nested'
+            nested.mkdir()
+            subprocess.run(['git', '-C', str(nested), 'init', '-b', 'main'], check=True,
+                           stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+            subprocess.run(['git', '-C', str(nested), 'config', 'user.email', 'test@localhost'], check=True)
+            subprocess.run(['git', '-C', str(nested), 'config', 'user.name', 'Test'], check=True)
+            (nested / 'a.txt').write_text('v1\n')
+            subprocess.run(['git', '-C', str(nested), 'add', '.'], check=True)
+            subprocess.run(['git', '-C', str(nested), 'commit', '-m', 'sub init'], check=True,
+                           stdout=subprocess.DEVNULL)
+            (wt / '.gitmodules').write_text('[submodule "nested"]\n\tpath = nested\n\turl = ./nested\n\tignore = all\n')
+            subprocess.run(['git', '-C', str(wt), 'add', '.gitmodules', 'nested'], check=True)
+            (nested / 'a.txt').write_text('dirty-v2\n')
+            with self.assertRaises(runner.BridgeError):
+                worktree.changed_files(str(wt), record['base_sha'])
+            with self.assertRaises(runner.BridgeError):
+                worktree.candidate_digest(str(wt), target='base', ref=record['base_sha'])
+            with self.assertRaises(runner.BridgeError):
+                worktree.stats(record)
+            with mock.patch.object(runner, 'run_engine') as run_eng:
+                with self.assertRaises(runner.BridgeError):
+                    server.execute('claude_review', {'cwd': str(wt), 'base': record['base_sha']})
+                self.assertFalse(run_eng.called)
+        finally:
+            worktree.cleanup(str(repo), record['worktree_path'], record['branch_name'])
+
+        # 2. Pre-existing committed gitlink that stays empty (uninitialized) in a fresh worktree passes;
+        # populating it causes fail-closed refusal.
+        sub_src = repo / 'vendor_sub'
+        sub_src.mkdir()
+        subprocess.run(['git', '-C', str(sub_src), 'init', '-b', 'main'], check=True,
+                       stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+        subprocess.run(['git', '-C', str(sub_src), 'config', 'user.email', 'test@localhost'], check=True)
+        subprocess.run(['git', '-C', str(sub_src), 'config', 'user.name', 'Test'], check=True)
+        (sub_src / 'lib.txt').write_text('lib\n')
+        subprocess.run(['git', '-C', str(sub_src), 'add', '.'], check=True)
+        subprocess.run(['git', '-C', str(sub_src), 'commit', '-m', 'lib'], check=True, stdout=subprocess.DEVNULL)
+        git('add', 'vendor_sub')
+        git('commit', '-m', 'commit gitlink')
+        rec2 = worktree.create(str(repo))
+        wt2 = Path(rec2['worktree_path'])
+        try:
+            st = worktree.stats(rec2)
+            self.assertRegex(st['candidate_digest'], r'^sha256:[a-f0-9]{64}$')
+            # Populating the gitlink directory in the worktree must fail closed.
+            (wt2 / 'vendor_sub' / 'sneaky.txt').write_text('hidden\n')
+            with self.assertRaises(runner.BridgeError):
+                worktree.candidate_digest(str(wt2), target='base', ref=rec2['base_sha'])
+            (wt2 / 'vendor_sub' / 'sneaky.txt').unlink()
+
+            # 3. GPT exact P1-2 repro: empty gitlink + submodule.<name>.ignore=all + SHA change in index
+            # (both pre-review and mid-review) MUST be rejected by scope check and review.
+            (wt2 / '.gitmodules').write_text('[submodule "vendor_sub"]\n\tpath = vendor_sub\n\turl = ./vendor_sub\n\tignore = all\n')
+            subprocess.run(['git', '-C', str(wt2), 'config', 'submodule.vendor_sub.ignore', 'all'], check=True)
+            subprocess.run(['git', '-C', str(wt2), 'add', '.gitmodules'], check=True)
+            new_sha = subprocess.check_output(['git', '-C', str(repo), 'rev-parse', 'HEAD'], text=True).strip()
+            clean_digest = worktree.candidate_digest(str(wt2), target='base', ref=rec2['base_sha'])['candidate_digest']
+            def mutate_empty_gitlink_sha(*args, **kwargs):
+                subprocess.run(['git', '-C', str(wt2), 'update-index', '--cacheinfo',
+                                f'160000,{new_sha},vendor_sub'], check=True)
+                return {'ok': True, 'answer': 'GO'}
+            with mock.patch.object(runner, 'run_engine', side_effect=mutate_empty_gitlink_sha):
+                with self.assertRaises(runner.BridgeError):
+                    server.execute('claude_review', {
+                        'cwd': str(wt2), 'base': rec2['base_sha'], 'expected_digest': clean_digest,
+                    })
+            with self.assertRaises(runner.BridgeError):
+                worktree.changed_files(str(wt2), rec2['base_sha'])
+            with self.assertRaises(runner.BridgeError):
+                worktree.stats(rec2)
+        finally:
+            worktree.cleanup(str(repo), rec2['worktree_path'], rec2['branch_name'])
+
+    def test_stop_group_eperm_with_live_child_after_leader_exit(self):
+        child_pidfile = self.root / 'eperm-child.pid'
+        leader_script = self.root / 'eperm-leader.py'
+        child_code = (
+            f'import os, signal, time; signal.signal(signal.SIGTERM, signal.SIG_IGN); '
+            f'open({str(child_pidfile)!r}, "w").write(str(os.getpid())); time.sleep(60)'
+        )
+        leader_script.write_text(
+            'import subprocess, sys\n'
+            f'subprocess.Popen([sys.executable, "-c", {child_code!r}])\n'
+            'sys.exit(0)\n'
+        )
+        # Case 1: leader exited, child alive, BOTH killpg and os.kill raise EPERM ->
+        # stop_group MUST raise BridgeError (never falsely return success while child lives).
+        p1 = subprocess.Popen([sys.executable, str(leader_script)], start_new_session=True)
+        p1.wait(timeout=5)
+        deadline = time.monotonic() + 5
+        while not child_pidfile.exists() and time.monotonic() < deadline:
+            time.sleep(0.05)
+        self.assertTrue(child_pidfile.exists())
+        cpid1 = int(child_pidfile.read_text().strip())
+        try:
+            with mock.patch.object(runner.os, 'killpg', side_effect=PermissionError(1, 'EPERM')), \
+                 mock.patch.object(runner.os, 'kill', side_effect=PermissionError(1, 'EPERM')):
+                with self.assertRaises(runner.BridgeError):
+                    runner.stop_group(p1, grace=0.1)
+            # Child is still alive until real cleanup kills it.
+            self.assertEqual(os.kill(cpid1, 0), None)
+        finally:
+            runner.stop_group(p1, grace=0)
+            self.assert_stopped(cpid1)
+            child_pidfile.unlink()
+
+        # Case 2: leader exited, child alive, ONLY killpg raises EPERM ->
+        # stop_group falls back to verified per-PID signaling and genuinely kills the child before returning.
+        p2 = subprocess.Popen([sys.executable, str(leader_script)], start_new_session=True)
+        p2.wait(timeout=5)
+        deadline = time.monotonic() + 5
+        while not child_pidfile.exists() and time.monotonic() < deadline:
+            time.sleep(0.05)
+        self.assertTrue(child_pidfile.exists())
+        cpid2 = int(child_pidfile.read_text().strip())
+        with mock.patch.object(runner.os, 'killpg', side_effect=PermissionError(1, 'EPERM')):
+            runner.stop_group(p2, grace=0.1)
+        self.assert_stopped(cpid2)
+        child_pidfile.unlink()
+
+        # Case 3: _execute() with unkillable group EPERM fails boundedly (ok=False, never hangs in wait()).
+        with mock.patch.object(runner.os, 'killpg', side_effect=PermissionError(1, 'EPERM')), \
+             mock.patch.object(runner.os, 'kill', side_effect=PermissionError(1, 'EPERM')):
+            t0 = time.monotonic()
+            res, _ = runner._execute([sys.executable, '-c', 'import sys; sys.exit(0)'],
+                                     str(self.root), 5, dict(os.environ))
+            elapsed = time.monotonic() - t0
+        # Zero live members remain for an exited short process -> _pgroup_gone confirms [] and succeeds cleanly.
+        self.assertTrue(res['ok'])
+        self.assertLess(elapsed, 5)
+
+    def test_sync_task_unsettled_group_blocks_auto_and_manual_cleanup_until_exit(self):
+        repo, _ = self.repo()
+        child_pidfile = self.root / 'sync-unsettled-child.pid'
+        fake_codex = self.root / 'fake-codex-unsettled-sync'
+        child_code = (
+            f'import os, signal, time; signal.signal(signal.SIGTERM, signal.SIG_IGN); '
+            f'open({str(child_pidfile)!r}, "w").write(str(os.getpid())); time.sleep(60)'
+        )
+        fake_codex.write_text(
+            f'#!{sys.executable}\n'
+            'import subprocess, sys, time\n'
+            f'subprocess.Popen([sys.executable, "-c", {child_code!r}])\n'
+            'time.sleep(0.2)\n'
+            'sys.exit(0)\n'
+        )
+        fake_codex.chmod(0o755)
+        real_stop = runner.stop_group
+        try:
+            with mock.patch.dict(os.environ, {'AI_BRIDGE_CODEX_BIN': str(fake_codex)}), \
+                 mock.patch.object(runner.os, 'killpg', side_effect=PermissionError(1, 'EPERM')), \
+                 mock.patch.object(runner.os, 'kill', side_effect=PermissionError(1, 'EPERM')):
+                res = server.execute('codex_task', {
+                    'prompt': 'sync unsettled test', 'repo_path': str(repo),
+                    'keep_worktree': False, 'timeout_sec': 10,
+                })
+            self.assertFalse(res['ok'])
+            self.assertTrue(res['unsettled'])
+            self.assertFalse(res['cleaned'])
+            self.assertTrue(Path(res['worktree_path']).exists())
+            self.assertTrue(child_pidfile.exists())
+            cpid = int(child_pidfile.read_text().strip())
+            self.assertEqual(os.kill(cpid, 0), None)
+            # Manual cleanup MUST also be refused while the unsettled process group still has live members.
+            with self.assertRaises(runner.BridgeError):
+                server.execute('worktree_cleanup', {
+                    'repo_path': str(repo),
+                    'worktree_path': res['worktree_path'],
+                    'branch_name': res['branch_name'],
+                })
+        finally:
+            if child_pidfile.exists():
+                cpid = int(child_pidfile.read_text().strip())
+                try:
+                    os.kill(cpid, jobs.signal.SIGKILL)
+                except ProcessLookupError:
+                    pass
+                self.assert_stopped(cpid)
+        # Once the process group has actually exited, cleanup succeeds cleanly.
+        cleaned = server.execute('worktree_cleanup', {
+            'repo_path': str(repo),
+            'worktree_path': res['worktree_path'],
+            'branch_name': res['branch_name'],
+        })
+        self.assertTrue(cleaned['cleaned'])
+        self.assertFalse(Path(res['worktree_path']).exists())
+
+    def test_manifest_enospc_pre_launch_aborts_and_post_launch_blocks_cleanup(self):
+        repo, _ = self.repo()
+        # 1. Pre-launch ENOSPC in begin_run -> MUST NOT spawn any engine process.
+        with mock.patch.object(worktree, '_write_manifest', side_effect=OSError(28, 'No space left on device')), \
+             mock.patch.object(runner, 'run_engine') as run_eng:
+            res_pre = server.execute('codex_task', {
+                'prompt': 'enospc pre-launch', 'repo_path': str(repo), 'keep_worktree': True,
+            })
+        self.assertFalse(res_pre['ok'])
+        self.assertFalse(run_eng.called)
+        worktree.cleanup(str(repo), res_pre['worktree_path'], res_pre['branch_name'])
+
+        # 2. GPT exact ENOSPC repro: begin_run writes conservative 'in_use', then all subsequent
+        # manifest writes fail with ENOSPC while an unsettled child remains alive.
+        child_pidfile = self.root / 'enospc-live-child.pid'
+        fake_codex = self.root / 'fake-codex-enospc'
+        child_code = (
+            f'import os, signal, time; signal.signal(signal.SIGTERM, signal.SIG_IGN); '
+            f'open({str(child_pidfile)!r}, "w").write(str(os.getpid())); time.sleep(60)'
+        )
+        fake_codex.write_text(
+            f'#!{sys.executable}\n'
+            'import subprocess, sys, time\n'
+            f'subprocess.Popen([sys.executable, "-c", {child_code!r}])\n'
+            'time.sleep(0.2)\n'
+            'sys.exit(0)\n'
+        )
+        fake_codex.chmod(0o755)
+        real_write = worktree._write_manifest
+        writes = {'n': 0}
+        def fail_after_begin_run(mp, rec):
+            writes['n'] += 1
+            if writes['n'] >= 2:
+                raise OSError(28, 'No space left on device')
+            return real_write(mp, rec)
+        try:
+            with mock.patch.dict(os.environ, {'AI_BRIDGE_CODEX_BIN': str(fake_codex)}), \
+                 mock.patch.object(worktree, '_write_manifest', side_effect=fail_after_begin_run), \
+                 mock.patch.object(runner.os, 'killpg', side_effect=PermissionError(1, 'EPERM')), \
+                 mock.patch.object(runner.os, 'kill', side_effect=PermissionError(1, 'EPERM')):
+                res = server.execute('codex_task', {
+                    'prompt': 'enospc post-launch', 'repo_path': str(repo),
+                    'keep_worktree': False, 'timeout_sec': 10,
+                })
+            self.assertFalse(res['ok'])
+            self.assertTrue(res['unsettled'])
+            self.assertFalse(res['cleaned'])
+            self.assertTrue(Path(res['worktree_path']).exists())
+            mp = worktree.manifest_path(Path(res['worktree_path']).resolve())
+            manifest_state = json.loads(mp.read_text())['state']
+            self.assertEqual(manifest_state, 'in_use')
+            self.assertNotEqual(manifest_state, 'active')
+            self.assertTrue(child_pidfile.exists())
+            cpid = int(child_pidfile.read_text().strip())
+            self.assertEqual(os.kill(cpid, 0), None)
+            # Manual cleanup MUST be refused even after ENOSPC clears while child lives (or without pgid).
+            with self.assertRaises(runner.BridgeError):
+                server.execute('worktree_cleanup', {
+                    'repo_path': str(repo),
+                    'worktree_path': res['worktree_path'],
+                    'branch_name': res['branch_name'],
+                })
+            self.assertTrue(Path(res['worktree_path']).exists())
+        finally:
+            if child_pidfile.exists():
+                cpid = int(child_pidfile.read_text().strip())
+                try:
+                    os.kill(cpid, jobs.signal.SIGKILL)
+                except ProcessLookupError:
+                    pass
+                self.assert_stopped(cpid)
+        # Without a recorded pgid (because on_spawn & end_run both hit ENOSPC), cleanup remains conservatively
+        # refused until manual reconciliation; clean up test fixture directly after verifying refusal.
+        with self.assertRaises(runner.BridgeError):
+            server.execute('worktree_cleanup', {
+                'repo_path': str(repo),
+                'worktree_path': res['worktree_path'],
+                'branch_name': res['branch_name'],
+            })
+        subprocess.run(['git', '-C', str(repo), 'worktree', 'remove', '--force', res['worktree_path']], check=True)
+        subprocess.run(['git', '-C', str(repo), 'branch', '-D', res['branch_name']], check=True, stdout=subprocess.DEVNULL)
+
+    def test_root_path_symlink_refused_on_initial_dir_open(self):
+        outside = self.root / 'outside-root'
+        outside.mkdir()
+        (outside / 'secret.txt').write_text('OUTSIDE_ROOT_SECRET')
+        link_root = self.root / 'symlinked-root'
+        link_root.symlink_to(outside)
+        with self.assertRaises(runner.BridgeError):
+            worktree._open_untracked_parent_dir(link_root, [])
+        with self.assertRaises(runner.BridgeError):
+            worktree._hash_untracked_entry(link_root, b'secret.txt', worktree.hashlib.sha256(), [0])
+
     def test_default_path_filters_relative_and_empty_entries(self):
         with mock.patch.dict(os.environ, {'PATH': '.:./rel::/usr/bin:/bin', 'AI_BRIDGE_PATH': ''}, clear=False):
             os.environ.pop('AI_BRIDGE_PATH', None)
@@ -1679,6 +2220,128 @@ server.Server('codex',server.Transport(sys.stdin.buffer,sys.stdout.buffer)).serv
         self.assertEqual(jobs.reconcile(spawned['job_id'])['status'], 'failed')
         saved_after = jobs.load(spawned['job_id'])
         worktree.cleanup(str(repo), saved_after['worktree_path'], saved_after['branch_name'])
+
+    def test_sync_and_async_tasks_enforce_allowed_paths_and_bind_digest_to_review(self):
+        repo, git = self.repo()
+        (repo / 'pkg').mkdir()
+        (repo / 'pkg' / 'mod.py').write_text('v = 1\n')
+        git('add', '.')
+        git('commit', '-m', 'add pkg')
+
+        # 1. Sync task with allowed_paths + out-of-scope edit detection + review digest match.
+        def sync_fake(engine, prompt, cwd, timeout, **kw):
+            self.assertIn('Allowed write paths: pkg', prompt)
+            (Path(cwd) / 'pkg' / 'mod.py').write_text('v = 2\n')
+            (Path(cwd) / 'original.txt').write_text('sneaky outside edit\n')
+            return {'ok': True, 'answer': 'SYNC_DONE'}
+        with mock.patch.object(runner, 'run_engine', side_effect=sync_fake):
+            sync_res = server.execute('codex_task', {
+                'prompt': 'edit pkg', 'repo_path': str(repo),
+                'allowed_paths': ['pkg'], 'keep_worktree': True,
+            })
+        try:
+            self.assertTrue(sync_res['ok'])
+            self.assertFalse(sync_res['scope_ok'])
+            self.assertEqual(sync_res['out_of_scope_files'], ['original.txt'])
+            self.assertEqual(sync_res['out_of_scope_count'], 1)
+            self.assertRegex(sync_res['candidate_digest'], r'^sha256:[a-f0-9]{64}$')
+            with mock.patch.object(runner, 'run_engine', return_value={'ok': True, 'answer': 'FLAGGED'}):
+                rev = server.execute('claude_review', {
+                    'cwd': sync_res['worktree_path'], 'base': sync_res['base_sha'],
+                    'expected_digest': sync_res['candidate_digest'],
+                })
+            self.assertTrue(rev['ok'])
+            self.assertEqual(rev['candidate_digest'], sync_res['candidate_digest'])
+        finally:
+            worktree.cleanup(str(repo), sync_res['worktree_path'], sync_res['branch_name'])
+
+        # 2. Async task with allowed_paths staying in scope -> scope_ok True & candidate_digest in status.
+        fake_bin = self.root / 'fake-codex-scoped'
+        fake_bin.write_text('#!/bin/sh\nout=""\nwhile [ $# -gt 0 ]; do\n'
+                            '  if [ "$1" = "-o" ]; then out="$2"; shift 2; continue; fi\n'
+                            '  shift\ndone\ncat >/dev/null\n'
+                            'printf "v = 3\\n" > pkg/mod.py\n'
+                            'printf "ASYNC_SCOPED_OK" > "$out"\n')
+        fake_bin.chmod(0o755)
+        with mock.patch.dict(os.environ, {'AI_BRIDGE_CODEX_BIN': str(fake_bin)}):
+            started = server.execute('codex_task_start', {
+                'prompt': 'edit pkg async', 'repo_path': str(repo),
+                'allowed_paths': ['./pkg/'], 'keep_worktree': True, 'timeout_sec': 30,
+            })
+            self.assertEqual(started['allowed_paths'], ['pkg'])
+            try:
+                done = server.execute('codex_task_status', {'job_id': started['job_id'], 'wait_sec': 20})
+                self.assertEqual(done['status'], 'done', done)
+                self.assertTrue(done['scope_ok'])
+                self.assertEqual(done['out_of_scope_files'], [])
+                self.assertEqual(done['changed_files'], ['pkg/mod.py'])
+                self.assertRegex(done['candidate_digest'], r'^sha256:[a-f0-9]{64}$')
+                with mock.patch.object(runner, 'run_engine', return_value={'ok': True, 'answer': 'GO'}):
+                    rev2 = server.execute('claude_review', {
+                        'cwd': done['worktree_path'], 'base': started['base_sha'],
+                        'expected_digest': done['candidate_digest'],
+                    })
+                self.assertTrue(rev2['ok'])
+                self.assertEqual(rev2['candidate_digest'], done['candidate_digest'])
+            finally:
+                worktree.cleanup(str(repo), started['worktree_path'], started['branch_name'])
+
+    def test_async_task_unsettled_group_stays_unsettled_and_blocks_cleanup_until_exit(self):
+        repo, _ = self.repo()
+        child_pidfile = self.root / 'async-unsettled-child.pid'
+        fake_codex = self.root / 'fake-codex-unsettled-async'
+        child_code = (
+            f'import os, signal, time; signal.signal(signal.SIGTERM, signal.SIG_IGN); '
+            f'open({str(child_pidfile)!r}, "w").write(str(os.getpid())); time.sleep(60)'
+        )
+        fake_codex.write_text(
+            f'#!{sys.executable}\n'
+            'import subprocess, sys, time\n'
+            f'subprocess.Popen([sys.executable, "-c", {child_code!r}])\n'
+            'time.sleep(0.2)\n'
+            'sys.exit(0)\n'
+        )
+        fake_codex.chmod(0o755)
+        record = worktree.create(str(repo), checkout=False)
+        jid = 'c' * 32
+        jobs.atomic(jobs.job_path(jid), dict(
+            job_id=jid, engine='codex', status='running', phase='preparing',
+            model='gpt-6.1-sol', reasoning_effort='high', started_at='2026-01-01T00:00:00Z',
+            started_epoch=time.time(), updated_at=time.time(), recent_events=[],
+            changed_files_count=0, timeout_sec=30, title='unsettled-async',
+            **{k: record[k] for k in ('repo_path', 'worktree_path', 'branch_name', 'base_sha')}))
+        payload = dict(record=record, prompt='async unsettled test', keep_worktree=False)
+        try:
+            with mock.patch.dict(os.environ, {'AI_BRIDGE_CODEX_BIN': str(fake_codex)}), \
+                 mock.patch.object(runner.os, 'killpg', side_effect=PermissionError(1, 'EPERM')), \
+                 mock.patch.object(runner.os, 'kill', side_effect=PermissionError(1, 'EPERM')):
+                jobs.worker(jid, payload, threading.Event())
+            saved = jobs.load(jid)
+            self.assertEqual(saved['status'], 'unsettled')
+            self.assertNotIn('finished_epoch', saved)
+            self.assertTrue(Path(record['worktree_path']).exists())
+            self.assertTrue(child_pidfile.exists())
+            cpid = int(child_pidfile.read_text().strip())
+            self.assertEqual(os.kill(cpid, 0), None)
+            # Reconcile must stay unsettled and cleanup must be refused while child lives.
+            self.assertEqual(jobs.reconcile(jid)['status'], 'unsettled')
+            with self.assertRaises(runner.BridgeError):
+                worktree.cleanup(str(repo), record['worktree_path'], record['branch_name'])
+            # Explicit cancel settles the owned child group via SIGKILL and unblocks cleanup.
+            cancelled = jobs.cancel(jid, engine='codex')
+            self.assertEqual(cancelled['status'], 'cancelled')
+            self.assert_stopped(cpid)
+        finally:
+            if child_pidfile.exists():
+                cpid = int(child_pidfile.read_text().strip())
+                try:
+                    os.kill(cpid, jobs.signal.SIGKILL)
+                except ProcessLookupError:
+                    pass
+                self.assert_stopped(cpid)
+        cleaned = worktree.cleanup(str(repo), record['worktree_path'], record['branch_name'])
+        self.assertTrue(cleaned['cleaned'])
+        self.assertFalse(Path(record['worktree_path']).exists())
 
 
 class DashboardTests(unittest.TestCase):

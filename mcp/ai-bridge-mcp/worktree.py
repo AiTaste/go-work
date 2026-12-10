@@ -6,13 +6,18 @@ import json
 import os
 from pathlib import Path
 import re
+import selectors
 import stat
 import subprocess
 import tempfile
+import time
 import uuid
-from runner import BridgeError, STATE, _sanitize_path, cwd_path, depth, private_dir
+from runner import BridgeError, STATE, _pgroup_live_members, _sanitize_path, cwd_path, depth, private_dir
 
 SAFE_BRANCH = re.compile(r'ai-bridge(?:/|-)[A-Za-z0-9][A-Za-z0-9._/-]{0,150}\Z')
+DIGEST_PATTERN = re.compile(r'sha256:[a-f0-9]{64}\Z')
+MAX_DIGEST_BYTES = 128 * 1024 * 1024
+MAX_REPORTED_FILES = 200
 SAFE_GIT_CONFIG = (
     '-c', 'core.hooksPath=/dev/null',
     '-c', 'core.fsmonitor=false',
@@ -21,6 +26,7 @@ SAFE_GIT_CONFIG = (
     '-c', 'core.attributesFile=/dev/null',
     '-c', 'core.pager=cat',
     '-c', 'diff.external=',
+    '-c', 'diff.ignoreSubmodules=none',
     '-c', 'credential.helper=',
     '-c', 'protocol.allow=never',
 )
@@ -179,9 +185,367 @@ def _reject_symlink_suffix(base, target):
                 raise BridgeError('worktree root must not traverse symlinks')
 
 
-def create(repo_path, base_ref='HEAD', branch_name=None, worktree_root=None, checkout=True):
+def normalize_allowed_paths(values):
+    """Validate and normalize optional repo-relative allowed write path prefixes."""
+    if values is None:
+        return None
+    if not isinstance(values, list) or not values or len(values) > 64:
+        raise BridgeError('allowed_paths must be a non-empty list of 1..64 repo-relative paths')
+    normalized = set()
+    for item in values:
+        if not isinstance(item, str) or not item or len(item) > 256:
+            raise BridgeError('each allowed_paths entry must be a non-empty string (<=256 chars)')
+        if '\x00' in item or '\\' in item or any(ord(c) < 32 for c in item):
+            raise BridgeError('invalid characters in allowed_paths entry')
+        if item.startswith('/'):
+            raise BridgeError('allowed_paths entries must be repo-relative, not absolute')
+        raw_parts = [p for p in item.split('/') if p]
+        if any(p == '..' for p in raw_parts):
+            raise BridgeError('allowed_paths entries must not contain ..')
+        clean_parts = [p for p in raw_parts if p != '.']
+        normalized.add('/'.join(clean_parts) if clean_parts else '.')
+    return sorted(normalized)
+
+
+def _normalize_rel_path(rel_path):
+    parts = [p for p in rel_path.split('/') if p and p != '.']
+    return '/'.join(parts)
+
+
+def path_in_allowed(rel_path, allowed_paths):
+    """Return True if repo-relative rel_path falls within any allowed_paths file or directory prefix."""
+    if not allowed_paths or '.' in allowed_paths:
+        return True
+    norm = _normalize_rel_path(rel_path)
+    return any(norm == rule or norm.startswith(rule + '/') for rule in allowed_paths)
+
+
+def _git_bytes(repo, args, timeout=30):
+    result = subprocess.run(['git', *git_config_args(repo), '-C', str(repo)] + list(args),
+                            stdout=subprocess.PIPE, stderr=subprocess.PIPE,
+                            env=safe_git_env(), timeout=timeout)
+    if result.returncode:
+        raise BridgeError('git ' + args[0] + ' failed (exit ' + str(result.returncode) + ')')
+    return result.stdout
+
+
+def _hash_record(hasher, tag, payload):
+    hasher.update(tag)
+    hasher.update(b'\x00')
+    hasher.update(str(len(payload)).encode('ascii'))
+    hasher.update(b'\x00')
+    hasher.update(payload)
+    hasher.update(b'\x00')
+
+
+def _stream_git_into_hash(repo, args, tag, hasher, budget, timeout=30):
+    """Stream raw bytes from a local git command into hasher under bounded memory and timeout."""
+    proc = subprocess.Popen(
+        ['git', *git_config_args(repo), '-C', str(repo)] + list(args),
+        stdin=subprocess.DEVNULL, stdout=subprocess.PIPE, stderr=subprocess.PIPE,
+        env=safe_git_env(), start_new_session=True)
+    hasher.update(tag)
+    hasher.update(b'\x00')
+    total = 0
+    sel = selectors.DefaultSelector()
+    try:
+        sel.register(proc.stdout, selectors.EVENT_READ, 'out')
+        sel.register(proc.stderr, selectors.EVENT_READ, 'err')
+        deadline = time.monotonic() + timeout
+        while sel.get_map():
+            remaining = deadline - time.monotonic()
+            if remaining <= 0:
+                raise BridgeError('git ' + args[0] + ' timed out during digest computation')
+            for key, _ in sel.select(timeout=min(0.2, remaining)):
+                chunk = os.read(key.fd, 65536)
+                if not chunk:
+                    sel.unregister(key.fileobj)
+                    continue
+                if key.data == 'out':
+                    total += len(chunk)
+                    budget[0] += len(chunk)
+                    if budget[0] > MAX_DIGEST_BYTES:
+                        raise BridgeError('candidate exceeds maximum digest size limit')
+                    hasher.update(chunk)
+        remaining = max(0.1, deadline - time.monotonic())
+        rc = proc.wait(timeout=remaining)
+        if rc != 0:
+            raise BridgeError('git ' + args[0] + ' failed (exit ' + str(rc) + ')')
+    except Exception:
+        if proc.poll() is None:
+            try:
+                os.killpg(proc.pid, 9)
+            except (ProcessLookupError, PermissionError):
+                try:
+                    proc.kill()
+                except OSError:
+                    pass
+        try:
+            proc.wait(timeout=3)
+        except subprocess.TimeoutExpired:
+            pass
+        raise
+    finally:
+        sel.close()
+        for stream in (proc.stdout, proc.stderr):
+            try:
+                stream.close()
+            except OSError:
+                pass
+    hasher.update(b'\x00len=')
+    hasher.update(str(total).encode('ascii'))
+    hasher.update(b'\x00')
+
+
+def _assert_clean_index_flags(root, timeout=15):
+    """Fail closed if any tracked index entry carries --assume-unchanged or --skip-worktree."""
+    out = _git_bytes(root, ['ls-files', '-v', '-z'], timeout=timeout)
+    for entry in out.split(b'\x00'):
+        if not entry:
+            continue
+        tag = entry[:1]
+        if tag in (b'S', b's') or tag.islower():
+            raise BridgeError(
+                'repository index contains assume-unchanged or skip-worktree flags; '
+                'cannot verify scope or candidate digest'
+            )
+
+
+def _tree_gitlinks(root, ref, timeout=15):
+    """Return {rel_bytes: sha_bytes} for all mode 160000 gitlinks in commit/tree ref."""
+    out = _git_bytes(root, ['ls-tree', '-r', '-z', ref], timeout=timeout)
+    links = {}
+    for entry in out.split(b'\x00'):
+        if not entry or not entry.startswith(b'160000 '):
+            continue
+        tab = entry.find(b'\t')
+        if tab < 0 or tab + 1 >= len(entry):
+            continue
+        meta = entry[:tab].split(b' ')
+        if len(meta) >= 3:
+            links[entry[tab + 1:]] = meta[2]
+    return links
+
+
+def _index_gitlinks(root, timeout=15):
+    """Return {rel_bytes: sha_bytes} for all mode 160000 gitlinks in the index."""
+    out = _git_bytes(root, ['ls-files', '--stage', '-z'], timeout=timeout)
+    links = {}
+    for entry in out.split(b'\x00'):
+        if not entry or not entry.startswith(b'160000 '):
+            continue
+        tab = entry.find(b'\t')
+        if tab < 0 or tab + 1 >= len(entry):
+            continue
+        meta = entry[:tab].split(b' ')
+        if len(meta) >= 3 and meta[2] != b'0':
+            raise BridgeError('unmerged gitlink/submodule conflict unsupported for candidate digest')
+        if len(meta) >= 2:
+            links[entry[tab + 1:]] = meta[1]
+    return links
+
+
+def _assert_no_unsupported_gitlinks(root, base_sha, changed_names=None, timeout=15):
+    """Fail closed on any added, removed, SHA-changed, dirty, or populated mode 160000 gitlink."""
+    idx_links = _index_gitlinks(root, timeout=timeout)
+    base_links = _tree_gitlinks(root, base_sha, timeout=timeout)
+    head_links = _tree_gitlinks(root, 'HEAD', timeout=timeout)
+    if idx_links != base_links or head_links != base_links:
+        raise BridgeError('added, removed, or modified gitlink/submodule entries (mode 160000) are unsupported for candidate digest')
+    if not idx_links:
+        return
+    if changed_names is None:
+        changed = set()
+        for cmd in (
+            ['diff', '--ignore-submodules=none', '--no-ext-diff', '--no-textconv', '--no-renames', '--name-only', '-z', base_sha, '--'],
+            ['diff', '--cached', '--ignore-submodules=none', '--no-ext-diff', '--no-textconv', '--no-renames', '--name-only', '-z', base_sha, '--'],
+        ):
+            for entry in _git_bytes(root, cmd, timeout=timeout).split(b'\x00'):
+                if entry:
+                    changed.add(entry)
+    else:
+        changed = changed_names
+    root_path = Path(root)
+    dir_flags = os.O_RDONLY | getattr(os, 'O_DIRECTORY', 0) | os.O_NOFOLLOW
+    for rel_bytes in sorted(idx_links):
+        if rel_bytes in changed:
+            raise BridgeError('modified or dirty gitlink/submodule entries (mode 160000) are unsupported for candidate digest')
+        rel_str = os.fsdecode(rel_bytes)
+        parts = [p for p in rel_str.split('/') if p]
+        if not parts or rel_str.startswith('/') or any(p == '..' for p in parts):
+            raise BridgeError('unsafe gitlink path in repository index')
+        dfd = _open_untracked_parent_dir(root_path, parts[:-1])
+        try:
+            leaf = parts[-1]
+            try:
+                sub_fd = os.open(leaf, dir_flags, dir_fd=dfd)
+            except FileNotFoundError:
+                continue
+            except OSError:
+                raise BridgeError('gitlink/submodule path is symlinked or inaccessible')
+            try:
+                if os.listdir(sub_fd):
+                    raise BridgeError('populated gitlink/submodule entries (mode 160000) are unsupported for candidate digest')
+            finally:
+                os.close(sub_fd)
+        finally:
+            os.close(dfd)
+
+
+def _changed_files_at_root(root, base_sha, timeout=15):
+    """Return sorted repo-relative paths covering committed, staged, unstaged, deleted, and untracked changes."""
+    _assert_clean_index_flags(root, timeout=timeout)
+    raw_diff_names = set()
+    names = set()
+    diff_cmds = (
+        ['diff', '--ignore-submodules=none', '--no-ext-diff', '--no-textconv', '--no-renames', '--name-only', '-z', base_sha, '--'],
+        ['diff', '--cached', '--ignore-submodules=none', '--no-ext-diff', '--no-textconv', '--no-renames', '--name-only', '-z', base_sha, '--'],
+    )
+    for cmd in diff_cmds:
+        out = _git_bytes(root, cmd, timeout=timeout)
+        for entry in out.split(b'\x00'):
+            if entry:
+                raw_diff_names.add(entry)
+                names.add(entry.decode('utf-8', errors='replace'))
+    _assert_no_unsupported_gitlinks(root, base_sha, changed_names=raw_diff_names, timeout=timeout)
+    out = _git_bytes(root, ['ls-files', '--others', '--exclude-standard', '-z'], timeout=timeout)
+    for entry in out.split(b'\x00'):
+        if entry:
+            names.add(entry.decode('utf-8', errors='replace'))
+    return sorted(names)
+
+
+def changed_files(cwd, base_sha, timeout=15):
+    root = git(cwd, 'rev-parse', '--show-toplevel')
+    return _changed_files_at_root(root, base_sha, timeout=timeout)
+
+
+def _open_untracked_parent_dir(root_path, dir_parts):
+    """Walk root_path and dir_parts via dir_fd + O_DIRECTORY | O_NOFOLLOW (TOCTOU-safe)."""
+    dir_flags = os.O_RDONLY | getattr(os, 'O_DIRECTORY', 0) | os.O_NOFOLLOW
+    try:
+        dfd = os.open(str(root_path), dir_flags)
+    except OSError:
+        raise BridgeError('repository root is symlinked or inaccessible during digest computation')
+    try:
+        for part in dir_parts:
+            try:
+                nxt = os.open(part, dir_flags, dir_fd=dfd)
+            except OSError:
+                raise BridgeError('untracked path traverses symlink or unsafe parent directory')
+            os.close(dfd)
+            dfd = nxt
+        return dfd
+    except Exception:
+        os.close(dfd)
+        raise
+
+
+def _hash_untracked_entry(root_path, rel_bytes, hasher, budget):
+    rel_str = os.fsdecode(rel_bytes)
+    if rel_str.startswith('/') or '\x00' in rel_str:
+        raise BridgeError('invalid untracked path returned by git')
+    if rel_str.endswith('/'):
+        raise BridgeError('untracked nested git repository or directory unsupported for candidate digest')
+    parts = [p for p in rel_str.split('/') if p]
+    if not parts or any(p == '..' for p in parts):
+        raise BridgeError('unsafe untracked path traversal')
+    dfd = _open_untracked_parent_dir(root_path, parts[:-1])
+    try:
+        leaf = parts[-1]
+        st = os.lstat(leaf, dir_fd=dfd)
+        if stat.S_ISDIR(st.st_mode):
+            raise BridgeError('untracked nested git repository or directory unsupported for candidate digest')
+        if stat.S_ISLNK(st.st_mode):
+            _hash_record(hasher, b'untracked-symlink', rel_bytes)
+            _hash_record(hasher, b'target', os.fsencode(os.readlink(leaf, dir_fd=dfd)))
+            return
+        if stat.S_ISREG(st.st_mode):
+            flags = os.O_RDONLY | os.O_NOFOLLOW | getattr(os, 'O_NONBLOCK', 0)
+            try:
+                fd = os.open(leaf, flags, dir_fd=dfd)
+            except OSError:
+                raise BridgeError('untracked file changed or became symlink during digest computation')
+            try:
+                fst = os.fstat(fd)
+                if stat.S_ISDIR(fst.st_mode):
+                    raise BridgeError('untracked nested git repository or directory unsupported for candidate digest')
+                if not stat.S_ISREG(fst.st_mode):
+                    _hash_record(hasher, b'untracked-special', rel_bytes + b':' + oct(fst.st_mode).encode('ascii'))
+                    return
+                _hash_record(hasher, b'untracked-file', rel_bytes)
+                _hash_record(hasher, b'mode', oct(fst.st_mode & 0o777).encode('ascii'))
+                hasher.update(b'content\x00')
+                written = 0
+                while True:
+                    chunk = os.read(fd, 65536)
+                    if not chunk:
+                        break
+                    written += len(chunk)
+                    budget[0] += len(chunk)
+                    if budget[0] > MAX_DIGEST_BYTES:
+                        raise BridgeError('candidate exceeds maximum digest size limit')
+                    hasher.update(chunk)
+                hasher.update(b'\x00len=')
+                hasher.update(str(written).encode('ascii'))
+                hasher.update(b'\x00')
+            finally:
+                os.close(fd)
+            return
+        _hash_record(hasher, b'untracked-special', rel_bytes + b':' + oct(st.st_mode).encode('ascii'))
+    finally:
+        os.close(dfd)
+
+
+def candidate_digest(cwd, target='base', ref=None):
+    """Compute a deterministic SHA-256 fingerprint covering the full candidate surface."""
+    root = git(cwd, 'rev-parse', '--show-toplevel')
+    h = hashlib.sha256(b'ai-bridge-candidate-v1\x00')
+    budget = [0]
+    if target == 'commit':
+        if not ref:
+            raise BridgeError('commit target requires ref')
+        commit_sha = git(root, 'rev-parse', '--verify', '--end-of-options', ref + '^{commit}')
+        _hash_record(h, b'mode', b'commit')
+        _hash_record(h, b'commit', commit_sha.encode('ascii'))
+        _stream_git_into_hash(root, ['show', '--binary', '--no-ext-diff', '--no-textconv',
+                                     '--format=raw', commit_sha, '--'], b'show', h, budget)
+        return {
+            'candidate_digest': 'sha256:' + h.hexdigest(),
+            'candidate_scope': 'commit',
+            'candidate_commit_sha': commit_sha,
+        }
+    if target not in ('base', 'uncommitted'):
+        raise BridgeError('invalid candidate digest target')
+    _assert_clean_index_flags(root)
+    head_sha = git(root, 'rev-parse', '--verify', 'HEAD^{commit}')
+    base_sha = head_sha if target == 'uncommitted' else git(
+        root, 'rev-parse', '--verify', '--end-of-options', ref + '^{commit}')
+    _assert_no_unsupported_gitlinks(root, base_sha)
+    _hash_record(h, b'mode', b'worktree')
+    _hash_record(h, b'base', base_sha.encode('ascii'))
+    _hash_record(h, b'head', head_sha.encode('ascii'))
+    _stream_git_into_hash(root, ['diff', '--ignore-submodules=none', '--binary', '--no-ext-diff', '--no-textconv',
+                                 '--no-renames', base_sha, '--'], b'diff-wt', h, budget)
+    _stream_git_into_hash(root, ['diff', '--cached', '--ignore-submodules=none', '--binary', '--no-ext-diff', '--no-textconv',
+                                 '--no-renames', base_sha, '--'], b'diff-idx', h, budget)
+    untracked_raw = _git_bytes(root, ['ls-files', '--others', '--exclude-standard', '-z'], timeout=15)
+    untracked = sorted(entry for entry in untracked_raw.split(b'\x00') if entry)
+    root_path = Path(root)
+    for rel_bytes in untracked:
+        _hash_untracked_entry(root_path, rel_bytes, h, budget)
+    return {
+        'candidate_digest': 'sha256:' + h.hexdigest(),
+        'candidate_scope': target,
+        'candidate_base_sha': base_sha,
+        'candidate_head_sha': head_sha,
+    }
+
+
+def create(repo_path, base_ref='HEAD', branch_name=None, worktree_root=None, checkout=True, allowed_paths=None):
     depth()
     repo = repository(repo_path)
+    allowed = normalize_allowed_paths(allowed_paths)
     run_id = uuid.uuid4().hex[:16]
     name = branch(branch_name or 'ai-bridge/' + run_id)
     if not isinstance(base_ref, str) or not base_ref or base_ref.startswith('-') or '\x00' in base_ref:
@@ -215,6 +579,8 @@ def create(repo_path, base_ref='HEAD', branch_name=None, worktree_root=None, che
     private_dir(root)
     record = {'repo_path': repo, 'worktree_path': str(path), 'branch_name': name,
               'base_sha': base_sha, 'run_id': run_id, 'state': 'creating'}
+    if allowed is not None:
+        record['allowed_paths'] = allowed
     mp = manifest_path(path)
     fd = os.open(str(mp), os.O_WRONLY | os.O_CREAT | os.O_EXCL | os.O_NOFOLLOW, 0o600)
     with os.fdopen(fd, 'w') as f:
@@ -237,11 +603,98 @@ def create(repo_path, base_ref='HEAD', branch_name=None, worktree_root=None, che
 def stats(record):
     path = record['worktree_path']
     base = record['base_sha']
+    before = candidate_digest(path, target='base', ref=base)
     head = git(path, 'rev-parse', 'HEAD')
     commits = git(path, 'log', '--format=%H %s', base + '..' + head).splitlines()
-    return {'head_sha': head, 'commits': commits, 'commits_since_base': commits,
-            'diff_stat': git(path, 'diff', '--no-ext-diff', '--no-textconv', '--stat', base, '--'),
-            'status_short': git(path, 'status', '--short')}
+    files = changed_files(path, base)
+    diff_stat = git(path, 'diff', '--ignore-submodules=none', '--no-ext-diff', '--no-textconv', '--stat', base, '--')
+    status_short = git(path, 'status', '--short')
+    after = candidate_digest(path, target='base', ref=base)
+    if after['candidate_digest'] != before['candidate_digest']:
+        raise BridgeError('worktree mutated while computing stats and candidate_digest')
+    result = {
+        'head_sha': head, 'commits': commits, 'commits_since_base': commits,
+        'diff_stat': diff_stat, 'status_short': status_short,
+        'changed_files': files[:MAX_REPORTED_FILES],
+        'changed_files_count': len(files),
+        'candidate_digest': after['candidate_digest'],
+    }
+    allowed = record.get('allowed_paths')
+    if allowed:
+        oos = [f for f in files if not path_in_allowed(f, allowed)]
+        result.update(
+            allowed_paths=list(allowed),
+            out_of_scope_files=oos[:MAX_REPORTED_FILES],
+            out_of_scope_count=len(oos),
+            scope_ok=(len(oos) == 0),
+        )
+    return result
+
+
+def _write_manifest(mp, record):
+    tmp = mp.with_suffix('.json.tmp.' + uuid.uuid4().hex[:8])
+    fd = os.open(str(tmp), os.O_WRONLY | os.O_CREAT | os.O_EXCL | os.O_NOFOLLOW, 0o600)
+    try:
+        with os.fdopen(fd, 'w') as f:
+            json.dump(record, f)
+        os.replace(str(tmp), str(mp))
+    except Exception:
+        try:
+            os.unlink(str(tmp))
+        except OSError:
+            pass
+        raise
+
+
+def begin_run(worktree_path):
+    """Persist conservative 'in_use' state BEFORE spawning any subprocess; fails closed on write error."""
+    path = Path(worktree_path).resolve()
+    mp = manifest_path(path)
+    if not mp.exists() or mp.is_symlink():
+        raise BridgeError('no ownership manifest; refusing to start subprocess')
+    record = json.loads(mp.read_text())
+    record['state'] = 'in_use'
+    record.pop('unsettled_pgid', None)
+    _write_manifest(mp, record)
+
+
+def record_run_pgid(worktree_path, pgid):
+    """Best-effort record of spawned process-group ID while manifest already holds conservative 'in_use'."""
+    if not isinstance(pgid, int) or pgid <= 1:
+        return
+    try:
+        path = Path(worktree_path).resolve()
+        mp = manifest_path(path)
+        if not mp.exists() or mp.is_symlink():
+            return
+        record = json.loads(mp.read_text())
+        if record.get('state') in ('in_use', 'unsettled'):
+            record['unsettled_pgid'] = pgid
+            _write_manifest(mp, record)
+    except OSError:
+        pass
+
+
+def end_run(worktree_path, unsettled=False, pgid=None):
+    """Transition manifest out of 'in_use': restore 'active' ONLY when settled, else persist 'unsettled'."""
+    path = Path(worktree_path).resolve()
+    mp = manifest_path(path)
+    if not mp.exists() or mp.is_symlink():
+        raise BridgeError('no ownership manifest')
+    record = json.loads(mp.read_text())
+    if unsettled:
+        record['state'] = 'unsettled'
+        if isinstance(pgid, int) and pgid > 1:
+            record['unsettled_pgid'] = pgid
+    else:
+        record['state'] = 'active'
+        record.pop('unsettled_pgid', None)
+    _write_manifest(mp, record)
+
+
+def mark_unsettled(worktree_path, pgid=None):
+    """Persist unsettled subprocess-group state on an owned worktree manifest to block cleanup."""
+    end_run(worktree_path, unsettled=True, pgid=pgid)
 
 
 def cleanup(repo_path, worktree_path, branch_name, allow_active_job=False):
@@ -263,12 +716,24 @@ def cleanup(repo_path, worktree_path, branch_name, allow_active_job=False):
         raise BridgeError('ownership manifest mismatch')
     if record.get('state') == 'cleaned':
         return {'ok': True, 'cleaned': True, 'already_clean': True}
-    if record.get('state') != 'active':
+    if record.get('state') not in ('active', 'unsettled', 'in_use'):
         raise BridgeError('worktree not active; manual reconciliation required')
     lease_stream = None
     if not allow_active_job:
         lease_stream = _try_exclusive_lease(path)
     try:
+        record = json.loads(mp.read_text())
+        if record.get('state') in ('unsettled', 'in_use'):
+            pgid = record.get('unsettled_pgid')
+            if not isinstance(pgid, int) or pgid <= 1:
+                raise BridgeError('worktree has unsettled or in_use state without verified pgid; manual reconciliation required')
+            if _pgroup_live_members(pgid) != []:
+                raise BridgeError('worktree has unsettled subprocess group (pgid ' + str(pgid) + '); confirm exit before cleanup')
+            record['state'] = 'active'
+            record.pop('unsettled_pgid', None)
+            _write_manifest(mp, record)
+        elif record.get('state') != 'active':
+            raise BridgeError('worktree not active; manual reconciliation required')
         if not allow_active_job:
             import jobs as jobs_mod
             active = jobs_mod.active_job_for_worktree(str(path))

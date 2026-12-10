@@ -31,7 +31,7 @@ Zero-dependency (Python 3.9+ standard library only; **POSIX / macOS / Linux** �
 
 ```bash
 # 1. Clone a pinned release once (if you only ran `npx skills add AiTaste/go-work`):
-git clone --branch v1.1.0 --depth 1 https://github.com/AiTaste/go-work.git "$HOME/.local/share/go-work"
+git clone --branch v1.2.0 --depth 1 https://github.com/AiTaste/go-work.git "$HOME/.local/share/go-work"
 
 # 2. Expose Tier 1 sealed OS-sandboxed engines:
 python3 "$HOME/.local/share/go-work/mcp/ai-bridge-mcp/server.py" --mode codex,claude
@@ -53,10 +53,10 @@ claude mcp add ai-codex -- python3 "$HOME/.local/share/go-work/mcp/ai-bridge-mcp
 
 ### Exposed Tools (Per Enabled Engine `<e>`)
 
-- **Async detached tasks (preferred)**: `<e>_task_start`, `<e>_task_status` (`wait_sec=0..30`), `<e>_task_cancel`
-- **Independent read-only review**: `<e>_review` (`uncommitted`, `base`, or `commit` + optional `instructions`)
+- **Async detached tasks (preferred)**: `<e>_task_start` (supports optional `allowed_paths` for automatic out-of-scope edit detection), `<e>_task_status` (`wait_sec=0..30`, returns `candidate_digest`, `changed_files`, and `scope_ok`/`out_of_scope_files`), `<e>_task_cancel`
+- **Independent read-only review**: `<e>_review` (`uncommitted`, `base`, or `commit` + optional `instructions` and optional `expected_digest`; binds review receipts to `candidate_digest` and invalidates on mid-review mutation)
 - **Read-only Q&A**: `<e>_ask`
-- **Synchronous worktree task**: `<e>_task`
+- **Synchronous worktree task**: `<e>_task` (supports optional `allowed_paths` and returns `candidate_digest` + scope verification)
 - **Owned cleanup**: `worktree_cleanup` (plus `codex_worktree_cleanup` compatibility alias when `codex` is enabled)
 
 ### Optional Environment Variables
@@ -92,7 +92,8 @@ ai-bridge-watch --once
 ## Security & Privacy Boundaries (Honest Scope)
 
 - **Recursion prevention**: `AI_BRIDGE_DEPTH >= 1` refuses execution before creating worktrees or spawning processes.
-- **Owned worktree lifecycle & hardened Git/PATH execution**: UID-owned `0700` roots with pre-resolve intermediate symlink & `..` traversal checks, safe `ai-bridge/` branch validation, `0600` ownership manifests, minimal allowlisted Git environment (`GIT_CONFIG_NOSYSTEM=1`, `GIT_CONFIG_GLOBAL=/dev/null`, `GIT_ALLOW_PROTOCOL=`) + static & dynamic CLI config overrides neutralizing hooks, `fsmonitor`, SSH/askPass, external diff/merge drivers, and repository/included `filter.<name>.(smudge|clean|process)` commands, absolute-only `PATH` sanitization (dropping `.`/relative/empty entries), and **cleanup refusal while any synchronous or async task holds the worktree lease or any job is `running` / `unsettled`**.
+- **Owned worktree lifecycle & hardened Git/PATH execution**: UID-owned `0700` roots with pre-resolve intermediate symlink & `..` traversal checks, safe `ai-bridge/` branch validation, fail-closed `0600` ownership manifests (`in_use` before launch → `active` only after confirmed process-group exit, else `unsettled` blocking cleanup), minimal allowlisted Git environment (`GIT_CONFIG_NOSYSTEM=1`, `GIT_CONFIG_GLOBAL=/dev/null`, `GIT_ALLOW_PROTOCOL=`) + static & dynamic CLI config overrides neutralizing hooks, `fsmonitor`, SSH/askPass, external diff/merge drivers, and repository/included `filter.<name>.(smudge|clean|process)` commands, absolute-only `PATH` sanitization (dropping `.`/relative/empty entries), and **cleanup refusal while any synchronous or async task holds the worktree lease or any job/subprocess group is `running` / `unsettled`**.
+- **Scope & digest boundaries**: `candidate_digest` (SHA-256 over binary worktree/index diffs + `dir_fd`/`O_NOFOLLOW`-anchored untracked files) and `allowed_paths` verification intentionally fail closed on `--assume-unchanged` / `--skip-worktree` (including sparse-checkout `S` flags), untracked nested Git repositories, and modified or populated `160000` gitlink/submodule directories (clean, uninitialized empty submodule directories in fresh worktrees pass normally).
 - **Lifecycle semantics (Sync vs Detached)**:
   - **Synchronous calls (`ask`, `review`, `task`)** settle their subprocess group (`SIGTERM` → 3s → `SIGKILL`) on timeout, cancellation, MCP EOF, or SIGTERM; synchronous worktree tasks (`*_task`) also hold a shared worktree `flock` lease during execution (blocking concurrent `worktree_cleanup`).
   - **Detached async jobs (`*_task_start`)** hand off prompts to the detached worker via an immediately unlinked anonymous `0600` file descriptor inherited as `stdin` (zero named-file residue even on `SIGKILL`, and no pipe-buffer deadlock under the global dispatch lock), settle BOTH supervisor and any already-spawned independent CLI process group on launch failure (keeping the job `unsettled` and blocking cleanup unless all processes are confirmed dead), intentionally survive MCP client EOF, reserve concurrency slots atomically via a dispatch lock, and are settled by their timeout or explicit `*_task_cancel`. If a background supervisor dies unexpectedly, `cli_group_state()` classifies the CLI process group into three states: **`dead`** (no live members or leader PID reused with mismatched birth identity — never signaled), **`owned`** (exact leader identity match or live UID-owned descendant carrying this job's `AI_BRIDGE_JOB_ID` in its real kernel environment via `/proc/<pid>/environ` on Linux or `sysctl KERN_PROCARGS2` `envp` on macOS, never `argv` — marked `unsettled`, blocking cleanup until `*_task_cancel` settles the group via `SIGTERM` → `SIGKILL`), or **`unknown`** (missing birth identity on a live group, unverifiable members, or `ps` failure — stays `unsettled`, blocking BOTH automatic signals and cleanup).

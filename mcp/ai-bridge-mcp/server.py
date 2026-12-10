@@ -37,6 +37,9 @@ PATH_PROP = prop('string', minLength=1, description='Existing absolute directory
 TASK = dict(COMMON, repo_path=PATH_PROP, base_ref=prop('string', default='HEAD'),
             branch_name=prop('string', description='Owned ai-bridge/ or ai-bridge- branch'),
             worktree_root=PATH_PROP, keep_worktree=prop('boolean', default=True),
+            allowed_paths=prop('array', minItems=1, maxItems=64,
+                               items=prop('string', minLength=1, maxLength=256),
+                               description='Optional repo-relative file/directory prefixes allowed for edits'),
             timeout_sec=prop('number', exclusiveMinimum=0, maximum=1800, default=600))
 ASK = dict(COMMON, cwd=PATH_PROP,
            timeout_sec=prop('number', exclusiveMinimum=0, maximum=900, default=180))
@@ -75,6 +78,9 @@ for _engine in runner.ENGINES:
     _review_props = {'cwd': PATH_PROP, 'base': prop('string'), 'commit': prop('string'),
                      'uncommitted': prop('boolean'), 'model': COMMON['model'], _ek: COMMON[_ek],
                      'instructions': prop('string', maxLength=131072),
+                     'expected_digest': prop('string', minLength=71, maxLength=71,
+                                             pattern=r'^sha256:[a-f0-9]{64}$',
+                                             description='Optional candidate_digest from task output; fails fast on mismatch'),
                      'timeout_sec': prop('number', exclusiveMinimum=0, maximum=900, default=240)}
     TOOLS.extend([
         tool(_engine + '_ask', f'Ask {_engine} in a read-only sandbox. Recursive bridge calls are refused.',
@@ -141,13 +147,26 @@ def validate(spec, values):
         kind = rule['type']
         if ((kind == 'string' and (not isinstance(value, str) or '\x00' in value)) or
             (kind == 'boolean' and not isinstance(value, bool)) or
-            (kind == 'number' and (isinstance(value, bool) or not isinstance(value, (int, float))))):
+            (kind == 'number' and (isinstance(value, bool) or not isinstance(value, (int, float)))) or
+            (kind == 'array' and not isinstance(value, list))):
             raise runner.BridgeError('invalid type for ' + key)
         if kind == 'string':
             if len(value) < rule.get('minLength', 0) or len(value) > rule.get('maxLength', 131072):
                 raise runner.BridgeError('invalid length for ' + key)
+            if 'pattern' in rule and not re.fullmatch(rule['pattern'], value):
+                raise runner.BridgeError('invalid format for ' + key)
             if key in ('model', 'base', 'base_ref', 'commit') and (not value or value.startswith('-') or '\n' in value):
                 raise runner.BridgeError('invalid option value for ' + key)
+        if kind == 'array':
+            if len(value) < rule.get('minItems', 0) or len(value) > rule.get('maxItems', 64):
+                raise runner.BridgeError('invalid length for ' + key)
+            item_rule = rule.get('items', {})
+            for item in value:
+                if item_rule.get('type') == 'string':
+                    if not isinstance(item, str) or '\x00' in item:
+                        raise runner.BridgeError('invalid element type for ' + key)
+                    if len(item) < item_rule.get('minLength', 0) or len(item) > item_rule.get('maxLength', 256):
+                        raise runner.BridgeError('invalid element length for ' + key)
         if 'enum' in rule and value not in rule['enum']:
             raise runner.BridgeError('invalid value for ' + key)
         if kind == 'number':
@@ -172,15 +191,30 @@ def review(engine, a, cancel):
         if target == 'commit' and not re.fullmatch(r'[a-fA-F0-9]{7,40}', a['commit']):
             raise runner.BridgeError('commit must be a 7-40 character hex SHA')
         value = worktree.git(cwd, 'rev-parse', '--verify', '--end-of-options', a[target] + '^{commit}')
+    before = worktree.candidate_digest(cwd, target=target, ref=value)
+    if a.get('expected_digest') and before['candidate_digest'] != a['expected_digest']:
+        raise runner.BridgeError('candidate_digest mismatch before review')
     if engine == 'codex' and not a.get('instructions'):
-        return runner.codex_review_exec(cwd, timeout, target, value=value,
-                                        model=model, reasoning_effort=effort, cancel=cancel)
-    scope = ('changes introduced by commit ' + value if target == 'commit' else
-             'changes compared with base ' + value if target == 'base' else 'uncommitted changes')
-    extra = ('\n' + a['instructions']) if a.get('instructions') else ''
-    prompt = CONTRACT + 'Independently review ' + scope + '. Do not implement fixes.' + extra
-    result = runner.run_engine(engine, prompt, cwd, timeout, model=model, effort=effort, write=False, cancel=cancel)
-    result['review'] = result.pop('answer', '')
+        result = runner.codex_review_exec(cwd, timeout, target, value=value,
+                                          model=model, reasoning_effort=effort, cancel=cancel)
+    else:
+        scope = ('changes introduced by commit ' + value if target == 'commit' else
+                 'changes compared with base ' + value if target == 'base' else 'uncommitted changes')
+        extra = ('\n' + a['instructions']) if a.get('instructions') else ''
+        prompt = CONTRACT + 'Independently review ' + scope + '. Do not implement fixes.' + extra
+        result = runner.run_engine(engine, prompt, cwd, timeout, model=model, effort=effort, write=False, cancel=cancel)
+        result['review'] = result.pop('answer', '')
+    after = worktree.candidate_digest(cwd, target=target, ref=value)
+    if after['candidate_digest'] != before['candidate_digest']:
+        result.update(
+            ok=False,
+            candidate_mutated=True,
+            candidate_digest_before=before['candidate_digest'],
+            candidate_digest_after=after['candidate_digest'],
+            error='candidate mutated during review; review receipt invalidated',
+        )
+    else:
+        result.update(before)
     return result
 
 
@@ -210,25 +244,66 @@ def execute(name, a, cancel=None):
         raise runner.BridgeError('opencode write tasks require AI_BRIDGE_ALLOW_UNSANDBOXED_WRITE=1')
     if engine == 'deepseek' and not os.environ.get('AI_BRIDGE_DEEPSEEK_WRITE_PROFILE', '').strip():
         raise runner.BridgeError('deepseek write tasks require explicit AI_BRIDGE_DEEPSEEK_WRITE_PROFILE')
-    record = worktree.create(a['repo_path'], a.get('base_ref', 'HEAD'), a.get('branch_name'), a.get('worktree_root'))
+    record = worktree.create(a['repo_path'], a.get('base_ref', 'HEAD'), a.get('branch_name'),
+                             a.get('worktree_root'), allowed_paths=a.get('allowed_paths'))
     result = dict(ok=False, exit_code=None, timed_out=False, duration_ms=0,
                   worktree_path=record['worktree_path'], branch_name=record['branch_name'], base_sha=record['base_sha'])
+    if record.get('allowed_paths'):
+        result['allowed_paths'] = record['allowed_paths']
+    scope_note = ('\nAllowed write paths: ' + ', '.join(record['allowed_paths'])
+                  if record.get('allowed_paths') else '')
     try:
         with worktree.hold_lease(record['worktree_path']):
             try:
-                result.update(runner.run_engine(
-                    engine, prompt + '\nOnly edit this isolated worktree: ' + record['worktree_path'],
-                    record['worktree_path'], a.get('timeout_sec', 600),
-                    model=model, effort=effort, write=True, cancel=cancel))
-                result['summary'] = result.pop('answer', '')
+                worktree.begin_run(record['worktree_path'])
             except Exception:
+                result.update(ok=False, error='failed to persist conservative worktree state before launch')
+                return result
+            spawned = {'pid': None}
+            run_unsettled = True
+            unsettled_pgid = None
+
+            def _on_spawn(pid):
+                spawned['pid'] = pid
+                worktree.record_run_pgid(record['worktree_path'], pid)
+
+            try:
+                result.update(runner.run_engine(
+                    engine, prompt + '\nOnly edit this isolated worktree: ' + record['worktree_path'] + scope_note,
+                    record['worktree_path'], a.get('timeout_sec', 600),
+                    model=model, effort=effort, write=True, cancel=cancel, on_spawn=_on_spawn))
+                result['summary'] = result.pop('answer', '')
+                run_unsettled = bool(result.get('unsettled'))
+                unsettled_pgid = result.get('unsettled_pgid') or spawned['pid']
+            except Exception:
+                run_unsettled = spawned['pid'] is not None
+                unsettled_pgid = spawned['pid']
                 result.update(ok=False, error='task runner failed; worktree identity retained for recovery')
+                if run_unsettled:
+                    result['unsettled'] = True
+                    result['unsettled_pgid'] = unsettled_pgid
+            finally:
+                try:
+                    worktree.end_run(record['worktree_path'], unsettled=run_unsettled, pgid=unsettled_pgid)
+                except Exception:
+                    run_unsettled = True
+                    result['ok'] = False
+                    result['unsettled'] = True
+                    if unsettled_pgid:
+                        result['unsettled_pgid'] = unsettled_pgid
+                    if 'error' not in result:
+                        result['error'] = 'failed to persist worktree state; owned worktree retained'
             try:
                 result.update(worktree.stats(record))
             except Exception:
-                result.update(ok=False, error='worktree statistics failed; worktree identity retained for recovery')
+                result['ok'] = False
+                if not result.get('unsettled'):
+                    result['error'] = 'worktree statistics failed; worktree identity retained for recovery'
     finally:
-        if not a.get('keep_worktree', True):
+        if result.get('unsettled'):
+            result.update(ok=False, cleaned=False,
+                          cleanup_error='subprocess group unsettled; owned worktree retained')
+        elif not a.get('keep_worktree', True):
             try:
                 worktree.cleanup(record['repo_path'], record['worktree_path'], record['branch_name'])
                 result['cleaned'] = True

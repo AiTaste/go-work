@@ -472,7 +472,10 @@ def _settle_launch_failure(job_id, proc, worker_ident=''):
     (blocking cleanup) unless every process group is confirmed dead.
     """
     if proc is not None:
-        runner.stop_group(proc)
+        try:
+            runner.stop_group(proc)
+        except runner.BridgeError:
+            pass
         try:
             proc.wait(timeout=3)
         except subprocess.TimeoutExpired:
@@ -525,7 +528,8 @@ def start(engine, arguments, contract):
         if running_count() >= max_concurrent_jobs():
             raise runner.BridgeError('max concurrent jobs reached; wait or cancel active jobs first')
         record = worktree.create(arguments['repo_path'], arguments.get('base_ref', 'HEAD'),
-                                 arguments.get('branch_name'), arguments.get('worktree_root'), checkout=False)
+                                 arguments.get('branch_name'), arguments.get('worktree_root'),
+                                 checkout=False, allowed_paths=arguments.get('allowed_paths'))
         now = time.time()
         data = dict(job_id=job_id, engine=engine, status='running', phase='preparing',
                     model=model, reasoning_effort=effort, started_at=datetime.datetime.now(
@@ -533,8 +537,12 @@ def start(engine, arguments, contract):
                     recent_events=[], changed_files_count=0, timeout_sec=timeout,
                     title=task_title(arguments.get('title'), engine=engine, job_id=job_id),
                     **{key: record[key] for key in ('repo_path', 'worktree_path', 'branch_name', 'base_sha')})
+        if record.get('allowed_paths'):
+            data['allowed_paths'] = record['allowed_paths']
+        scope_note = ('\nAllowed write paths: ' + ', '.join(record['allowed_paths'])
+                      if record.get('allowed_paths') else '')
         payload = dict(record=record, prompt=contract + '\n' + arguments['prompt'] +
-                       '\nOnly edit this isolated worktree: ' + record['worktree_path'],
+                       '\nOnly edit this isolated worktree: ' + record['worktree_path'] + scope_note,
                        keep_worktree=arguments.get('keep_worktree', True))
         proc = None
         pfd = None
@@ -562,8 +570,11 @@ def start(engine, arguments, contract):
                     pass
             _settle_launch_failure(job_id, proc, worker_ident=data.get('worker_identity', ''))
             raise runner.BridgeError('background launch failed; owned worktree retained for recovery')
-    return dict(ok=True, **{key: data[key] for key in ('job_id', 'status', 'worktree_path',
-                'branch_name', 'base_sha', 'model', 'reasoning_effort', 'started_at')})
+    ret = dict(ok=True, **{key: data[key] for key in ('job_id', 'status', 'worktree_path',
+               'branch_name', 'base_sha', 'model', 'reasoning_effort', 'started_at')})
+    if data.get('allowed_paths'):
+        ret['allowed_paths'] = data['allowed_paths']
+    return ret
 
 
 class Progress:
@@ -610,28 +621,21 @@ class Progress:
 
 
 def changed_count(record):
-    path, base = record['worktree_path'], record['base_sha']
-    git_cfg = worktree.git_config_args(path)
-    args = (['git', *git_cfg, '-C', path, 'diff', '--no-ext-diff', '--no-textconv', '--name-only', '-z', base, '--'],
-            ['git', *git_cfg, '-C', path, 'ls-files', '--others', '--exclude-standard', '-z'])
-    names = set()
-    env = worktree.safe_git_env()
-    for argv in args:
-        value = subprocess.run(argv, stdout=subprocess.PIPE, stderr=subprocess.DEVNULL,
-                               timeout=2, env=env)
-        if value.returncode:
-            raise runner.BridgeError('file count unavailable')
-        names.update(name for name in value.stdout.split(b'\0') if name)
-    return len(names)
+    return len(worktree.changed_files(record['worktree_path'], record['base_sha'], timeout=2))
 
 
 def compact_result(result):
     limits = {'summary': SUMMARY_LIMIT, 'diff_stat': 4000, 'status_short': 4000}
     output = {key: result[key] for key in ('head_sha', 'log_path', 'cleaned', 'cleanup_error',
-              'error', 'exit_code', 'timed_out') if key in result}
+              'error', 'exit_code', 'timed_out', 'unsettled', 'unsettled_pgid',
+              'candidate_digest', 'changed_files_count',
+              'out_of_scope_count', 'scope_ok') if key in result}
     for key, limit in limits.items():
         output[key] = result.get(key, '')[:limit]
     output['commits'] = [line[:200] for line in result.get('commits', [])[:20]]
+    for list_key in ('changed_files', 'allowed_paths', 'out_of_scope_files'):
+        if list_key in result and isinstance(result[list_key], list):
+            output[list_key] = [str(item)[:300] for item in result[list_key][:worktree.MAX_REPORTED_FILES]]
     return output
 
 
@@ -655,6 +659,7 @@ def worker(job_id, payload, stop):
             update(job_id, phase=phase, recent_events=list(events))
 
     def record_cli_pid(pid):
+        worktree.record_run_pgid(record['worktree_path'], pid)
         update(job_id, cli_pid=pid, cli_identity=identity(pid))
 
     def monitor():
@@ -667,8 +672,11 @@ def worker(job_id, payload, stop):
                 pass
 
     thread = threading.Thread(target=monitor, daemon=True)
+    began = False
     try:
         with worktree.hold_lease(record['worktree_path']):
+            worktree.begin_run(record['worktree_path'])
+            began = True
             if data.get('cancel_requested'):
                 stop.set()
             remaining = max(.001, deadline - time.monotonic())
@@ -687,24 +695,42 @@ def worker(job_id, payload, stop):
                     cancel=stop, progress=Progress(emit) if data['engine'] == 'codex' else None,
                     on_spawn=record_cli_pid)
                 result['summary'] = result.pop('answer', '')
-            terminal = ('cancelled' if stop.is_set() else 'timed_out' if result.get('timed_out') else
-                        'done' if result.get('ok') and result.get('summary') else 'failed')
+            if result.get('unsettled'):
+                terminal = 'unsettled'
+            else:
+                terminal = ('cancelled' if stop.is_set() else 'timed_out' if result.get('timed_out') else
+                            'done' if result.get('ok') and result.get('summary') else 'failed')
     except Exception:
         result.update(ok=False, error='background runner failed; raw details suppressed')
-        terminal = 'cancelled' if stop.is_set() else 'failed'
+        terminal = 'unsettled' if result.get('unsettled') else ('cancelled' if stop.is_set() else 'failed')
     finally:
         monitor_stop.set()
         if thread.ident:
             thread.join(5)
+        if began:
+            try:
+                if terminal != 'unsettled' and cli_group_state(load(job_id)) != 'dead':
+                    terminal = 'unsettled'
+                worktree.end_run(record['worktree_path'],
+                                 unsettled=(terminal == 'unsettled'),
+                                 pgid=result.get('unsettled_pgid') or load(job_id).get('cli_pid'))
+            except Exception:
+                terminal = 'unsettled'
+                result['ok'] = False
+                result['unsettled'] = True
         update(job_id, phase='finishing')
         try:
             result.update(worktree.stats(record))
             update(job_id, changed_files_count=changed_count(record))
         except Exception:
-            result.update(error='worktree statistics unavailable; identity retained')
+            if not result.get('unsettled'):
+                result.update(error='worktree statistics unavailable; identity retained')
             if terminal == 'done':
                 terminal = 'failed'
-        if not payload['keep_worktree']:
+        if terminal == 'unsettled':
+            result.update(ok=False, unsettled=True, cleaned=False,
+                          cleanup_error='subprocess group unsettled; owned worktree retained')
+        elif not payload['keep_worktree']:
             try:
                 worktree.cleanup(record['repo_path'], record['worktree_path'], record['branch_name'],
                                  allow_active_job=True)
@@ -718,10 +744,15 @@ def worker(job_id, payload, stop):
                 'job_id': job_id, 'status': terminal, 'engine': data['engine']})
         with locked(job_id):
             current = load(job_id)
-            if current.get('cancel_requested') or stop.is_set():
+            if terminal != 'unsettled' and (current.get('cancel_requested') or stop.is_set()):
                 terminal = 'cancelled'
+            if terminal == 'unsettled' and result.get('unsettled_pgid') and not current.get('cli_pid'):
+                current['cli_pid'] = result['unsettled_pgid']
             atomic(job_path(job_id).with_suffix('.result.json'), compact_result(result))
-            current.update(status=terminal, phase=terminal, finished_epoch=time.time(), updated_at=time.time())
+            patch = dict(status=terminal, phase=terminal, updated_at=time.time())
+            if terminal != 'unsettled':
+                patch['finished_epoch'] = time.time()
+            current.update(patch)
             atomic(job_path(job_id), current)
 
 
@@ -786,6 +817,10 @@ def _settle_pgroup(pgid):
         os.killpg(pgid, signal.SIGTERM)
     except ProcessLookupError:
         return True
+    except PermissionError:
+        if not _pgroup_has_live_members(pgid):
+            return True
+        return False
     deadline = time.monotonic() + 3
     while time.monotonic() < deadline:
         if not _pgroup_has_live_members(pgid):
@@ -795,6 +830,8 @@ def _settle_pgroup(pgid):
         os.killpg(pgid, signal.SIGKILL)
     except ProcessLookupError:
         return True
+    except PermissionError:
+        return not _pgroup_has_live_members(pgid)
     deadline = time.monotonic() + 2
     while time.monotonic() < deadline:
         if not _pgroup_has_live_members(pgid):
