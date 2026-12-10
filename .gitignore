@@ -4,3 +4,32 @@ __pycache__/
 .venv/
 local/
 artifacts/
+
+# Local environment; publish only deliberately sanitized templates.
+.env
+.env.*
+!.env.example
+!.env.sample
+!.env.template
+
+# Private keys and credentials.
+*.pem
+*.key
+*.p12
+*.pfx
+id_rsa
+id_ed25519
+.ssh/
+.aws/
+credentials*.json
+service-account*.json
+
+# Personal IDE settings and disposable caches.
+.idea/
+.vscode/
+.pytest_cache/
+.mypy_cache/
+.ruff_cache/
+.cache/
+.coverage
+htmlcov/
