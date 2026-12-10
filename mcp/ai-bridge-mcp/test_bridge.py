@@ -2665,6 +2665,41 @@ class DashboardTests(unittest.TestCase):
         self.assertIn('topic-194', output)
         self.assertNotIn('topic-193', output)
 
+    def test_dashboard_history_limit_all_and_brief(self):
+        rows = {}
+        ordered_ids = []
+        for i in range(100):
+            jid = '%032x' % i
+            ordered_ids.append(jid)
+            rows[jid] = dict(job_id=jid, title='topic-' + str(i), status='done', phase='done',
+                             started_epoch=1700000000 + i, finished_epoch=1700000500 + i,
+                             branch_name='ai-bridge/test', model='example-model',
+                             reasoning_effort='high', changed_files_count=0, recent_events=[])
+        with tempfile.TemporaryDirectory(prefix='ai-bridge-watch-history-') as root:
+            root_path = Path(root)
+            for i, jid in enumerate(ordered_ids):
+                path = root_path / (jid + '.json')
+                path.write_text('{}')
+                os.utime(path, (1700000000 + i, 1700000000 + i))
+            (root_path / 'recent.json').write_text(json.dumps(list(reversed(ordered_ids))[:64]))
+            with mock.patch.object(jobs, 'directory', return_value=root_path), \
+                 mock.patch.object(jobs, 'load', side_effect=lambda jid: rows[jid]), \
+                 mock.patch.object(jobs, 'reconcile', side_effect=lambda jid: rows[jid]):
+                limited = watch.render(limit=20)
+                everything = watch.render(limit=None, brief=True)
+                beyond_index = watch.render(limit=80, brief=True)
+        self.assertIn('Latest 20 jobs', limited)
+        self.assertEqual(limited.count('  Start: '), 20)
+        self.assertIn('topic-80', limited)
+        self.assertNotIn('topic-79', limited)
+        self.assertIn('All 100 jobs', everything)
+        self.assertIn('topic-0', everything)
+        self.assertNotIn('  Start: ', everything)
+        self.assertEqual(sum(1 for line in everything.splitlines() if 'topic-' in line), 100)
+        self.assertEqual(sum(1 for line in beyond_index.splitlines() if 'topic-' in line), 80)
+        self.assertIn('topic-20', beyond_index)
+        self.assertNotIn('topic-19', beyond_index)
+
     def test_title_redaction_and_bounds(self):
         text = 'fix login /Users/alice/secret 10.0.0.1 \x1b[31mAPI_TOKEN="private secret" password=hunter2 Basic dXNlcjpwYXNz Bearer abcdef https://user:pass@example.com/foo sk-abcdef123456'
         title = jobs.sanitize_title(text)

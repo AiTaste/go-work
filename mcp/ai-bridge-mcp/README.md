@@ -31,7 +31,7 @@ Zero-dependency (Python 3.9+ standard library only; **POSIX / macOS / Linux** �
 
 ```bash
 # 1. Clone a pinned release once (if you only ran `npx skills add AiTaste/go-work`):
-git clone --branch v1.3.0 --depth 1 https://github.com/AiTaste/go-work.git "$HOME/.local/share/go-work"
+git clone --branch v1.3.1 --depth 1 https://github.com/AiTaste/go-work.git "$HOME/.local/share/go-work"
 
 # 2. Expose Tier 1 sealed OS-sandboxed engines:
 python3 "$HOME/.local/share/go-work/mcp/ai-bridge-mcp/server.py" --mode codex,claude
@@ -90,6 +90,10 @@ chmod +x "$HOME/.local/share/go-work/mcp/ai-bridge-mcp/watch.py"
 # Run live dashboard (or snapshot once):
 ai-bridge-watch
 ai-bridge-watch --once
+
+# History: newest N jobs, or every job on disk as one line each
+ai-bridge-watch -n 20
+ai-bridge-watch --all --brief --once
 ```
 
 ## Optional Full-Access Host Landing (Dangerous, Off by Default)
@@ -126,7 +130,7 @@ agy mcp add --env AI_BRIDGE_ALLOW_FULL_ACCESS=1 ai-codex -- python3 "$HOME/.loca
   - **Synchronous calls (`ask`, `review`, `task`)** settle their subprocess group (`SIGTERM` → 3s → `SIGKILL`) on timeout, cancellation, MCP EOF, or SIGTERM; synchronous worktree tasks (`*_task`) also hold a shared worktree `flock` lease during execution (blocking concurrent `worktree_cleanup`).
   - **Detached async jobs (`*_task_start`)** hand off prompts to the detached worker via an immediately unlinked anonymous `0600` file descriptor inherited as `stdin` (zero named-file residue even on `SIGKILL`, and no pipe-buffer deadlock under the global dispatch lock), settle BOTH supervisor and any already-spawned independent CLI process group on launch failure (keeping the job `unsettled` and blocking cleanup unless all processes are confirmed dead), intentionally survive MCP client EOF, reserve concurrency slots atomically via a dispatch lock, and are settled by their timeout or explicit `*_task_cancel`. If a background supervisor dies unexpectedly, `cli_group_state()` classifies the CLI process group into three states: **`dead`** (no live members or leader PID reused with mismatched birth identity — never signaled), **`owned`** (exact leader identity match or live UID-owned descendant carrying this job's `AI_BRIDGE_JOB_ID` in its real kernel environment via `/proc/<pid>/environ` on Linux or `sysctl KERN_PROCARGS2` `envp` on macOS, never `argv` — marked `unsettled`, blocking cleanup until `*_task_cancel` settles the group via `SIGTERM` → `SIGKILL`), or **`unknown`** (missing birth identity on a live group, unverifiable members, or `ps` failure — stays `unsettled`, blocking BOTH automatic signals and cleanup).
 - **Metadata & CLI-storage boundary**:
-  - Bridge logs (`~/.local/state/ai-bridge-mcp/logs/`, `0700`/`0600`) store safe metadata only. Default job titles are neutral (`<engine>-task-<id>`), and process identity records store only UID, PGID, and birth timestamp (`ps -o stat=,uid=,pgid=,lstart=`, never argv/prompts). Detached job final summaries (bounded to 8,000 chars) are persisted separately in `0600` `<job_id>.result.json` receipts. `jobs.start()` maintains a bounded `recent.json` index (latest 64 job IDs) so `watch.py` reads the index directly without scanning the jobs directory (falling back to directory scan and parsing at most 64 JSON receipts only for unindexed legacy state directories).
+  - Bridge logs (`~/.local/state/ai-bridge-mcp/logs/`, `0700`/`0600`) store safe metadata only. Default job titles are neutral (`<engine>-task-<id>`), and process identity records store only UID, PGID, and birth timestamp (`ps -o stat=,uid=,pgid=,lstart=`, never argv/prompts). Detached job final summaries (bounded to 8,000 chars) are persisted separately in `0600` `<job_id>.result.json` receipts. `jobs.start()` maintains a bounded `recent.json` index (latest 64 job IDs) so `watch.py` reads the index directly without scanning the jobs directory (falling back to directory scan and parsing at most 64 JSON receipts only for unindexed legacy state directories). `-n N` above 64 or `--all` deliberately scans the full jobs directory for history.
   - `codex` and `claude` pass prompts over `stdin` and disable session persistence (`--ephemeral` / `--no-session-persistence`). Upstream CLIs that take prompt via argv (`agy`, `opencode`, `dsh`) or persist their own local session history follow their respective CLI storage behavior; `HOME` is still passed so CLIs can read their own auth stores.
 
 ## Run Unit Tests

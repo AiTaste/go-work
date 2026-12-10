@@ -56,7 +56,7 @@ Execute these steps in order:
 2. **Fetch a pinned release of `ai-bridge-mcp` into a stable user path** *(macOS/Linux, Python >= 3.9, Git >= 2.30)*:
    - If `$HOME/.local/share/go-work/mcp/ai-bridge-mcp/server.py` does not exist, clone the pinned release tag (never an unpinned floating branch without user consent):
      ```bash
-     git clone --branch v1.3.0 --depth 1 https://github.com/AiTaste/go-work.git "$HOME/.local/share/go-work"
+     git clone --branch v1.3.1 --depth 1 https://github.com/AiTaste/go-work.git "$HOME/.local/share/go-work"
      ```
    - *(Always install to `$HOME/.local/share/go-work` by default—do not point the MCP config at a temporary project checkout unless the user explicitly asks to develop against a local checkout. Users who want a specific commit or newer release tag can verify and switch tags explicitly.)*
 3. **Auto-detect target CLI & non-standard `PATH`**:

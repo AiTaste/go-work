@@ -1,5 +1,8 @@
 #!/usr/bin/env python3
-"""Live local terminal dashboard for ai-bridge-mcp detached jobs (--once for snapshot)."""
+"""Live local terminal dashboard for ai-bridge-mcp detached jobs.
+
+Examples: ai-bridge-watch (latest 6, live) | -n 20 | --all --brief --once (full history list)
+"""
 import argparse
 import datetime
 import os
@@ -50,41 +53,58 @@ def timestamp(value, fallback=None):
         return 'unknown'
 
 
-def render(color=False):
-    recent_ids = jobs.load_recent_ids()
+DEFAULT_LIMIT = 6
+
+
+def scan_job_ids(limit=None):
+    """Return job IDs from the state directory, newest file first (None = every job on disk)."""
+    candidates = []
+    for path in jobs.directory().glob('*.json'):
+        if not jobs.JOB_ID.fullmatch(path.stem):
+            continue
+        try:
+            candidates.append((path.stat().st_mtime, path.stem))
+        except OSError:
+            continue
+    candidates.sort(reverse=True)
+    return [job_id for _, job_id in (candidates if limit is None else candidates[:limit])]
+
+
+def render(color=False, limit=DEFAULT_LIMIT, brief=False):
+    """Render the newest `limit` jobs (None = full history from every job file on disk)."""
+    recent_ids = jobs.load_recent_ids() if limit is not None and limit <= jobs.RECENT_INDEX_LIMIT else None
     if recent_ids is not None:
         job_ids = recent_ids
     else:
-        candidates = []
-        for path in jobs.directory().glob('*.json'):
-            if not jobs.JOB_ID.fullmatch(path.stem):
-                continue
-            try:
-                candidates.append((path.stat().st_mtime, path.stem))
-            except OSError:
-                continue
-        candidates.sort(reverse=True)
-        job_ids = [job_id for _, job_id in candidates[:jobs.RECENT_INDEX_LIMIT]]
+        job_ids = scan_job_ids(None if limit is None else max(limit, jobs.RECENT_INDEX_LIMIT))
     rows = []
     for job_id in job_ids:
         try:
             rows.append(jobs.load(job_id))
         except (ValueError, OSError):
             continue
-    recent = sorted(rows, key=lambda r: (r.get('started_epoch', 0), r['job_id']), reverse=True)[:6]
+    ordered = sorted(rows, key=lambda r: (r.get('started_epoch', 0), r['job_id']), reverse=True)
+    recent = ordered if limit is None else ordered[:limit]
 
     def tint(text, role):
         return paint(text, role, color)
 
+    scope = 'All %d jobs' % len(recent) if limit is None else 'Latest %d jobs' % limit
     lines = [tint('◆ ai-bridge-mcp Live Task Dashboard', 'heading') + '  ' +
              tint(datetime.datetime.now().strftime('%Y-%m-%d %H:%M:%S'), 'muted'),
-             tint('Refreshes every 1s · Ctrl+C to quit · Latest 6 jobs (newest first)', 'muted'), '']
+             tint('Refreshes every 1s · Ctrl+C to quit · %s (newest first)' % scope, 'muted'), '']
     for row in recent:
         try:
             row = jobs.reconcile(row['job_id'])
         except Exception:
             pass
         elapsed = max(0, row.get('finished_epoch', time.time()) - row['started_epoch'])
+        if brief:
+            lines.append(tint(timestamp(row.get('started_epoch'), row.get('started_at')), 'muted') + '  ' +
+                         tint('%-9s' % PHASES.get(row['status'], safe(row['status'])), row['status']) + ' ' +
+                         tint('%6s' % ('%dm%02ds' % divmod(int(elapsed), 60)), 'muted') + '  ' +
+                         tint(safe(row['job_id'])[:8], 'muted') + '  ' + tint(task_subject(row), 'title'))
+            continue
         events = row['recent_events'][-3:]
         actions = tint(' -> ', 'muted').join(tint(safe(event), 'muted' if i < len(events) - 1 else row['status'])
                     for i, event in enumerate(events)) or tint('no events yet', 'muted')
@@ -106,18 +126,33 @@ def render(color=False):
     return '\n'.join(lines)
 
 
+def positive_int(value):
+    try:
+        number = int(value)
+    except ValueError:
+        raise argparse.ArgumentTypeError('must be a positive integer')
+    if number < 1:
+        raise argparse.ArgumentTypeError('must be a positive integer')
+    return number
+
+
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument('--once', action='store_true', help='Print once and exit')
     parser.add_argument('--color', choices=('auto', 'always', 'never'), default='auto', help='ANSI color mode')
+    parser.add_argument('-n', '--limit', type=positive_int, default=DEFAULT_LIMIT,
+                        help='Show the newest N jobs (default %d)' % DEFAULT_LIMIT)
+    parser.add_argument('-a', '--all', action='store_true', help='Show full job history from the state directory')
+    parser.add_argument('-b', '--brief', action='store_true', help='One line per job (handy with --all)')
     args = parser.parse_args()
+    limit = None if args.all else args.limit
     color = args.color == 'always' or (args.color == 'auto' and sys.stdout.isatty() and
                                       'NO_COLOR' not in os.environ and os.environ.get('TERM') != 'dumb')
     try:
         while True:
             if not args.once and sys.stdout.isatty():
                 print('\033[2J\033[H', end='')
-            print(render(color=color), flush=True)
+            print(render(color=color, limit=limit, brief=args.brief), flush=True)
             if args.once:
                 break
             time.sleep(1)
