@@ -31,7 +31,7 @@ Zero-dependency (Python 3.9+ standard library only; **POSIX / macOS / Linux** â€
 
 ```bash
 # 1. Clone a pinned release once (if you only ran `npx skills add AiTaste/go-work`):
-git clone --branch v1.3.1 --depth 1 https://github.com/AiTaste/go-work.git "$HOME/.local/share/go-work"
+git clone --branch v1.3.2 --depth 1 https://github.com/AiTaste/go-work.git "$HOME/.local/share/go-work"
 
 # 2. Expose Tier 1 sealed OS-sandboxed engines:
 python3 "$HOME/.local/share/go-work/mcp/ai-bridge-mcp/server.py" --mode codex,claude
@@ -65,7 +65,7 @@ claude mcp add ai-codex -- python3 "$HOME/.local/share/go-work/mcp/ai-bridge-mcp
 | Variable | Purpose | Default |
 |---|---|---|
 | `AI_BRIDGE_<ENGINE>_BIN` | Explicit path to CLI executable or wrapper script | Auto-discovered on `PATH` |
-| `AI_BRIDGE_<ENGINE>_MODEL` | Default model override | Table above |
+| `AI_BRIDGE_<ENGINE>_MODEL` | Default model override; `cli-default` passes no model flag so the CLI resolves its own default model (Codex still skips user `config.toml`; not supported for `opencode`, whose effort rides on the model name). The same value works as a per-call `model` | Table above |
 | `AI_BRIDGE_<ENGINE>_EFFORT` | Default effort (`low`/`medium`/`high`/`xhigh`) | `high` |
 | `AI_BRIDGE_WORKTREE_ROOT` | Parent directory for owned worktrees (must be ignored if inside repo, or under UID-owned tmp root) | `<repo>/local/worktrees.noindex` if ignored, else `<tmp>/ai-bridge-worktrees-<uid>` |
 | `AI_BRIDGE_STATE_DIR` | Private state/logs/manifests directory (`0700`, UID-owned, no symlinks) | `~/.local/state/ai-bridge-mcp` |

@@ -371,6 +371,40 @@ class BridgeTests(unittest.TestCase):
                          ('deepseek/deepseek-flash-max#high', 'high'))
         self.assertEqual(runner.selection('agy', 'gemini-4-neon-high', 'xhigh'), ('gemini-4-neon-xhigh', 'xhigh'))
 
+    def test_cli_default_model_sentinel_omits_model_flag(self):
+        with mock.patch.dict(os.environ, {'AI_BRIDGE_CLAUDE_MODEL': 'cli-default'}):
+            self.assertEqual(runner.selection('claude'), ('cli-default', 'high'))
+        self.assertEqual(runner.selection('agy', 'cli-default', 'xhigh'), ('cli-default', 'xhigh'))
+        with self.assertRaises(runner.BridgeError):
+            runner.selection('codex', 'cli-default', 'max')
+        opts = runner.codex_options('cli-default', 'medium')
+        self.assertFalse(any(o.startswith('model=') for o in opts))
+        self.assertIn('model_reasoning_effort="medium"', opts)
+        self.assertIn('model="gpt-6.1-sol"', runner.codex_options('gpt-6.1-sol', 'high'))
+        seen = {}
+
+        def fake(engine, args, cwd, timeout, stdin='', cancel=None, **kw):
+            seen[engine] = (args, kw.get('extra_env') or {})
+            if engine == 'claude':
+                return {'ok': True}, {'stdout': json.dumps({'result': 'ok'})}
+            return {'ok': True}, {'stdout': 'ok'}
+        env = {'AI_BRIDGE_ALLOW_OPENCODE_APP_POLICY': '1', 'AI_BRIDGE_DEEPSEEK_READONLY_PROFILE': 'ro'}
+        with mock.patch.object(runner, 'run_cli', side_effect=fake), mock.patch.dict(os.environ, env):
+            r = runner.claude_exec('q', str(self.root), 10, model='cli-default')
+            self.assertEqual(r['model'], 'cli-default')
+            runner.agy_exec('q', str(self.root), 10, model='cli-default')
+            with self.assertRaises(runner.BridgeError):
+                runner.opencode_exec('q', str(self.root), 10, model='cli-default')
+            runner.deepseek_exec('q', str(self.root), 10, model='cli-default')
+        self.assertNotIn('opencode', seen)
+        for engine in ('claude', 'agy'):
+            args = seen[engine][0]
+            self.assertNotIn('--model', args, engine)
+            self.assertFalse(any(isinstance(a, str) and 'cli-default' in a for a in args), engine)
+        self.assertIn('--effort', seen['claude'][0])
+        self.assertNotIn('DEEPSEEK_MODEL', seen['deepseek'][1])
+        self.assertEqual(seen['deepseek'][1]['DEEPSEEK_EFFORT'], 'high')
+
     def test_model_effort_injection_refused(self):
         for model in ('-m', 'x;whoami', 'x\n-c bad', '$(id)', 'a/../b', 'a//b', 'x"'):
             with self.assertRaises(runner.BridgeError):

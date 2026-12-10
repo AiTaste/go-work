@@ -26,6 +26,12 @@ STATE = Path(os.environ.get('AI_BRIDGE_STATE_DIR', str(HOME / '.local/state/ai-b
 MAX_OUTPUT = 4 * 1024 * 1024
 EFFORTS = ('low', 'medium', 'high', 'xhigh')
 MODEL_PATTERN = re.compile(r'[A-Za-z0-9][A-Za-z0-9._/:#-]{0,127}\Z')
+CLI_DEFAULT = 'cli-default'
+
+
+def model_flag(flag, model):
+    """Return [flag, model], or [] for the cli-default sentinel."""
+    return [] if model == CLI_DEFAULT else [flag, model]
 SAFE_TOKEN = re.compile(r'[A-Za-z0-9._-]{1,64}\Z')
 
 ENGINES = ('codex', 'agy', 'claude', 'opencode', 'deepseek')
@@ -144,6 +150,9 @@ def selection(engine, model=None, effort=None):
         raise BridgeError('model must match [A-Za-z0-9][A-Za-z0-9._/:#-]{0,127} without .. or //')
     if effort not in EFFORTS:
         raise BridgeError('effort must be low, medium, high or xhigh')
+    if model == CLI_DEFAULT:
+        # Sentinel: pass no model flag so the CLI uses its own default model.
+        return model, effort
     if engine == 'agy':
         families = {'gemini-4-neon': EFFORTS, 'gemini-4-hydrogen': EFFORTS,
                     'gemini-4-carbon': EFFORTS[:3], 'claude-opus-5-5': EFFORTS[:3],
@@ -158,8 +167,8 @@ def selection(engine, model=None, effort=None):
 
 
 def codex_options(model, effort):
-    return ['--ignore-user-config', '--ignore-rules',
-            '-c', 'model=' + json.dumps(model),
+    model_args = [] if model == CLI_DEFAULT else ['-c', 'model=' + json.dumps(model)]
+    return ['--ignore-user-config', '--ignore-rules'] + model_args + [
             '-c', 'model_reasoning_effort=' + json.dumps(effort)]
 
 
@@ -530,7 +539,7 @@ def agy_exec(prompt, cwd, timeout, model=None, effort=None, write=False, cancel=
                 'permissions': {'deny': deny}, 'allowNonWorkspaceAccess': False,
                 'enableTerminalSandbox': True,
                 'toolPermission': 'proceed-in-sandbox'}
-    args += ['--settings', json.dumps(settings), '--model', model, '--effort', effort, '-p=' + prompt]
+    args += ['--settings', json.dumps(settings)] + model_flag('--model', model) + ['--effort', effort, '-p=' + prompt]
     kw = {'on_spawn': on_spawn} if on_spawn else {}
     result, output = run_cli('agy', args, cwd, timeout, cancel=cancel, **kw)
     result.update(model=model, effort=effort)
@@ -560,8 +569,7 @@ def claude_exec(prompt, cwd, timeout, model=None, effort=None, write=False, canc
     model, effort = selection('claude', model, effort)
     args = ['-p', '--output-format', 'json', '--no-session-persistence',
             '--strict-mcp-config', '--disable-slash-commands',
-            '--permission-prompts', 'none',
-            '--model', model, '--effort', effort]
+            '--permission-prompts', 'none'] + model_flag('--model', model) + ['--effort', effort]
     if full_access:
         # Operator opted into no-sandbox landing: hooks/user settings stay sealed, permissions bypassed.
         args += ['--setting-sources', '', '--settings', json.dumps({'disableAllHooks': True}),
@@ -645,6 +653,10 @@ def opencode_exec(prompt, cwd, timeout, model=None, effort=None, write=False, ca
     if write and os.environ.get('AI_BRIDGE_ALLOW_UNSANDBOXED_WRITE') != '1':
         raise BridgeError('opencode write tasks require AI_BRIDGE_ALLOW_UNSANDBOXED_WRITE=1 '
                           '(OpenCode has no OS kernel sandbox for shell commands)')
+    if model == CLI_DEFAULT:
+        # OpenCode carries effort only as a "<model>#<effort>" suffix; refuse rather than drop it silently.
+        raise BridgeError('opencode does not support model "cli-default" (effort travels in <model>#<effort>); '
+                          'pass an explicit model')
     effective_model = model if '#' in model else model + '#' + effort
     ro_perms = {
         '*': 'deny',
@@ -708,7 +720,9 @@ def deepseek_exec(prompt, cwd, timeout, model=None, effort=None, write=False, ca
     if not SAFE_TOKEN.fullmatch(profile):
         raise BridgeError('invalid ' + env_var + ' value')
     args = ['--profile', profile, prompt]
-    extra_env = {'DEEPSEEK_MODEL': model, 'DEEPSEEK_EFFORT': effort}
+    extra_env = {'DEEPSEEK_EFFORT': effort}
+    if model != CLI_DEFAULT:
+        extra_env['DEEPSEEK_MODEL'] = model
     kw = {'on_spawn': on_spawn} if on_spawn else {}
     result, output = run_cli('deepseek', args, cwd, timeout, cancel=cancel, extra_env=extra_env, **kw)
     result.update(model=model, effort=effort)
