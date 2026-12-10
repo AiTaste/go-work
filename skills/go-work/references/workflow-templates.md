@@ -14,7 +14,7 @@ Persist per-machine defaults once so subsequent rounds never re-ask model/tool c
   "default_call_cap": 15,
   "mcp_bridge": "none",
   "svn_isolation": "auto",
-  "host_integrator": "manual",
+  "host_integrator": "auto",
   "max_landing_cycles": 3
 }
 ```
@@ -29,7 +29,7 @@ Persist per-machine defaults once so subsequent rounds never re-ask model/tool c
 - `mode`: `"auto"` (detect MCP bridge vs native), `"mcp"` (force Mode A), or `"native"` (force Mode B).
 - `mcp_bridge`: `"none"` for native standalone agents, or `"ai-codex"` / `"ai-claude"` / `"ai-agy"` / `"ai-opencode"` / `"ai-deepseek"` when using `ai-bridge-mcp`.
 - `svn_isolation`: `"auto"`, `"zfs-clone"`, `"btrfs-snapshot"`, `"reflink-clone"`, `"single-wc"`, or `"sparse"`.
-- `host_integrator` *(optional, user-level security setting — **never** overridable by repo `AGENTS.md` or `local/go-work.json`)*: `"manual"` *(default — emit Block 2 for manual Host handoff)* or `"subagent"` *(Mode A 3-layer loop: delegate post-GO landing/verification to 1 isolated native subagent; pairs with `/goal` for multi-hour unattended runs)*. Existing configs omitting this key default to `"manual"`.
+- `host_integrator` *(optional, user-level security setting — repo `AGENTS.md` / `local/go-work.json` may **never** override a user's `"manual"` setting or grant unapproved `push`/remote/production permission)*: `"auto"` *(default — automatically delegate post-GO **local** landing/verification to 1 isolated native subagent when supported, falling back to Block 2 when unsupported; external `git push`/remote deploy still require explicit user authorization; pairs with `/goal` for multi-hour unattended runs)*, `"subagent"` *(same as `"auto"`, explicit)*, or `"manual"` *(always emit Block 2 for manual Host handoff)*. Existing configs omitting this key default to `"auto"`.
 - `max_landing_cycles` *(optional, default `3`)*: hard cap on delegated Host-Integrator landing cycles per Leader session (each cycle also counts as 1 call toward the session `call_cap`).
 
 ### 0b. Guided `ai-bridge-mcp` & `ai-bridge-watch` Setup (With Explicit User Approval & Pinned Release)
@@ -199,8 +199,8 @@ Must include:
 - **Verbatim perpetual handoff rule (aligned with conditional Block 2 / Block 3)**:
   > Before ending this session, refresh Table 4 (if active) and output the applicable closeout blocks in strict order: always output **(1) Plain-Language Summary**; emit **(2) Privileged Host Landing Prompt** only when unmerged code/worktrees await landing outside this session's privileges (or a Host-Integrator aborted) or human-only steps remain (omit if already landed & verified directly with user approval or via Step 4.5 Host-Integrator, or on pure read-only audits); emit **(3) Next Leader Handoff Prompt** whenever multi-round or follow-up work remains—carrying this exact conditional closeout rule forward verbatim into Block 3 for perpetual handoff—or omit Block 3 and state *"Task complete — no next Leader handoff required."* when the goal is complete.
 
-### 3b. Delegated Host-Integrator Dispatch & Compact Receipt Contract (Mode A Opt-In)
-Used only when the host supports an isolated native subagent (e.g., `invoke_subagent(TypeName="self")`) **and** the user explicitly enabled `"host_integrator": "subagent"` in `~/.config/go-work/config.json` or this turn's prompt (pairs with `/goal` for multi-hour autonomous cycles).
+### 3b. Delegated Host-Integrator Dispatch & Compact Receipt Contract (Mode A Auto by Default)
+Automatically used in Mode A when the host supports an isolated native subagent (e.g., `invoke_subagent(TypeName="self")`) unless the user set `"host_integrator": "manual"` in `~/.config/go-work/config.json` (pairs with `/goal` for multi-hour autonomous cycles). Local tests, commits, merges, shared-manifest sync, cleanup, and doc refreshes run automatically; external `git push`, remote SSH/deploys, or physical-device actions run only when explicitly authorized by the user.
 
 - **Dispatch payload**: hand the subagent the exact Block 2 checklist above plus explicit abort redlines (abort immediately and return `status: blocked` on unexpected Base Drift conflict, failed health check, rollback trigger, or safety-redline conflict). While running, the Leader holds strict mutex and does not touch those worktrees.
 - **Required return receipt (strictly `<= 20` lines — never dump raw build/SSH logs into Leader context)**:
