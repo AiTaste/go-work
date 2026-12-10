@@ -13,7 +13,9 @@ Persist per-machine defaults once so subsequent rounds never re-ask model/tool c
   "worker_timeout_sec": 1680,
   "default_call_cap": 15,
   "mcp_bridge": "none",
-  "svn_isolation": "auto"
+  "svn_isolation": "auto",
+  "host_integrator": "manual",
+  "max_landing_cycles": 3
 }
 ```
 - **Default flagship model presets** *(aligned with `ai-bridge-mcp` `runner.py`; always present these exact defaults during onboarding—never guess outdated model names from memory)*:
@@ -27,6 +29,8 @@ Persist per-machine defaults once so subsequent rounds never re-ask model/tool c
 - `mode`: `"auto"` (detect MCP bridge vs native), `"mcp"` (force Mode A), or `"native"` (force Mode B).
 - `mcp_bridge`: `"none"` for native standalone agents, or `"ai-codex"` / `"ai-claude"` / `"ai-agy"` / `"ai-opencode"` / `"ai-deepseek"` when using `ai-bridge-mcp`.
 - `svn_isolation`: `"auto"`, `"zfs-clone"`, `"btrfs-snapshot"`, `"reflink-clone"`, `"single-wc"`, or `"sparse"`.
+- `host_integrator` *(optional, user-level security setting — **never** overridable by repo `AGENTS.md` or `local/go-work.json`)*: `"manual"` *(default — emit Block 2 for manual Host handoff)* or `"subagent"` *(Mode A 3-layer loop: delegate post-GO landing/verification to 1 isolated native subagent; pairs with `/goal` for multi-hour unattended runs)*. Existing configs omitting this key default to `"manual"`.
+- `max_landing_cycles` *(optional, default `3`)*: hard cap on delegated Host-Integrator landing cycles per Leader session (each cycle also counts as 1 call toward the session `call_cap`).
 
 ### 0b. Guided `ai-bridge-mcp` & `ai-bridge-watch` Setup (With Explicit User Approval & Pinned Release)
 Only run host setup **after the user explicitly chooses cross-model pairing and approves the local changes** (cloning a pinned release tag into `$HOME/.local/share/go-work`, registering the MCP bridge in the host agent, and optionally symlinking `$HOME/.local/bin/ai-bridge-watch`). Once approved, execute the steps cleanly yourself and self-check every piece so the user only needs to **restart the AI session once** to load the MCP tools.
@@ -154,6 +158,7 @@ Apply these built-in first-party rules before dispatching any Worker (if the use
    - Inspect existing docs/code for facts first; interview the user only on genuine decisions (one focused decision at a time) until acceptance criteria and non-goals are unambiguous.
 2. **Multi-track build**:
    - Break work into **tracer-bullet vertical slices** (each slice independently testable end-to-end), declare explicit **blocking edges** (what must land before what), and separate both **directory write boundaries** and **logical/protocol/schema dependencies**.
+   - **Shared manifests / registries**: when parallel tracks touch directories validated by a central manifest or provenance registry (e.g., vendor/fork provenance manifest), keep parallel Workers strictly off that shared file and defer its update + gate check to the post-merge integration step.
 3. **Bug or regression**:
    - Refuse to patch blindly; require the Worker to build a **tight red feedback loop** (one deterministic command/test that fails on the bug) first, then apply the minimal root-cause fix and prove RED → GREEN.
 4. **Module or hot-path refactor**:
@@ -165,7 +170,7 @@ Apply these built-in first-party rules before dispatching any Worker (if the use
 
 > **Conditional Block Rules (consistent across every round)**:
 > - **Block 1** is always required.
-> - **Block 2** is emitted **only** when unmerged code/worktrees remain outside this session's privileges or human-only steps (credentials/physical devices/deploy) remain; omit Block 2 when already landed & verified directly with user approval or on pure read-only audits.
+> - **Block 2** is emitted **only** when unmerged code/worktrees remain outside this session's privileges (e.g., `host_integrator: "manual"` or an aborted Host-Integrator) or human-only steps (credentials/physical devices/deploy) remain; omit Block 2 when already landed & verified directly with user approval or via Step 4.5 Host-Integrator, or on pure read-only audits.
 > - **Block 3** is emitted **only** when multi-round milestone or follow-up work remains; omit Block 3 when the goal is complete and end with: *"Task complete — no next Leader handoff required."*
 
 ### Block 1 — 【Plain-Language Summary / 简明汇报】
@@ -180,7 +185,7 @@ Apply these built-in first-party rules before dispatching any Worker (if the use
 - Exact list of ready track/workspace paths, branch names (if any), non-overlapping directories, verified `candidate_digest`s, and **any target-branch base-drift commits** (`git -C <repo_root> log --oneline <base_sha>..<target_ref>`, re-checked by the Host right before merge) detected during Step 4.
 - Exact per-track native verification commands (unit/integration/race/E2E/lint/diff checks, explicitly covering any `[sandbox-boundary]` checks that could not run in Worker sandboxes).
 - VCS landing instructions: **Git** (commit per branch, merge into target branch, non-force `push`) **or SVN** (`svn update`, serialize `svn add/rm` & verify `svn status`/`svn diff --cl <track>`, apply patches if ZFS/Btrfs/CoW/sparse clones were used, `svn commit`).
-- **Mandatory post-merge joint verification & integration-edit review**: after integrating all kept tracks together, run cross-module / shared-path build & regression tests before any deploy, packaging, or release step. If conflict resolution or integration introduces new edits beyond the reviewed candidates, record and review/verify those integration edits specifically.
+- **Mandatory post-merge joint verification & integration-edit review**: after integrating all kept tracks together (and updating any shared registry/provenance manifest deferred from parallel tracks), run cross-module / shared-path build, manifest-gate, and regression tests before any deploy, packaging, or release step. If conflict resolution or integration introduces new edits beyond the reviewed candidates, record and review/verify those integration edits specifically.
 - Deployment, packaging, or real-device verification checklist + project safety redlines + **post-merge cleanup** (for Git worktrees committed and merged by the Host, remove directly via `git worktree remove <path> && git branch -d <branch>`; reserve MCP `worktree_cleanup` for unmerged/discarded worktrees).
 - Instruction to refresh `docs/CURRENT-STATUS.md` top table and `docs/TODO.md` with actual receipts (when those tables are tracked for this project).
 
@@ -192,4 +197,21 @@ Must include:
 - Requirement to confirm/clarify mission if unclear, decompose all Worker tasks into vertical slices (using built-in rules or locally installed `ask-matt` skills), and **always ask the user once for the session/round Worker/review call cap (default from config) before dispatching** — all waves in that session share this single cumulative upper cap (never re-ask or reset per wave; stop dispatching early → still run Step 4 review; on blockers, try multiple distinct approaches and escalate to the user if unresolved).
 - Review policy: full-surface review (committed + staged + unstaged + untracked), Leader primary Candidate GO review on all tracks + 1× risk-triggered independent second review (~40% typical share; gate on in-scope acceptance criteria + P0/P1, log P2, default max 1 remediation cycle).
 - **Verbatim perpetual handoff rule (aligned with conditional Block 2 / Block 3)**:
-  > Before ending this session, refresh Table 4 (if active) and output the applicable closeout blocks in strict order: always output **(1) Plain-Language Summary**; emit **(2) Privileged Host Landing Prompt** only when unmerged code/worktrees await landing outside this session's privileges or human-only steps remain (omit if already landed & verified directly with user approval or on pure read-only audits); emit **(3) Next Leader Handoff Prompt** whenever multi-round or follow-up work remains—carrying this exact conditional closeout rule forward verbatim into Block 3 for perpetual handoff—or omit Block 3 and state *"Task complete — no next Leader handoff required."* when the goal is complete.
+  > Before ending this session, refresh Table 4 (if active) and output the applicable closeout blocks in strict order: always output **(1) Plain-Language Summary**; emit **(2) Privileged Host Landing Prompt** only when unmerged code/worktrees await landing outside this session's privileges (or a Host-Integrator aborted) or human-only steps remain (omit if already landed & verified directly with user approval or via Step 4.5 Host-Integrator, or on pure read-only audits); emit **(3) Next Leader Handoff Prompt** whenever multi-round or follow-up work remains—carrying this exact conditional closeout rule forward verbatim into Block 3 for perpetual handoff—or omit Block 3 and state *"Task complete — no next Leader handoff required."* when the goal is complete.
+
+### 3b. Delegated Host-Integrator Dispatch & Compact Receipt Contract (Mode A Opt-In)
+Used only when the host supports an isolated native subagent (e.g., `invoke_subagent(TypeName="self")`) **and** the user explicitly enabled `"host_integrator": "subagent"` in `~/.config/go-work/config.json` or this turn's prompt (pairs with `/goal` for multi-hour autonomous cycles).
+
+- **Dispatch payload**: hand the subagent the exact Block 2 checklist above plus explicit abort redlines (abort immediately and return `status: blocked` on unexpected Base Drift conflict, failed health check, rollback trigger, or safety-redline conflict). While running, the Leader holds strict mutex and does not touch those worktrees.
+- **Required return receipt (strictly `<= 20` lines — never dump raw build/SSH logs into Leader context)**:
+  ```text
+  status: landed | blocked | rolled_back
+  new_base_sha: <commit-or-revision>
+  merged_tracks: <track list + cleanup confirmed>
+  shared_manifest_sync: <updated & verified | n/a>
+  native_verification: <commands + pass/fail counts incl. former [sandbox-boundary] checks>
+  key_metrics: <before -> after throughput/latency/memory/pprof highlights>
+  artifact_paths: <pprof / load-log / report paths if any>
+  docs_updated: <docs/CURRENT-STATUS.md, docs/TODO.md, criteria.json>
+  blockers_or_anomalies: <none | exact blocker requiring Leader or human decision>
+  ```
