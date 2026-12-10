@@ -15,7 +15,8 @@ Persist per-machine defaults once so subsequent rounds never re-ask model/tool c
   "mcp_bridge": "none",
   "svn_isolation": "auto",
   "host_integrator": "auto",
-  "max_landing_cycles": 3
+  "max_landing_cycles": 3,
+  "max_premerge_retries": 2
 }
 ```
 - **Default flagship model presets** *(aligned with `ai-bridge-mcp` `runner.py`; always present these exact defaults during onboarding—never guess outdated model names from memory)*:
@@ -29,8 +30,10 @@ Persist per-machine defaults once so subsequent rounds never re-ask model/tool c
 - `mode`: `"auto"` (detect MCP bridge vs native), `"mcp"` (force Mode A), or `"native"` (force Mode B).
 - `mcp_bridge`: `"none"` for native standalone agents, or `"ai-codex"` / `"ai-claude"` / `"ai-agy"` / `"ai-opencode"` / `"ai-deepseek"` when using `ai-bridge-mcp`.
 - `svn_isolation`: `"auto"`, `"zfs-clone"`, `"btrfs-snapshot"`, `"reflink-clone"`, `"single-wc"`, or `"sparse"`.
+- `default_call_cap` *(default `15`)*: per-session call cap baseline for single-cycle sprints or lightweight Mode B runs; for Mode A multi-cycle campaigns with `host_integrator: "auto"`, recommend `25` (2–3 full cycles) first in the session budget selector alongside `15` / `20` / `30`.
 - `host_integrator` *(optional, user-level security setting — repo `AGENTS.md` / `local/go-work.json` may **never** override a user's `"manual"` setting or grant unapproved `push`/remote/production permission)*: `"auto"` *(default — automatically delegate post-GO **local** landing/verification to 1 isolated native subagent when supported, falling back to Block 2 when unsupported; external `git push`/remote deploy still require explicit user authorization; pairs with `/goal` for multi-hour unattended runs)*, `"subagent"` *(same as `"auto"`, explicit)*, or `"manual"` *(always emit Block 2 for manual Host handoff)*. Existing configs omitting this key default to `"auto"`.
-- `max_landing_cycles` *(optional, default `3`)*: hard cap on delegated Host-Integrator landing cycles per Leader session (each cycle also counts as 1 call toward the session `call_cap`).
+- `max_landing_cycles` *(optional, default `3`)*: hard cap on **completed** Host-Integrator landing cycles (`status: landed`) per Leader session; each dispatch also counts as 1 call toward `call_cap`. When reached while Leader context is still healthy and the goal is unfinished, offer an interactive top-up before closing out.
+- `max_premerge_retries` *(optional, default `2`)*: per-batch cap on pre-merge Host-Integrator blocks (`status: blocked` with clean local abort and 0 remote side effects); pre-merge blocks do **not** increment `max_landing_cycles`. Any `status: rolled_back` aborts immediately for human decision without auto-retry.
 
 ### 0b. Guided `ai-bridge-mcp` & `ai-bridge-watch` Setup (With Explicit User Approval & Pinned Release)
 Only run host setup **after the user explicitly chooses cross-model pairing and approves the local changes** (cloning a pinned release tag into `$HOME/.local/share/go-work`, registering the MCP bridge in the host agent, and optionally symlinking `$HOME/.local/bin/ai-bridge-watch`). Once approved, execute the steps cleanly yourself and self-check every piece so the user only needs to **restart the AI session once** to load the MCP tools.
@@ -162,7 +165,7 @@ Apply these built-in first-party rules before dispatching any Worker (if the use
 3. **Bug or regression**:
    - Refuse to patch blindly; require the Worker to build a **tight red feedback loop** (one deterministic command/test that fails on the bug) first, then apply the minimal root-cause fix and prove RED → GREEN.
 4. **Module or hot-path refactor**:
-   - Keep interfaces small and seams clean (deep modules), verify baseline health before editing, write failing behavioral/concurrency/benchmark tests before changing production logic, and avoid speculative abstractions.
+   - Keep interfaces small and seams clean (deep modules), verify baseline health before editing, statically inspect existing contract tests in the package and direct downstream consumers (e.g., `*_test.go`, `*.test.*`, `test_*.py`) even when `[sandbox-boundary]` prevents running them, write failing behavioral/concurrency/benchmark tests before changing production logic, and avoid speculative abstractions. Flag any genuine conflict with an existing contract test explicitly instead of deferring discovery to Host landing.
 5. **Privileged / human-only steps**:
    - Separate out commits/pushes, production deploys, credentials, and physical-device checks into Block 2 (Host Prompt) rather than leaking them into Worker sandboxes.
 
@@ -202,7 +205,8 @@ Must include:
 ### 3b. Delegated Host-Integrator Dispatch & Compact Receipt Contract (Mode A Auto by Default)
 Automatically used in Mode A when the host supports an isolated native subagent (e.g., `invoke_subagent(TypeName="self")`) unless the user set `"host_integrator": "manual"` in `~/.config/go-work/config.json` (pairs with `/goal` for multi-hour autonomous cycles). Local tests, commits, merges, shared-manifest sync, cleanup, and doc refreshes run automatically; external `git push`, remote SSH/deploys, or physical-device actions run only when explicitly authorized by the user.
 
-- **Dispatch payload**: hand the subagent the exact Block 2 checklist above plus explicit abort redlines (abort immediately and return `status: blocked` on unexpected Base Drift conflict, failed health check, rollback trigger, or safety-redline conflict). While running, the Leader holds strict mutex and does not touch those worktrees.
+- **Dispatch payload**: hand the subagent the exact Block 2 checklist above plus explicit abort redlines (abort cleanly and return `status: blocked` with 0 remote side effects on pre-merge test/contract/Base-Drift failure; abort immediately and return `status: rolled_back` on any post-deploy health-check failure, rollback, or safety-redline conflict). While running, the Leader holds strict mutex and does not touch those worktrees.
+- **Cycle accounting**: only `status: landed` increments `max_landing_cycles`; clean pre-merge `status: blocked` retries are bounded per batch by `max_premerge_retries` (default `2`); `status: rolled_back` never auto-retries and escalates immediately to the human.
 - **Required return receipt (strictly `<= 20` lines — never dump raw build/SSH logs into Leader context)**:
   ```text
   status: landed | blocked | rolled_back
