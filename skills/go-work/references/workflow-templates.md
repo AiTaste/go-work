@@ -35,6 +35,19 @@ Persist per-machine defaults once so subsequent rounds never re-ask model/tool c
 - `max_landing_cycles` *(optional, default `3`)*: hard cap on **completed** Host-Integrator landing cycles (`status: landed`) per Leader session; each dispatch also counts as 1 call toward `call_cap`. When reached while Leader context is still healthy and the goal is unfinished, offer an interactive top-up before closing out.
 - `max_premerge_retries` *(optional, default `2`)*: per-batch cap on pre-merge Host-Integrator blocks (`status: blocked` with clean local abort and 0 remote side effects); pre-merge blocks do **not** increment `max_landing_cycles`. Any `status: rolled_back` aborts immediately for human decision without auto-retry.
 
+### 0a. First-Run Plain-Language Onboarding (No Config File Yet)
+- **Plain words only**: speak everyday language in the user's language; never expose internal jargon or raw config keys ("Mode A", "Mode B", `mode=auto`, `mcp_bridge=none`, `timeout=1680s`, `svn_isolation`).
+- **Interactive selector UI is mandatory when available**: present the questions through the host's multiple-choice tool (`ask_question`, `AskUserQuestion`, `request_user_input`); fall back to short plain text only when the host has none. Never dump a long text wall asking the user to type choices back.
+- Keep options short, concrete, and tailored to the active host and detected local CLIs; the selector's built-in "Other / Write-in" covers custom models, proxy/wrapper scripts, and sandbox network opt-in. Ask at most **2 questions**:
+  1. **How do you want to work?**
+     - **Use my current AI tool directly** *(simplest, ready now, zero setup)*: current AI plans, delegates to native subagents/workspaces, and reviews → saves `mode: "native"`, `mcp_bridge: "none"`.
+     - **Pair two AI tools across models** *(current AI plans & reviews while a paired CLI codes in isolated worktrees; I install & register the bridge and live dashboard for you, then you restart once)* → saves `mode: "mcp"` and the chosen bridge (e.g., `ai-codex`, `ai-claude`, `ai-agy`).
+  2. **Preferred models**: 2–3 concise options built from the exact flagship presets in §0 (never guess or invent outdated model names), with one short parenthetical that Other/Write-in covers custom wrappers, sandbox network testing, or another model.
+     - Planning/review (`leader_model`): the active high-reasoning session model (e.g., `gemini-4-neon-high` on Antigravity, `gpt-6.1-sol` (`high`) on Codex, `claude-opus-5-5` (`high`) on Claude Code).
+     - Coding worker (`worker_model` / `worker_reasoning`, default effort `high`): the §0 preset for the chosen engine.
+- Silently fill the remaining defaults (`worker_timeout_sec: 1680`, `default_call_cap: 15`, `svn_isolation: "auto"`, `host_integrator: "auto"`, `max_landing_cycles: 3`, `max_premerge_retries: 2`). Ask about SVN isolation **only** when the active repository is SVN; never mention SVN on a Git repo.
+- Save to `~/.config/go-work/config.json`. If the user chose cross-model pairing and the bridge tools are not loaded, confirm once before modifying host MCP config, then run §0b yourself (clone the pinned release tag, detect CLI/PATH, register MCP, symlink `ai-bridge-watch`, self-check), leaving the user exactly **one** step: restart the AI session once. Show manual commands only when shell execution is unavailable or fails.
+
 ### 0b. Guided `ai-bridge-mcp` & `ai-bridge-watch` Setup (With Explicit User Approval & Pinned Release)
 Only run host setup **after the user explicitly chooses cross-model pairing and approves the local changes** (cloning a pinned release tag into `$HOME/.local/share/go-work`, registering the MCP bridge in the host agent, and optionally symlinking `$HOME/.local/bin/ai-bridge-watch`). Once approved, execute the steps cleanly yourself and self-check every piece so the user only needs to **restart the AI session once** to load the MCP tools.
 
@@ -106,7 +119,7 @@ Use this gate immediately whenever a Worker CLI, model, MCP bridge, or native su
 | 1 | VCS-tracked (Git/SVN) | Fixed | `AGENTS.md` | Engineering rules, project safety redlines (secrets, live environments, protected hosts), canonical build/test commands, handoff & release checks |
 | 2 | VCS-tracked (Git/SVN) | Fixed | `docs/CURRENT-STATUS.md` (top table) | **Single source of truth**: latest baseline commit/revision, live deployment/client versions & PIDs, acceptance boundaries |
 | 3 | VCS-tracked (Git/SVN) | Fixed | `docs/TODO.md` | Unified backlog, known defects, release queue, closed items |
-| 4 | Local (VCS-ignored) | Fixed (checkpoint on dispatch + refresh at closeout) | `local/master-handoff-YYYYMMDD.md` | Leader handoff memo: strategic progress, dispatched wave checkpoints (`job_id`/`branch`/`base_sha`/`allowed_paths`/deps), key metrics/hotspots, `round_metrics`, runtime/VCS rules, ready tracks & `candidate_digest`s, `rounds_since_retro`, next priorities |
+| 4 | Local (VCS-ignored) | Fixed (checkpoint on dispatch + refresh at closeout) | `local/master-handoff-YYYYMMDD.md` | Leader handoff memo: strategic progress, dispatched wave checkpoints (`job_id`/`branch`/`base_sha`/`allowed_paths`/deps), key metrics/hotspots, `round_metrics`, runtime/VCS rules, ready tracks & `candidate_digest`s, review verdicts, active Table 5 pointer, `rounds_since_retro`, next priorities |
 | 5 | Local (VCS-ignored) | **Phase-specific** (replace when milestone ends) | `local/<phase-table>.md` *(e.g. `local/load-nodes.md`, `local/release-matrix.md`)* | Current milestone ops table: environment topology, non-secret connection commands, phase checklists & node redlines |
 
 ### Cold-Start Initializer Procedure (New or Unconfigured Project)
@@ -162,6 +175,7 @@ Apply these built-in first-party rules before dispatching any Worker (if the use
 2. **Multi-track build**:
    - Break work into **tracer-bullet vertical slices** (each slice independently testable end-to-end), declare explicit **blocking edges** (what must land before what), and separate both **directory write boundaries** and **logical/protocol/schema dependencies**.
    - **Shared manifests / registries**: when parallel tracks touch directories validated by a central manifest or provenance registry (e.g., vendor/fork provenance manifest), keep parallel Workers strictly off that shared file and defer its update + gate check to the post-merge integration step.
+   - **Runtime test resources**: local `git worktree` + OS sandbox isolates files and processes, not a separate cloud VM. Require parallel Workers to use ephemeral/disjoint ports (`:0`), isolated temp dirs (`TMPDIR` / `t.TempDir()`), and isolated test DBs/namespaces; serialize or defer shared exclusive resources (physical devices, singleton services, shared test accounts) to Host landing.
 3. **Bug or regression**:
    - Refuse to patch blindly; require the Worker to build a **tight red feedback loop** (one deterministic command/test that fails on the bug) first, then apply the minimal root-cause fix and prove RED → GREEN.
 4. **Module or hot-path refactor**:
@@ -180,6 +194,7 @@ Apply these built-in first-party rules before dispatching any Worker (if the use
 - Baseline & lightweight `round_metrics` (`calls_used / cap`, `elapsed`, `rework_count`, `review_p0p1_caught`, `split_conflicts`).
 - Per-track plain-language summary: root cause / change, measured numbers (before → after), machine scope check (`scope_ok` / `out_of_scope_files`), review verdict (Leader primary + `Full` vs `Scoped/Partial` independent review if run, bound `candidate_digest`, acceptance completeness, P0/P1 status & any logged P2), and explicit unverified boundaries (tagging verified sandbox-only failures clearly as `[sandbox-boundary]`, never as broken code baselines).
 - Clear status note: this closes **round handoff** (or **single-round complete** when no Host landing or follow-up remains), not final delivery until Host landing & verification finish.
+- Host-Integrator or direct landing receipts, when the batch already landed this session.
 - Optional 1-line `/retro` nudge (only when triggered: milestone sign-off, round hit timeout/blocker/avoidable friction, `rounds_since_retro >= 5`, or major model upgrade).
 
 ### Block 2 — 【Privileged Host Landing Prompt / 宿主收尾 Prompt】
@@ -195,6 +210,7 @@ Apply these built-in first-party rules before dispatching any Worker (if the use
 ### Block 3 — 【Next Leader Handoff Prompt / 下一任总控接力 Prompt】
 Must include:
 - Activation cue: follow `go-work` skill (load `~/.config/go-work/config.json` + optional `local/go-work.json`, auto-select Mode A / Mode B, discover Git / SVN root & target branch dynamically).
+- Updated baseline commit/revision, VCS root & target branch, and next-round priorities.
 - Exact 5-table read list (Tables 1–4 + current Table 5 path, plus `local/<phase>-criteria.json` if active) and matching VCS baseline verification command.
 - Handoff readiness note: explicitly state any pending Host-landing tracks in Table 4 so the next Leader checks for Host receipts before dispatching overlapping or dependent work.
 - Requirement to confirm/clarify mission if unclear, decompose all Worker tasks into vertical slices (using built-in rules or locally installed `ask-matt` skills), and **always ask the user once for the session/round Worker/review call cap (default from config) before dispatching** — all waves in that session share this single cumulative upper cap (never re-ask or reset per wave; stop dispatching early → still run Step 4 review; on blockers, try multiple distinct approaches and escalate to the user if unresolved).
@@ -220,3 +236,20 @@ Automatically used in Mode A when the host supports an isolated native subagent 
   docs_updated: <docs/CURRENT-STATUS.md, docs/TODO.md, criteria.json>
   blockers_or_anomalies: <none | exact blocker requiring Leader or human decision>
   ```
+
+## 4. VCS Command Matrix (Git vs SVN)
+
+Discover the root (`git rev-parse --show-toplevel` / `svn info`) and the actual target branch dynamically; never assume `main`.
+
+| Operation | Git | SVN |
+|---|---|---|
+| **Baseline check** | `git status -sb && git log -n 6 --oneline --decorate HEAD && git worktree list` | `svn info && svn status && svn log -l 6` |
+| **`local/` ignore & untracked check** | `git check-ignore -q local/ && [ -z "$(git ls-files local/)" ]` | `svn propget svn:ignore <repo-root>` contains `local`, and `local/` has no versioned entries |
+| **Parallel isolation** | Isolated `git worktree`s + disjoint directory & semantic ownership | See SVN strategies below |
+| **Full review surface** | `git status --short`, `git diff <base>` (committed + staged + unstaged), **plus every untracked new file** | `svn status`, `svn diff`, **plus every unversioned/added new file** |
+| **Host land & cleanup** | Commit per branch, merge into target branch, post-merge joint verification, non-force `push`, clean worktrees | `svn update`, verify `svn status` / `svn diff`, joint verification, `svn commit` / merge, clean extra working copies / clones / snapshots |
+
+**Large-SVN parallel isolation** (never full-copy large repos; pick by OS/FS, recorded as `svn_isolation`):
+- **(a) Snapshot / CoW clone**: Linux ZFS `zfs snapshot` + `zfs clone`, or a Btrfs subvolume snapshot (O(1), ~0 disk); macOS APFS `cp -c -R`; XFS `cp --reflink=always -a`. Never `--reflink=auto` on ext4.
+- **(b) Single working copy + disjoint dirs**: Workers do file edits and isolated-output builds only; serialize `svn add/rm/mv/propset` to avoid `.svn/wc.db` locks; group per-track diffs/commits via `svn changelist <track>`.
+- **(c) Sparse checkout**: `svn checkout --depth empty` plus only the needed subtrees.
