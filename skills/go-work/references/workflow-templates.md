@@ -105,7 +105,7 @@ Use this gate immediately whenever a Worker CLI, model, MCP bridge, or native su
 2. **Explain Plainly (Zero Jargon)**:
    - State which tool/model/bridge failed, the exact observed symptom (e.g., Codex quota exhausted / `ai-codex` MCP unreachable), which tracks already finished, and which tracks are still pending.
 3. **Ask the Human via Interactive Selector UI** *(use `ask_question` / `AskUserQuestion` / `request_user_input` whenever available; tailor options to tools actually present on the machine)*:
-   - **Option 1 — Switch to another available Worker engine / model** *(e.g., switch to Claude Code `claude-opus-5-5 (high)` or a substitute model; clarify whether this is for this session only or should also update `~/.config/go-work/config.json`)*.
+   - **Option 1 — Switch to another available Worker engine / model** *(e.g., switch to Claude Code `claude-opus-5-5 (high)` or a substitute model; clarify whether this is for this session only or should also update `~/.config/go-work/config.json`)*. If the configured preset model name itself is rejected (renamed upstream or not in the user's plan): in Mode A, omitting `model` does not help because the bridge falls back to `AI_BRIDGE_<ENGINE>_MODEL` or its built-in preset, so ask the user for a valid model name to pass explicitly (or to set `AI_BRIDGE_<ENGINE>_MODEL` at MCP registration, then restart), or switch to native execution with the user's confirmation; when driving a CLI directly (Mode B), the CLI's own default model is also an option. Offer to update `worker_model` in `config.json` permanently.
    - **Option 2 — Temporarily continue natively with the current AI (this session only)** *(execute remaining tracks in isolated Git worktrees / SVN workspaces directly; **do not** modify `~/.config/go-work/config.json`)*.
    - **Option 3 — Pause & hand off cleanly** *(run Step 4 review on any already-completed tracks, refresh Table 4, and deliver closeout blocks so work resumes once quota/MCP is restored)*.
    - **Option 4 — Fix environment & retry** *(pause while the user refreshes login, tops up quota, or restarts proxy/MCP, then retry the same tool)*.
@@ -209,7 +209,7 @@ Apply these built-in first-party rules before dispatching any Worker (if the use
 
 ### Block 3 — 【Next Leader Handoff Prompt / 下一任总控接力 Prompt】
 Must include:
-- Activation cue: follow `go-work` skill (load `~/.config/go-work/config.json` + optional `local/go-work.json`, auto-select Mode A / Mode B, discover Git / SVN root & target branch dynamically).
+- Activation cue: open with `/go-work` on the first line, then follow the `go-work` skill (load `~/.config/go-work/config.json` + optional `local/go-work.json`, auto-select Mode A / Mode B, discover Git / SVN root & target branch dynamically).
 - Updated baseline commit/revision, VCS root & target branch, and next-round priorities.
 - Exact 5-table read list (Tables 1–4 + current Table 5 path, plus `local/<phase>-criteria.json` if active) and matching VCS baseline verification command.
 - Handoff readiness note: explicitly state any pending Host-landing tracks in Table 4 so the next Leader checks for Host receipts before dispatching overlapping or dependent work.

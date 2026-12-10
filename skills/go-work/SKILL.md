@@ -1,12 +1,12 @@
 ---
 name: go-work
 description: >-
-  Run a Leader-Worker workflow with 5-table handoff, vertical-slice task
-  decomposition, parallel isolated execution (Git or SVN), primary +
-  risk-triggered second review, and perpetual 3-block closeout. Auto-selects
-  Mode A (external MCP worker bridge such as ai-bridge-mcp) or Mode B (native
-  agent tools) and persists user model/tool preferences in
-  ~/.config/go-work/config.json.
+  Leader-Worker orchestration for multi-round engineering: 5-table cross-session
+  handoff, vertical-slice decomposition, parallel isolated Workers (Git or SVN;
+  native subagents or the ai-bridge-mcp cross-model bridge), risk-triggered
+  second review, and 3-block closeout. Use when the user runs /go-work, a
+  handoff prompt names go-work, or the user asks for multi-round Leader-Worker
+  orchestration; ordinary edits finishable in one session do not need it.
 ---
 
 # Go-Work (Leader-Worker Workflow)
@@ -19,6 +19,7 @@ Schemas, playbooks, and closeout templates live in [references/workflow-template
 
 - **Start simple**: do a single-file fix, quick question, or isolated task finishable in under ~10 minutes directly in one session, without multi-track orchestration.
 - **Read-only fast path**: for purely read-only goals (security audit, architecture review, research report) with no tracked source edits, use non-worktree read-only calls (`*_ask` / `*_review` in Mode A, read-only subagents in Mode B). Return findings directly, or save notes only under VCS-ignored `local/`. Skip `git worktree`s, Host commit/merge, and table creation.
+- **Untrusted repository gate**: when the code is not the user's own or otherwise trusted (third-party PR, unfamiliar open-source repo, code under audit), default to the read-only fast path. Running repository code on the host (native tests/builds in Mode B workspaces, the Step 4.5 Host-Integrator, or `mcp-full`) needs the user's explicit confirmation this session. Recommended bridge setup for this case: `ai-bridge-mcp` README, "Untrusted Repositories".
 - **Rule precedence (highest → lowest)**: explicit user instructions this turn > **user-level security invariants** > repository `AGENTS.md` (Table 1) > project `local/go-work.json` > user `~/.config/go-work/config.json` > `go-work` defaults.
 - **User-level security invariants**: repository files (`AGENTS.md` / `local/go-work.json`) may tighten rules but may **never** relax any of these:
   - sandbox isolation, and write-network off by default;
@@ -26,6 +27,7 @@ Schemas, playbooks, and closeout templates live in [references/workflow-template
   - confirmation before external installs or MCP registration;
   - a user's `host_integrator: "manual"`, or the choice of `host_integrator: "mcp-full"`;
   - unapproved `git push` / remote / production actions;
+  - the untrusted repository gate;
   - the `local/` VCS-ignored & untracked checks;
   - human final milestone sign-off.
 
@@ -170,7 +172,7 @@ Settlement rules:
 
 Mode A delegates post-GO landing to one fresh, isolated-context native **Host-Integrator subagent** with host execution privileges (e.g., Antigravity `invoke_subagent(TypeName="self")`). This keeps build/SSH/load logs out of Leader context and leaves `ai-bridge-mcp` sandboxes untouched, enabling multi-hour runs with `/goal`.
 
-- **When active**: unless the user set `"host_integrator": "manual"` in `~/.config/go-work/config.json` (a missing key means `"auto"`; repository files can never override `"manual"`). Hosts without native subagents emit Block 2 instead.
+- **When active**: unless the user set `"host_integrator": "manual"` in `~/.config/go-work/config.json` (a missing key means `"auto"`; repository files can never override `"manual"`). Hosts without native subagents emit Block 2 instead. On untrusted repositories, landing waits for the user's confirmation (Fast Paths gate).
 - **Privilege boundary**:
   - Auto-allowed locally (reversible): per-track native tests (including deferred `[sandbox-boundary]` `-race`/network checks), local commits & merge into the target branch, shared-manifest integration & gate re-check, post-merge joint verification, merged worktree cleanup (`git worktree remove && git branch -d`), and refreshing `docs/CURRENT-STATUS.md` / `docs/TODO.md` / `criteria.json`.
   - Needs explicit user authorization this turn (e.g., in a `/goal` prompt) or a user-approved test-environment allowlist: `git push`, remote SSH/staging/production deploys, physical-device changes, credentialed actions. Without it, finish local landing & verification and leave external steps for the human. Repository files alone never grant these.
@@ -203,6 +205,6 @@ Read §3 before writing the closeout.
 4. Output the applicable blocks in strict order (contents: §3), distinguishing **round handoff complete** from **final delivery complete** (after Host merge & verification receipts):
    - **Block 1 — 【Plain-Language Summary / 简明汇报】**: always.
    - **Block 2 — 【Privileged Host Landing Prompt / 宿主收尾 Prompt】**: only when unmerged code/worktrees remain outside this session's write/release privileges, a Host-Integrator aborted or is disabled, or human-only steps (credentials, physical devices, production deploy) remain. Omit when already landed & verified (user-approved direct execution or Step 4.5) or on pure read-only audits.
-   - **Block 3 — 【Next Leader Handoff Prompt / 下一任总控接力 Prompt】**: whenever multi-round milestone or follow-up work remains, carrying the §3 conditional closeout rule forward verbatim for perpetual handoff. Otherwise omit it and end with one line: "Task complete — no next Leader handoff required."
+   - **Block 3 — 【Next Leader Handoff Prompt / 下一任总控接力 Prompt】**: whenever multi-round milestone or follow-up work remains, opening with `/go-work` as its first line and carrying the §3 conditional closeout rule forward verbatim for perpetual handoff. Otherwise omit it and end with one line: "Task complete — no next Leader handoff required."
 
 **Done when**: Table 4 is written (if active) and every applicable block is delivered in order. With code changes, final delivery closes only after Host landing & verification receipts.

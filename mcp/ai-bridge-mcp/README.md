@@ -120,6 +120,15 @@ agy mcp add --env AI_BRIDGE_ALLOW_FULL_ACCESS=1 ai-codex -- python3 "$HOME/.loca
 - `authorized_actions` (`push`, `remote-deploy`, `load-test`, `physical-device`, `credentialed`) is passed to the model as a contract; the OS does not stop other actions.
 - Untrusted text in the repository can attempt prompt injection; without a sandbox, a successful injection can push code, read credentials available to your user, or reach hosts your SSH agent can reach.
 
+## Untrusted Repositories
+
+Running tests or builds is running the repository's code. For third-party PRs, unfamiliar open-source repositories, or code you are auditing, use this setup:
+
+- **Engines**: expose only Tier 1 (`--mode codex,claude`). `agy` cannot seal workspace hooks from the command line, and `agy` / `opencode` / `dsh` pass prompts via argv, which other users on a shared machine can see in `ps`.
+- **No host execution by default**: set `"host_integrator": "manual"` in `~/.config/go-work/config.json`, or keep to read-only `*_ask` / `*_review`. The `go-work` skill also asks before running repository code on the host when it judges the repository untrusted.
+- **Keep both opt-ins off**: `AI_BRIDGE_CODEX_WRITE_NETWORK` and `AI_BRIDGE_ALLOW_FULL_ACCESS`. Workers keep the real `HOME` so CLIs can read their own auth stores; with network or full access enabled, a prompt injection could exfiltrate readable files under `HOME` or use a forwarded SSH agent.
+- **Install from a trusted source**: release tags are convenient, not cryptographically immutable. High-assurance setups can install from a locally audited checkout or verify the commit SHA reported by setup.
+
 ## Security & Privacy Boundaries (Honest Scope)
 
 - **Sandbox scope**: every tool except the opt-in `<e>_land_full_access` keeps the engine sandbox described above; that one tool is the only no-sandbox path and stays disabled unless the machine owner enables it.
