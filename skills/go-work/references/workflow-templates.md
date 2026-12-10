@@ -42,7 +42,7 @@ Persist per-machine defaults once so subsequent rounds never re-ask model/tool c
   1. **How do you want to work?**
      - **Use my current AI tool directly** *(simplest, ready now, zero setup)*: current AI plans, delegates to native subagents/workspaces, and reviews → saves `mode: "native"`, `mcp_bridge: "none"`.
      - **Pair two AI tools across models** *(current AI plans & reviews while a paired CLI codes in isolated worktrees; I install & register the bridge and live dashboard for you, then you restart once)* → saves `mode: "mcp"` and the chosen bridge (e.g., `ai-codex`, `ai-claude`, `ai-agy`).
-  2. **Preferred models**: 2–3 concise options built from the exact flagship presets in §0 (never guess or invent outdated model names), with one short parenthetical that Other/Write-in covers custom wrappers, sandbox network testing, or another model.
+  2. **Preferred models**: 2–3 concise options built from the exact flagship presets in §0 (never guess or invent outdated model names), with one short parenthetical that Other/Write-in covers custom wrappers, sandbox network testing, another model, or `cli-default` (use the CLI's own default model when the flagship preset is not in the user's plan; not for OpenCode).
      - Planning/review (`leader_model`): the active high-reasoning session model (e.g., `gemini-4-neon-high` on Antigravity, `gpt-6.1-sol` (`high`) on Codex, `claude-opus-5-5` (`high`) on Claude Code).
      - Coding worker (`worker_model` / `worker_reasoning`, default effort `high`): the §0 preset for the chosen engine.
 - Silently fill the remaining defaults (`worker_timeout_sec: 1680`, `default_call_cap: 15`, `svn_isolation: "auto"`, `host_integrator: "auto"`, `max_landing_cycles: 3`, `max_premerge_retries: 2`). Ask about SVN isolation **only** when the active repository is SVN; never mention SVN on a Git repo.
@@ -56,7 +56,7 @@ Execute these steps in order:
 2. **Fetch a pinned release of `ai-bridge-mcp` into a stable user path** *(macOS/Linux, Python >= 3.9, Git >= 2.30)*:
    - If `$HOME/.local/share/go-work/mcp/ai-bridge-mcp/server.py` does not exist, clone the pinned release tag (never an unpinned floating branch without user consent):
      ```bash
-     git clone --branch v1.3.2 --depth 1 https://github.com/AiTaste/go-work.git "$HOME/.local/share/go-work"
+     git clone --branch v1.3.3 --depth 1 https://github.com/AiTaste/go-work.git "$HOME/.local/share/go-work"
      ```
    - *(Always install to `$HOME/.local/share/go-work` by default—do not point the MCP config at a temporary project checkout unless the user explicitly asks to develop against a local checkout. Users who want a specific commit or newer release tag can verify and switch tags explicitly.)*
 3. **Auto-detect target CLI & non-standard `PATH`**:

@@ -377,6 +377,11 @@ class BridgeTests(unittest.TestCase):
         self.assertEqual(runner.selection('agy', 'cli-default', 'xhigh'), ('cli-default', 'xhigh'))
         with self.assertRaises(runner.BridgeError):
             runner.selection('codex', 'cli-default', 'max')
+        with self.assertRaises(runner.BridgeError):
+            runner.selection('opencode', 'cli-default', 'high')
+        with mock.patch.dict(os.environ, {'AI_BRIDGE_OPENCODE_MODEL': 'cli-default'}):
+            with self.assertRaises(runner.BridgeError):
+                runner.selection('opencode')
         opts = runner.codex_options('cli-default', 'medium')
         self.assertFalse(any(o.startswith('model=') for o in opts))
         self.assertIn('model_reasoning_effort="medium"', opts)

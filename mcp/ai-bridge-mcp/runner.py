@@ -152,6 +152,10 @@ def selection(engine, model=None, effort=None):
         raise BridgeError('effort must be low, medium, high or xhigh')
     if model == CLI_DEFAULT:
         # Sentinel: pass no model flag so the CLI uses its own default model.
+        if engine == 'opencode':
+            # OpenCode carries effort only as a "<model>#<effort>" suffix; refuse before any side effects.
+            raise BridgeError('opencode does not support model "cli-default" (effort travels in <model>#<effort>); '
+                              'pass an explicit model')
         return model, effort
     if engine == 'agy':
         families = {'gemini-4-neon': EFFORTS, 'gemini-4-hydrogen': EFFORTS,
@@ -653,10 +657,6 @@ def opencode_exec(prompt, cwd, timeout, model=None, effort=None, write=False, ca
     if write and os.environ.get('AI_BRIDGE_ALLOW_UNSANDBOXED_WRITE') != '1':
         raise BridgeError('opencode write tasks require AI_BRIDGE_ALLOW_UNSANDBOXED_WRITE=1 '
                           '(OpenCode has no OS kernel sandbox for shell commands)')
-    if model == CLI_DEFAULT:
-        # OpenCode carries effort only as a "<model>#<effort>" suffix; refuse rather than drop it silently.
-        raise BridgeError('opencode does not support model "cli-default" (effort travels in <model>#<effort>); '
-                          'pass an explicit model')
     effective_model = model if '#' in model else model + '#' + effort
     ro_perms = {
         '*': 'deny',
