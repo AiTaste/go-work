@@ -24,10 +24,18 @@ CONTRACT = ('Local isolated bridge task. Never git push, access remote SSH/hosts
             'modify system or proxy services, read credentials, or modify another worktree. Do not invoke other AI tools, '
             'spawn agents, or use MCP bridges. Only write tasks may bind loopback sockets for local tests; '
             'close test sockets when done. Read-only requests must not edit files or start listeners. ')
+RECEIPT_FIELDS = ('landing_status', 'acceptance_verdict', 'block_cause', 'remote_side_effects', 'run_kind',
+                  'new_base_sha', 'merged_tracks', 'candidates_restored', 'shared_manifest_sync', 'checks',
+                  'harness_fixes', 'key_metrics', 'artifact_paths', 'harness_source', 'docs_updated',
+                  'blockers_or_anomalies')
+RECEIPT_CONTRACT = 'Finish with a receipt of at most 20 lines: ' + ', '.join(RECEIPT_FIELDS) + '.'
 LAND_CONTRACT = ('FULL-ACCESS HOST LANDING (NO SANDBOX, operator opt-in). Land exactly the reviewed candidate worktrees '
                  'listed below into the target branch: verify each candidate natively, merge, update any deferred shared '
-                 'manifests, run post-merge joint verification, then remove merged worktrees with git worktree remove '
-                 'and git branch -d. Do not edit candidates except to resolve merge conflicts, and report every '
+                 'manifests, run post-merge joint verification, then leave clean, already-merged bridge worktrees intact '
+                 'for the Leader to remove via worktree_cleanup(..., merged_only=True) after this landing settles '
+                 '(at AI_BRIDGE_DEPTH=0), or remove clean, already-merged non-bridge worktrees via git worktree remove '
+                 'plus git branch -d. Never read or mutate private bridge state files or invoke bridge tools under '
+                 'AI_BRIDGE_DEPTH=1. Do not edit candidates except to resolve merge conflicts, and report every '
                  'integration edit. Only perform external actions listed as authorized below; git push, remote SSH or '
                  'deploys, load tests, physical-device changes, and credentialed operations are forbidden unless listed. '
                  'Never print, copy, or exfiltrate secrets or credentials. Do not invoke other AI tools, spawn agents, or '
@@ -37,22 +45,23 @@ LAND_CONTRACT = ('FULL-ACCESS HOST LANDING (NO SANDBOX, operator opt-in). Land e
                  'effects, run cleanup, roll back when possible, and report landing_status: rolled_back or '
                  'remote_failed. Whether local or remote, once code has landed cleanly with healthy services, a missed '
                  'acceptance target (load, latency, device scenario) is landing_status: landed with '
-                 'acceptance_verdict: fail (never blocked or rolled_back). '
-                 'Finish with a receipt of at most 20 lines: landing_status, acceptance_verdict, block_cause, '
-                 'remote_side_effects, run_kind, new_base_sha, merged_tracks, candidates_restored, shared_manifest_sync, '
-                 'checks, harness_fixes, key_metrics, artifact_paths, docs_updated, blockers_or_anomalies.')
+                 'acceptance_verdict: fail (never blocked or rolled_back). ' + RECEIPT_CONTRACT)
 VERIFY_CONTRACT = ('FULL-ACCESS HOST VERIFY-ONLY (NO SANDBOX, operator opt-in). Run verification against the '
                    'existing repository HEAD and tracked working tree. Zero candidates and zero approvals are '
                    'required. Do not merge, commit, change branches, or modify tracked files or index flags; '
                    'only ownership-checked cleanup of idle, already-merged worktrees under the landing lock is '
-                   'permitted (never remove unmerged or active worktrees). Keep local verification artifacts '
+                   'permitted only for non-bridge worktrees inside verify (AI_BRIDGE_DEPTH=1); merged bridge-owned '
+                   'worktrees are removed by the Leader via worktree_cleanup(..., merged_only=True) at AI_BRIDGE_DEPTH=0. '
+                   'Never read or mutate private bridge state files or invoke bridge tools under AI_BRIDGE_DEPTH=1 '
+                   '(never remove unmerged or active worktrees). Keep local verification artifacts '
                    'untracked or ignored. HEAD and tracked-tree mutations will be flagged as violations, '
                    'including assume-unchanged and skip-worktree flags. Remote writes (git push, remote deploy, '
                    'quota/grant mutation, or service restart) are strictly forbidden; only perform read-only or '
                    'diagnostic external actions explicitly listed as authorized below. Never print or read '
                    'credentials. Do not invoke other AI tools, spawn agents, or use MCP bridges. '
                    'Honor AI_BRIDGE_PAUSE_FILE by stopping at a safe boundary; publish structured stages to '
-                   'AI_BRIDGE_PROGRESS_FILE. Report run_kind: verify, checks, artifacts and blockers.')
+                   'AI_BRIDGE_PROGRESS_FILE. Report run_kind: verify and docs_updated: local/ only; '
+                   'keep all documentation updates untracked or ignored, with zero tracked writes. ' + RECEIPT_CONTRACT)
 
 
 def prop(kind, **extra):
@@ -94,10 +103,12 @@ TOOLS = [
          {'repo_path': PATH_PROP, 'worktree_path': PATH_PROP},
          ['repo_path', 'worktree_path'], readonly=True),
     tool('worktree_cleanup', 'Remove only a worktree and branch verified by a bridge ownership manifest.',
-         {'repo_path': PATH_PROP, 'worktree_path': PATH_PROP, 'branch_name': prop('string')},
+         {'repo_path': PATH_PROP, 'worktree_path': PATH_PROP, 'branch_name': prop('string'),
+          'merged_only': prop('boolean', default=False)},
          ['repo_path', 'worktree_path', 'branch_name']),
     tool('codex_worktree_cleanup', 'Alias of worktree_cleanup (retained for backwards compatibility).',
-         {'repo_path': PATH_PROP, 'worktree_path': PATH_PROP, 'branch_name': prop('string')},
+         {'repo_path': PATH_PROP, 'worktree_path': PATH_PROP, 'branch_name': prop('string'),
+          'merged_only': prop('boolean', default=False)},
          ['repo_path', 'worktree_path', 'branch_name']),
     tool('candidate_approve',
          'Record the Leader\'s explicit Step 4 GO for one exact candidate snapshot. Required before any '
@@ -320,7 +331,7 @@ def execute(name, a, cancel=None):
     with contextlib.ExitStack() as leases:
         if 'resume_worktree' in a:
             path = a['resume_worktree']
-            leases.enter_context(worktree.hold_lease(path, exclusive=True))
+            leases.enter_context(worktree.hold_ancestor_leases(path))
             if jobs.active_job_for_worktree(path):
                 raise runner.BridgeError('worktree has active or unsettled job')
             record = worktree.prepare_resume(a['repo_path'], path, a['expected_digest'],
@@ -334,8 +345,8 @@ def execute(name, a, cancel=None):
         result.update({key: record[key] for key in jobs.RESUME_FIELDS if key in record})
         if record.get('allowed_paths'):
             result['allowed_paths'] = record['allowed_paths']
-        scope_note = ('\nAllowed write paths: ' + ', '.join(record['allowed_paths'])
-                      if record.get('allowed_paths') else '')
+        allowed = record.get('resume_allowed_paths', record.get('allowed_paths'))
+        scope_note = ('\nAllowed write paths: ' + ', '.join(allowed) if allowed else '')
         spawned = {'pid': None}
         run_unsettled = False
         began = False
@@ -375,7 +386,7 @@ def execute(name, a, cancel=None):
             try:
                 result.update(worktree.stats(record))
                 if record.get('resumed') and spawned['pid'] is not None:
-                    result.update(worktree.delta_files(record['worktree_path'], record['snapshot_ref']))
+                    jobs.add_resume_delta(result, record)
             except Exception:
                 result['ok'] = False
                 if not result.get('unsettled'):

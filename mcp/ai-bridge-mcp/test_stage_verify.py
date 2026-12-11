@@ -191,6 +191,7 @@ class StageVerifyTests(_Fixture):
                 env=worktree.safe_git_env(), stderr=subprocess.PIPE).decode().strip()
         def initialize(path):
             subgit(path, 'init')
+            subgit(path, 'checkout', '-b', 'main')
             subgit(path, 'config', 'user.email', 'fixture@localhost')
             subgit(path, 'config', 'user.name', 'Fixture')
             (path / 'file').write_text('base\n')
@@ -560,7 +561,8 @@ class StageVerifyTests(_Fixture):
             with mock.patch.object(jobs, '_reconcile_for_dispatch', return_value=data):
                 expected = self.jid if status in jobs.ACTIVE_OR_UNSETTLED else None
                 self.assertEqual(jobs.active_job_for_worktree(str(self.root)), expected)
-                self.assertIsNone(jobs.active_job_for_worktree(str(self.root / 'different')))
+                self.assertEqual(jobs.active_job_for_worktree(str(self.root / 'different')), expected)
+                self.assertIsNone(jobs.active_job_for_worktree(str(self.root.with_name(self.root.name + '-sibling'))))
 
     def test_snapshot_excludes_untracked_and_ignored_artifacts(self):
         repo, _ = self.repo()
@@ -787,6 +789,70 @@ class StageVerifyTests(_Fixture):
                 self.assertEqual(jobs.read_progress_file(self.jid), {'stage': 'alias_ok', 'stage_progress': 88})
                 jobs._clear_signals(self.jid)
                 self.assertFalse(pdir.exists())
+
+
+class CorePrerequisiteContractTests(_Fixture):
+    def test_old_git_is_rejected_before_resolution_or_allocation(self):
+        for version in ('git version 2.19.9', 'git version 1.9.5', 'git version 2.9.10.windows.1'):
+            with self.subTest(version=version), \
+                    mock.patch.object(worktree.subprocess, 'run', return_value=subprocess.CompletedProcess(
+                        ['git', '--version'], 0, version, '')) as run, \
+                    mock.patch.object(worktree, 'repository') as repo, \
+                    mock.patch.object(worktree, 'default_worktree_root') as allocate:
+                worktree._ensure_min_git_version.cache_clear()
+                with self.assertRaisesRegex(runner.BridgeError, 'git >= 2.20 is required; found'):
+                    worktree.create(str(self.root))
+                run.assert_called_once()
+                self.assertEqual(run.call_args.args[0], ['git', '--version'])
+                repo.assert_not_called()
+                allocate.assert_not_called()
+        worktree._ensure_min_git_version.cache_clear()
+
+    def test_git_version_suffixes_and_cache(self):
+        self.addCleanup(lambda: worktree._ensure_min_git_version.cache_clear())
+        for version in ('git version 2.20.0', 'git version 2.39.5 (Apple Git-154)',
+                        'git version 2.20.1.windows.1', 'git version 3.0.0'):
+            with self.subTest(version=version), mock.patch.object(worktree.subprocess, 'run',
+                    return_value=subprocess.CompletedProcess(['git', '--version'], 0, version, '')) as run:
+                worktree._ensure_min_git_version.cache_clear()
+                worktree._ensure_min_git_version()
+                worktree._ensure_min_git_version()
+                run.assert_called_once()
+        for output, code in (('not a git version', 0), ('git version 2.40.0', 1)):
+            worktree._ensure_min_git_version.cache_clear()
+            with mock.patch.object(worktree.subprocess, 'run', return_value=subprocess.CompletedProcess(
+                    ['git', '--version'], code, output, '')), self.assertRaises(runner.BridgeError):
+                worktree._ensure_min_git_version()
+
+    def test_land_and_verify_share_all_sixteen_receipt_fields(self):
+        expected = ('landing_status', 'acceptance_verdict', 'block_cause', 'remote_side_effects', 'run_kind',
+                    'new_base_sha', 'merged_tracks', 'candidates_restored', 'shared_manifest_sync', 'checks',
+                    'harness_fixes', 'key_metrics', 'artifact_paths', 'harness_source', 'docs_updated',
+                    'blockers_or_anomalies')
+        for contract in (server.LAND_CONTRACT, server.VERIFY_CONTRACT):
+            receipt = contract.split('Finish with a receipt of at most 20 lines: ')[1].split('.')[0]
+            self.assertEqual(tuple(receipt.split(', ')), expected)
+        self.assertIn('run_kind: verify', server.VERIFY_CONTRACT)
+        self.assertIn('docs_updated: local/ only', server.VERIFY_CONTRACT)
+        self.assertIn('Do not merge, commit, change branches, or modify tracked files or index flags', server.VERIFY_CONTRACT)
+        self.assertIn('Remote writes', server.VERIFY_CONTRACT)
+
+    def test_cleanup_handoff_keeps_bridge_worktrees_for_depth_zero_leader(self):
+        self.assertIn('leave clean, already-merged bridge worktrees intact for the Leader to remove via '
+                      'worktree_cleanup(..., merged_only=True) after this landing settles (at AI_BRIDGE_DEPTH=0)',
+                      server.LAND_CONTRACT)
+        self.assertIn('remove clean, already-merged non-bridge worktrees via git worktree remove plus git branch -d',
+                      server.LAND_CONTRACT)
+        self.assertNotIn('manifest-owned snapshot refs', server.LAND_CONTRACT)
+        self.assertIn('only ownership-checked cleanup of idle, already-merged worktrees under the landing lock is '
+                      'permitted only for non-bridge worktrees inside verify (AI_BRIDGE_DEPTH=1)',
+                      server.VERIFY_CONTRACT)
+        self.assertIn('merged bridge-owned worktrees are removed by the Leader via '
+                      'worktree_cleanup(..., merged_only=True) at AI_BRIDGE_DEPTH=0', server.VERIFY_CONTRACT)
+        self.assertIn('never remove unmerged or active worktrees', server.VERIFY_CONTRACT)
+        for contract in (server.LAND_CONTRACT, server.VERIFY_CONTRACT):
+            self.assertIn('Never read or mutate private bridge state files or invoke bridge tools under '
+                          'AI_BRIDGE_DEPTH=1', contract)
 
 
 class AsyncStageVerifyTests(_Fixture):
