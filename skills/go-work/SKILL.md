@@ -140,7 +140,7 @@ Read [host-integrator.md](./references/host-integrator.md) (**HI**) before dispa
 Read [handoff-and-tables.md](./references/handoff-and-tables.md) §2 before writing closeout.
 
 1. Confirm zero running/unknown Workers; keep unmerged GO workspaces for Host and clean only carried-over superseded workspaces.
-2. Refresh **Table 4** (after anti-leak check; skip on chat-only read-only audits) per [handoff-and-tables.md](./references/handoff-and-tables.md) §1 (`candidate_digest`/`content_digest`, `round_metrics`, `rounds_since_retro`, `criteria.json`).
+2. Refresh **Table 4** (after anti-leak check; skip on chat-only read-only audits) per [handoff-and-tables.md](./references/handoff-and-tables.md) §1 (`candidate_digest`/`content_digest`, `round_metrics`, `rounds_since_retro` +1 once per normal round before any retro reset, `criteria.json`).
 3. Include the optional 1-line `/go-work retro` nudge in Block 1 when triggered (milestone sign-off, timeout/blocker/avoidable friction, `rounds_since_retro >= 5`, or major model upgrade).
 4. Emit applicable blocks in strict order per [handoff-and-tables.md](./references/handoff-and-tables.md) §2: **Block 1** (always), **Block 2** (only when unmerged work/human-only steps remain outside session privileges), **Block 3** (only when multi-round/follow-up work remains—opening with `/go-work` and carrying the verbatim conditional closeout rule—else end with *"Task complete — no next Leader handoff required."*).
 

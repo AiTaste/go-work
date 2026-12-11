@@ -67,7 +67,7 @@ Output applicable blocks in strict order. Distinguish **round handoff complete**
 - Per-track summary: root cause/change, before → after numbers, scope check (`scope_ok` / `out_of_scope_files`), review verdict (Leader primary + `Full` vs `Scoped/Partial` independent review if run, bound `candidate_digest`, acceptance completeness, P0/P1 status, logged P2), and explicit unverified boundaries (verified `[sandbox-boundary]` limits tagged clearly, never as broken baselines).
 - Delivery state note (round handoff vs single-round complete vs landed with receipts).
 - Host-Integrator or direct landing receipts if landed this session.
-- Optional 1-line `/go-work retro` nudge when triggered (milestone sign-off, timeout/blocker/avoidable friction, `rounds_since_retro >= 5`, or major model upgrade; lifecycle: [retro.md](./retro.md)).
+- Optional 1-line `/go-work retro` nudge when triggered (milestone sign-off, timeout/blocker/avoidable friction, `rounds_since_retro >= 5`, or major model upgrade; increment `rounds_since_retro` by +1 once per normal round closeout, and reset to `0` + record `last_retro_summary` only after completed [retro.md](./retro.md)).
 
 ### Block 2 — 【Privileged Host Landing Prompt / 宿主收尾 Prompt】
 *(Omit steps already executed directly with user approval.)*
