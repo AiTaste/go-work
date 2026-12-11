@@ -57,7 +57,7 @@ Schemas, playbooks, and closeout templates live in [references/workflow-template
 ### 3. Prerequisite checks
 
 1. **Mode A**:
-   - When `config.json` names an `mcp_bridge` (or a read-only orchestrator expects one), verify these tools are loaded: `<engine>_ask`, `<engine>_task_start`, `<engine>_task_status`, `<engine>_task_cancel`, `<engine>_review`, and `worktree_cleanup` (alias `codex_worktree_cleanup`).
+   - When `config.json` names an `mcp_bridge` (or a read-only orchestrator expects one), verify these tools are loaded: `<engine>_ask`, `<engine>_task_start`, `<engine>_task_status`, `<engine>_task_cancel`, `<engine>_review`, `candidate_inspect`, and `worktree_cleanup` (alias `codex_worktree_cleanup`).
    - Tools absent → never silently downgrade or improvise:
      - Already registered (`agy mcp list` / `codex mcp list` / `claude mcp list`) → ask the user to restart the AI session once.
      - Not registered and shell available → offer in one sentence to install & register now via §0b (or run it at once if setup was already confirmed this turn), self-check, then ask for one restart.
@@ -137,7 +137,7 @@ Every Worker brief specifies:
 7. **Summary**: `<= 15` lines, quantitative, with explicit boundaries.
 
 Execute by mode (models and timeout from config):
-- **Mode A**: launch ready disjoint tracks via `*_task_start` with `model`, `reasoning_effort` / `effort`, `timeout_sec` (default `1680`), `keep_worktree=true`, `branch_name="ai-bridge/<track>"` (`ai-bridge/<topic>/<track>` when several topics share the repo), `allowed_paths=[...]`. There is no fixed 2–3 job cap; respect MCP concurrent RPC limits. Poll `*_task_status(job_id, wait_sec=25)` with scheduled wakeups.
+- **Mode A**: launch ready disjoint tracks via `*_task_start` with `model`, `reasoning_effort` / `effort`, `timeout_sec` (default `1680`), `keep_worktree=true`, `branch_name="ai-bridge/<track>"` (`ai-bridge/<topic>/<track>` when several topics share the repo), `allowed_paths=[...]`. Respect MCP concurrent RPC limits, with no fixed job cap. Poll `*_task_status(job_id, wait_sec=...)`: up to `120`; use `25` for quick jobs, `90–120` for long Worker/Host-Integrator jobs to cut polling rounds.
 - **Mode B**: isolate via `git worktree`, or an SVN strategy from §4; coordinate through native subagents, or sequentially without them.
 
 Settlement rules:
@@ -151,7 +151,7 @@ Settlement rules:
 
 ## Step 4 — Full-Surface Review & Candidate Gate
 
-- **Full surface**: review every completed track against its fixed base, covering committed, staged, unstaged, **and untracked/new files** (commands: §4).
+- **Full surface**: review every completed track against its fixed base: committed, staged, unstaged, **and untracked/new files** (§4). Check Mode A `ignored_new_count` / `ignored_new_entries`; pass unexpected outputs (`obj/`, `bin/`) to Step 4.5 / Block 2 clean-tree cleanup (HI §1.4).
 - **Scope check**: compare each diff with the track's declared boundary (Mode A: bridge `scope_ok` / `out_of_scope_files`). Flag out-of-scope edits and any weakening of existing tests (e.g., to dodge sandbox limits) immediately.
 - **Base drift**: check the target branch in the main repo with `git -C <repo_root> log --oneline <base_sha>..<target_ref>` (SVN: `svn log -r <base_rev>:HEAD`). Running `<base_sha>..HEAD` inside a Worker worktree only inspects the Worker branch. Record drift commits for landing so the Host re-checks before merging.
 - **Candidate GO** (ready for Host landing) needs both axes, within the track's own code/sandbox scope:
@@ -188,7 +188,7 @@ When all kept tracks hold Candidate GO (within `call_cap` and `max_landing_cycle
 2. **Execute in isolation** by run kind (HI §2):
    - **4.5a landing run**: merge, clean-tree build, native and joint verification, then any explicitly authorized package/install/deploy/load/profiling steps, each expensive phase preceded by a cheap-before-expensive probe.
    - **4.5b verify-only run**: after a `landed` batch, when a check failed for a test-script or environment precondition, re-run or add named checks against the installed build, with no merge, commit, package, or install. No new approval and no landing cycle.
-3. **Receipt & accounting**: the Host-Integrator returns only the `<= 20`-line receipt (HI §4), separating `landing_status` (code/deploy state) from `acceptance_verdict` (criteria results). Account and escalate strictly per HI §5 (`landed` landing runs increment `max_landing_cycles` for any verdict, never auto-retrying remote steps; `blocked` has zero remote side effects and only `block_cause: candidate` consumes `max_premerge_retries`; `rolled_back` / `remote_failed` aborts and escalates immediately; verify-only runs cost 1 call and 0 landing cycles). Follow-up candidate fixes obey Step 4 remediation discipline. In `mcp-full`, re-approve a blocked candidate with its original digest before any new review; success proves it was restored (HI §3).
+3. **Receipt & accounting**: require the `<= 20`-line receipt (HI §4) and apply HI §5 accounting/escalation; candidate fixes obey Step 4. In `mcp-full` after `blocked`, call `candidate_inspect(repo_path, worktree_path)` (read-only, 0 calls). Original Step 4 `candidate_digest` matches → `candidate_approve` directly. Commit/stage-only change → require `inspect.content_digest == reviewed_content_digest` from the Step 4 review/task receipt; re-approve with `expected_digest=inspect.candidate_digest`, noting the match, without another `*_review`. Content differs → inspect and re-review, never re-approve (HI §3).
 4. **Next decision**:
    - All criteria passing/waived → stop dispatching and submit a **Milestone Sign-Off Proposal** (human sign-off never delegates).
    - Clear next target within remaining `call_cap`, `max_landing_cycles`, and healthy Leader context → update Table 4 and start the next `code → review → land` cycle.
@@ -201,7 +201,7 @@ Read §3 before writing the closeout.
 
 1. Confirm zero running/unknown Workers. Keep unmerged GO workspaces for the Host; clean only superseded workspaces that passed the Step 4 carry-over check.
 2. Refresh **Table 4** (after verifying `local/` is ignored & untracked) with:
-   - exact baseline commit/revision, ready track paths & `candidate_digest`s, verified numbers, review verdicts (Full vs Scoped/Partial);
+   - exact baseline commit/revision, ready track paths, `candidate_digest` and `content_digest` when present (Step 4 review/task receipt), verified numbers, review verdicts (Full vs Scoped/Partial);
    - a 1-line `round_metrics` (`calls_used`, `elapsed`, `rework_count`, `review_p0p1_caught`, `split_conflicts`);
    - the active Table 5 pointer and `rounds_since_retro` (+1 each round; reset to 0 after `/retro`);
    - `local/<phase>-criteria.json` statuses bound to fresh evidence, reverting `passing` on regression.
