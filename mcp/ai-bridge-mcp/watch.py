@@ -1,14 +1,25 @@
 #!/usr/bin/env python3
 """Live local terminal dashboard for ai-bridge-mcp detached jobs.
 
-Examples: ai-bridge-watch (latest 6, live) | -n 20 | --all --brief --once (full history list)
+Examples: ai-bridge-watch (latest 20, brief) | -d (latest 6, detail) | --all --once
 """
 import argparse
 import datetime
 import math
 import os
+import select
+import signal
 import sys
 import time
+from dataclasses import dataclass
+from typing import Optional
+
+try:
+    import termios
+    import tty
+except ImportError:
+    termios = tty = None
+
 import jobs
 from runner import BridgeError
 
@@ -30,7 +41,14 @@ def safe(value):
 
 
 def task_subject(row):
-    marker = '[FULL-ACCESS] ' if row.get('mode') == 'land' else ''
+    if row.get('mode') == 'land':
+        marker = '[FULL-ACCESS] '
+    elif row.get('mode') == 'verify' or row.get('run_kind') == 'verify':
+        marker = '[VERIFY] '
+    elif row.get('mode') == 'review':
+        marker = '[REVIEW] '
+    else:
+        marker = ''
     return marker + _task_subject(row)
 
 
@@ -55,7 +73,89 @@ def timestamp(value, fallback=None):
         return 'unknown'
 
 
-DEFAULT_LIMIT = 6
+DEFAULT_BRIEF_LIMIT = 20
+DEFAULT_DETAIL_LIMIT = 6
+DEFAULT_LIMIT = DEFAULT_DETAIL_LIMIT
+
+
+@dataclass
+class DashboardState:
+    brief: bool = True
+    limit: Optional[int] = DEFAULT_BRIEF_LIMIT
+    all_jobs: bool = False
+    prompt_active: bool = False
+    prompt_buf: str = ''
+    notice: str = ''
+    quit_requested: bool = False
+
+    @property
+    def effective_limit(self):
+        return None if self.all_jobs else self.limit
+
+    @property
+    def prompt_text(self):
+        if self.prompt_active:
+            return 'Rows: ' + self.prompt_buf + '_ (digits + Enter, Backspace, Esc cancel)'
+        return self.notice or None
+
+    def _reset_limit(self):
+        self.limit = DEFAULT_BRIEF_LIMIT if self.brief else DEFAULT_DETAIL_LIMIT
+        self.all_jobs = False
+        self.notice = ''
+
+    def handle_key(self, ch):
+        """Apply one key; complete terminal escape sequences are ignored."""
+        if ch in ('q', 'Q', '\x03') and (not self.prompt_active or ch == '\x03'):
+            self.quit_requested = True
+            return
+        if len(ch) != 1:
+            return
+        if self.prompt_active:
+            if '0' <= ch <= '9':
+                self.prompt_buf = (self.prompt_buf + ch)[:5]
+            elif ch in ('\x7f', '\b'):
+                self.prompt_buf = self.prompt_buf[:-1]
+            elif ch in ('\r', '\n'):
+                if self.prompt_buf and int(self.prompt_buf) >= 1:
+                    self.limit = int(self.prompt_buf)
+                    self.all_jobs = False
+                else:
+                    self.notice = 'Limit unchanged (must be >= 1)'
+                self.prompt_active = False
+            elif ch == '\x1b':
+                self.prompt_active = False
+            return
+        if ch in ('b', 'B', 'd', 'D', '\t', ' '):
+            self.brief = ch in ('b', 'B') if ch not in ('\t', ' ') else not self.brief
+            self._reset_limit()
+        elif ch in ('a', 'A'):
+            if self.all_jobs:
+                self._reset_limit()
+            else:
+                self.all_jobs = True
+                self.limit = None
+                self.notice = ''
+        elif ch in ('n', 'N'):
+            self.prompt_active = True
+            self.prompt_buf = self.notice = ''
+
+
+def heartbeat(row):
+    """Optional C6 fields never affect row validity or add detail block lines."""
+    tags = []
+    if row.get('pause_requested') is True:
+        tags.append('[pausing]')
+    stage = row.get('stage')
+    stage = safe(stage).strip() if isinstance(stage, str) else ''
+    if stage:
+        progress = row.get('stage_progress')
+        suffix = ' %d%%' % progress if type(progress) is int and 0 <= progress <= 100 else ''
+        tags.append('[' + stage + suffix + ']')
+    category = row.get('command_category')
+    category = safe(category).strip() if isinstance(category, str) else ''
+    if category:
+        tags.append('[cmd:' + category + ']')
+    return '  ' + ' '.join(tags) if tags else ''
 
 
 def scan_job_ids(limit=None):
@@ -102,7 +202,8 @@ def _valid_row(row, job_id):
             and type(row.get('changed_files_count')) is int and row['changed_files_count'] >= 0)
 
 
-def render(color=False, limit=DEFAULT_LIMIT, brief=False, once=False):
+def render(color=False, limit=DEFAULT_LIMIT, brief=False, once=False,
+           interactive=False, prompt_text=None):
     """Render the newest `limit` jobs (None = full history from every job file on disk)."""
     recent_ids = jobs.load_recent_ids() if limit is not None and limit <= jobs.RECENT_INDEX_LIMIT else None
     if recent_ids is not None:
@@ -124,10 +225,15 @@ def render(color=False, limit=DEFAULT_LIMIT, brief=False, once=False):
         return paint(text, role, color)
 
     scope = 'All %d jobs' % len(recent) if limit is None else 'Latest %d jobs' % limit
+    refresh = 'Refreshes every 1s · Ctrl+C to quit · '
+    if interactive:
+        refresh = 'Refreshes every 1s · [b]rief [d]etail [Tab]toggle [n]rows [a]ll [q]uit · '
     lines = [tint('◆ ai-bridge-mcp Live Task Dashboard', 'heading') + '  ' +
              tint(datetime.datetime.now().strftime('%Y-%m-%d %H:%M:%S'), 'muted'),
-             tint(('Snapshot · ' if once else 'Refreshes every 1s · Ctrl+C to quit · ') +
-                  '%s (newest first)' % scope, 'muted'), '']
+             tint(('Snapshot · ' if once else refresh) + '%s (newest first)' % scope, 'muted')]
+    if interactive and prompt_text:
+        lines.append(tint(safe(prompt_text), 'heading'))
+    lines.append('')
     for row in recent:
         job_id = row['job_id']
         try:
@@ -137,11 +243,14 @@ def render(color=False, limit=DEFAULT_LIMIT, brief=False, once=False):
         if not _valid_row(row, job_id):
             continue
         elapsed = max(0, row.get('finished_epoch', time.time()) - row['started_epoch'])
+        extra = heartbeat(row) if not brief or row['status'] == 'running' else ''
+        extra = tint(extra, 'muted') if extra else ''
         if brief:
             lines.append(tint(timestamp(row.get('started_epoch'), row.get('started_at')), 'muted') + '  ' +
                          tint('%-9s' % PHASES.get(row['status'], safe(row['status'])), row['status']) + ' ' +
                          tint('%6s' % ('%dm%02ds' % divmod(int(elapsed), 60)), 'muted') + '  ' +
-                         tint(safe(row['job_id'])[:8], 'muted') + '  ' + tint(task_subject(row), 'title'))
+                         tint(safe(row['job_id'])[:8], 'muted') + '  ' + tint(task_subject(row), 'title') +
+                         extra)
             continue
         events = row['recent_events'][-3:]
         actions = tint(' -> ', 'muted').join(tint(safe(event), 'muted' if i < len(events) - 1 else row['status'])
@@ -156,7 +265,8 @@ def render(color=False, limit=DEFAULT_LIMIT, brief=False, once=False):
                   '  Branch: ' + tint(safe(row['branch_name']), 'muted') +
                   '  Model: ' + tint(model_label, 'model') +
                   '  Phase: ' + tint(PHASES.get(row['phase'], safe(row['phase'])), row['status']) +
-                  '  Files: ' + tint(str(row['changed_files_count']), 'changed' if row['changed_files_count'] else 'muted'),
+                  '  Files: ' + tint(str(row['changed_files_count']), 'changed' if row['changed_files_count'] else 'muted') +
+                  extra,
                   '  Events: ' + actions]
         lines.append('')
     if not rows:
@@ -174,19 +284,120 @@ def positive_int(value):
     return number
 
 
-def main():
+class _KeyboardInput:
+    """Buffer CSI/SS3 sequences across reads; resolve a lone Esc after 30 ms."""
+    def __init__(self):
+        self.escape = ''
+        self.deadline = None
+
+    def feed(self, data, now):
+        keys = []
+        for byte in data:
+            ch = chr(byte)
+            if ch == '\x03':
+                self.escape = ''
+                self.deadline = None
+                keys.append(ch)
+            elif self.escape:
+                if self.escape == '\x1b' and ch in ('[', 'O'):
+                    self.escape += ch
+                elif self.escape != '\x1b' and ' ' <= ch <= '?':
+                    self.escape += ch
+                    if len(self.escape) < 64:
+                        continue
+                    self.escape = ''
+                    self.deadline = None
+                else:
+                    # A final CSI/SS3 byte (or an unknown escape) is discarded.
+                    self.escape = ''
+                    self.deadline = None
+            elif ch == '\x1b':
+                self.escape = ch
+                self.deadline = now + 0.03
+            elif byte < 128:
+                keys.append(ch)
+        return keys
+
+    def expire(self, now):
+        if self.deadline is None or now < self.deadline:
+            return []
+        keys = ['\x1b'] if self.escape == '\x1b' else []
+        self.escape = ''
+        self.deadline = None
+        return keys
+
+
+def _stop_dashboard(signum, frame):
+    raise KeyboardInterrupt
+
+
+def _interactive_loop(state, color):
+    fd = sys.stdin.fileno()
+    old = termios.tcgetattr(fd)
+    old_handler = signal.getsignal(signal.SIGTERM)
+    keyboard = _KeyboardInput()
+
+    def draw():
+        print('\033[2J\033[H', end='')
+        print(render(color=color, limit=state.effective_limit, brief=state.brief,
+                     once=False, interactive=True, prompt_text=state.prompt_text), flush=True)
+
+    try:
+        signal.signal(signal.SIGTERM, _stop_dashboard)
+        tty.setcbreak(fd)
+        draw()
+        next_refresh = time.monotonic() + 1.0
+        while not state.quit_requested:
+            deadline = next_refresh
+            if keyboard.deadline is not None:
+                deadline = min(deadline, keyboard.deadline)
+            ready, _, _ = select.select([fd], [], [], max(0.0, deadline - time.monotonic()))
+            now = time.monotonic()
+            keys = []
+            if ready:
+                data = os.read(fd, 4096)
+                if not data:  # EOF must not spin on an always-readable descriptor.
+                    break
+                keys = keyboard.feed(data, now)
+            keys += keyboard.expire(now)
+            for key in keys:
+                state.handle_key(key)
+                if state.quit_requested:
+                    break
+                draw()
+                next_refresh = time.monotonic() + 1.0
+            if not state.quit_requested and time.monotonic() >= next_refresh:
+                draw()
+                next_refresh = time.monotonic() + 1.0
+    finally:
+        try:
+            termios.tcsetattr(fd, termios.TCSADRAIN, old)
+        finally:
+            signal.signal(signal.SIGTERM, old_handler)
+
+
+def main(argv=None):
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument('--once', action='store_true', help='Print once and exit')
     parser.add_argument('--color', choices=('auto', 'always', 'never'), default='auto', help='ANSI color mode')
-    parser.add_argument('-n', '--limit', type=positive_int, default=DEFAULT_LIMIT,
-                        help='Show the newest N jobs (default %d)' % DEFAULT_LIMIT)
+    parser.add_argument('-n', '--limit', type=positive_int,
+                        help='Show the newest N jobs (default: 20 brief, 6 detail)')
     parser.add_argument('-a', '--all', action='store_true', help='Show full job history from the state directory')
-    parser.add_argument('-b', '--brief', action='store_true', help='One line per job (handy with --all)')
-    args = parser.parse_args()
-    limit = None if args.all else args.limit
+    modes = parser.add_mutually_exclusive_group()
+    modes.add_argument('-b', '--brief', dest='brief', action='store_true', help='One line per job (default)')
+    modes.add_argument('-d', '--detail', dest='brief', action='store_false', help='Four lines per job')
+    parser.set_defaults(brief=True)
+    args = parser.parse_args(argv)
+    limit = args.limit if args.limit is not None else (DEFAULT_BRIEF_LIMIT if args.brief else DEFAULT_DETAIL_LIMIT)
+    if args.all:
+        limit = None
     color = args.color == 'always' or (args.color == 'auto' and sys.stdout.isatty() and
                                       'NO_COLOR' not in os.environ and os.environ.get('TERM') != 'dumb')
     try:
+        if (not args.once and termios is not None and tty is not None
+                and sys.stdin.isatty() and sys.stdout.isatty()):
+            _interactive_loop(DashboardState(brief=args.brief, limit=limit, all_jobs=args.all), color)
+            return
         while True:
             if not args.once and sys.stdout.isatty():
                 print('\033[2J\033[H', end='')

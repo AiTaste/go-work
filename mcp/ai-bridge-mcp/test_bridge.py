@@ -3628,7 +3628,7 @@ class DashboardTests(unittest.TestCase):
              mock.patch.object(sys, 'stdout', io.StringIO()) as output, \
              mock.patch.object(watch.time, 'sleep', side_effect=AssertionError('once must exit')):
             watch.main()
-            render.assert_called_once_with(color=False, limit=watch.DEFAULT_LIMIT, brief=False, once=True)
+            render.assert_called_once_with(color=False, limit=watch.DEFAULT_BRIEF_LIMIT, brief=True, once=True)
             self.assertEqual(output.getvalue(), 'snapshot\n')
 
     def test_only_latest_six_by_start_across_all_statuses(self):
