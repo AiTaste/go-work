@@ -57,9 +57,8 @@
 ( set -euo pipefail
   git clone --no-checkout --branch v1.5.1 --depth 1 https://github.com/AiTaste/go-work.git "$HOME/.local/share/go-work"
   # Verify immutable v1.5.1 commit SHA before checking out, registering, or linking:
-  # replace with the exact v1.5.1 release commit SHA from GitHub Releases / main README
-  test "$(git -C "$HOME/.local/share/go-work" rev-parse 'v1.5.1^{commit}')" = "<v1.5.1-commit-sha>"
-  git -C "$HOME/.local/share/go-work" checkout --detach "<v1.5.1-commit-sha>"
+  test "$(git -C "$HOME/.local/share/go-work" rev-parse 'v1.5.1^{commit}')" = "3102c50102d5ad74d7af6c404022d3315bb5d8e8"
+  git -C "$HOME/.local/share/go-work" checkout --detach "3102c50102d5ad74d7af6c404022d3315bb5d8e8"
 
   agy mcp add ai-codex -- python3 "$HOME/.local/share/go-work/mcp/ai-bridge-mcp/server.py" --mode codex
 

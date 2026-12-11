@@ -38,9 +38,8 @@ Step 1 — Clone (or upgrade) `v1.5.1`, verify its immutable commit SHA, and lin
 # Fresh install:
 ( set -euo pipefail
   git clone --no-checkout --branch v1.5.1 --depth 1 https://github.com/AiTaste/go-work.git "$HOME/.local/share/go-work"
-  # replace with the exact v1.5.1 release commit SHA from GitHub Releases / main README
-  test "$(git -C "$HOME/.local/share/go-work" rev-parse 'v1.5.1^{commit}')" = "<v1.5.1-commit-sha>"
-  git -C "$HOME/.local/share/go-work" checkout --detach "<v1.5.1-commit-sha>"
+  test "$(git -C "$HOME/.local/share/go-work" rev-parse 'v1.5.1^{commit}')" = "3102c50102d5ad74d7af6c404022d3315bb5d8e8"
+  git -C "$HOME/.local/share/go-work" checkout --detach "3102c50102d5ad74d7af6c404022d3315bb5d8e8"
   mkdir -p "$HOME/.local/bin"
   chmod +x "$HOME/.local/share/go-work/mcp/ai-bridge-mcp/watch.py" "$HOME/.local/share/go-work/mcp/ai-bridge-mcp/wait.py"
   ln -sf "$HOME/.local/share/go-work/mcp/ai-bridge-mcp/watch.py" "$HOME/.local/bin/ai-bridge-watch"
@@ -53,9 +52,8 @@ Step 1 — Clone (or upgrade) `v1.5.1`, verify its immutable commit SHA, and lin
 ( set -euo pipefail
   test -z "$(git -C "$HOME/.local/share/go-work" status --short)"
   git -C "$HOME/.local/share/go-work" fetch --tags --depth 1 origin tag v1.5.1
-  # replace with the exact v1.5.1 release commit SHA from GitHub Releases / main README
-  test "$(git -C "$HOME/.local/share/go-work" rev-parse 'v1.5.1^{commit}')" = "<v1.5.1-commit-sha>"
-  git -C "$HOME/.local/share/go-work" checkout --detach "<v1.5.1-commit-sha>"
+  test "$(git -C "$HOME/.local/share/go-work" rev-parse 'v1.5.1^{commit}')" = "3102c50102d5ad74d7af6c404022d3315bb5d8e8"
+  git -C "$HOME/.local/share/go-work" checkout --detach "3102c50102d5ad74d7af6c404022d3315bb5d8e8"
   mkdir -p "$HOME/.local/bin"
   chmod +x "$HOME/.local/share/go-work/mcp/ai-bridge-mcp/watch.py" "$HOME/.local/share/go-work/mcp/ai-bridge-mcp/wait.py"
   ln -sf "$HOME/.local/share/go-work/mcp/ai-bridge-mcp/watch.py" "$HOME/.local/bin/ai-bridge-watch"
