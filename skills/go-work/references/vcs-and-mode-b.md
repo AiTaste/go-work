@@ -30,7 +30,7 @@ Never full-copy large repos; select by OS/FS:
   - Fallback when unavailable: `*_task_status(job_id, wait_sec=90..120)`. Never read/cat/grep raw undocumented files under `~/.local/state/ai-bridge-mcp/`.
   - Status exposes `stage`/`stage_progress`/`command_category`; graceful cancel (`*_task_cancel(..., graceful=True, drain_sec=N)`) is specified in [host-integrator.md](./host-integrator.md) §1.9.
 - **Micro-rework (`resume_worktree` + `since_snapshot`)**:
-  - Reuse an owned idle worktree: `*_task_start(repo_path=..., prompt=..., resume_worktree=..., expected_digest=...)`. Supply both `resume_worktree` and `expected_digest`; omit `base_ref`, `branch_name`, and `worktree_root`; keep `keep_worktree=true`; never widen manifest `allowed_paths`.
+  - Reuse an owned idle worktree: `*_task_start(repo_path=..., prompt=..., resume_worktree=..., expected_digest=...)`. Supply both `resume_worktree` and `expected_digest`; omit `base_ref`, `branch_name`, and `worktree_root`; keep `keep_worktree=true`; never widen manifest `allowed_paths`. A narrower `allowed_paths` becomes `resume_allowed_paths`, enforced on incremental `delta_files` via `delta_out_of_scope_files` / `delta_out_of_scope_count`. The immutable candidate-level `allowed_paths` still governs full `base_sha..worktree` inspection/approval, so valid initial-round edits outside the narrowed rework slice remain in scope.
   - Save `prior_digest` and pre-resume `snapshot_ref`; final results report `delta_files` (up to 200) and `delta_files_count`.
   - Delta re-review: `*_review` or `*_review_start` with `cwd=...`, `since_snapshot=<snapshot_ref>`, `expected_digest=<new candidate_digest>`. `since_snapshot` excludes `base`, `commit`, and `uncommitted`.
   - Snapshot refs under `refs/ai-bridge-snap/` reject symbolic refs, use zero-OID creation guards, and are removed automatically by `worktree_cleanup`.
@@ -38,7 +38,28 @@ Never full-copy large repos; select by OS/FS:
 
 ## 3. Mode B Native Worktrees & Concurrent Sessions
 
-Native Git conventions (not bridge APIs). Choose a unique `<session-id>` per standalone session (UTC timestamp + random suffix) and sanitize path/ref slugs. Resolve `<main-repo-root>` from `git worktree list --porcelain`; all sessions share its `local/` (verify ignored + untracked before writing).
+Native Git conventions (not bridge APIs). Choose a unique `<session-id>` per standalone session (UTC timestamp + random suffix) and use the canonical lock slugs below (never lossy path/ref sanitization for locks). Resolve `<main-repo-root>` from `git worktree list --porcelain`; all sessions share its `local/` (verify ignored + untracked before writing).
+
+**Canonical lock slug rule (all Mode A / Mode B sessions sharing a repo)**: use ONE primitive: atomic `mkdir <main-repo-root>/local/locks/<slug>.lock` directory locks, atomic `owner` file writes, and verified-owner cleanup. Never mix `flock` and `mkdir` on the same resource. File locks use `<slug> = <canonical-file-slug>`; landing locks use `<slug> = landing-<target-branch-slug>`.
+
+- `<canonical-file-slug>`: lowercase 64-hex SHA-256 of the UTF-8 canonical repo-relative POSIX path. Resolve symlinks against the resolved `<main-repo-root>`, reject paths escaping it, then relativize to that root; use `/` separators, no leading `./` or `/`. Preserve case and exact Unicode bytes; do not hash an alias or absolute path.
+- `<target-branch-slug>`: lowercase 64-hex SHA-256 of the exact UTF-8 Git branch name without `refs/heads/`; preserve all other bytes. No punctuation substitution, case folding, Unicode normalization, trailing newline, or hash truncation in either algorithm.
+
+Three exact conformance vectors (`sha256(input.encode("utf-8")).hexdigest()`):
+
+| Vector | Exact canonical input → slug |
+|---|---|
+| Branch punctuation pair | `feat/a-b` → `e983c6ccfc012b3b8ec014cbb1febeda47b1b591b0e58c83d2d09b22d007b9e1`; `feat-a/b` → `17ba8339476fc7adf75ab313d026297da83bad8ad1f6b5e0b034561d1612194a` |
+| Branch underscore pair | `feat_a` → `a40a705023ad225eefb6413f0ec883db9ef14559244572fd2c7dc82254c28b8b`; `feat-a` → `f4ff5ff42e0723a628061d14b84a4ffc92950b9a74e94b6cf384a71b568b0f3d` |
+| File path | `local/master-handoff-20261211.md` → `f26648a5ac6be399e8d98e0c60bf200ba1753da07e30e05d3899a5030aee0e7a` |
+
+Zero-dependency one-line command (POSIX shell + Python standard library; supply the exact canonical input above):
+
+```sh
+python3 -c 'import hashlib,sys; print(hashlib.sha256(sys.argv[1].encode()).hexdigest())' "<canonical-input>"
+```
+
+Each branch pair yields distinct slugs. A symlink alias resolving to `<main-repo-root>/local/master-handoff-20261211.md` must normalize to the file input above and produce its same slug.
 
 - **Path & ownership sidecar**: create worktrees at `local/worktrees.native/<session-id>/<track>` on branch `go-work/<session-id>/<track>` (or `go-work/<topic>/<session-id>/<track>`). Never reuse another session's path or branch. Write a sibling sidecar `local/worktrees.native/<session-id>/<track>.owner.json` outside its source tree before dispatch:
   ```json
@@ -46,7 +67,7 @@ Native Git conventions (not bridge APIs). Choose a unique `<session-id>` per sta
   ```
   Record path, sidecar, branch, and base in Table 4. Cross-check sidecar against `git worktree list --porcelain`, checked-out branch, and base ancestry before mutating; mismatch/missing owner → stop, preserve workspace, ask owner/human.
 - **Separate local state**: use topic-keyed `local/` files ([handoff-and-tables.md](./handoff-and-tables.md) §1); include `<session-id>` in `<topic>` if concurrent sessions share a topic.
-- **Shared-file updates**: create `local/locks/`, acquire `mkdir <main-repo-root>/local/locks/<canonical-file-slug>.lock` atomically (or `flock`) with session/PID/time owner info. Under lock: re-read latest file, update only owned rows/keys, atomically replace, and release only your own lock in trap/finally. Wait/pause on contention; clear stale locks only after proving owner inactive or with human confirmation. Applies to handoffs, criteria, retro counters, and shared Tables 2–3.
+- **Shared-file updates**: create `local/locks/`, acquire `mkdir <main-repo-root>/local/locks/<canonical-file-slug>.lock` atomically, then atomically write its `owner` file (session/PID/time plus a unique ownership token, temp file + rename inside the acquired directory). Under lock: re-read latest file, update only owned rows/keys, atomically replace, and release in trap/finally only after verifying the `owner` token still matches this acquisition. Wait/pause on contention; clear stale locks only after proving owner inactive or with human confirmation. Applies to handoffs, criteria, retro counters, and shared Tables 2–3.
 - **Shared target landing**: every Mode A Host and Mode B CLI uses `<main-repo-root>/local/locks/landing-<target-branch-slug>.lock` and checkout ownership checks ([host-integrator.md](./host-integrator.md) §1.2). Never switch/reset another session's target checkout.
 - **Native discard cleanup**: only after track is terminal, edits/logs/receipts carried over, and `.owner.json` + worktree identity verified, run `git worktree remove <path> && git branch -D <branch>` (no `--force` on dirty work; preserve/resolve first), then remove matching sidecar. Keep unmerged GO candidates for Host; merged candidates use `git branch -d <branch>` after the same checks. Never clean under landing mutex.
 
@@ -56,7 +77,9 @@ Use only capabilities actually exposed by the installed CLI/session. Without nat
 
 | CLI | Native subagents | Native review | Flag notes |
 |---|---|---|---|
-| `codex` | Native agent tools when enabled | `codex review` or fresh read-only review agent | Bind to fixed base and include untracked files explicitly; check installed flags. |
+| `codex` | Native agent tools when enabled | `codex review` or fresh read-only review agent | Bind to fixed base and include untracked files explicitly. Wrappers/temp MCP configs must pass `-c mcp_servers={}` before overrides to avoid merging `~/.codex/config.toml`. |
 | `claude` | Agent/subagent tool when available | Fresh read-only review subagent (do not assume `claude review`) | Put `--` before prompt when using `--allowedTools`: `claude --allowedTools ... -- <prompt>`. |
-| `agy` | Native `invoke_subagent` when exposed | Fresh read-only subagent review (no dedicated CLI review) | `--model gemini-4-neon-high` conflicts with separate `--effort`; pick one, never mix. |
-| `opencode` | Task/subagent support when available | Fresh agent configured read-only (no dedicated CLI review) | Enforce read-only agent permissions; register optional MCP bridges manually per the `AiTaste/go-work` repository's `mcp/ai-bridge-mcp/README.md`. |
+| `agy` | Native `invoke_subagent` when exposed | Fresh read-only subagent review (no dedicated CLI review) | `--model gemini-4-neon-high` conflicts with separate `--effort`; pick one, never mix. `--settings` rejects `"mcpServers": {}`; use `permissions.deny: ["mcp(*)"]`. |
+| `opencode` | Task/subagent support when available | Fresh agent configured read-only (no dedicated CLI review) | Enforce read-only agent permissions with `external_directory: 'deny'` (fail closed; never relax by default). OpenCode 2.5.1 Mode B cross-worktree access to shared `<main-repo-root>/local/` needs explicit directory allow rules or permission prompts may time out. |
+
+For OpenCode cross-repo read-only reviews, embed non-sensitive excerpts/hashes inside `cwd` or delegate to an authorized reviewer/Leader; log unverified external refs. Any Mode B shared-directory allow rules require explicit authorization and must not silently relax the read-only external-directory boundary.

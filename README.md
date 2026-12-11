@@ -20,7 +20,10 @@
 
 ---
 
-## v1.5.0 Highlights
+## v1.5.1 Highlights
+
+- v1.5.1 aligns shared lock slugs, incremental rework scope, snapshot-aware merged cleanup, wrapper boundaries, and a strictly read-only dashboard.
+- **Auto-Gear**: two entry choices for small tasks and a low-risk Leader direct-edit lane requiring zero running Workers and zero unmerged/pending candidates; parallel/high-risk work keeps full isolation and dual review.
 
 - Zero-token `ai-bridge-wait` wakes the background shell without model polling; reconcile once with `*_task_status` afterward. `ai-bridge-watch` defaults to brief 20 jobs, `-d/--detail` to 6 jobs; live `top`-style keys: `b`/`d`/`Tab`/`Space`/`a`/`n<digits><Enter>`/`q`.
 - Micro-rework reuses an owned idle candidate with `resume_worktree` + `expected_digest`, then reviews the delta with `since_snapshot`. `*_review_start` provides detached read-only reviews without creating a worktree or lowering effort to fit a sync RPC.
@@ -48,14 +51,15 @@
 
 ### 2. (Optional) Enable Cross-Model Pairing with `ai-bridge-mcp` + Live Dashboard
 
-`npx skills add` installs only the `skills/go-work/` orchestration skill (sufficient for single-tool native mode; by design, the skill never downloads external code or modifies your host MCP config). To enable optional cross-model pairing (e.g., Antigravity planning + Codex coding/reviewing), run these commands in your own terminal once, verify the `v1.5.0` release commit SHA, and restart your AI session:
+`npx skills add` installs only the `skills/go-work/` orchestration skill (sufficient for single-tool native mode; by design, the skill never downloads external code or modifies your host MCP config). To enable optional cross-model pairing (e.g., Antigravity planning + Codex coding/reviewing), run these commands in your own terminal once, verify the `v1.5.1` release commit SHA, and restart your AI session:
 
 ```bash
 ( set -euo pipefail
-  git clone --no-checkout --branch v1.5.0 --depth 1 https://github.com/AiTaste/go-work.git "$HOME/.local/share/go-work"
-  # Verify immutable v1.5.0 commit SHA before checking out, registering, or linking:
-  test "$(git -C "$HOME/.local/share/go-work" rev-parse 'v1.5.0^{commit}')" = "97ce5a5ce3a15c203d09534e093143275f267e9d"
-  git -C "$HOME/.local/share/go-work" checkout --detach 97ce5a5ce3a15c203d09534e093143275f267e9d
+  git clone --no-checkout --branch v1.5.1 --depth 1 https://github.com/AiTaste/go-work.git "$HOME/.local/share/go-work"
+  # Verify immutable v1.5.1 commit SHA before checking out, registering, or linking:
+  # replace with the exact v1.5.1 release commit SHA from GitHub Releases / main README
+  test "$(git -C "$HOME/.local/share/go-work" rev-parse 'v1.5.1^{commit}')" = "<v1.5.1-commit-sha>"
+  git -C "$HOME/.local/share/go-work" checkout --detach "<v1.5.1-commit-sha>"
 
   agy mcp add ai-codex -- python3 "$HOME/.local/share/go-work/mcp/ai-bridge-mcp/server.py" --mode codex
 
@@ -80,12 +84,14 @@ Invoke `/go-work` in any Git or SVN repository. On the very first run, `go-work`
 `go-work` 是一套经过高并发跨端项目实战打磨的 **Leader–Worker 长期工程协作 Skill**，并附带零依赖 Python 多工具跨模型 MCP 桥接服务 **`ai-bridge-mcp`**（原生适配 **Codex / Antigravity / Claude Code / OpenCode / DeepSeek Harness** 五大主流编程工具，内置默认旗舰模型：`gpt-6.1-sol (high)`、`gemini-4-neon-high`、`claude-opus-5-5 (high)`、`deepseek-flash-max`）：
 
 - **双模式自动适配**：接入 `ai-bridge-mcp` 时自动走 **Mode A（只读总控 + 独立沙箱异步 Workers + 独立双审）**；单工具环境下（如纯 Codex / Claude Code / Cursor）自动走 **Mode B（原生多代理/隔离工作区）**。
-- **一次配置、永久免重复提问**：首次运行用 2 个大白话问题把主力总控模型、施工模型、超时上限、默认调用预算和 SVN 隔离方式写入 `~/.config/go-work/config.json`（支持项目内 `local/go-work.json` 覆写）；Skill 本身严守供应链安全边界，绝不替用户下载外部代码或修改宿主 MCP 配置——如需跨工具协作，按上方命令在终端手动安装并校验 `v1.5.0` 提交 SHA、注册 MCP 与看板/等待命令，重启一次会话即可直接开工。
+- **一次配置、永久免重复提问**：首次运行用 2 个大白话问题把主力总控模型、施工模型、超时上限、默认调用预算和 SVN 隔离方式写入 `~/.config/go-work/config.json`（支持项目内 `local/go-work.json` 覆写）；Skill 本身严守供应链安全边界，绝不替用户下载外部代码或修改宿主 MCP 配置——如需跨工具协作，按上方命令在终端手动安装并校验 `v1.5.1` 提交 SHA、注册 MCP 与看板/等待命令，重启一次会话即可直接开工。
 - **五表跨会话记忆 + 防偷懒验收门禁**：3 张入库固定表（`AGENTS.md` / `docs/CURRENT-STATUS.md` / `docs/TODO.md`）+ 2 张私有表（`local/master-handoff-YYYYMMDD.md` + 随里程碑轮换的第 5 张阶段表及跨多轮必配的 `local/<phase>-criteria.json`），总控每轮巡检、人类拥有大目标最终签收权。
 - **Git 与大型 SVN 仓库通吃**：Git 用 `git worktree`；大型 SVN 仓库原生支持 **ZFS `zfs snapshot + clone`（毫秒级零盘耗）**、Btrfs 快照、APFS/XFS `--reflink=always`、单副本互斥目录 + `svn changelist` 及稀疏检出。
 - **三段式永续收口**：每轮收尾按条件输出三段式收口：① 简明汇报必需；② 有权限宿主 AI 合入/验证/上线 Prompt 仅在待宿主收尾或有人类专属步骤时输出；③ 下一任总控接力 Prompt 仅在多轮或后续任务未完时输出，并按里程碑/卡点/每 5 轮自动提醒执行 `/go-work retro` 进化工作环境。
 
-**v1.5.0 更新**：`ai-bridge-wait` 零 token 等待后用 `*_task_status` 对账；看板默认简洁 20 条，`-d` 详情 6 条，支持 `top` 式实时键盘操作。`resume_worktree` + `expected_digest` 复用空闲工作区，`since_snapshot` 增量复审；`*_review_start` 异步只读审查无需新工作区。结构化阶段心跳与优雅取消提供进度和清理窗口；`mcp-full` 原生只验证模式无需候选和审批，并检测 HEAD/已跟踪树变更。落地轮次默认 `"auto"`，按启动确认预算初始化 `max(1, call_cap // 3)`，可显式配置整数 `1..33` 覆盖。
+- **v1.5.1 亮点**：统一共享锁哈希、增量返工范围与快照感知合并清理，明确包装器边界及严格只读看板。
+
+**v1.5.1 更新**：`ai-bridge-wait` 零 token 等待后用 `*_task_status` 对账；看板默认简洁 20 条，`-d` 详情 6 条，支持 `top` 式实时键盘操作。`resume_worktree` + `expected_digest` 复用空闲工作区，`since_snapshot` 增量复审；`*_review_start` 异步只读审查无需新工作区。结构化阶段心跳与优雅取消提供进度和清理窗口；`mcp-full` 原生只验证模式无需候选和审批，并检测 HEAD/已跟踪树变更。落地轮次默认 `"auto"`，按启动确认预算初始化 `max(1, call_cap // 3)`，可显式配置整数 `1..33` 覆盖。 **Auto-Gear** 为小任务提供入口二选一；低风险总控直改须满足零运行 Worker、零未合入/待处理候选工作区，并行或高风险任务保留完整隔离与双审。
 
 ## License
 

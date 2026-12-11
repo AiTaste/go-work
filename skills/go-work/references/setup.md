@@ -22,9 +22,11 @@ Persist per-machine defaults once; optional per-project overrides live in VCS-ig
 }
 ```
 
+Optional machine-local `host_profile` in VCS-ignored `local/go-work.json` may record `git_version`, `canonical_test_cmd`, `offline_test_flags`, non-secret `env_var_names`, and `tool_paths`. Step 3 briefs and Step 4.5 dispatches read it directly, including retries, so Leaders never manually re-type host details. It is advisory only: NEVER relaxes user-level security invariants or grants credentials.
+
 ### Numeric Bounds & Validation
 
-Validate after merging project overrides. Missing keys use defaults; invalid types or out-of-range values fall back to the default with a warning naming the key and fallback (never silently clamp):
+All four numeric keys (`worker_timeout_sec`, `default_call_cap`, `max_landing_cycles`, `max_premerge_retries`) MUST be JSON integers: reject booleans (`true`/`false`) and floats (e.g., `60.5`); only `max_landing_cycles` also allows `"auto"`. Validate after merging project overrides. Missing keys use defaults; invalid types or out-of-range values fall back to the default with a warning naming the key and fallback (never silently clamp):
 
 | Key | Allowed | Default |
 |---|---|---|
@@ -73,15 +75,15 @@ Aligned with `ai-bridge-mcp` `runner.py`. Always present these exact defaults du
 
 ## 3. Missing or Outdated Mode A MCP Bridge (User-Executed Setup Only)
 
-**Supply-chain boundary**: `go-work` is a pure orchestration skill. Never download external repositories/code, modify host MCP registration files, create system symlinks, or execute newly downloaded bridge scripts on the user's behalf. Installing, upgrading, and registering the optional `ai-bridge-mcp` (`v1.5.0`) bridge and `ai-bridge-watch` / `ai-bridge-wait` CLI tools is strictly a **user-executed terminal step** documented in the `AiTaste/go-work` repository's `README.md` and `mcp/ai-bridge-mcp/README.md` (with immutable release commit SHA verification).
+**Supply-chain boundary**: `go-work` is a pure orchestration skill. Never download external repositories/code, modify host MCP registration files, create system symlinks, or execute newly downloaded bridge scripts on the user's behalf. Installing, upgrading, and registering the optional `ai-bridge-mcp` (`v1.5.1`) bridge and `ai-bridge-watch` / `ai-bridge-wait` CLI tools is strictly a **user-executed terminal step** documented in the `AiTaste/go-work` repository's `README.md` and `mcp/ai-bridge-mcp/README.md` (with immutable release commit SHA verification). The bridge README contains the full environment-variable reference, distinguishing operator toggles from internal per-job variables, and the Tier-2 fail-closed opt-in guards for OpenCode / DeepSeek (off by default).
 
 When Mode A is configured or requested, but any of the 8 required tools (`<engine>_ask`, `<engine>_task_start`, `<engine>_task_status`, `<engine>_task_cancel`, `<engine>_review`, `<engine>_review_start`, `candidate_inspect`, `worktree_cleanup`) are absent from the active session:
 
 1. **Report read-only**: list exactly which required tools are loaded vs missing (for example, an older `v1.3.x`/`v1.4.x` bridge lacks `<engine>_review_start` or `candidate_inspect`). Never silently downgrade or improvise.
 2. **Offer two choices via the interactive selector UI** *(AFK sessions pause and hand off without modifying config)*:
-   - **Option A — Pause for manual setup / upgrade**: direct the user to follow the `Quick Setup` instructions in the `AiTaste/go-work` repository's `README.md` / `mcp/ai-bridge-mcp/README.md` (POSIX, Python >= 3.9, Git >= 2.30 recommended / >= 2.20 supported for core worktrees; pin `v1.5.0` and verify the release commit SHA, register the chosen bridge in their host CLI, optionally link `ai-bridge-watch` and `ai-bridge-wait`), then restart the AI session **once** and re-run `/go-work`.
+   - **Option A — Pause for manual setup / upgrade**: direct the user to follow the `Quick Setup` instructions in the `AiTaste/go-work` repository's `README.md` / `mcp/ai-bridge-mcp/README.md` (POSIX, Python >= 3.9, Git >= 2.30 recommended / >= 2.20 supported for core worktrees; pin `v1.5.1` and verify the release commit SHA, register the chosen bridge in their host CLI, optionally link `ai-bridge-watch` and `ai-bridge-wait`), then restart the AI session **once** and re-run `/go-work`.
    - **Option B — Continue natively in Mode B (this session only)**: proceed with native subagents/worktrees without editing `~/.config/go-work/config.json`.
-3. **No restart loops**: if tools remain missing after a user-confirmed restart, report an MCP load/configuration failure (asking the user to inspect their host MCP list/logs and verify the registered checkout is clean and matches `v1.5.0`), rather than asking to restart again.
+3. **No restart loops**: if tools remain missing after a user-confirmed restart, report an MCP load/configuration failure (asking the user to inspect their host MCP list/logs and verify the registered checkout is clean and matches `v1.5.1`), rather than asking to restart again.
 
 ## 4. Runtime Failure & Human-Confirmed Fallback
 
