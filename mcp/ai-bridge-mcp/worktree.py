@@ -86,7 +86,13 @@ def git(repo, *args):
 
 def repository(value):
     repo = cwd_path(value)
-    if git(repo, 'rev-parse', '--show-toplevel') != repo:
+    try:
+        root = git(repo, 'rev-parse', '--show-toplevel')
+    except BridgeError:
+        if any((parent / '.svn').is_dir() for parent in (Path(repo), *Path(repo).parents)):
+            raise BridgeError('SVN-only repository detected; Mode A requires Git (switch to Mode B for SVN)')
+        raise
+    if root != repo:
         raise BridgeError('repo_path must be the repository root')
     return repo
 
@@ -479,6 +485,12 @@ def _open_untracked_parent_dir(root_path, dir_parts, allow_missing=False):
                 raise BridgeError('untracked path traverses symlink or unsafe parent directory')
             os.close(dfd)
             dfd = nxt
+            try:
+                os.lstat(b'.git', dir_fd=dfd)
+            except FileNotFoundError:
+                pass
+            else:
+                raise BridgeError('nested git repository unsupported')
         return dfd
     except Exception:
         os.close(dfd)
@@ -852,9 +864,9 @@ def cleanup(repo_path, worktree_path, branch_name, allow_active_job=False):
     record = json.loads(mp.read_text())
     if any(record.get(k) != v for k, v in {'repo_path': repo, 'worktree_path': str(path), 'branch_name': name}.items()):
         raise BridgeError('ownership manifest mismatch')
-    if record.get('state') == 'cleaned':
+    if record.get('state') in ('cleaned', 'removed'):
         return {'ok': True, 'cleaned': True, 'already_clean': True}
-    if record.get('state') not in ('active', 'unsettled', 'in_use'):
+    if record.get('state') not in ('active', 'unsettled', 'in_use', 'removing'):
         raise BridgeError('worktree not active; manual reconciliation required')
     lease_stream = None
     if not allow_active_job:
@@ -870,7 +882,7 @@ def cleanup(repo_path, worktree_path, branch_name, allow_active_job=False):
             record['state'] = 'active'
             record.pop('unsettled_pgid', None)
             _write_manifest(mp, record)
-        elif record.get('state') != 'active':
+        elif record.get('state') not in ('active', 'removing'):
             raise BridgeError('worktree not active; manual reconciliation required')
         if not allow_active_job:
             import jobs as jobs_mod
@@ -879,20 +891,25 @@ def cleanup(repo_path, worktree_path, branch_name, allow_active_job=False):
                 raise BridgeError('worktree has active or unsettled job ' + active + '; cancel and settle first')
         inventory = git(repo, 'worktree', 'list', '--porcelain').split('\n\n')
         entry = next((x for x in inventory if x.splitlines()[0] == 'worktree ' + str(path)), None)
-        if not entry:
+        if not entry and record['state'] != 'removing':
             raise BridgeError('worktree not registered in git (may have already been removed by host; '
                               'use git worktree prune / git branch -d to finish cleanup)')
-        if 'branch refs/heads/' + name not in entry.splitlines():
+        if entry and 'branch refs/heads/' + name not in entry.splitlines():
             raise BridgeError('worktree branch identity mismatch (detached HEAD or switched branch; '
                               'verify branch before manual removal)')
-        if git(path, 'rev-parse', '--show-toplevel') != str(path):
+        if path.exists() and git(path, 'rev-parse', '--show-toplevel') != str(path):
             raise BridgeError('worktree identity mismatch')
-        git(repo, 'worktree', 'remove', '--force', str(path))
+        if not entry and path.exists():
+            raise BridgeError('unregistered worktree directory remains; manual reconciliation required')
+        record['state'] = 'removing'
+        _write_manifest(mp, record)
+        if entry:
+            git(repo, 'worktree', 'remove', '--force', str(path))
+        # A retry may follow a completed branch deletion but failed final manifest write.
+        if git(repo, 'branch', '--list', '--', name):
+            git(repo, 'branch', '-D', '--', name)
         record['state'] = 'removed'
-        mp.write_text(json.dumps(record))
-        git(repo, 'branch', '-D', '--', name)
-        record['state'] = 'cleaned'
-        mp.write_text(json.dumps(record))
+        _write_manifest(mp, record)
         return {'ok': True, 'cleaned': True, 'worktree_path': str(path), 'branch_name': name}
     finally:
         if lease_stream is not None:

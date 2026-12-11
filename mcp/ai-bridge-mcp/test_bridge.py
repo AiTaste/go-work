@@ -61,7 +61,8 @@ class BridgeTests(unittest.TestCase):
         repo.mkdir()
         def git(*args):
             return subprocess.check_output(['git', '-C', str(repo)] + list(args), stderr=subprocess.STDOUT, text=True).strip()
-        git('init', '-b', 'main')
+        git('init')
+        git('checkout', '-b', 'main')
         git('config', 'user.email', 'test@localhost')
         git('config', 'user.name', 'Bridge Test')
         (repo / '.gitignore').write_text('ignored/\n')
@@ -1481,7 +1482,9 @@ class BridgeTests(unittest.TestCase):
         try:
             nested = wt / 'nested'
             nested.mkdir()
-            subprocess.run(['git', '-C', str(nested), 'init', '-b', 'main'], check=True,
+            subprocess.run(['git', '-C', str(nested), 'init'], check=True,
+                           stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+            subprocess.run(['git', '-C', str(nested), 'checkout', '-b', 'main'], check=True,
                            stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
             (nested / 'a.txt').write_text('secret inside nested repo\n')
             with self.assertRaises(runner.BridgeError):
@@ -1567,7 +1570,9 @@ class BridgeTests(unittest.TestCase):
         try:
             nested = wt / 'nested'
             nested.mkdir()
-            subprocess.run(['git', '-C', str(nested), 'init', '-b', 'main'], check=True,
+            subprocess.run(['git', '-C', str(nested), 'init'], check=True,
+                           stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+            subprocess.run(['git', '-C', str(nested), 'checkout', '-b', 'main'], check=True,
                            stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
             subprocess.run(['git', '-C', str(nested), 'config', 'user.email', 'test@localhost'], check=True)
             subprocess.run(['git', '-C', str(nested), 'config', 'user.name', 'Test'], check=True)
@@ -1595,7 +1600,9 @@ class BridgeTests(unittest.TestCase):
         # populating it causes fail-closed refusal.
         sub_src = repo / 'vendor_sub'
         sub_src.mkdir()
-        subprocess.run(['git', '-C', str(sub_src), 'init', '-b', 'main'], check=True,
+        subprocess.run(['git', '-C', str(sub_src), 'init'], check=True,
+                       stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+        subprocess.run(['git', '-C', str(sub_src), 'checkout', '-b', 'main'], check=True,
                        stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
         subprocess.run(['git', '-C', str(sub_src), 'config', 'user.email', 'test@localhost'], check=True)
         subprocess.run(['git', '-C', str(sub_src), 'config', 'user.name', 'Test'], check=True)
@@ -1870,6 +1877,410 @@ class BridgeTests(unittest.TestCase):
             worktree.cleanup(str(repo), record['worktree_path'], record['branch_name'])
         self.assertIn('not registered in git', str(ctx2.exception))
         subprocess.run(['git', '-C', str(repo), 'branch', '-D', record['branch_name']], check=True)
+
+
+    def test_f05_approval_and_landing_reject_out_of_scope_snapshots(self):
+        repo, _ = self.repo()
+        rec = worktree.create(str(repo), allowed_paths=['./original.txt'])
+        path = rec['worktree_path']
+        with mock.patch.dict(os.environ, {'AI_BRIDGE_ALLOW_FULL_ACCESS': '1'}), \
+             mock.patch.object(jobs, '_launch_worker') as launch:
+            digest = jobs._candidate_snapshot(path, rec)
+            self._approve(repo, rec, digest['candidate_digest'])
+            ap = jobs._approval_path(path)
+            receipt = json.loads(ap.read_text())
+            (Path(path) / 'original.txt.evil').write_text('outside scope')
+            for state in ('untracked', 'staged', 'committed'):
+                with self.subTest(state=state):
+                    if state == 'staged':
+                        worktree.git(path, 'add', '.')
+                    elif state == 'committed':
+                        worktree.git(path, 'commit', '-m', 'outside scope')
+                    digest = worktree.candidate_digest(path, target='base', ref=rec['base_sha'])
+                    # Even a matching approval cannot bypass the manifest's scope at landing.
+                    receipt.update(candidate_digest=digest['candidate_digest'], head_sha=digest['candidate_head_sha'])
+                    jobs.atomic(ap, receipt)
+                    before = ap.read_bytes()
+                    with self.assertRaisesRegex(runner.BridgeError, 'candidate has out-of-scope edits: original.txt.evil'):
+                        self._approve(repo, rec, digest['candidate_digest'])
+                    with self.assertRaisesRegex(runner.BridgeError, 'candidate has out-of-scope edits:'):
+                        jobs.start_land('codex', dict(repo_path=str(repo), prompt='land',
+                            candidate_worktrees=[path], expected_digests=[digest['candidate_digest']]), 'contract')
+                    self.assertEqual(ap.read_bytes(), before)
+            launch.assert_not_called()
+        worktree.cleanup(str(repo), path, rec['branch_name'])
+
+    def test_f05_snapshot_detects_mutation_during_scope_check(self):
+        repo, _ = self.repo()
+        base = worktree.git(str(repo), 'rev-parse', 'HEAD')
+        real_changed = worktree.changed_files
+
+        def mutate(*args):
+            (repo / 'original.txt').write_text('changed while checking scope')
+            return real_changed(*args)
+
+        with mock.patch.object(worktree, 'changed_files', side_effect=mutate):
+            with self.assertRaisesRegex(runner.BridgeError, 'changed during snapshot'):
+                jobs._candidate_snapshot(str(repo), dict(base_sha=base, allowed_paths=['original.txt']))
+
+    def test_f06_approval_holds_dispatch_lock_and_exclusive_lease(self):
+        repo, _ = self.repo()
+        rec = worktree.create(str(repo))
+        path = Path(rec['worktree_path'])
+        digest = worktree.candidate_digest(str(path), ref=rec['base_sha'])['candidate_digest']
+        real_atomic = jobs.atomic
+        real_load = jobs._load_owned_candidate
+        real_dispatch = jobs.dispatch_locked
+        real_acquire = worktree._try_exclusive_lease
+        observations = []
+
+        def check_dispatch():
+            # Inspect the dispatch flock nonblockingly through an independent descriptor.
+            with (jobs.directory() / '.dispatch.lock').open('a') as stream:
+                with self.assertRaises(BlockingIOError):
+                    jobs.fcntl.flock(stream, jobs.fcntl.LOCK_EX | jobs.fcntl.LOCK_NB)
+
+        def acquire(target):
+            check_dispatch()
+            return real_acquire(target)
+
+        def check_locks():
+            with self.assertRaisesRegex(runner.BridgeError, 'leased'):
+                real_acquire(path)
+            check_dispatch()
+
+        def load(*args):
+            check_locks()
+            observations.append('load')
+            return real_load(*args)
+
+        def publish(*args):
+            check_locks()
+            observations.append('publish')
+            return real_atomic(*args)
+
+        with mock.patch.dict(os.environ, {'AI_BRIDGE_ALLOW_FULL_ACCESS': '1'}), \
+             mock.patch.object(jobs, 'dispatch_locked', wraps=real_dispatch) as dispatch, \
+             mock.patch.object(worktree, '_try_exclusive_lease', side_effect=acquire), \
+             mock.patch.object(jobs, '_load_owned_candidate', side_effect=load), \
+             mock.patch.object(jobs, 'atomic', side_effect=publish):
+            self._approve(repo, rec, digest)
+            dispatch.assert_called_once_with()
+            self.assertEqual(observations, ['load', 'publish'])
+            with mock.patch.object(jobs, '_candidate_snapshot', side_effect=runner.BridgeError('snapshot failed')):
+                with self.assertRaisesRegex(runner.BridgeError, 'snapshot failed'):
+                    self._approve(repo, rec, digest)
+        # Success and failure must both release the lease and dispatch lock.
+        stream = worktree._try_exclusive_lease(path)
+        worktree.release_lease(stream)
+        with jobs.dispatch_locked():
+            pass
+        alias = self.root / 'candidate-alias'
+        alias.symlink_to(path)
+        with mock.patch.dict(os.environ, {'AI_BRIDGE_ALLOW_FULL_ACCESS': '1'}):
+            with self.assertRaisesRegex(runner.BridgeError, 'symlink'):
+                self._approve(repo, dict(rec, worktree_path=str(alias)), digest)
+        worktree.cleanup(str(repo), str(path), rec['branch_name'])
+
+    def test_f06_candidate_leases_are_sorted_and_released_on_failure(self):
+        paths = [str(self.root / 'z'), str(self.root / 'a')]
+        mp = mock.Mock()
+        mp.exists.return_value = True
+        mp.is_symlink.return_value = False
+        lease = object()
+        with mock.patch.object(runner, 'cwd_path', side_effect=lambda p: p), \
+             mock.patch.object(worktree, 'manifest_path', return_value=mp), \
+             mock.patch.object(worktree, '_try_exclusive_lease', side_effect=[lease, runner.BridgeError('busy')]) as acquire, \
+             mock.patch.object(worktree, 'release_lease') as release:
+            with self.assertRaisesRegex(runner.BridgeError, 'busy'):
+                jobs._lease_candidates('repo', paths)
+            self.assertEqual(acquire.call_args_list, [mock.call(Path(p)) for p in sorted(paths)])
+            release.assert_called_once_with(lease)
+
+    def test_f07_invalid_receipt_shapes_and_statuses(self):
+        jid = 'a' * 32
+        for row in (None, [], 1, {}, {'job_id': jid}, {'job_id': jid, 'status': []},
+                    {'job_id': jid, 'status': 'unknown'}):
+            with self.subTest(row=row):
+                jobs.atomic(jobs.job_path(jid), row)
+                with self.assertRaisesRegex(runner.BridgeError, 'invalid job receipt'):
+                    jobs.load(jid)
+        for status in jobs.TERMINAL | jobs.ACTIVE_OR_UNSETTLED:
+            jobs.atomic(jobs.job_path(jid), dict(job_id=jid, status=status))
+            self.assertEqual(jobs.load(jid)['status'], status)
+
+    def test_f07_corrupt_and_incomplete_active_receipts_block_all_dispatch(self):
+        repo, _ = self.repo()
+        rec = worktree.create(str(repo))
+        jid = 'a' * 32
+        jp = jobs.job_path(jid)
+        incomplete = dict(job_id=jid, status='running', recent_events=[])
+        cases = ['{', 'not-json', json.dumps(incomplete),
+                 json.dumps(dict(incomplete, status='unsettled')),
+                 json.dumps(dict(incomplete, worktree_path=rec['worktree_path'])),
+                 json.dumps(dict(incomplete, worker_pid=123)),
+                 json.dumps(dict(incomplete, worker_pid=123, worktree_path=rec['worktree_path'], recent_events=None))]
+        try:
+            with mock.patch.dict(os.environ, {'AI_BRIDGE_ALLOW_FULL_ACCESS': '1'}), \
+                 mock.patch.object(jobs, '_launch_worker') as launch, \
+                 mock.patch.object(worktree, 'create') as create:
+                for raw in cases:
+                    with self.subTest(raw=raw):
+                        jp.write_text(raw)
+                        with self.assertRaises(runner.BridgeError) as error:
+                            jobs.reconcile(jid)
+                        if raw.startswith('{"'):
+                            self.assertIn('incomplete or corrupt active job receipt', str(error.exception))
+                        calls = [jobs.running_count, lambda: jobs.active_job_for_worktree(rec['worktree_path']),
+                                 lambda: worktree.cleanup(str(repo), rec['worktree_path'], rec['branch_name']),
+                                 lambda: self._approve(repo, rec, 'sha256:' + '0' * 64),
+                                 lambda: jobs.start('codex', dict(prompt='task', repo_path=str(repo)), 'contract'),
+                                 lambda: jobs.start_land('codex', dict(prompt='land', repo_path=str(repo)), 'contract')]
+                        for call in calls:
+                            with self.assertRaisesRegex(runner.BridgeError,
+                                    'corrupt or unreadable job receipt .*manual reconciliation required before cleanup or dispatch'):
+                                call()
+                        self.assertEqual(jp.read_text(), raw)
+                        self.assertTrue(Path(rec['worktree_path']).is_dir())
+                launch.assert_not_called()
+                create.assert_not_called()
+        finally:
+            jobs.atomic(jp, dict(job_id=jid, status='failed'))
+            worktree.cleanup(str(repo), rec['worktree_path'], rec['branch_name'])
+
+    def test_f07_active_ownership_accepts_cli_only_and_rejects_invalid_pids(self):
+        base = dict(job_id='a' * 32, status='running', recent_events=[], worktree_path='/tmp/fixture')
+        self.assertFalse(jobs._has_active_ownership(base))
+        for key in ('worker_pid', 'cli_pid'):
+            valid = dict(base, **{key: 123})
+            self.assertTrue(jobs._has_active_ownership(valid))
+            for invalid in (None, True, False, 0, 1, -2, 2.0, '123'):
+                for other in ({}, {'cli_pid' if key == 'worker_pid' else 'worker_pid': 124}):
+                    self.assertFalse(jobs._has_active_ownership(dict(base, **other, **{key: invalid})))
+        candidate = dict(base, worktree_path=None, candidates=[None, {}, {'worktree_path': '/tmp/candidate'}], cli_pid=123)
+        self.assertTrue(jobs._has_active_ownership(candidate))
+        jobs.atomic(jobs.job_path(base['job_id']), dict(base, cli_pid=123))
+        with mock.patch.object(jobs, 'worker_state', return_value='dead'), \
+             mock.patch.object(jobs, 'worker_group_state', return_value='dead'), \
+             mock.patch.object(jobs, 'cli_group_state', return_value='owned'):
+            self.assertEqual(jobs.reconcile(base['job_id'])['status'], 'unsettled')
+
+    def test_f04_unborn_nested_git_parent_rejected_by_both_digests(self):
+        repo, git = self.repo()
+        nested = repo / 'nested'
+        nested.mkdir()
+        worktree.git(str(nested), 'init')
+        worktree.git(str(nested), 'checkout', '-b', 'main')
+        (nested / 'deep').mkdir()
+        (nested / 'deep' / 'new.txt').write_text('unborn nested content')
+        base = git('rev-parse', 'HEAD')
+        for digest in (lambda: worktree.candidate_digest(str(repo), ref=base),
+                       lambda: worktree.content_digest(str(repo), base)):
+            with self.assertRaises(runner.BridgeError):
+                digest()
+        # Git versions differ in whether ls-files collapses an unborn repository to "nested/".
+        # Exercise the parent traversal even on versions that reject that directory entry first.
+        real_read = worktree._git_bytes
+
+        def list_leaf(root, args, timeout=30):
+            if args[:2] == ['ls-files', '--others']:
+                return b'nested/deep/new.txt\x00'
+            return real_read(root, args, timeout=timeout)
+
+        with mock.patch.object(worktree, '_git_bytes', side_effect=list_leaf):
+            for digest in (lambda: worktree.candidate_digest(str(repo), ref=base),
+                           lambda: worktree.content_digest(str(repo), base)):
+                with self.assertRaisesRegex(runner.BridgeError, 'nested git repository unsupported'):
+                    digest()
+
+    def test_f03_tools_call_ignores_unrelated_or_overridden_bad_defaults(self):
+        s, sink = self.handshake('all')
+        sink.seek(0)
+        sink.truncate()
+        env = {'AI_BRIDGE_CLAUDE_EFFORT': 'invalid', 'AI_BRIDGE_CODEX_EFFORT': 'invalid',
+               'AI_BRIDGE_CODEX_MODEL': 'bad model'}
+        args = dict(prompt='ask', cwd=str(self.root), model='cli-default', reasoning_effort='high')
+        with mock.patch.dict(os.environ, env), \
+             mock.patch.object(runner, 'run_engine', return_value={'ok': True, 'answer': 'ok'}) as run:
+            s.dispatch(dict(jsonrpc='2.0', id=20, method='tools/call',
+                            params=dict(name='codex_ask', arguments=args)))
+            for thread in s.threads:
+                thread.join(2)
+                self.assertFalse(thread.is_alive())
+            response = json.loads(sink.getvalue())
+            self.assertFalse(response['result']['isError'])
+            self.assertEqual(run.call_args.kwargs['model'], 'cli-default')
+            sink.seek(0)
+            sink.truncate()
+            with mock.patch.object(jobs, 'inspect_candidate', return_value={'ok': True}):
+                s.dispatch(dict(jsonrpc='2.0', id=21, method='tools/call',
+                    params=dict(name='candidate_inspect', arguments=dict(repo_path=str(self.root), worktree_path=str(self.root)))))
+                for thread in s.threads:
+                    thread.join(2)
+                self.assertFalse(json.loads(sink.getvalue())['result']['isError'])
+            with self.assertRaises(runner.BridgeError):
+                server.tools_for('all')
+
+    def test_f19_json_null_is_invalid_request_and_serving_continues(self):
+        for framed in (False, True):
+            with self.subTest(content_length=framed):
+                messages = [b'null', b'{"jsonrpc":"2.0","id":7,"method":"ping"}']
+                source = b''.join((b'Content-Length: %d\r\n\r\n' % len(m) + m) if framed else m + b'\n'
+                                  for m in messages)
+                sink = io.BytesIO()
+                server.Server('codex', server.Transport(io.BytesIO(source), sink)).serve()
+                replies = server.Transport(io.BytesIO(sink.getvalue()), io.BytesIO())
+                self.assertEqual(replies.read()['error']['code'], -32600)
+                self.assertEqual(replies.read()['id'], 7)
+                self.assertIs(replies.read(), server.EOF)
+
+    def test_f21_approval_timestamp_validation(self):
+        path = str(self.root)
+        record = dict(branch_name='branch', base_sha='base')
+        digest = dict(candidate_head_sha='head', candidate_digest='digest')
+        receipt = dict(repo_path='repo', worktree_path=path, branch_name='branch', base_sha='base',
+                       head_sha='head', candidate_digest='digest', consumed_by=None)
+        now = 1700000000
+        for approved in (float('nan'), float('inf'), -float('inf'), True, False, now + 2,
+                         now - jobs.APPROVAL_TTL - 1, None, 'today'):
+            with self.subTest(approved=approved), mock.patch.object(jobs.time, 'time', return_value=now):
+                jobs._approval_path(path).write_text(json.dumps(dict(receipt, approved_epoch=approved)))
+                with self.assertRaisesRegex(runner.BridgeError, 'expired'):
+                    jobs._check_approval('repo', path, record, digest)
+        for approved in (now, now + 1, now - jobs.APPROVAL_TTL):
+            jobs.atomic(jobs._approval_path(path), dict(receipt, approved_epoch=approved))
+            with mock.patch.object(jobs.time, 'time', return_value=now):
+                jobs._check_approval('repo', path, record, digest)
+
+    def test_f22_cleanup_retries_worktree_branch_and_final_manifest_failures(self):
+        repo, git = self.repo()
+        real_git = worktree.git
+        real_write = worktree._write_manifest
+        for failure in ('worktree', 'branch', 'manifest'):
+            with self.subTest(failure=failure):
+                rec = worktree.create(str(repo))
+                path = rec['worktree_path']
+                mp = worktree.manifest_path(Path(path))
+
+                def fail_git(root, *args):
+                    if args[:2] in (('worktree', 'remove'), ('branch', '-D')):
+                        self.assertEqual(json.loads(mp.read_text())['state'], 'removing')
+                        if args[0] == failure:
+                            raise runner.BridgeError('injected removal failure')
+                    return real_git(root, *args)
+
+                def fail_write(target, row):
+                    if failure == 'manifest' and row['state'] == 'removed':
+                        self.assertFalse(Path(path).exists())
+                        self.assertEqual(git('branch', '--list', '--', rec['branch_name']), '')
+                        raise OSError('injected final write failure')
+                    return real_write(target, row)
+
+                with mock.patch.object(worktree, 'git', side_effect=fail_git), \
+                     mock.patch.object(worktree, '_write_manifest', side_effect=fail_write):
+                    with self.assertRaises((runner.BridgeError, OSError)):
+                        worktree.cleanup(str(repo), path, rec['branch_name'])
+                self.assertEqual(json.loads(mp.read_text())['state'], 'removing')
+                self.assertEqual(Path(path).exists(), failure == 'worktree')
+                self.assertTrue(worktree.cleanup(str(repo), path, rec['branch_name'])['cleaned'])
+                self.assertEqual(json.loads(mp.read_text())['state'], 'removed')
+                self.assertEqual(git('branch', '--list', '--', rec['branch_name']), '')
+                self.assertTrue(worktree.cleanup(str(repo), path, rec['branch_name'])['already_clean'])
+                rec['state'] = 'cleaned'
+                real_write(mp, rec)
+                self.assertTrue(worktree.cleanup(str(repo), path, rec['branch_name'])['already_clean'])
+
+    def test_f26_svn_only_repository_error_in_current_or_parent_directory(self):
+        svn = self.root / 'svn-project'
+        (svn / '.svn').mkdir(parents=True)
+        child = svn / 'child'
+        child.mkdir()
+        for path in (svn, child):
+            with self.assertRaisesRegex(runner.BridgeError, 'SVN-only repository detected; Mode A requires Git'):
+                worktree.repository(str(path))
+        with self.assertRaises(runner.BridgeError) as error:
+            worktree.repository(str(self.root))
+        self.assertNotIn('SVN-only', str(error.exception))
+        repo, _ = self.repo()
+        (repo / '.svn').mkdir()
+        self.assertEqual(worktree.repository(str(repo)), str(repo.resolve()))
+
+    def test_f29_git_init_fixtures_use_compatible_branch_checkout(self):
+        import ast
+        tree = ast.parse(Path(__file__).read_text())
+        for node in ast.walk(tree):
+            if isinstance(node, ast.Call):
+                for arg in node.args:
+                    if isinstance(arg, (ast.List, ast.Tuple)):
+                        values = [v.value for v in arg.elts if isinstance(v, ast.Constant)]
+                    else:
+                        values = [v.value for v in node.args if isinstance(v, ast.Constant)]
+                    if 'init' in values:
+                        self.assertNotIn('-b', values)
+
+    def test_f30_f31_ask_review_schema_and_execution_default_to_150(self):
+        snapshot = dict(candidate_digest='sha256:' + '0' * 64)
+        for engine in runner.ENGINES:
+            for action in ('ask', 'review'):
+                name = engine + '_' + action
+                spec = next(s for s in server.tools_for(engine) if s['name'] == name)
+                timeout = spec['inputSchema']['properties']['timeout_sec']
+                self.assertEqual(timeout['default'], 150)
+                self.assertEqual(timeout['maximum'], 900)
+                for override in (None, 42):
+                    args = dict(cwd=str(self.root))
+                    args.update({'prompt': 'ask'} if action == 'ask' else {})
+                    if override is not None:
+                        args['timeout_sec'] = override
+                    with mock.patch.object(worktree, 'candidate_digest', return_value=snapshot), \
+                         mock.patch.object(runner, 'run_engine', return_value={'ok': True, 'answer': 'ok'}) as run, \
+                         mock.patch.object(runner, 'codex_review_exec', return_value={'ok': True}) as review:
+                        server.execute(name, args)
+                        codex_review = engine == 'codex' and action == 'review'
+                        call = review.call_args if codex_review else run.call_args
+                        self.assertEqual(call.args[1 if codex_review else 3], override or 150)
+
+    def test_dogfood02_stdio_concurrency_cap_two_and_slot_reuse(self):
+        s, sink = self.handshake('codex')
+        sink.seek(0)
+        sink.truncate()
+        entered = [threading.Event(), threading.Event()]
+        release = threading.Event()
+        count = []
+
+        def blocked(*args):
+            slot = len(count)
+            count.append(slot)
+            entered[slot].set()
+            release.wait(2)
+            return {'ok': True}
+
+        def request(rid):
+            s.dispatch(dict(jsonrpc='2.0', id=rid, method='tools/call',
+                            params=dict(name='codex_ask', arguments=dict(prompt='test', cwd=str(self.root)))))
+
+        with mock.patch.object(server, 'execute', side_effect=blocked) as execute:
+            try:
+                for rid in (0, 1):
+                    request(rid)
+                    self.assertTrue(entered[rid].wait(1))
+                request(2)
+                request(0)
+                replies = [json.loads(line) for line in sink.getvalue().splitlines()]
+                self.assertEqual([r['id'] for r in replies], [2, 0])
+                self.assertTrue(all(r['error']['code'] == -32000 and 'bridge busy' in r['error']['message'] for r in replies))
+                self.assertEqual(execute.call_count, 2)
+            finally:
+                release.set()
+                for thread in s.threads:
+                    thread.join(2)
+                    self.assertFalse(thread.is_alive())
+        self.assertEqual(s.active, {})
+        with mock.patch.object(server, 'execute', return_value={'ok': True}):
+            request(3)
+            for thread in s.threads:
+                thread.join(2)
+        self.assertIn(3, [json.loads(line)['id'] for line in sink.getvalue().splitlines() if 'result' in json.loads(line)])
 
 
 class AsyncTests(unittest.TestCase):
@@ -2925,13 +3336,95 @@ server.Server('codex',server.Transport(sys.stdin.buffer,sys.stdout.buffer)).serv
 
 
 class DashboardTests(unittest.TestCase):
+    def test_f20_fallback_sorts_all_receipts_by_start_before_limiting(self):
+        with tempfile.TemporaryDirectory(prefix='ai-bridge-watch-order-') as root:
+            root = Path(root)
+            for i in range(100):
+                jid = '%032x' % i
+                row = dict(job_id=jid, title='start-%03d' % i, status='done', phase='done',
+                           started_epoch=1700000000 + i, finished_epoch=1700001000,
+                           branch_name='ai-bridge/test', reasoning_effort='high',
+                           changed_files_count=0, recent_events=[])
+                path = root / (jid + '.json')
+                path.write_text(json.dumps(row))
+                # The oldest jobs were touched most recently; mtime must never evict newer starts.
+                os.utime(path, (1700001000 - i, 1700001000 - i))
+            with mock.patch.object(runner, 'STATE', root.parent / (root.name + '-unused')), \
+                 mock.patch.object(jobs, 'directory', return_value=root), \
+                 mock.patch.object(jobs, 'reconcile', side_effect=jobs.load), \
+                 mock.patch.object(watch, 'scan_job_ids', wraps=watch.scan_job_ids) as scan:
+                for limit in (6, 80, None):
+                    with self.subTest(limit=limit):
+                        output = watch.render(limit=limit, brief=True)
+                        scan.assert_called_with(None)
+                        count = limit or 100
+                        self.assertEqual(sum('start-' in line for line in output.splitlines()), count)
+                        positions = [output.index('start-%03d' % i) for i in range(99, 99 - count, -1)]
+                        self.assertEqual(positions, sorted(positions))
+                # Large/unbounded requests also scan all rows when a bounded recent index exists.
+                (root / 'recent.json').write_text(json.dumps(['%032x' % i for i in range(64)]))
+                output = watch.render(limit=80, brief=True)
+                self.assertIn('start-099', output)
+                self.assertNotIn('start-019', output)
+                self.assertIn('start-000', watch.render(limit=None, brief=True))
+
+    def test_f23_malformed_and_incomplete_rows_and_reconciliation_are_skipped(self):
+        valid = dict(job_id='f' * 32, title='valid-row', status='done', phase='done',
+                     started_epoch=1700000000, branch_name='ai-bridge/test', reasoning_effort='high',
+                     changed_files_count=0, recent_events=[])
+        bad = [None, [], {}, dict(valid, started_epoch='yesterday'), dict(valid, started_epoch=float('nan')),
+               dict(valid, finished_epoch=[]), dict(valid, finished_epoch=None),
+               dict(valid, started_epoch=-1e308, finished_epoch=1e308),
+               dict(valid, started_epoch=-10**308, finished_epoch=10**308),
+               dict(valid, branch_name=[]), dict(valid, phase=[]),
+               dict(valid, reasoning_effort={}), dict(valid, recent_events=None),
+               dict(valid, changed_files_count=[]), dict(valid, model=[]), dict(valid, status='running'),
+               dict(valid, status='unsettled', worktree_path='/tmp/fixture'), dict(valid, status=[])]
+        with tempfile.TemporaryDirectory(prefix='ai-bridge-watch-malformed-') as root:
+            root = Path(root)
+            rows = {'f' * 32: valid}
+            for i, row in enumerate(bad):
+                jid = '%032x' % i
+                rows[jid] = dict(row, job_id=jid) if isinstance(row, dict) else row
+            for jid, row in rows.items():
+                (root / (jid + '.json')).write_text(json.dumps(row))
+            (root / ('e' * 32 + '.json')).write_text('{')
+            with mock.patch.object(jobs, 'directory', return_value=root), \
+                 mock.patch.object(jobs, 'reconcile', side_effect=jobs.load):
+                for brief in (False, True):
+                    output = watch.render(limit=None, brief=brief)
+                    self.assertEqual(output.count('valid-row'), 1)
+                    self.assertNotIn('0000000000000000000000000000000', output)
+                # A valid display row can become incomplete between load and reconcile.
+                for result in (dict(valid, status='running'), None, dict(valid, job_id='0' * 32)):
+                    with mock.patch.object(jobs, 'reconcile', return_value=result):
+                        self.assertNotIn('valid-row', watch.render(limit=None))
+                with mock.patch.object(jobs, 'reconcile', side_effect=runner.BridgeError('incomplete active receipt')):
+                    self.assertNotIn('valid-row', watch.render(limit=None))
+
+    def test_f28_once_snapshot_header_and_cli_forwarding(self):
+        with mock.patch.object(jobs, 'load_recent_ids', return_value=[]):
+            once = watch.render(once=True)
+            self.assertIn('Snapshot · ', once)
+            self.assertNotIn('Refreshes every', once)
+            self.assertNotIn('Ctrl+C', once)
+            self.assertIn('Refreshes every 1s · Ctrl+C to quit · ', watch.render())
+        with mock.patch.object(sys, 'argv', ['watch.py', '--once', '--color', 'never']), \
+             mock.patch.object(watch, 'render', return_value='snapshot') as render, \
+             mock.patch.object(sys, 'stdout', io.StringIO()) as output, \
+             mock.patch.object(watch.time, 'sleep', side_effect=AssertionError('once must exit')):
+            watch.main()
+            render.assert_called_once_with(color=False, limit=watch.DEFAULT_LIMIT, brief=False, once=True)
+            self.assertEqual(output.getvalue(), 'snapshot\n')
+
     def test_only_latest_six_by_start_across_all_statuses(self):
         rows = []
         for i in range(7):
             rows.append(dict(job_id=('%032x' % i), title='topic-' + str(i), status='running' if i % 2 == 0 else 'done',
                              phase='thinking' if i % 2 == 0 else 'done', started_epoch=1700000000 + i,
                              finished_epoch=1700000200 - i, branch_name='ai-bridge/test', model='example-model',
-                             reasoning_effort='high', changed_files_count=0, recent_events=[]))
+                             reasoning_effort='high', changed_files_count=0, recent_events=[],
+                             worktree_path='/tmp/dashboard-fixture', worker_pid=123))
         with tempfile.TemporaryDirectory(prefix='ai-bridge-watch-test-') as root:
             for row in rows:
                 (Path(root) / (row['job_id'] + '.json')).write_text('{}')

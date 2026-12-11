@@ -59,7 +59,7 @@ TASK = dict(COMMON, repo_path=PATH_PROP, base_ref=prop('string', default='HEAD')
                                description='Optional repo-relative file/directory prefixes allowed for edits'),
             timeout_sec=prop('number', exclusiveMinimum=0, maximum=1800, default=600))
 ASK = dict(COMMON, cwd=PATH_PROP,
-           timeout_sec=prop('number', exclusiveMinimum=0, maximum=900, default=180))
+           timeout_sec=prop('number', exclusiveMinimum=0, maximum=900, default=150))
 
 
 def tool(name, description, properties, required, readonly=False, open_world=False):
@@ -110,7 +110,7 @@ for _engine in runner.ENGINES:
                      'expected_digest': prop('string', minLength=71, maxLength=71,
                                              pattern=r'^sha256:[a-f0-9]{64}$',
                                              description='Optional candidate_digest from task output; fails fast on mismatch'),
-                     'timeout_sec': prop('number', exclusiveMinimum=0, maximum=900, default=240)}
+                     'timeout_sec': prop('number', exclusiveMinimum=0, maximum=900, default=150)}
     TOOLS.extend([
         tool(_engine + '_ask', f'Ask {_engine} in a read-only sandbox. Recursive bridge calls are refused.',
              _ask_props, ['prompt', 'cwd'], True),
@@ -161,7 +161,7 @@ def parse_mode(mode):
     return list(dict.fromkeys(engines))
 
 
-def tools_for(mode):
+def _selected_tools(mode):
     enabled = parse_mode(mode)
     selected = []
     for spec in TOOLS:
@@ -179,7 +179,11 @@ def tools_for(mode):
                 selected.append(spec)
         elif name.split('_', 1)[0] in enabled:
             selected.append(spec)
-    specs = json.loads(json.dumps(selected))
+    return selected
+
+
+def tools_for(mode):
+    specs = json.loads(json.dumps(_selected_tools(mode)))
     for spec in specs:
         if 'model' not in spec['inputSchema']['properties']:
             continue
@@ -243,7 +247,7 @@ def review(engine, a, cancel):
     targets = [key for key in ('base', 'commit', 'uncommitted') if a.get(key)]
     if len(targets) > 1:
         raise runner.BridgeError('base, commit and uncommitted are mutually exclusive')
-    timeout = a.get('timeout_sec', 240)
+    timeout = a.get('timeout_sec', 150)
     ek = effort_key(engine)
     model, effort = runner.selection(engine, a.get('model'), a.get(ek))
     target = targets[0] if targets else 'uncommitted'
@@ -309,7 +313,7 @@ def execute(name, a, cancel=None):
     model, effort = runner.selection(engine, a.get('model'), a.get(ek))
     prompt = CONTRACT + '\n' + a['prompt']
     if action == 'ask':
-        return runner.run_engine(engine, prompt, runner.cwd_path(a['cwd']), a.get('timeout_sec', 180),
+        return runner.run_engine(engine, prompt, runner.cwd_path(a['cwd']), a.get('timeout_sec', 150),
                                  model=model, effort=effort, write=False, cancel=cancel)
     # Pre-check write opt-ins before creating a worktree on synchronous tasks.
     if engine == 'opencode' and os.environ.get('AI_BRIDGE_ALLOW_UNSANDBOXED_WRITE') != '1':
@@ -388,6 +392,9 @@ class FrameError(ValueError):
     pass
 
 
+EOF = object()
+
+
 class Transport:
     def __init__(self, source, sink):
         self.source, self.sink, self.framing = source, sink, 'ndjson'
@@ -396,7 +403,7 @@ class Transport:
     def read(self):
         line = self.source.readline(MAX_FRAME + 1)
         if not line:
-            return None
+            return EOF
         if len(line) > MAX_FRAME:
             raise FrameError('frame too large')
         if line.lower().startswith(b'content-length:'):
@@ -543,7 +550,7 @@ class Server:
         elif method == 'tools/call':
             name, args = params.get('name'), params.get('arguments', {})
             try:
-                available = [t['name'] for t in tools_for(self.mode)]
+                available = [t['name'] for t in _selected_tools(self.mode)]
             except runner.BridgeError as exc:
                 self.error(rid, -32000, 'invalid bridge configuration: ' + str(exc))
                 return
@@ -571,7 +578,7 @@ class Server:
                 except FrameError:
                     self.error(None, -32700, 'invalid JSON or frame')
                     break
-                if message is None:
+                if message is EOF:
                     break
                 self.dispatch(message)
         finally:
