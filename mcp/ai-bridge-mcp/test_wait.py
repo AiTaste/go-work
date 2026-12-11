@@ -520,8 +520,50 @@ class WaitTests(unittest.TestCase):
         self.assertEqual(json.loads(result.stdout)['statuses'], {JID: 'done'})
         self.assertEqual(self.inventory(REPO), before_repo)
         self.assertEqual(self.inventory(self.root), before_fixtures)
-        self.assertEqual(stat.S_IMODE(SCRIPT.stat().st_mode), 0o755)
+        self.assertTrue(os.access(SCRIPT, os.X_OK))
+        self.assertEqual(stat.S_IMODE(SCRIPT.stat().st_mode) & stat.S_IXUSR, stat.S_IXUSR)
+        if (REPO / '.git').exists():
+            staged = subprocess.run(
+                ['git', 'ls-files', '--stage', '--', 'mcp/ai-bridge-mcp/wait.py'],
+                cwd=str(REPO), env=self.child_env(), capture_output=True,
+                text=True, timeout=5, check=True)
+            entries = staged.stdout.splitlines()
+            self.assertEqual(len(entries), 1, staged.stdout)
+            metadata, path = entries[0].split('\t', 1)
+            self.assertEqual(metadata.split()[0], '100755')
+            self.assertEqual(path, 'mcp/ai-bridge-mcp/wait.py')
         self.assertTrue(SCRIPT.read_bytes().startswith(b'#!/usr/bin/env python3\n'))
+
+    def test_subprocess_umask_077_copy_zero_mutation(self):
+        self.receipt(status='done', prompt=SECRET)
+        previous_umask = os.umask(0o077)
+        try:
+            copied = self.root / 'private-copy'
+            copied.mkdir()
+            for name in ('wait.py', 'jobs.py', 'runner.py', 'worktree.py'):
+                target = copied / name
+                target.write_bytes(SCRIPT.with_name(name).read_bytes())
+                if name == 'wait.py':
+                    target.chmod(0o700)
+                self.assertEqual(stat.S_IMODE(target.stat().st_mode),
+                                 0o700 if name == 'wait.py' else 0o600)
+            before_repo = self.inventory(REPO)
+            before_fixtures = self.inventory(self.root)
+            result = subprocess.run(
+                [str(copied / 'wait.py'), '--job-id', JID], cwd=str(self.root),
+                env=self.child_env(), capture_output=True, text=True, timeout=5)
+        finally:
+            os.umask(previous_umask)
+        self.assertEqual((result.returncode, result.stderr), (0, ''))
+        self.assertEqual(len(result.stdout.splitlines()), 1)
+        payload = json.loads(result.stdout)
+        self.assertEqual(set(payload), OUTPUT_KEYS)
+        self.assertTrue(payload['ok'])
+        self.assertEqual(payload['statuses'], {JID: 'done'})
+        self.assertEqual(result.stdout, json.dumps(payload, separators=(',', ':'),
+                                                 allow_nan=False) + '\n')
+        self.assertEqual(self.inventory(REPO), before_repo)
+        self.assertEqual(self.inventory(self.root), before_fixtures)
 
     def test_subprocess_missing_state_and_invalid_arguments_do_not_leak(self):
         missing = self.root / 'missing-state'
