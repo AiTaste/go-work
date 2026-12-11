@@ -719,6 +719,78 @@ class ReviewTests(Fixture):
             res = server.execute('codex_review', {'cwd': str(nested)})
         self.assertTrue(res['ok'])
 
+    def test_double_owned_nested_worktree_refused_and_preexisting_protected(self):
+        repo, _, outer_rec, outer = self.candidate()
+        (outer / '.gitignore').write_text('local/\n')
+        nested_root = outer / 'local' / 'worktrees.noindex'
+        # 1a. Creating a new owned worktree inside an existing owned worktree (via repo_path=outer) is refused.
+        with self.assertRaisesRegex(runner.BridgeError, 'nested owned worktree layout is forbidden'):
+            worktree.create(str(outer), worktree_root=str(nested_root), branch_name='ai-bridge/inner-new')
+        # 1b. Creating an inner worktree via repo_path=repo inside an outer worktree under repo's ignored dir is refused.
+        (repo / '.gitignore').write_text('local/\n')
+        in_repo_outer = worktree.create(str(repo), worktree_root=str(repo / 'local' / 'worktrees.noindex'),
+                                        branch_name='ai-bridge/outer-in-repo')
+        in_repo_nested = Path(in_repo_outer['worktree_path']) / 'local' / 'worktrees.noindex'
+        with self.assertRaisesRegex(runner.BridgeError, 'nested owned worktree layout is forbidden'):
+            worktree.create(str(repo), worktree_root=str(in_repo_nested), branch_name='ai-bridge/inner-in-repo')
+        self.assertTrue(worktree.cleanup(str(repo), in_repo_outer['worktree_path'], in_repo_outer['branch_name'])['ok'])
+        # 2. Construct a pre-existing double-owned layout directly to verify fail-closed cleanup and ancestor leasing.
+        inner = nested_root / 'ai-bridge-inner0001'
+        nested_root.mkdir(parents=True, exist_ok=True)
+        worktree.git(str(repo), 'worktree', 'add', '-b', 'ai-bridge/inner-preexisting', str(inner), outer_rec['base_sha'])
+        inner_rec = dict(repo_path=str(repo), worktree_path=str(inner.resolve()),
+                         branch_name='ai-bridge/inner-preexisting', base_sha=outer_rec['base_sha'],
+                         run_id='inner0001', state='active', status='idle')
+        worktree.manifest_path(inner.resolve()).write_text(json.dumps(inner_rec))
+        self.assertEqual(worktree.owned_worktree_paths(inner), [outer, inner.resolve()])
+        # Outer exclusive lease refuses both sync and async review of inner.
+        with worktree.hold_lease(outer, exclusive=True):
+            with self.assertRaisesRegex(runner.BridgeError, 'leased'):
+                server.execute('codex_review', {'cwd': str(inner)})
+            with self.assertRaisesRegex(runner.BridgeError, 'leased'):
+                server.execute('codex_review_start', {'cwd': str(inner)})
+        # Sync review of inner holds shared leases on BOTH outer and inner.
+        def fake_run(context, contract, cancel=None):
+            with self.assertRaisesRegex(runner.BridgeError, 'leased'):
+                worktree._try_exclusive_lease(outer)
+            with self.assertRaisesRegex(runner.BridgeError, 'leased'):
+                worktree._try_exclusive_lease(inner.resolve())
+            return dict(ok=True, review='ok')
+        with mock.patch.object(jobs, 'run_review', side_effect=fake_run):
+            self.assertTrue(server.execute('codex_review', {'cwd': str(inner)})['ok'])
+        # Async review_start records all owned ancestors and review_worker holds shared leases on BOTH outer and inner.
+        captured = {}
+        def fake_launch(jid, data, payload, engine):
+            data.update(worker_pid=999999, worker_identity='fixture')
+            jobs.atomic(jobs.job_path(jid), data)
+            captured.update(job_id=jid, payload=payload)
+        with mock.patch.object(jobs, '_launch_worker', side_effect=fake_launch), \
+                mock.patch.object(jobs, '_reconcile_for_dispatch', side_effect=lambda jid: jobs.load(jid)):
+            started = server.execute('codex_review_start', {'cwd': str(inner)})
+            saved = jobs.load(started['job_id'])
+            self.assertEqual(saved['owned_worktree'], str(inner.resolve()))
+            self.assertEqual(saved['owned_worktrees'], [str(outer), str(inner.resolve())])
+            self.assertEqual(jobs.active_job_for_worktree(str(outer)), started['job_id'])
+            self.assertEqual(jobs.active_job_for_worktree(str(inner.resolve())), started['job_id'])
+        worker_called = []
+        def fake_worker_run(context, contract, **kwargs):
+            worker_called.append(True)
+            with self.assertRaisesRegex(runner.BridgeError, 'leased'):
+                worktree._try_exclusive_lease(outer)
+            with self.assertRaisesRegex(runner.BridgeError, 'leased'):
+                worktree._try_exclusive_lease(inner.resolve())
+            return dict(ok=True, review='GO')
+        with mock.patch.object(jobs, 'run_review', side_effect=fake_worker_run), \
+                mock.patch.object(jobs, 'cli_group_state', return_value='dead'):
+            jobs.review_worker(captured['job_id'], captured['payload'], threading.Event())
+        self.assertEqual(worker_called, [True])
+        self.assertEqual(jobs.load(captured['job_id'])['status'], 'done')
+        # Outer cleanup fails closed while inner owned worktree exists, then succeeds after inner is cleaned.
+        with self.assertRaisesRegex(runner.BridgeError, 'nested owned worktree'):
+            worktree.cleanup(str(repo), str(outer), outer_rec['branch_name'])
+        self.assertTrue(worktree.cleanup(str(repo), str(inner.resolve()), inner_rec['branch_name'])['ok'])
+        self.assertTrue(worktree.cleanup(str(repo), str(outer), outer_rec['branch_name'])['ok'])
+
     def test_async_review_delta_receipt_and_native_sync_codex_scope(self):
         _, _, rec, path = self.candidate()
         snap = self.resumed(rec)
@@ -747,7 +819,7 @@ class ReviewTests(Fixture):
         proc.wait.return_value = 0
         context = jobs.prepare_review('claude', dict(cwd=str(repo), timeout_sec=600))
         with mock.patch.object(jobs, 'prepare_review', return_value=context), \
-                mock.patch.object(worktree, 'owned_worktree_path', return_value=None), \
+                mock.patch.object(worktree, 'owned_worktree_paths', return_value=[]), \
                 mock.patch.object(jobs, 'running_count', return_value=0), \
                 mock.patch.object(jobs, 'identity', return_value='fixture'), \
                 mock.patch.object(jobs.subprocess, 'Popen', return_value=proc) as launch:

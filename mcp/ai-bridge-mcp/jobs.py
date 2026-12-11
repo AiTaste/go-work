@@ -535,7 +535,8 @@ def active_job_for_worktree(worktree_path, exclude_job_id=None):
         data = _reconcile_for_dispatch(path.stem)
         wt = data.get('worktree_path')
         candidates = data.get('candidates')
-        paths = [wt, data.get('owned_worktree')] + [c.get('worktree_path') for c in
+        owned_list = data.get('owned_worktrees') if isinstance(data.get('owned_worktrees'), list) else []
+        paths = [wt, data.get('owned_worktree')] + owned_list + [c.get('worktree_path') for c in
                         (candidates if isinstance(candidates, list) else []) if isinstance(c, dict)]
         if data.get('mode') == 'review':
             cwd = data.get('cwd')
@@ -764,19 +765,20 @@ def start_review(engine, args, contract):
     with dispatch_locked(), contextlib.ExitStack() as leases:
         if running_count() >= max_concurrent_jobs():
             raise runner.BridgeError('max concurrent jobs reached; wait or cancel active jobs first')
-        owned = worktree.owned_worktree_path(args['cwd'])
-        if owned is not None:
-            leases.enter_context(worktree.hold_lease(owned, exclusive=False, nonblocking=True))
-            if worktree.owned_worktree_path(owned) != owned:
-                raise runner.BridgeError('worktree ownership changed before review')
+        owned = worktree.owned_worktree_paths(args['cwd'])
+        for wt in owned:
+            leases.enter_context(worktree.hold_lease(wt, exclusive=False, nonblocking=True))
+        if owned and worktree.owned_worktree_paths(args['cwd']) != owned:
+            raise runner.BridgeError('worktree ownership changed before review')
         context = prepare_review(engine, dict(args, timeout_sec=args.get('timeout_sec', 600)))
         data = dict(job_id=job_id, engine=engine, mode='review', cwd=context['cwd'], worktree_path='',
                     branch_name='review', changed_files_count=0, phase='preparing', status='running',
                     model=context['model'], reasoning_effort=context['effort'], timeout_sec=context['timeout_sec'],
                     started_at=datetime.datetime.now(datetime.timezone.utc).isoformat(), started_epoch=now,
                     updated_at=now, recent_events=[], title=task_title(args.get('title'), engine, job_id))
-        if owned is not None:
-            data['owned_worktree'] = str(owned)
+        if owned:
+            data['owned_worktree'] = str(owned[-1])
+            data['owned_worktrees'] = [str(w) for w in owned]
         _launch_worker(job_id, data, dict(mode='review', context=context, contract=contract), engine)
     return view(data)
 
@@ -784,15 +786,16 @@ def start_review(engine, args, contract):
 def review_worker(job_id, payload, stop):
     """Detached read-only reviewer; never owns or changes worktree lifecycle state."""
     data = load(job_id)
-    owned = worktree.owned_worktree_path(data['cwd'])
+    owned = worktree.owned_worktree_paths(data['cwd'])
+    expected = data.get('owned_worktrees') or ([data['owned_worktree']] if data.get('owned_worktree') else [])
     # A saved owned identity must not silently become an unowned review after cleanup.
-    if data.get('owned_worktree') and str(owned) != data['owned_worktree']:
+    if expected and [str(w) for w in owned] != expected:
         return _finish(job_id, dict(ok=False, error='review worktree ownership changed'), 'failed', stop)
     with contextlib.ExitStack() as leases:
-        if owned is not None:
-            leases.enter_context(worktree.hold_lease(owned, exclusive=False))
-            if worktree.owned_worktree_path(owned) != owned:
-                return _finish(job_id, dict(ok=False, error='review worktree ownership changed'), 'failed', stop)
+        for wt in owned:
+            leases.enter_context(worktree.hold_lease(wt, exclusive=False))
+        if owned and worktree.owned_worktree_paths(data['cwd']) != owned:
+            return _finish(job_id, dict(ok=False, error='review worktree ownership changed'), 'failed', stop)
         return _review_worker_leased(job_id, payload, stop)
 
 

@@ -269,10 +269,12 @@ def validate(spec, values):
 
 
 def review(engine, a, cancel):
-    owned = worktree.owned_worktree_path(a['cwd'])
-    if owned is not None:
-        with worktree.hold_lease(owned, exclusive=False, nonblocking=True):
-            if worktree.owned_worktree_path(owned) != owned:
+    owned = worktree.owned_worktree_paths(a['cwd'])
+    if owned:
+        with contextlib.ExitStack() as leases:
+            for wt in owned:
+                leases.enter_context(worktree.hold_lease(wt, exclusive=False, nonblocking=True))
+            if worktree.owned_worktree_paths(a['cwd']) != owned:
                 raise runner.BridgeError('worktree ownership changed before review')
             return jobs.run_review(jobs.prepare_review(engine, a), CONTRACT, cancel=cancel)
     return jobs.run_review(jobs.prepare_review(engine, a), CONTRACT, cancel=cancel)

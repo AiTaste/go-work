@@ -114,14 +114,15 @@ def manifest_path(path):
     return root / (hashlib.sha256(str(path).encode()).hexdigest() + '.json')
 
 
-def owned_worktree_path(cwd):
-    """Find an owned worktree from any directory inside it, including subdirectories and nested repos."""
+def owned_worktree_paths(cwd):
+    """Find all owned worktrees containing cwd, ordered outermost to innermost."""
     try:
         cur = Path(cwd).resolve()
     except OSError:
-        return None
+        return []
     if not cur.is_dir():
-        return None
+        return []
+    found = []
     for root in (cur, *cur.parents):
         mp = manifest_path(root)
         if not mp.exists() or mp.is_symlink():
@@ -135,7 +136,42 @@ def owned_worktree_path(cwd):
             verify_registered_branch(record['repo_path'], root, branch(record.get('branch_name')))
         except (OSError, ValueError, TypeError, KeyError) as exc:
             raise BridgeError('invalid worktree ownership manifest') from exc
-        return root
+        found.append(root)
+    found.reverse()  # Outermost first: deterministic lock ordering.
+    return found
+
+
+def owned_worktree_path(cwd):
+    """Return the nearest owned worktree containing cwd, or None."""
+    found = owned_worktree_paths(cwd)
+    return found[-1] if found else None
+
+
+def _nested_owned_worktree(parent_path):
+    """Return the path of any non-removed owned worktree nested strictly inside parent_path."""
+    wt_dir = STATE / 'worktrees'
+    if not wt_dir.is_dir():
+        return None
+    target = Path(parent_path).resolve()
+    for mp in sorted(wt_dir.glob('*.json')):
+        if mp.is_symlink():
+            continue
+        try:
+            record = json.loads(mp.read_text())
+        except (OSError, ValueError):
+            continue
+        if (not isinstance(record, dict)
+                or record.get('state') in ('removed', 'cleaned', 'create_failed')):
+            continue
+        wt = record.get('worktree_path')
+        if not isinstance(wt, str) or not wt:
+            continue
+        try:
+            resolved = Path(wt).resolve()
+        except OSError:
+            continue
+        if target in resolved.parents:
+            return str(resolved)
     return None
 
 
@@ -939,6 +975,17 @@ def create(repo_path, base_ref='HEAD', branch_name=None, worktree_root=None, che
         _reject_symlink_suffix(tmp_root, root)
     if os.path.lexists(str(path)):
         raise BridgeError('worktree already exists')
+    for anc in (path, root, *root.parents):
+        amp = manifest_path(anc)
+        if amp.exists() and not amp.is_symlink():
+            try:
+                arec = json.loads(amp.read_text())
+            except (OSError, ValueError) as exc:
+                raise BridgeError('corrupt ancestor ownership manifest; nested worktree refused') from exc
+            if isinstance(arec, dict) and arec.get('state') not in ('removed', 'cleaned', 'create_failed'):
+                raise BridgeError('nested owned worktree layout is forbidden')
+    if _nested_owned_worktree(path):
+        raise BridgeError('nested owned worktree layout is forbidden')
     private_dir(root)
     record = {'repo_path': repo, 'worktree_path': str(path), 'branch_name': name,
               'base_sha': base_sha, 'run_id': run_id, 'state': 'creating', 'status': 'idle'}
@@ -1110,6 +1157,9 @@ def cleanup(repo_path, worktree_path, branch_name, allow_active_job=False, exclu
         active = jobs_mod.active_job_for_worktree(str(path), exclude_job_id=exclude_job_id)
         if active:
             raise BridgeError('worktree has active or unsettled job ' + active + '; cancel and settle first')
+        nested_owned = _nested_owned_worktree(path)
+        if nested_owned:
+            raise BridgeError('worktree contains nested owned worktree ' + nested_owned + '; clean inner worktree first')
         inventory = git(repo, 'worktree', 'list', '--porcelain').split('\n\n')
         entry = next((x for x in inventory if x.splitlines()[0] == 'worktree ' + str(path)), None)
         if not entry and record['state'] != 'removing':
