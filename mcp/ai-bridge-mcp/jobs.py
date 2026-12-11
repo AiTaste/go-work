@@ -552,8 +552,8 @@ def start(engine, arguments, contract):
     # Enforce opt-in / profile guards BEFORE creating worktrees or spawning background workers.
     if engine == 'opencode' and os.environ.get('AI_BRIDGE_ALLOW_UNSANDBOXED_WRITE') != '1':
         raise runner.BridgeError('opencode write tasks require AI_BRIDGE_ALLOW_UNSANDBOXED_WRITE=1')
-    if engine == 'deepseek' and not os.environ.get('AI_BRIDGE_DEEPSEEK_WRITE_PROFILE', '').strip():
-        raise runner.BridgeError('deepseek write tasks require explicit AI_BRIDGE_DEEPSEEK_WRITE_PROFILE')
+    if engine == 'deepseek':
+        runner.require_deepseek_profile(write=True)
     job_id = uuid.uuid4().hex
     with dispatch_locked():
         if running_count() >= max_concurrent_jobs():
@@ -882,7 +882,7 @@ def changed_count(record):
 def compact_result(result):
     limits = {'summary': SUMMARY_LIMIT, 'diff_stat': 4000, 'status_short': 4000}
     output = {key: result[key] for key in ('head_sha', 'log_path', 'cleaned', 'cleanup_error',
-              'error', 'exit_code', 'timed_out', 'unsettled', 'unsettled_pgid',
+              'error', 'error_kind', 'exit_code', 'timed_out', 'unsettled', 'unsettled_pgid',
               'candidate_digest', 'content_digest', 'changed_files_count', 'ignored_new_count',
               'out_of_scope_count', 'scope_ok') if key in result}
     for key, limit in limits.items():
@@ -1203,6 +1203,8 @@ def cancel(job_id, engine=None):
         data = load(job_id, engine)
         if data['status'] in TERMINAL:
             return view(data)
+        if not _has_active_ownership(data):
+            raise runner.BridgeError('incomplete or corrupt active job receipt (' + job_id + '); manual reconciliation required')
         wstate = worker_state(data)
         if wstate == 'alive':
             if data['status'] == 'unsettled':

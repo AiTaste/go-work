@@ -26,12 +26,13 @@ Zero-dependency (Python 3.9+ standard library only; **POSIX / macOS / Linux** �
 ### Prerequisites
 - macOS or Linux (POSIX), Python >= 3.9, Git >= 2.30
 - Installed & authenticated CLI(s) for the engine(s) you enable
+- Claude Code sandboxed writes on Linux require `bwrap` (Bubblewrap) and `socat` on the CLI's `PATH`. Missing or failed sandbox dependencies fail closed with `error_kind=sandbox-unavailable`; install the prerequisites rather than disabling sandbox enforcement.
 
 ### Register as an MCP Server
 
 ```bash
 # 1. Clone a pinned release once (if you only ran `npx skills add AiTaste/go-work`):
-git clone --branch v1.4.1 --depth 1 https://github.com/AiTaste/go-work.git "$HOME/.local/share/go-work"
+git clone --branch v1.4.2 --depth 1 https://github.com/AiTaste/go-work.git "$HOME/.local/share/go-work"
 
 # 2. Expose Tier 1 sealed OS-sandboxed engines:
 python3 "$HOME/.local/share/go-work/mcp/ai-bridge-mcp/server.py" --mode codex,claude
@@ -77,12 +78,36 @@ Stats, task receipts, and inspection also return `ignored_new_entries` (sorted, 
 | `AI_BRIDGE_PATH` | Explicit `PATH` used for CLI binary discovery and child subprocesses | Inherited `PATH` |
 | `AI_BRIDGE_CODEX_WRITE_NETWORK` | Set to `1` to enable `sandbox_workspace_write.network_access=true` on Codex write tasks (for loopback tests; also enables outbound network in Codex's sandbox) | Unset (offline sandbox) |
 | `AI_BRIDGE_MAX_CONCURRENT_JOBS` | Atomic global cap on active/unsettled detached jobs (`1..32`, guarded by dispatch flock) | `8` |
-| `AI_BRIDGE_REQUIRED_PROCESS` | Optional process name verified via `pgrep -x` before launch | Unset (disabled) |
+| `AI_BRIDGE_REQUIRED_PROCESS` | Optional literal process name verified via `pgrep -x --` with POSIX ERE escaping; leading `-` refused | Unset (disabled) |
 | `AI_BRIDGE_ALLOW_OPENCODE_APP_POLICY` | Set to `1` to opt into `opencode` read-only (`ask`/`review`) app-policy mode | Unset (refused) |
 | `AI_BRIDGE_ALLOW_UNSANDBOXED_WRITE` | Set to `1` to opt into `opencode` write tasks | Unset (refused) |
-| `AI_BRIDGE_DEEPSEEK_READONLY_PROFILE` / `AI_BRIDGE_DEEPSEEK_WRITE_PROFILE` | Verified `dsh` profiles for read-only / write runs | Unset (refused) |
+| `AI_BRIDGE_DEEPSEEK_READONLY_PROFILE` / `AI_BRIDGE_DEEPSEEK_WRITE_PROFILE` | Verified `dsh` profiles for read-only / write runs; 1–64 ASCII letters/digits/`.`/`_`/`-`, starting with a letter or digit. Write profiles are validated before sync or async worktree creation | Unset (refused) |
 | `AI_BRIDGE_ALLOW_FULL_ACCESS` | Set to exactly `1` to expose the **no-sandbox** `<e>_land_full_access` tools (`codex`, `claude`) | Unset (tool hidden and refused) |
 | `AI_BRIDGE_FULL_ACCESS_PASS_ENV` | Comma-separated extra env var names forwarded to full-access runs only (uppercase names; `AI_BRIDGE_*` refused). `SSH_AUTH_SOCK` / `SSH_AGENT_PID` are always forwarded when full access is on | Unset |
+
+`AI_BRIDGE_STATE_DIR` relocates bridge state, logs, manifests, and runtime files; it does **not** relocate `HOME`, CLI auth/config stores, or CLI session history. Children retain the real `HOME` for CLI authentication. Use a dedicated OS account or an independently configured CLI home for that separate boundary; changing the bridge state directory alone does not isolate credentials.
+
+Child engine environments include only the selected engine's entries below (13 distinct engine variables across the table), plus `HOME`, sanitized absolute-only `PATH`, `LANG` (inherited or `en_US.UTF-8`), fixed `TERM=dumb`, and bridge recursion/job markers. The eight proxy variables are forwarded when present: `HTTP_PROXY`, `HTTPS_PROXY`, `ALL_PROXY`, `NO_PROXY`, `http_proxy`, `https_proxy`, `all_proxy`, `no_proxy`. `NO_COLOR` controls dashboard color in the parent environment and is not forwarded to engine children. Unrelated secrets are stripped; full-access runs have the explicit extra forwarding described above.
+
+| Engine | Allowed inherited engine variables |
+|---|---|
+| Codex | `OPENAI_API_KEY`, `OPENAI_BASE_URL`, `CODEX_HOME` |
+| AGY | `GEMINI_API_KEY`, `GOOGLE_API_KEY` |
+| Claude Code | `ANTHROPIC_API_KEY`, `ANTHROPIC_AUTH_TOKEN`, `ANTHROPIC_BASE_URL`, `CLAUDE_CODE_USE_BEDROCK`, `CLAUDE_CODE_USE_VERTEX` |
+| OpenCode | `ANTHROPIC_API_KEY`, `OPENAI_API_KEY`, `DEEPSEEK_API_KEY`, `GEMINI_API_KEY`, `OPENROUTER_API_KEY` |
+| DeepSeek Harness | `DEEPSEEK_API_KEY`, `DEEPSEEK_BASE_URL` |
+
+The bridge also generates per-run settings: OpenCode receives `OPENCODE_CONFIG_CONTENT`; DeepSeek receives `DEEPSEEK_EFFORT` and, except for `cli-default`, `DEEPSEEK_MODEL`.
+
+### Custom CLI Wrapper Contracts
+
+`AI_BRIDGE_<ENGINE>_BIN` may select an executable wrapper. It must forward the bridge's arguments, stdin, selected environment, exit status, and output formats without weakening isolation or injecting user configuration. Wrappers are trusted executable code; detection of a reported downgrade cannot prove that a wrapper enforces its sandbox.
+
+- **Codex**: preserve `-s read-only` / `-s workspace-write`, sealed config/rules flags, and `-o` final-answer output; async calls also require `--json` progress on stdout. Do not replace the sandbox with `danger-full-access`. Reported downgrade banners on stdout/stderr, and sandbox configuration events in async stdout, fail closed with `error_kind=sandbox-mismatch` even on exit 0 and discard the answer/review. Detection ignores ordinary review sentences and agent-message/item events quoting those settings.
+- **Claude Code**: preserve stdin prompts, JSON stdout, disabled hooks/MCP inheritance, and the read-only restrictions or fail-closed write sandbox settings. Supply authentication through the allowlisted variables or the CLI's auth store; missing Linux sandbox dependencies never authorize an unsandboxed retry.
+- **OpenCode**: preserve NDJSON stdout and the single `--standalone` flag supplied by the bridge; do not add a duplicate. `provider/model#low` selects a variant and rejects conflicting explicit effort. For a model without variants, use `provider/model#` and omit the per-call `effort`; the trailing `#` is stripped before `--model`, environment effort is ignored, the result reports `effort=none`, and the tool schema omits an effort default. `cli-default` remains unsupported for OpenCode.
+
+CLI failure diagnostics are classified in memory into fixed `error_kind` values; raw stderr/stdout are never copied into diagnostic logs or job receipts.
 
 ## Live Dashboard
 
@@ -136,7 +161,7 @@ Running tests or builds is running the repository's code. For third-party PRs, u
 
 ## Security & Privacy Boundaries (Honest Scope)
 
-- **Sandbox scope**: every tool except the opt-in `<e>_land_full_access` keeps the engine sandbox described above; that one tool is the only no-sandbox path and stays disabled unless the machine owner enables it.
+- **Sandbox scope**: the opt-in `mcp-full` setup (`AI_BRIDGE_ALLOW_FULL_ACCESS=1`, `<e>_land_full_access` for Codex/Claude) and opt-in OpenCode writes (`AI_BRIDGE_ALLOW_UNSANDBOXED_WRITE=1`) both run without an OS sandbox. OpenCode read-only opt-in offers application policy only. Other tools retain their engine-specific isolation described above; DeepSeek depends on operator-verified profiles.
 - **Recursion prevention**: `AI_BRIDGE_DEPTH >= 1` refuses execution before creating worktrees or spawning processes.
 - **Owned worktree lifecycle & hardened Git/PATH execution**: UID-owned `0700` roots with pre-resolve intermediate symlink & `..` traversal checks, safe `ai-bridge/` branch validation, fail-closed `0600` ownership manifests (`in_use` before launch → `active` only after confirmed process-group exit, else `unsettled` blocking cleanup), minimal allowlisted Git environment (`GIT_CONFIG_NOSYSTEM=1`, `GIT_CONFIG_GLOBAL=/dev/null`, `GIT_ALLOW_PROTOCOL=`) + static & dynamic CLI config overrides neutralizing hooks, `fsmonitor`, SSH/askPass, external diff/merge drivers, and repository/included `filter.<name>.(smudge|clean|process)` commands, absolute-only `PATH` sanitization (dropping `.`/relative/empty entries), and **cleanup refusal while any synchronous or async task holds the worktree lease or any job/subprocess group is `running` / `unsettled`**.
 - **Scope & digest boundaries**: `candidate_digest` (SHA-256 over binary worktree/index diffs + `dir_fd`/`O_NOFOLLOW`-anchored untracked files) and `allowed_paths` verification intentionally fail closed on `--assume-unchanged` / `--skip-worktree` (including sparse-checkout `S` flags), untracked nested Git repositories, and modified or populated `160000` gitlink/submodule directories (clean, uninitialized empty submodule directories in fresh worktrees pass normally).

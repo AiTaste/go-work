@@ -21,6 +21,220 @@ import worktree
 
 
 class BridgeTests(unittest.TestCase):
+    def test_wave22_cancel_incomplete_active_receipt_is_unchanged(self):
+        jid = 'b' * 32
+        path = jobs.job_path(jid)
+        for status in ('running', 'unsettled'):
+            with self.subTest(status=status):
+                raw = json.dumps(dict(job_id=jid, status=status, recent_events=[]))
+                path.write_text(raw)
+                with mock.patch.object(jobs, 'worker_state') as state, \
+                     mock.patch.object(jobs.os, 'kill') as kill:
+                    with self.assertRaisesRegex(runner.BridgeError, 'manual reconciliation required'):
+                        jobs.cancel(jid)
+                    state.assert_not_called()
+                    kill.assert_not_called()
+                self.assertEqual(path.read_text(), raw)
+
+    def test_wave22_required_process_literal_argv_and_option_rejection(self):
+        with mock.patch.object(runner.shutil, 'which', return_value='/usr/bin/pgrep'), \
+             mock.patch.object(runner.subprocess, 'run') as run:
+            run.return_value.returncode = 0
+            with mock.patch.dict(os.environ, {'AI_BRIDGE_REQUIRED_PROCESS': 'proxy.agent-1'}):
+                runner.check_required_process()
+            self.assertEqual(run.call_args.args[0], ['/usr/bin/pgrep', '-x', '--', r'proxy\.agent-1'])
+            run.reset_mock()
+            with mock.patch.dict(os.environ, {'AI_BRIDGE_REQUIRED_PROCESS': '--evil'}):
+                with self.assertRaises(runner.BridgeError):
+                    runner.check_required_process()
+            run.assert_not_called()
+
+    def test_wave22_opencode_variant_conflicts_and_variantless_selection(self):
+        with mock.patch.dict(os.environ, {'AI_BRIDGE_OPENCODE_EFFORT': 'high'}):
+            self.assertEqual(runner.selection('opencode', 'provider/model#low'), ('provider/model#low', 'low'))
+            self.assertEqual(runner.selection('opencode', 'provider/model#low', 'low'), ('provider/model#low', 'low'))
+            with self.assertRaises(runner.BridgeError):
+                runner.selection('opencode', 'provider/model#low', 'high')
+            self.assertEqual(runner.selection('opencode', 'provider/model#'), ('provider/model#', 'none'))
+            for effort in ('low', 'high', 'none'):
+                with self.subTest(effort=effort), self.assertRaises(runner.BridgeError):
+                    runner.selection('opencode', 'provider/model#', effort)
+            for model in ('#low', 'provider/model#low#high', 'provider/model#invalid', 'cli-default'):
+                with self.subTest(model=model), self.assertRaises(runner.BridgeError):
+                    runner.selection('opencode', model)
+
+    def test_wave22_opencode_variantless_execution_and_schema(self):
+        env = {'AI_BRIDGE_ALLOW_OPENCODE_APP_POLICY': '1', 'AI_BRIDGE_OPENCODE_MODEL': 'provider/model#'}
+        with mock.patch.dict(os.environ, env), \
+             mock.patch.object(runner, 'run_cli', return_value=(
+                 {'ok': True}, {'stdout': '{"type":"text","text":"ok"}', 'stderr': ''})) as run:
+            for invoke in (lambda: runner.opencode_exec('q', str(self.root), 10, model='provider/model#'),
+                           lambda: runner.run_engine('opencode', 'q', str(self.root), 10,
+                                                     model='provider/model#', effort='none'),
+                           lambda: server.execute('opencode_ask', dict(prompt='q', cwd=str(self.root)))):
+                with self.subTest(invoke=invoke):
+                    result = invoke()
+                    self.assertTrue(result['ok'])
+                    self.assertEqual((result['model'], result['effort']), ('provider/model', 'none'))
+                    args = run.call_args.args[1]
+                    self.assertEqual(args[args.index('--model') + 1], 'provider/model')
+            for spec in server.tools_for('opencode'):
+                props = spec['inputSchema']['properties']
+                if 'model' in props:
+                    self.assertEqual(props['model']['default'], 'provider/model#')
+                    self.assertNotIn('default', props['effort'])
+
+    def test_wave22_deepseek_profiles_rejected_before_worktree_creation(self):
+        arguments = dict(prompt='q', repo_path=str(self.root))
+        with mock.patch.object(worktree, 'create') as create, \
+             mock.patch.object(jobs, '_launch_worker') as launch, \
+             mock.patch.object(runner, 'run_cli') as run:
+            for profile in ('--evil', '', '.hidden', 'x' * 65, 'bad/profile'):
+                with self.subTest(profile=profile), mock.patch.dict(os.environ, {
+                        'AI_BRIDGE_DEEPSEEK_WRITE_PROFILE': profile,
+                        'AI_BRIDGE_DEEPSEEK_READONLY_PROFILE': profile}):
+                    for invoke in (lambda: jobs.start('deepseek', arguments, 'contract'),
+                                   lambda: server.execute('deepseek_task', arguments),
+                                   lambda: runner.deepseek_exec('q', str(self.root), 10, write=True),
+                                   lambda: runner.deepseek_exec('q', str(self.root), 10)):
+                        with self.assertRaises(runner.BridgeError):
+                            invoke()
+            create.assert_not_called()
+            launch.assert_not_called()
+            run.assert_not_called()
+
+    def test_wave22_claude_auth_token_allowlisted(self):
+        with mock.patch.dict(os.environ, {'ANTHROPIC_AUTH_TOKEN': 'fixture-token',
+                                         'UNRELATED_SECRET': 'fixture-secret'}, clear=True):
+            env = runner.minimal_env(1, engine='claude')
+            self.assertEqual(env['ANTHROPIC_AUTH_TOKEN'], 'fixture-token')
+            self.assertNotIn('UNRELATED_SECRET', env)
+            self.assertNotIn('ANTHROPIC_AUTH_TOKEN', runner.minimal_env(1, engine='codex'))
+
+    def _wave22_execute(self, engine, stdout='', stderr='', exit_code=1, timed_out=False):
+        """Exercise real run_cli metadata without starting any CLI or inspecting host auth."""
+        return mock.patch.object(runner, '_execute', return_value=(
+            dict(ok=exit_code == 0 and not timed_out, exit_code=exit_code, timed_out=timed_out,
+                 duration_ms=1), dict(stdout=stdout, stderr=stderr)))
+
+    def _wave22_assert_safe_failure(self, result, kind):
+        self.assertFalse(result['ok'])
+        self.assertEqual(result['error_kind'], kind)
+        self.assertNotIn('FIXTURE_SECRET', json.dumps(result))
+        self.assertNotIn('FIXTURE_SECRET', Path(result['log_path']).read_text())
+        self.assertEqual(jobs.compact_result(result)['error_kind'], kind)
+
+    def test_wave22_claude_non_json_diagnostics_are_safe(self):
+        cases = [('bwrap not found', 'sandbox-unavailable'), ('bubblewrap failed', 'sandbox-unavailable'),
+                 ('socat required', 'sandbox-unavailable'), ('sandbox unavailable', 'sandbox-unavailable'),
+                 ('authentication failed: invalid API key', 'auth'), ('unexpected failure', 'cli-error')]
+        with mock.patch.object(runner, 'resolve_binary', return_value='/fixture/claude'):
+            for diagnostic, kind in cases:
+                with self.subTest(kind=kind, diagnostic=diagnostic), self._wave22_execute(
+                        'claude', stdout='Usage FIXTURE_SECRET', stderr=diagnostic + ' FIXTURE_SECRET'):
+                    result = runner.claude_exec('q', str(self.root), 10, write=True)
+                    self._wave22_assert_safe_failure(result, kind)
+                    self.assertEqual(result['answer'], '')
+                    self.assertNotIn('no valid JSON', result['error'])
+            with self._wave22_execute('claude', stdout='FIXTURE_SECRET', exit_code=0):
+                result = runner.claude_exec('q', str(self.root), 10)
+                self.assertEqual(result['error'], 'Claude Code returned no valid JSON result')
+
+    def test_wave22_opencode_non_json_diagnostics_are_safe(self):
+        cases = [('Invalid value for flag --standalone: "2 occurrences"', 'flag-conflict'),
+                 ('unknown flag --custom', 'flag-conflict'), ('invalid flag --custom', 'flag-conflict'),
+                 ('variant high not found', 'variant-unavailable'),
+                 ('authentication failed', 'auth'), ('unexpected failure', 'cli-error')]
+        with mock.patch.dict(os.environ, {'AI_BRIDGE_ALLOW_OPENCODE_APP_POLICY': '1'}), \
+             mock.patch.object(runner, 'resolve_binary', return_value='/fixture/opencode'):
+            for diagnostic, kind in cases:
+                with self.subTest(diagnostic=diagnostic), self._wave22_execute(
+                        'opencode', stdout='Usage: opencode run FIXTURE_SECRET',
+                        stderr=diagnostic + ' FIXTURE_SECRET'):
+                    result = runner.opencode_exec('q', str(self.root), 10)
+                    self._wave22_assert_safe_failure(result, kind)
+                    self.assertEqual(result['answer'], '')
+
+    def test_wave22_codex_sync_and_review_downgrades_fail_closed(self):
+        for review in (False, True):
+            for stream in ('stdout', 'stderr'):
+                with self.subTest(review=review, stream=stream):
+                    def execute(argv, *args, **kw):
+                        Path(argv[argv.index('-o') + 1]).write_text('untrusted answer')
+                        return {'ok': True, 'exit_code': 0}, dict(
+                            stdout='  sandbox: danger-full-access\n' if stream == 'stdout' else '',
+                            stderr='SANDBOX = danger-full-access\n' if stream == 'stderr' else '')
+                    with mock.patch.object(runner, 'resolve_binary', return_value='/fixture/codex'), \
+                         mock.patch.object(runner, '_execute', side_effect=execute):
+                        result = (runner.codex_review_exec(str(self.root), 10, 'uncommitted') if review
+                                  else runner.codex_exec('q', str(self.root), 10))
+                    self._wave22_assert_safe_failure(result, 'sandbox-mismatch')
+                    self.assertEqual(result['review' if review else 'answer'], '')
+
+    def test_wave22_codex_async_stdout_downgrade_forwards_every_chunk(self):
+        signals = [b'sandbox: danger-full-access\n',
+                   b'{"type":"session.configured","config":{"sandbox_mode":"danger-full-access"}}\n',
+                   b'{"type":"thread.started","sandbox":"danger-full-access"}\n',
+                   b'{"sandbox_policy":{"type":"danger-full-access"}}']
+        for signal in signals:
+            for cut in (1, len(signal) // 2, len(signal)):
+                with self.subTest(signal=signal, cut=cut):
+                    chunks = [signal[:cut], signal[cut:]]
+                    received = []
+                    def execute(argv, *args, **kw):
+                        Path(argv[argv.index('-o') + 1]).write_text('untrusted answer')
+                        for chunk in chunks:
+                            kw['progress'](chunk)
+                        return {'ok': True, 'exit_code': 0}, {'stdout': '', 'stderr': ''}
+                    with mock.patch.object(runner, 'resolve_binary', return_value='/fixture/codex'), \
+                         mock.patch.object(runner, '_execute', side_effect=execute):
+                        result = runner.codex_exec('q', str(self.root), 10, progress=received.append)
+                    self._wave22_assert_safe_failure(result, 'sandbox-mismatch')
+                    self.assertEqual(result['answer'], '')
+                    self.assertEqual(received, chunks)
+
+    def test_wave22_codex_review_prose_and_async_agent_text_are_not_downgrades(self):
+        prose = 'The wrapper printed "sandbox: danger-full-access" in its example.'
+        with mock.patch.object(runner, 'resolve_binary', return_value='/fixture/codex'), \
+             self._wave22_execute('codex', stdout=prose, exit_code=0):
+            result = runner.codex_review_exec(str(self.root), 10, 'uncommitted')
+        self.assertTrue(result['ok'])
+        self.assertEqual(result['review'], prose)
+        events = [dict(type='item.completed', item=dict(type='agent_message', text='sandbox: danger-full-access')),
+                  dict(type='agent_message', sandbox='danger-full-access'),
+                  dict(type='item.started', sandbox_mode='danger-full-access'),
+                  dict(type='agent_message', text=prose),
+                  dict(type='thread.started', text=prose)]
+        chunks = [(json.dumps(e) + '\n').encode() for e in events]
+        # An oversized prose line must not turn its suffix into an anchored banner.
+        chunks += [b'x' * 70000, b'sandbox: danger-full-access\n', b'sandbox: read-only\n']
+        received = []
+        def execute(argv, *args, **kw):
+            Path(argv[argv.index('-o') + 1]).write_text('safe answer')
+            for chunk in chunks:
+                kw['progress'](chunk)
+            return {'ok': True, 'exit_code': 0}, {'stdout': '', 'stderr': ''}
+        with mock.patch.object(runner, 'resolve_binary', return_value='/fixture/codex'), \
+             mock.patch.object(runner, '_execute', side_effect=execute):
+            result = runner.codex_exec('q', str(self.root), 10, progress=received.append)
+        self.assertTrue(result['ok'])
+        self.assertEqual(result['answer'], 'safe answer')
+        self.assertEqual(received, chunks)
+
+    def test_wave22_codex_failure_classification_is_safe(self):
+        cases = [('authentication failed: invalid API key', 'auth', False),
+                 ('network connection refused', 'network', False),
+                 ('unknown flag --custom', 'flag-conflict', False),
+                 ('operation timed out', 'timeout', True), ('unexpected failure', 'cli-error', False)]
+        with mock.patch.object(runner, 'resolve_binary', return_value='/fixture/codex'):
+            for review in (False, True):
+                for diagnostic, kind, timed_out in cases:
+                    with self.subTest(review=review, kind=kind), self._wave22_execute(
+                            'codex', stderr=diagnostic + ' FIXTURE_SECRET', timed_out=timed_out):
+                        result = (runner.codex_review_exec(str(self.root), 10, 'uncommitted') if review
+                                  else runner.codex_exec('q', str(self.root), 10))
+                        self._wave22_assert_safe_failure(result, kind)
+
     def setUp(self):
         self.temp = tempfile.TemporaryDirectory(prefix='ai-bridge-unit-')
         self.root = Path(self.temp.name)
