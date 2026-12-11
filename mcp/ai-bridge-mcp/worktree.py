@@ -115,6 +115,33 @@ def manifest_path(path):
     return root / (hashlib.sha256(str(path).encode()).hexdigest() + '.json')
 
 
+def _read_manifest_file(mp):
+    """Read a regular non-symlink ownership manifest file safely; return None only when absent."""
+    try:
+        fd = os.open(str(mp), os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK | os.O_CLOEXEC)
+    except FileNotFoundError:
+        return None
+    except OSError as exc:
+        raise BridgeError('unsafe worktree ownership manifest') from exc
+    try:
+        st = os.fstat(fd)
+        if not stat.S_ISREG(st.st_mode) or st.st_size > 1024 * 1024:
+            raise BridgeError('unsafe worktree ownership manifest')
+        with os.fdopen(fd, 'rb', closefd=False) as stream:
+            raw = stream.read(1024 * 1024 + 1)
+    finally:
+        os.close(fd)
+    if len(raw) > 1024 * 1024:
+        raise BridgeError('unsafe worktree ownership manifest')
+    try:
+        data = json.loads(raw.decode('utf-8'))
+    except (UnicodeDecodeError, ValueError) as exc:
+        raise BridgeError('invalid worktree ownership manifest') from exc
+    if not isinstance(data, dict):
+        raise BridgeError('invalid worktree ownership manifest')
+    return data
+
+
 def owned_worktree_paths(cwd):
     """Find all owned worktrees containing cwd, ordered outermost to innermost."""
     try:
@@ -124,10 +151,10 @@ def owned_worktree_paths(cwd):
     found = []
     for root in (cur, *cur.parents):
         mp = manifest_path(root)
-        if not mp.exists() or mp.is_symlink():
+        record = _read_manifest_file(mp)
+        if record is None:
             continue
         try:
-            record = json.loads(mp.read_text())
             if (not isinstance(record, dict) or record.get('worktree_path') != str(root)
                     or record.get('state') not in ('active', 'in_use', 'unsettled', 'removing')
                     or not isinstance(record.get('repo_path'), str)):
@@ -150,13 +177,7 @@ def _assert_owned_manifests_idle(paths, exclude=()):
         resolved = Path(wt).resolve()
         if resolved in excluded:
             continue
-        mp = manifest_path(resolved)
-        if not mp.exists() or mp.is_symlink():
-            raise BridgeError('invalid worktree ownership manifest')
-        try:
-            rec = json.loads(mp.read_text())
-        except (OSError, ValueError) as exc:
-            raise BridgeError('invalid worktree ownership manifest') from exc
+        rec = _read_manifest_file(manifest_path(resolved))
         if not isinstance(rec, dict) or rec.get('worktree_path') != str(resolved):
             raise BridgeError('invalid worktree ownership manifest')
         state = rec.get('state')
@@ -915,7 +936,7 @@ def _index_tree(worktree_path):
         if real_idx.exists():
             tmp_idx.write_bytes(real_idx.read_bytes())
         else:
-            proc = subprocess.run(['git', *git_config_args(path), '-C', str(path), 'read-tree', 'HEAD'],
+            proc = subprocess.run(['git', *git_config_args(path), '-C', str(path), 'read-tree', '--empty'],
                                   env=env, stdout=subprocess.PIPE, stderr=subprocess.PIPE, timeout=30)
             if proc.returncode:
                 raise BridgeError('snapshot index read-tree failed')
@@ -1104,11 +1125,11 @@ def create(repo_path, base_ref='HEAD', branch_name=None, worktree_root=None, che
         raise BridgeError('worktree already exists')
     for anc in (path, root, *root.parents):
         amp = manifest_path(anc)
-        if amp.exists() and not amp.is_symlink():
-            try:
-                arec = json.loads(amp.read_text())
-            except (OSError, ValueError) as exc:
-                raise BridgeError('corrupt ancestor ownership manifest; nested worktree refused') from exc
+        try:
+            arec = _read_manifest_file(amp)
+        except BridgeError as exc:
+            raise BridgeError('corrupt ancestor ownership manifest; nested worktree refused') from exc
+        if arec is not None:
             if not isinstance(arec, dict):
                 raise BridgeError('corrupt ancestor ownership manifest; nested worktree refused')
             if arec.get('state') not in ('removed', 'cleaned', 'create_failed'):

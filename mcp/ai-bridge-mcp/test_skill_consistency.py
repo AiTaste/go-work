@@ -195,6 +195,7 @@ class SkillConsistencyTests(unittest.TestCase):
         self.assertEqual(len(fields), 16)
         self.assertEqual(len(set(fields)), 16)
         self.assertEqual(fields, list(self.server['RECEIPT_FIELDS']))
+        self.assertIn('cleanup deferred to depth-0 Leader', receipt)
 
     def test_both_host_contracts_include_every_receipt_field(self):
         for contract in ('LAND_CONTRACT', 'VERIFY_CONTRACT'):
@@ -431,6 +432,9 @@ class SkillConsistencyTests(unittest.TestCase):
                     self.assertIn(phrase, guard)
         self.assertIn('Any failed guard → isolated Worker worktree', lane)
         self.assertIn('Direct-Edit Fast Lane micro-edits', self.skill)
+        closeout = _section(self.handoff, 2)
+        self.assertIn('verified Direct-Edit Fast Lane micro-edits', closeout)
+        self.assertIn('Leader full-surface diff + targeted verification receipts', closeout)
 
     def test_host_landing_tiers_and_docs_only_fast_path(self):
         kinds = _section(self.host, 2)

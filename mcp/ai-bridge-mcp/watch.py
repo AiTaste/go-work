@@ -17,6 +17,7 @@ import signal
 import stat
 import time
 from dataclasses import dataclass
+from pathlib import Path
 from typing import Optional
 
 try:
@@ -209,13 +210,38 @@ def _valid_row(row, job_id):
             and type(row.get('changed_files_count')) is int and row['changed_files_count'] >= 0)
 
 
+def _open_jobs_dir_readonly():
+    """Pin STATE/jobs component-by-component with O_NOFOLLOW, allowing only OS top-level alias."""
+    fd = None
+    try:
+        path = Path(runner.STATE) / 'jobs'
+        if not path.is_absolute() or '..' in path.parts:
+            return None
+        parts = path.parts[1:]
+        top = Path(os.path.realpath('/' + parts[0]))
+        parts = top.parts[1:] + parts[1:]
+        flags = os.O_RDONLY | os.O_DIRECTORY | os.O_CLOEXEC | os.O_NOFOLLOW
+        fd = os.open('/', flags)
+        for part in parts:
+            next_fd = os.open(part, flags, dir_fd=fd)
+            previous_fd, fd = fd, next_fd
+            os.close(previous_fd)
+        return fd
+    except (OSError, ValueError, TypeError):
+        if fd is not None:
+            os.close(fd)
+        return None
+    except BaseException:
+        if fd is not None:
+            os.close(fd)
+        raise
+
+
 def _snapshot_rows():
     """Read existing regular receipts without storage helpers, locks, or reconciliation."""
     rows = []
-    try:
-        directory_fd = os.open(runner.STATE / 'jobs',
-                               os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW | os.O_CLOEXEC)
-    except OSError:
+    directory_fd = _open_jobs_dir_readonly()
+    if directory_fd is None:
         return rows
     try:
         for name in os.listdir(directory_fd):

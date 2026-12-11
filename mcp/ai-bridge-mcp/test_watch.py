@@ -194,6 +194,24 @@ class ReadOnlyTests(unittest.TestCase):
                     (state / 'jobs').write_text('not a directory')
                 self.assertIn('No jobs found', self.snapshot(state))
 
+    def test_symlinked_state_dir_ancestor_is_ignored(self):
+        with tempfile.TemporaryDirectory(prefix='ai-bridge-watch-readonly-') as tmp:
+            root = Path(tmp)
+            real_state = root / 'real-state'
+            jobs_dir = real_state / 'jobs'
+            jobs_dir.mkdir(parents=True)
+            jid = 'b' * 32
+            (jobs_dir / (jid + '.json')).write_text(json.dumps(dict(
+                job_id=jid, title='redirected-state-row', status='done', phase='done',
+                started_epoch=1700000000, branch_name='ai-bridge/test', reasoning_effort='high',
+                changed_files_count=0, recent_events=[])))
+            self.assertIn('redirected-state-row', self.snapshot(real_state))
+            alias = root / 'state-alias'
+            alias.symlink_to(real_state, target_is_directory=True)
+            output = self.snapshot(alias)
+            self.assertIn('No jobs found', output)
+            self.assertNotIn('redirected-state-row', output)
+
 
 class StateTests(unittest.TestCase):
     def setUp(self):

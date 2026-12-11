@@ -60,7 +60,7 @@ block_cause: candidate | harness | env | n/a
 remote_side_effects: none | <list>
 run_kind: landing | verify
 new_base_sha: <commit-or-revision; unchanged for verify>
-merged_tracks: <track list + cleanup confirmed | n/a>
+merged_tracks: <track list + cleanup confirmed | cleanup deferred to depth-0 Leader | n/a>
 candidates_restored: yes | no | n/a
 shared_manifest_sync: <updated & verified | n/a>
 checks: <id=pass|fail|skipped_env with counts, incl. former [sandbox-boundary]>

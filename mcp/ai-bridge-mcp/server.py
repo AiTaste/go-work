@@ -288,6 +288,7 @@ def review(engine, a, cancel):
             if worktree.owned_worktree_paths(a['cwd']) != owned:
                 raise runner.BridgeError('worktree ownership changed before review')
             worktree._assert_owned_manifests_idle(owned)
+            jobs._assert_no_conflicting_writer(owned)
             return jobs.run_review(jobs.prepare_review(engine, a), CONTRACT, cancel=cancel)
     return jobs.run_review(jobs.prepare_review(engine, a), CONTRACT, cancel=cancel)
 

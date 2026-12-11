@@ -523,7 +523,7 @@ def _reconcile_for_dispatch(job_id):
                                  '); manual reconciliation required before cleanup or dispatch') from exc
 
 
-def active_job_for_worktree(worktree_path, exclude_job_id=None):
+def active_job_for_worktree(worktree_path, exclude_job_id=None, exclude_modes=()):
     """Return job_id if any job targeting worktree_path is still running or unsettled."""
     jobs_dir = runner.STATE / 'jobs'
     if not jobs_dir.is_dir():
@@ -533,6 +533,8 @@ def active_job_for_worktree(worktree_path, exclude_job_id=None):
         if not JOB_ID.fullmatch(path.stem) or path.stem == exclude_job_id:
             continue
         data = _reconcile_for_dispatch(path.stem)
+        if exclude_modes and data.get('mode') in exclude_modes:
+            continue
         wt = data.get('worktree_path')
         candidates = data.get('candidates')
         owned_list = data.get('owned_worktrees') if isinstance(data.get('owned_worktrees'), list) else []
@@ -779,6 +781,14 @@ def run_review(context, contract, cancel=None, progress=None, on_spawn=None, rev
     return result
 
 
+def _assert_no_conflicting_writer(owned, exclude_job_id=None):
+    """Fail closed if any active or unsettled non-review job overlaps any owned worktree."""
+    for wt in owned:
+        active = active_job_for_worktree(str(wt), exclude_job_id=exclude_job_id, exclude_modes=('review',))
+        if active:
+            raise runner.BridgeError('worktree has active or unsettled job ' + active + '; wait or cancel first')
+
+
 def start_review(engine, args, contract):
     runner.depth()
     if engine == 'deepseek':
@@ -795,6 +805,7 @@ def start_review(engine, args, contract):
             raise runner.BridgeError('worktree ownership changed before review')
         if owned:
             worktree._assert_owned_manifests_idle(owned)
+            _assert_no_conflicting_writer(owned)
         context = prepare_review(engine, dict(args, timeout_sec=args.get('timeout_sec', 600)))
         data = dict(job_id=job_id, engine=engine, mode='review', cwd=context['cwd'], worktree_path='',
                     branch_name='review', changed_files_count=0, phase='preparing', status='running',
@@ -826,6 +837,7 @@ def review_worker(job_id, payload, stop):
         if owned:
             try:
                 worktree._assert_owned_manifests_idle(owned)
+                _assert_no_conflicting_writer(owned, exclude_job_id=job_id)
             except runner.BridgeError as exc:
                 return _finish(job_id, dict(ok=False, error=str(exc)), 'failed', stop)
         return _review_worker_leased(job_id, payload, stop)
@@ -1318,6 +1330,8 @@ def start_land(engine, arguments, contract):
             raise runner.BridgeError('max concurrent jobs reached; wait or cancel active jobs first')
         if active_job_for_worktree(repo):
             raise runner.BridgeError('another active job already targets this repository root')
+        if worktree.owned_worktree_paths(repo):
+            raise runner.BridgeError('full-access landing and verify cannot target an owned bridge worktree')
         leases = [] if verify else _lease_candidates(repo, worktrees)
         try:
             candidates = [] if verify else _verify_land_candidates(repo, worktrees, digests)

@@ -55,7 +55,7 @@ Required for any milestone spanning **>1 round** (optional for 1-round tasks), a
 
 ## 2. Step 5 Structured Closeout (Conditional 3-Block Skeleton)
 
-Output applicable blocks in strict order. Distinguish **round handoff complete** from **final delivery complete** (requires Host merge & verification receipts):
+Output applicable blocks in strict order. Distinguish **round handoff complete** from **final delivery complete** (requires Host merge & verification receipts—or, for verified Direct-Edit Fast Lane micro-edits, Leader full-surface diff + targeted verification receipts):
 
 - **Block 1** — always required.
 - **Block 2** — emit **only** when unmerged code/worktrees remain outside this session's write/release privileges (e.g., `host_integrator: "manual"` or aborted Host-Integrator) or human-only steps (credentials, physical devices, deploy) remain. Omit when already landed & verified (user-approved direct execution or Step 4.5) or on pure read-only audits.

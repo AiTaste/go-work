@@ -1100,6 +1100,26 @@ class ResumeScopeTests(Fixture):
         self.assertFalse(merged['scope_ok'])
         self.assertEqual(merged['delta_out_of_scope_files'], ['a.py'])
 
+    def test_absent_index_snapshot_treats_index_as_empty_not_head(self):
+        repo, _, rec, path = self.candidate(allowed=['a.py', 'original.txt'])
+        idx = Path(worktree.git(path, 'rev-parse', '--git-path', 'index'))
+        if not idx.is_absolute():
+            idx = (path / idx).resolve()
+        idx.unlink()
+        self.assertFalse(idx.exists())
+        snap = self.resumed(rec, allowed_paths=['a.py'])
+        self.assertFalse(idx.exists())
+        # No-op against absent index must report zero staged deletions.
+        noop = worktree.delta_files(path, snap['snapshot_ref'], allowed_paths=['a.py'])
+        self.assertEqual(noop['delta_files'], [])
+        self.assertEqual(noop['delta_out_of_scope_count'], 0)
+        # Reconstructing the index to HEAD changes staged state and must appear in delta.
+        worktree.git(path, 'read-tree', 'HEAD')
+        rebuilt = worktree.delta_files(path, snap['snapshot_ref'], allowed_paths=['a.py'])
+        self.assertIn('original.txt', rebuilt['delta_files'])
+        self.assertIn('original.txt', rebuilt['delta_out_of_scope_files'])
+        self.assertGreaterEqual(rebuilt['delta_out_of_scope_count'], 1)
+
 
 class ReceiptAndManifestTests(Fixture):
     def test_status_and_finish_read_receipt_pair_under_one_lock(self):
@@ -1392,6 +1412,89 @@ class CoreLeaseTests(Fixture):
         self.assertTrue(result['cleaned'])
         self.assertEqual(git('branch', '--list', '--', rec['branch_name']), '')
         self.assertEqual(json.loads(inner_mp.read_text())['state'], 'removed')
+
+    def test_ordinary_review_rejects_queued_writer_before_begin_run_but_allows_concurrent_reviews(self):
+        repo, _, rec, path = self.candidate()
+        writer_jid = '1' * 32
+        jobs.atomic(jobs.job_path(writer_jid), dict(
+            job_id=writer_jid, engine='codex', mode='task', worktree_path=str(path),
+            owned_worktrees=[str(path)], branch_name=rec['branch_name'], status='running',
+            phase='preparing', started_epoch=time.time(), timeout_sec=60, worker_pid=999999,
+            recent_events=[], changed_files_count=0))
+        with mock.patch.object(jobs, 'worker_state', return_value='alive'), \
+                mock.patch.object(jobs, '_launch_worker') as launch, \
+                mock.patch.object(runner, 'run_engine') as run:
+            for tool in ('claude_review', 'claude_review_start'):
+                with self.subTest(tool=tool), self.assertRaisesRegex(runner.BridgeError, 'active or unsettled'):
+                    server.execute(tool, dict(cwd=str(path)))
+            # Detached review_worker revalidation must also fail closed against a queued writer.
+            rev_jid = '2' * 32
+            jobs.atomic(jobs.job_path(rev_jid), dict(
+                job_id=rev_jid, engine='claude', mode='review', cwd=str(path),
+                owned_worktree=str(path), owned_worktrees=[str(path)], branch_name='review',
+                status='running', phase='preparing', started_epoch=time.time(), timeout_sec=60,
+                worker_pid=999999, recent_events=[], changed_files_count=0))
+            jobs.review_worker(rev_jid, dict(mode='review', context={}, contract=''), threading.Event())
+            self.assertEqual(jobs.load(rev_jid)['status'], 'failed')
+            launch.assert_not_called()
+            run.assert_not_called()
+        # Replace queued writer with a concurrent read-only review: ordinary review must succeed.
+        jobs.job_path(writer_jid).unlink()
+        other_rev = '3' * 32
+        jobs.atomic(jobs.job_path(other_rev), dict(
+            job_id=other_rev, engine='claude', mode='review', cwd=str(path),
+            owned_worktree=str(path), owned_worktrees=[str(path)], branch_name='review',
+            status='running', phase='thinking', started_epoch=time.time(), timeout_sec=60,
+            worker_pid=999999, recent_events=[], changed_files_count=0))
+        with mock.patch.object(jobs, 'worker_state', return_value='alive'), \
+                mock.patch.object(runner, 'run_engine', return_value=dict(ok=True, answer='GO')) as run:
+            res = server.execute('claude_review', dict(cwd=str(path)))
+            self.assertTrue(res['ok'])
+            run.assert_called_once()
+
+    def test_symlinked_and_dangling_ancestor_manifests_fail_closed(self):
+        repo, _, outer, rec, inner = self.nested_candidate()
+        outer_mp = worktree.manifest_path(outer)
+        real_copy = self.root / 'unsettled-outer.json'
+        real_copy.write_text(json.dumps(dict(json.loads(outer_mp.read_text()), state='unsettled', status='unsettled')))
+        outer_mp.unlink()
+        for kind, target in (('live', real_copy), ('dangling', self.root / 'missing-manifest.json')):
+            with self.subTest(kind=kind):
+                if outer_mp.is_symlink() or outer_mp.exists():
+                    outer_mp.unlink()
+                outer_mp.symlink_to(target)
+                with self.assertRaisesRegex(runner.BridgeError, 'unsafe worktree ownership manifest'):
+                    worktree.owned_worktree_paths(inner)
+                with self.assertRaisesRegex(runner.BridgeError, 'unsafe worktree ownership manifest'):
+                    worktree.cleanup(str(repo), str(inner), rec['branch_name'])
+                with self.assertRaisesRegex(runner.BridgeError, 'corrupt ancestor ownership manifest'), \
+                        mock.patch.object(worktree, 'uid_tmp_root', return_value=self.root):
+                    worktree.create(str(repo), worktree_root=str(outer / 'local' / 'sub'))
+        outer_mp.unlink()
+
+    def test_start_land_and_verify_refuse_owned_worktree_as_repo_path(self):
+        repo, _, rec, path = self.candidate()
+        digest = self.digest(rec)
+        nested = path / 'local' / 'nested'
+        nested.mkdir(parents=True)
+        worktree.git(nested, 'init')
+        worktree.git(nested, 'checkout', '-b', 'main')
+        worktree.git(nested, 'config', 'user.name', 'Test')
+        worktree.git(nested, 'config', 'user.email', 'test@example.com')
+        (nested / 'file.txt').write_text('nested\n')
+        worktree.git(nested, 'add', 'file.txt')
+        worktree.git(nested, 'commit', '-m', 'init')
+        with mock.patch.dict(os.environ, {'AI_BRIDGE_ALLOW_FULL_ACCESS': '1'}), \
+                mock.patch.object(jobs, '_launch_worker') as launch:
+            for target_repo in (path, nested):
+                for run_kind in ('verify', 'landing'):
+                    with self.subTest(target_repo=target_repo, run_kind=run_kind):
+                        args = dict(repo_path=str(target_repo), prompt='check', run_kind=run_kind)
+                        if run_kind == 'landing':
+                            args.update(candidate_worktrees=[str(path)], expected_digests=[digest])
+                        with self.assertRaisesRegex(runner.BridgeError, 'cannot target an owned bridge worktree'):
+                            jobs.start_land('codex', args, 'contract')
+            launch.assert_not_called()
 
     def test_land_union_leases_order_dedup_and_ownership_revalidation(self):
         repo, _, outer, rec, inner = self.nested_candidate()
