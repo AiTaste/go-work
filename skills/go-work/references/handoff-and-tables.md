@@ -61,7 +61,16 @@ Output applicable blocks in strict order. Distinguish **round handoff complete**
 - **Block 2** — emit **only** when unmerged code/worktrees remain outside this session's write/release privileges (e.g., `host_integrator: "manual"` or aborted Host-Integrator) or human-only steps (credentials, physical devices, deploy) remain. Omit when already landed & verified (user-approved direct execution or Step 4.5) or on pure read-only audits.
 - **Block 3** — emit **only** when multi-round milestone or follow-up work remains. Omit when the goal is complete and end with: *"Task complete — no next Leader handoff required."*
 
+Keep Blocks 2–3 compact in chat: point to named sections in Table 4 (`local/master-handoff-YYYYMMDD.md`, or the active per-topic file) for full checklists, hashes, and exact command lists; retain required first lines, immediate human actions, and Block 3's verbatim perpetual closeout rule.
+
 ### Block 1 — 【Plain-Language Summary / 简明汇报】
+
+Open with exactly **3 lines — Human Action Header**:
+```text
+Finished & verified: <outcome and evidence>
+Human action now: <decision/action or None>
+Next step: <next action>
+```
 
 - Baseline & `round_metrics` (`calls_used / cap`, `elapsed`, `rework_count`, `review_p0p1_caught`, `split_conflicts`).
 - Per-track summary: root cause/change, before → after numbers, scope check (`scope_ok` / `out_of_scope_files`), review verdict (Leader primary + `Full` vs `Scoped/Partial` independent review if run, bound `candidate_digest`, acceptance completeness, P0/P1 status, logged P2), and explicit unverified boundaries (verified `[sandbox-boundary]` limits tagged clearly, never as broken baselines).
@@ -73,16 +82,17 @@ Output applicable blocks in strict order. Distinguish **round handoff complete**
 *(Omit steps already executed directly with user approval.)*
 
 1. **First line (mutex warning)**: *"While running Host Landing (Block 2), do not execute parallel cleanup or reset commands in the original Leader window."*
-2. **Landing discipline**: paste applicable VCS items of [host-integrator.md](./host-integrator.md) §1 verbatim and require the HI §4 receipt.
+2. **Landing discipline**: store applicable VCS items of [host-integrator.md](./host-integrator.md) §1 verbatim in Table 4; point there in chat and require the HI §4 receipt.
 3. **Track checklist**: workspace paths, branches, disjoint dirs, verified `candidate_digest` + Step 4 `content_digest` when present (re-approval: HI §3), unexpected `ignored_new_count`/`ignored_new_entries` (HI §1.4), and target-branch **base-drift commits** (`git -C <repo_root> log --oneline <base_sha>..<target_ref>` / `svn log`).
 4. **Verification**: exact per-track native commands (covering former `[sandbox-boundary]` suites) + **mandatory post-merge joint verification** (shared manifest updates, cross-module build/tests, and explicit review/verification of any integration edits beyond reviewed candidates).
-5. **Landing & cleanup**: Git (commit per branch, merge, non-force `push`, `git worktree remove <path> && git branch -d <branch>`) or SVN (`svn update`, serialize `svn add/rm`, verify `svn status`/`svn diff --cl <track>`, apply patches from clones if used, `svn commit`, clean extra clones/snapshots). Unmerged/discarded worktrees use Mode A `worktree_cleanup` or Mode B ownership-checked discard ([vcs-and-mode-b.md](./vcs-and-mode-b.md)).
+5. **Landing & cleanup**: Git (commit per branch, merge, non-force `push`, merged cleanup per the rules below) or SVN (`svn update`, serialize `svn add/rm`, verify `svn status`/`svn diff --cl <track>`, apply patches from clones if used, `svn commit`, clean extra clones/snapshots). Unmerged/discarded worktrees use Mode A `worktree_cleanup` or Mode B ownership-checked discard ([vcs-and-mode-b.md](./vcs-and-mode-b.md)).
+   For merged Mode A bridge worktrees, especially after `resume_worktree` creates `refs/ai-bridge-snap/*`, Hosts use `worktree_cleanup(repo_path, worktree_path, branch_name, merged_only=True)`: it enforces a clean tree, merged ancestry, and ownership, removes only manifest-owned `snapshot_refs`, then runs non-force `git worktree remove` + `git branch -d`. Never blindly delete the whole `refs/ai-bridge-snap/` namespace. Fall back to `git worktree remove <path> && git branch -d <branch>` only for non-bridge/Mode B worktrees or worktrees with no snapshot refs.
 6. **Deploy/device checklist**, project safety redlines, and refresh of tracked Tables 2–3 (`docs/CURRENT-STATUS.md`, `docs/TODO.md`) with actual receipts.
 
 ### Block 3 — 【Next Leader Handoff Prompt / 下一任总控接力 Prompt】
 
 1. First line: `/go-work`, followed by instruction to follow `go-work` (load config, auto-select Mode A/B, discover VCS root & target branch dynamically).
-2. Updated baseline, VCS root/target branch, next-round priorities, exact 5-table read list (incl. Table 5 & `criteria.json`), and VCS baseline command.
+2. Next-round priorities and a Table 4 section pointer for updated baseline, VCS root/target branch, exact 5-table read list (incl. Table 5 & `criteria.json`), and VCS baseline command.
 3. Pending Host-landing tracks in Table 4 (so next Leader verifies receipts before dispatching overlapping/dependent work).
 4. Requirements: confirm unclear mission, vertical-slice decompose, ask once for cumulative session `call_cap` before dispatching (no per-wave reset; stop early → Step 4; escalate unresolved blockers), carry `rounds_since_retro` & `last_retro_summary`, and apply full-surface + risk-triggered second review (P0/P1 gate, log P2, default max 1 rework).
 5. **Handoff subtraction (no workaround inheritance)**: before emitting Block 3, actively prune obsolete, superseded, or friction-prone temporary workarounds and ad-hoc test mechanics; carry forward only still-valid goals, architectural facts, and safety boundaries so last round's patches never harden into permanent requirements.

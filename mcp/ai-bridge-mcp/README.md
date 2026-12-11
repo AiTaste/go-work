@@ -21,6 +21,8 @@ Zero-dependency (Python 3.9+ standard library only; **POSIX / macOS / Linux** �
 | **`opencode`** (OpenCode) | `opencode` | `anthropic/claude-opus-5-5` | `high` | `effort` maps to `#variant` (`provider/model#effort`). **Fail-closed by default for BOTH read-only and write**: upstream OpenCode v2.1.x merges inherited agent permissions after top-level rules and does not clear inherited MCP servers, and shell execution has no OS kernel filesystem sandbox. Opt in explicitly with `AI_BRIDGE_ALLOW_OPENCODE_APP_POLICY=1` for read-only (`--agent plan` + top-level & agent deny rules in `OPENCODE_CONFIG_CONTENT`) and `AI_BRIDGE_ALLOW_UNSANDBOXED_WRITE=1` for write. |
 | **`deepseek`** (DeepSeek Harness) | `dsh` / `deepseekharness` | `deepseek-flash-max` | `high` | Upstream `dsh --profile headless` defaults to `workspace-write`, persists sessions, and has no CLI `--model` flag. **Fail-closed by default**: requires explicit verified `AI_BRIDGE_DEEPSEEK_READONLY_PROFILE` (for `ask`/`review`) and `AI_BRIDGE_DEEPSEEK_WRITE_PROFILE` (for `task`/`task_start`); passes `DEEPSEEK_MODEL` / `DEEPSEEK_EFFORT` in env. |
 
+OpenCode read-only permissions enforce `external_directory: 'deny'` fail closed; never relax this boundary by default. For cross-repo reviews, embed non-sensitive excerpts/hashes inside `cwd` or delegate to an authorized reviewer/Leader, and log unverified external refs.
+
 ## Quick Setup
 
 ### Prerequisites
@@ -30,14 +32,15 @@ Zero-dependency (Python 3.9+ standard library only; **POSIX / macOS / Linux** �
 
 ### Register as an MCP Server
 
-Step 1 — Clone (or upgrade) `v1.5.0`, verify its immutable commit SHA, and link the watch/wait CLIs (stops immediately on any SHA mismatch or dirty tree without exiting your shell):
+Step 1 — Clone (or upgrade) `v1.5.1`, verify its immutable commit SHA, and link the watch/wait CLIs (stops immediately on any SHA mismatch or dirty tree without exiting your shell):
 
 ```bash
 # Fresh install:
 ( set -euo pipefail
-  git clone --no-checkout --branch v1.5.0 --depth 1 https://github.com/AiTaste/go-work.git "$HOME/.local/share/go-work"
-  test "$(git -C "$HOME/.local/share/go-work" rev-parse 'v1.5.0^{commit}')" = "97ce5a5ce3a15c203d09534e093143275f267e9d"
-  git -C "$HOME/.local/share/go-work" checkout --detach 97ce5a5ce3a15c203d09534e093143275f267e9d
+  git clone --no-checkout --branch v1.5.1 --depth 1 https://github.com/AiTaste/go-work.git "$HOME/.local/share/go-work"
+  # replace with the exact v1.5.1 release commit SHA from GitHub Releases / main README
+  test "$(git -C "$HOME/.local/share/go-work" rev-parse 'v1.5.1^{commit}')" = "<v1.5.1-commit-sha>"
+  git -C "$HOME/.local/share/go-work" checkout --detach "<v1.5.1-commit-sha>"
   mkdir -p "$HOME/.local/bin"
   chmod +x "$HOME/.local/share/go-work/mcp/ai-bridge-mcp/watch.py" "$HOME/.local/share/go-work/mcp/ai-bridge-mcp/wait.py"
   ln -sf "$HOME/.local/share/go-work/mcp/ai-bridge-mcp/watch.py" "$HOME/.local/bin/ai-bridge-watch"
@@ -46,12 +49,13 @@ Step 1 — Clone (or upgrade) `v1.5.0`, verify its immutable commit SHA, and lin
 ```
 
 ```bash
-# Or upgrade an existing clean checkout from v1.3.x / v1.4.x to v1.5.0:
+# Or upgrade an existing clean checkout from v1.3.x / v1.4.x to v1.5.1:
 ( set -euo pipefail
   test -z "$(git -C "$HOME/.local/share/go-work" status --short)"
-  git -C "$HOME/.local/share/go-work" fetch --tags --depth 1 origin tag v1.5.0
-  test "$(git -C "$HOME/.local/share/go-work" rev-parse 'v1.5.0^{commit}')" = "97ce5a5ce3a15c203d09534e093143275f267e9d"
-  git -C "$HOME/.local/share/go-work" checkout --detach 97ce5a5ce3a15c203d09534e093143275f267e9d
+  git -C "$HOME/.local/share/go-work" fetch --tags --depth 1 origin tag v1.5.1
+  # replace with the exact v1.5.1 release commit SHA from GitHub Releases / main README
+  test "$(git -C "$HOME/.local/share/go-work" rev-parse 'v1.5.1^{commit}')" = "<v1.5.1-commit-sha>"
+  git -C "$HOME/.local/share/go-work" checkout --detach "<v1.5.1-commit-sha>"
   mkdir -p "$HOME/.local/bin"
   chmod +x "$HOME/.local/share/go-work/mcp/ai-bridge-mcp/watch.py" "$HOME/.local/share/go-work/mcp/ai-bridge-mcp/wait.py"
   ln -sf "$HOME/.local/share/go-work/mcp/ai-bridge-mcp/watch.py" "$HOME/.local/bin/ai-bridge-watch"
@@ -69,8 +73,8 @@ agy mcp add ai-codex -- python3 "$HOME/.local/share/go-work/mcp/ai-bridge-mcp/se
 agy mcp add --env AI_BRIDGE_CODEX_WRITE_NETWORK=1 ai-codex -- python3 "$HOME/.local/share/go-work/mcp/ai-bridge-mcp/server.py" --mode codex
 codex mcp add ai-agy -- python3 "$HOME/.local/share/go-work/mcp/ai-bridge-mcp/server.py" --mode agy
 claude mcp add --scope user ai-codex -- python3 "$HOME/.local/share/go-work/mcp/ai-bridge-mcp/server.py" --mode codex
-# OpenCode 2.5.1 (interactive global registration):
-# opencode mcp add --global
+# OpenCode 2.5.1 (non-interactive global registration; interactive mode requires --wizard):
+opencode mcp add --global ai-codex -- python3 "$HOME/.local/share/go-work/mcp/ai-bridge-mcp/server.py" --mode codex
 
 # Or invoke the stdio server directly in custom MCP configs:
 # Tier 1 sealed OS-sandboxed engines:
@@ -88,14 +92,14 @@ python3 "$HOME/.local/share/go-work/mcp/ai-bridge-mcp/server.py" --mode all
 - **Read-only Q&A**: `<e>_ask`
 - **Synchronous worktree task**: `<e>_task` (supports optional `allowed_paths` and returns `candidate_digest` + scope verification)
 - **Read-only candidate inspection**: `candidate_inspect(repo_path, worktree_path)` is available in every mode without `AI_BRIDGE_ALLOW_FULL_ACCESS=1`. It verifies ownership, repository, branch, idle state, and recursion depth, then returns identity, base/HEAD, both digests, changed files/count, ignored new entries/count, and manifest scope fields when present. It runs no engine.
-- **Owned cleanup**: `worktree_cleanup` (plus `codex_worktree_cleanup` compatibility alias when `codex` is enabled)
+- **Owned cleanup**: `worktree_cleanup` (plus `codex_worktree_cleanup` compatibility alias when `codex` is enabled). For merged Mode A bridge worktrees, especially after `resume_worktree` creates `refs/ai-bridge-snap/*`, Hosts use `worktree_cleanup(repo_path, worktree_path, branch_name, merged_only=True)`: it enforces a clean tree, merged ancestry, and ownership, removes only manifest-owned `snapshot_refs`, then runs non-force `git worktree remove` + `git branch -d`. Never blindly delete the whole `refs/ai-bridge-snap/` namespace. Fall back to `git worktree remove <path> && git branch -d <branch>` only for non-bridge/Mode B worktrees or worktrees with no snapshot refs.
 - **Full-access host landing/verification (DANGEROUS, off by default; `codex` / `claude` only)**: `candidate_approve` (landing only) + `<e>_land_full_access` — exposed **only** when the MCP server is registered with `AI_BRIDGE_ALLOW_FULL_ACCESS=1`. See [Optional Full-Access Host Landing](#optional-full-access-host-landing-dangerous-off-by-default).
 
 `candidate_digest` identifies an exact snapshot, including HEAD and index state. For `base` and `uncommitted` scopes, `content_digest` hashes final changed files relative to the resolved base SHA: paths, deletion markers, file bytes and executable bit, and symlink targets (never their referents). With the same base, it stays identical when unchanged content moves from uncommitted to staged to committed; use `base` inspection after a commit to preserve that base. Commit-only review keeps its existing digest fields. Stats and review verify both digests before/after and invalidate on mutation; review reports `content_digest_before` / `content_digest_after` for content changes.
 
 Stats, task receipts, and inspection also return `ignored_new_entries` (sorted, deduplicated, collapsed ignored directories, capped at 20) and `ignored_new_count` (the full entry count). These are visibility hints: ignored files are outside the content digest. Both digests force Git executable-bit detection even with `core.fileMode=false`. Content inspection rejects symlink parents, nested Git repositories, FIFOs and other special files; replacing a tracked file with a directory records the original as deleted and hashes each new child separately.
 
-### Tool Parameters & v1.5.0 Micro-Rework
+### Tool Parameters & v1.5.1 Micro-Rework
 
 All tools reject unknown arguments. Input directories `repo_path`, `cwd`, `worktree_path`, and `resume_worktree` must already exist and be absolute. `worktree_root` must be absolute but is created with mode `0700` if absent, subject to the existing ownership/placement checks. POSIX paths use lossless JSON-safe serialization (`non-utf8:hex:...` for non-UTF-8 paths); `allowed_paths` scope matching uses strict raw bytes, never lossy replacement decoding. Engine calls accept `model` and `reasoning_effort` (Codex) or `effort` (other engines), using the configured engine defaults above; effort values are `low`/`medium`/`high`/`xhigh`. Timeout values below are positive seconds.
 
@@ -107,13 +111,13 @@ All tools reject unknown arguments. Input directories `repo_path`, `cwd`, `workt
 | `<e>_task_status` | `job_id` | `wait_sec=0` (0..120) |
 | `<e>_task_cancel` | `job_id` | `graceful=false`, `drain_sec=30` (0..120) |
 | `candidate_inspect` | `repo_path`, `worktree_path` | None |
-| `worktree_cleanup` / `codex_worktree_cleanup` | `repo_path`, `worktree_path`, `branch_name` | Alias exposed only with Codex enabled |
+| `worktree_cleanup` / `codex_worktree_cleanup` | `repo_path`, `worktree_path`, `branch_name` | `merged_only=false`; use `true` for merged Host cleanup; alias exposed only with Codex enabled |
 | `candidate_approve` | `repo_path`, `worktree_path`, `expected_digest`, `note` | Full-access opt-in only; note 1..1000 characters |
 | `<e>_land_full_access` | `prompt`, `repo_path` | `model`, effort key; `run_kind="landing"`, `candidate_worktrees`, `expected_digests`, `authorized_actions=[]`, `title`, `timeout_sec=3600` (max 7200); Codex/Claude + full-access opt-in only |
 
 `prompt` is 1..131072 characters; review `instructions` at most 131072; `title` is 1..200. `expected_digest` is `sha256:` plus 64 lowercase hex digits. `job_id` is a 32-character lowercase hex identifier. The workflow explicitly passes its configured Worker timeout (default 1680s); this differs from the bridge API defaults above.
 
-**P0/P1 micro-rework**: pass `resume_worktree` and `expected_digest` together to either task tool. Resume requires an owned, idle candidate on its registered branch, an exact current digest, and no active/unsettled job; it takes an exclusive lease. Omit `base_ref`, `branch_name`, and `worktree_root`; `keep_worktree` must remain true. Omitted `allowed_paths` inherits the manifest; explicit scope cannot widen an existing restriction. Resume preserves HEAD and the real index, capturing pre-resume working bytes via a disposable index into `refs/ai-bridge-snap/<key>/<sequence>`. Snapshot creation rejects symbolic refs (including dangling ones), uses `update-ref --no-deref` and a zero-OID expected-old guard to refuse overwrites; removal also checks symbolic refs and uses `--no-deref`.
+**P0/P1 micro-rework**: pass `resume_worktree` and `expected_digest` together to either task tool. Resume requires an owned, idle candidate on its registered branch, an exact current digest, and no active/unsettled job; it takes an exclusive lease. Omit `base_ref`, `branch_name`, and `worktree_root`; `keep_worktree` must remain true. Omitted `allowed_paths` inherits the manifest; explicit scope cannot widen an existing restriction. A narrower `allowed_paths` enforces `resume_allowed_paths` only on incremental `delta_files`, reporting `delta_out_of_scope_files` / `delta_out_of_scope_count`. The immutable candidate-level `allowed_paths` remains authoritative for full `base_sha..worktree` inspection/approval, so valid initial-round edits outside the narrowed rework slice remain in scope. Resume preserves HEAD and the real index, capturing pre-resume working bytes via a disposable index into `refs/ai-bridge-snap/<key>/<sequence>`. Snapshot creation rejects symbolic refs (including dangling ones), uses `update-ref --no-deref` and a zero-OID expected-old guard to refuse overwrites; removal also checks symbolic refs and uses `--no-deref`.
 
 Save returned `resumed`, `prior_digest`, `prior_content_digest`, `snapshot_ref`, and `snapshot_sha`. Final task results add sorted `delta_files` (first 200) and full `delta_files_count`. Review only the correction via `<e>_review(cwd=..., since_snapshot=<snapshot_ref>, expected_digest=<new candidate_digest>)` or `<e>_review_start(...)`. `since_snapshot` cannot be combined with `base`, `commit`, or even `uncommitted=false`; snapshot format/type/SHA are revalidated before review. Owned incremental reviews bind the candidate digest to its original task base, while reviewing the snapshot delta. Mutations invalidate the review receipt. `worktree_cleanup` automatically removes manifest-owned snapshot refs; an unused resume snapshot is rolled back when no CLI launched and groups are settled.
 
@@ -143,10 +147,13 @@ Detached CLI children receive `AI_BRIDGE_PROGRESS_FILE` and `AI_BRIDGE_PAUSE_FIL
 | `AI_BRIDGE_MAX_CONCURRENT_JOBS` | Atomic global cap on active/unsettled detached jobs (`1..32`, guarded by dispatch flock) | `8` |
 | `AI_BRIDGE_REQUIRED_PROCESS` | Optional literal process name verified via `pgrep -x --` with POSIX ERE escaping; leading `-` refused | Unset (disabled) |
 | `AI_BRIDGE_ALLOW_OPENCODE_APP_POLICY` | Set to `1` to opt into `opencode` read-only (`ask`/`review`) app-policy mode | Unset (refused) |
+| `AI_BRIDGE_OPENCODE_OMIT_STANDALONE` | Set to `1` only for wrappers that already inject `--standalone`; prefer the direct native `opencode` binary | Unset (off) |
 | `AI_BRIDGE_ALLOW_UNSANDBOXED_WRITE` | Set to `1` to opt into `opencode` write tasks | Unset (refused) |
 | `AI_BRIDGE_DEEPSEEK_READONLY_PROFILE` / `AI_BRIDGE_DEEPSEEK_WRITE_PROFILE` | Verified `dsh` profiles for read-only / write runs; 1–64 ASCII letters/digits/`.`/`_`/`-`, starting with a letter or digit. Write profiles are validated before sync or async worktree creation | Unset (refused) |
 | `AI_BRIDGE_ALLOW_FULL_ACCESS` | Set to exactly `1` to expose the **no-sandbox** `<e>_land_full_access` tools (`codex`, `claude`) | Unset (tool hidden and refused) |
 | `AI_BRIDGE_FULL_ACCESS_PASS_ENV` | Comma-separated extra env var names forwarded to full-access runs only (uppercase names; `AI_BRIDGE_*` refused). `SSH_AUTH_SOCK` / `SSH_AGENT_PID` are always forwarded when full access is on | Unset |
+
+The table above lists operator settings and opt-in toggles. Internal per-job variables (`AI_BRIDGE_JOB_ID`, `AI_BRIDGE_DEPTH`, `AI_BRIDGE_PROGRESS_FILE`, `AI_BRIDGE_PAUSE_FILE`, and generated engine settings below) are bridge-managed, not operator opt-ins.
 
 `AI_BRIDGE_STATE_DIR` relocates bridge state, logs, manifests, and runtime files; it does **not** relocate `HOME`, CLI auth/config stores, or CLI session history. Children retain the real `HOME` for CLI authentication. Use a dedicated OS account or an independently configured CLI home for that separate boundary; changing the bridge state directory alone does not isolate credentials.
 
@@ -164,15 +171,15 @@ The bridge also generates per-run settings: OpenCode receives `OPENCODE_CONFIG_C
 
 ### Custom CLI Wrapper Contracts
 
-`AI_BRIDGE_<ENGINE>_BIN` may select an executable wrapper. It must forward the bridge's arguments, stdin, selected environment, exit status, and output formats without weakening isolation or injecting user configuration. Wrappers are trusted executable code; detection of a reported downgrade cannot prove that a wrapper enforces its sandbox.
+`AI_BRIDGE_<ENGINE>_BIN` may select an executable wrapper. It must forward the bridge's arguments, stdin, selected environment, exit status, and output formats without weakening isolation or injecting user configuration. Trusted wrappers must have side-effect-free `--help` and passthrough behavior, respect explicit `HOME` / `CODEX_HOME`, and avoid hidden proxy/config mutations before `exec`. Wrappers are trusted executable code; prefer direct official binaries over custom wrappers on high-risk repos. Output-stream downgrade detection is defense-in-depth, NOT proof of OS kernel sandbox enforcement.
 
 `_SandboxObserver` is a defense-in-depth wrapper-override check, **not proof of OS kernel isolation**. Its bounded 64 KiB observation buffer retains a prefix + rolling tail, so oversized lines (>64 KiB) cannot silently hide downgrade banners by overflowing a prefix-only buffer. This output check does not replace the sandbox or make an untrusted wrapper safe.
 
 - **Codex**: preserve `-s read-only` / `-s workspace-write`, sealed config/rules flags, and `-o` final-answer output; async calls also require `--json` progress on stdout. Do not replace the sandbox with `danger-full-access`. Reported downgrade banners on stdout/stderr, and sandbox configuration events in async stdout, fail closed with `error_kind=sandbox-mismatch` even on exit 0 and discard the answer/review. Detection ignores ordinary review sentences and agent-message/item events quoting those settings.
 - **Claude Code**: preserve stdin prompts, JSON stdout, disabled hooks/MCP inheritance, and the read-only restrictions or fail-closed write sandbox settings. Supply authentication through the allowlisted variables or the CLI's auth store; missing Linux sandbox dependencies never authorize an unsandboxed retry.
-- **OpenCode**: preserve NDJSON stdout and the single `--standalone` flag supplied by the bridge; do not add a duplicate. `provider/model#low` selects a variant and rejects conflicting explicit effort. For a model without variants, use `provider/model#` and omit the per-call `effort`; the trailing `#` is stripped before `--model`, environment effort is ignored, the result reports `effort=none`, and the tool schema omits an effort default. `cli-default` remains unsupported for OpenCode.
+- **OpenCode**: preserve NDJSON stdout and exactly one `--standalone` flag. The bridge supplies it by default; only wrappers already injecting it should set `AI_BRIDGE_OPENCODE_OMIT_STANDALONE=1`. Do not add a duplicate. `provider/model#low` selects a variant and rejects conflicting explicit effort. For a model without variants, use `provider/model#` and omit the per-call `effort`; the trailing `#` is stripped before `--model`, environment effort is ignored, the result reports `effort=none`, and the tool schema omits an effort default. `cli-default` remains unsupported for OpenCode.
 
-CLI failure diagnostics are classified in memory into fixed `error_kind` values; raw stderr/stdout are never copied into diagnostic logs or job receipts.
+CLI failure diagnostics are classified in memory into fixed `error_kind` values, including `model-unavailable` when the requested model is unavailable; raw stderr/stdout are never copied into diagnostic logs or job receipts.
 
 ## Zero-Token Waiting & Live Dashboard
 
@@ -184,6 +191,7 @@ ln -sf "$HOME/.local/share/go-work/mcp/ai-bridge-mcp/watch.py" "$HOME/.local/bin
 ln -sf "$HOME/.local/share/go-work/mcp/ai-bridge-mcp/wait.py" "$HOME/.local/bin/ai-bridge-wait"
 
 ai-bridge-wait --help
+ai-bridge-watch --read-only --once --color never # strictly zero-write snapshot
 ai-bridge-watch --once --color never
 ai-bridge-watch                  # brief: latest 20 jobs, one line each
 ai-bridge-watch -d               # detail: latest 6 jobs, four lines each
@@ -207,15 +215,21 @@ Output is compact single-line JSON: `ok`, `timed_out`, `mode`, `completed_job_id
 
 `wait.py` is strictly read-only: it neither initializes state nor reconciles receipts, creates locks, or sends signals. It pins the jobs directory inode by walking components with `O_NOFOLLOW` and `dir_fd` (resolving only the OS top-level alias, e.g. `/tmp` on macOS), then opens bounded regular receipts relative to that pinned directory with `O_RDONLY | O_NOFOLLOW | O_NONBLOCK | O_CLOEXEC` (1MiB maximum). Directory swaps cannot redirect subsequent receipt reads; symlink components/receipts are refused. All descriptors close on completion/interruption.
 
-`watch.py` flags: `-b/--brief` (default, latest 20 jobs), `-d/--detail` (latest 6 jobs), `-n/--limit N` (positive job count), `-a/--all` (all history; overrides limit), `--once` (snapshot), and `--color auto|always|never` (default auto; auto honors `NO_COLOR`, TTY, and `TERM=dumb`). Brief/detail flags are mutually exclusive. Counts are jobs, not physical terminal lines.
+`ai-bridge-watch --read-only` is strictly zero-write: no directory creation and no `jobs.reconcile()`; it observes existing receipts only. The default dashboard reconciles job state.
+
+`watch.py` flags: `--read-only` (zero-write observation), `-b/--brief` (default, latest 20 jobs), `-d/--detail` (latest 6 jobs), `-n/--limit N` (positive job count), `-a/--all` (all history; overrides limit), `--once` (snapshot), and `--color auto|always|never` (default auto; auto honors `NO_COLOR`, TTY, and `TERM=dumb`). Brief/detail flags are mutually exclusive. Counts are jobs, not physical terminal lines.
 
 Live `top`-style controls: `b` brief, `d` detail, `Tab`/`Space` toggle, `a` toggle all history, `n<digits><Enter>` set count, `Backspace` edit count, `Esc` cancel count entry, `q` quit (`Ctrl+C` also quits during entry). Mode changes reset the count to 20/6 and exit all-history mode. Interactive operation requires both stdin/stdout TTYs and `termios`/`tty`; it uses cbreak + `select`, refreshing every second, and restores terminal settings in `finally` on exit, errors, SIGINT, or SIGTERM. Non-TTY/unsupported-terminal mode falls back to one-second snapshots without keyboard handling; `--once` prints once.
 
-Badges distinguish `[REVIEW]`, `[VERIFY]`, and `[FULL-ACCESS]` landing jobs. C6 heartbeat indicators show `[<stage> <progress>%]`, `[cmd:<category>]`, and `[pausing]`. Unlike the strict read-only waiter, the dashboard reconciles job state through the supported lifecycle code.
+Badges distinguish `[REVIEW]`, `[VERIFY]`, and `[FULL-ACCESS]` landing jobs. C6 heartbeat indicators show `[<stage> <progress>%]`, `[cmd:<category>]`, and `[pausing]`. The default dashboard reconciles job state through the supported lifecycle code; `--read-only` disables reconciliation.
 
 ## Optional Full-Access Host Landing (Dangerous, Off by Default)
 
 For long unattended runs, a Leader can delegate post-review landing (native tests, merge, deploys, load tests) to another model through `<e>_land_full_access` instead of a native subagent. **This tool runs the CLI with no sandbox** (`codex exec -s danger-full-access` / Claude Code `--permission-mode bypassPermissions`) in the repository root with your full user privileges.
+
+**Capability boundary (`mcp-full`)**: children run under `minimal_env` + `AI_BRIDGE_DEPTH=1` to prevent recursive bridge execution and unintended environment-secret leaks. Use `<engine>_land_full_access` for local Git merge, native build/tests, verify-only checks, and authorized actions whose credentials are explicitly supplied via `AI_BRIDGE_FULL_ACCESS_PASS_ENV` / `SSH_AUTH_SOCK`. Use a **native subagent** (`auto` / `subagent`) whenever verification needs the host's interactive CLI auth/proxy environment or nested bridge / multi-CLI integration tests: `AI_BRIDGE_DEPTH` rejects nested bridge calls. Full access does not imply the full interactive host environment; the allowlisted environment and CLI auth-store behavior below still apply.
+
+**Timeout sizing**: Leaders must not clamp `*_land_full_access` `timeout_sec` to `600s` (default **`3600s`**, max **`7200s`**), or shorten micro-rework below configured `worker_timeout_sec` (default **`1680s`**) when heavy suites run.
 
 Enable it only on a machine and repositories you trust, by registering the MCP server yourself:
 
@@ -258,7 +272,7 @@ Running tests or builds is running the repository's code. For third-party PRs, u
   - **Synchronous calls (`ask`, `review`, `task`)** settle their subprocess group (`SIGTERM` → 3s → `SIGKILL`) on timeout, cancellation, MCP EOF, or SIGTERM; synchronous worktree tasks (`*_task`) also hold a shared worktree `flock` lease during execution (blocking concurrent `worktree_cleanup`).
   - **Detached async jobs (`*_task_start`, `*_review_start`, full-access landing/verify)** hand off prompts to the detached worker via an immediately unlinked anonymous `0600` file descriptor inherited as `stdin` (zero named-file residue even on `SIGKILL`, and no pipe-buffer deadlock under the global dispatch lock), settle BOTH supervisor and any already-spawned independent CLI process group on launch failure (keeping the job `unsettled` and blocking cleanup unless all processes are confirmed dead), intentionally survive MCP client EOF, reserve concurrency slots atomically via a dispatch lock, and are settled by their timeout or explicit `*_task_cancel`. If a background supervisor dies unexpectedly, `cli_group_state()` classifies the CLI process group into three states: **`dead`** (no live members or leader PID reused with mismatched birth identity — never signaled), **`owned`** (exact leader identity match or live UID-owned descendant carrying this job's `AI_BRIDGE_JOB_ID` in its real kernel environment via `/proc/<pid>/environ` on Linux or `sysctl KERN_PROCARGS2` `envp` on macOS, never `argv` — marked `unsettled`, blocking cleanup until `*_task_cancel` settles the group via `SIGTERM` → `SIGKILL`), or **`unknown`** (missing birth identity on a live group, unverifiable members, or `ps` failure — stays `unsettled`, blocking BOTH automatic signals and cleanup).
 - **Metadata & CLI-storage boundary**:
-  - Bridge logs (`~/.local/state/ai-bridge-mcp/logs/`, `0700`/`0600`) store safe metadata only. Default job titles are neutral (`<engine>-task-<id>`), and process identity records store only UID, PGID, and birth timestamp (`ps -o stat=,uid=,pgid=,lstart=`, never argv/prompts). Detached job final summaries (bounded to 8,000 chars) are persisted separately in `0600` `<job_id>.result.json` receipts. `jobs.start()` maintains a bounded `recent.json` index (latest 64 job IDs) so `watch.py` reads the index directly without scanning the jobs directory (falling back to directory scan and parsing at most 64 JSON receipts only for unindexed legacy state directories). `-n N` above 64 or `--all` deliberately scans the full jobs directory for history.
+  - Bridge logs (`~/.local/state/ai-bridge-mcp/logs/`, `0700`/`0600`) store safe metadata only. Default job titles are neutral (`<engine>-task-<id>`), and process identity records store only UID, PGID, and birth timestamp (`ps -o stat=,uid=,pgid=,lstart=`, never argv/prompts). Detached job final summaries (bounded to 8,000 chars) are persisted separately in `0600` `<job_id>.result.json` receipts. `jobs.start()` maintains a bounded `recent.json` index (latest 64 job IDs) so `watch.py` reads the index directly without scanning the jobs directory (when `recent.json` is absent, scans job receipts in the state directory). `-n N` above 64 or `--all` deliberately scans the full jobs directory for history.
   - `codex` and `claude` pass prompts over `stdin` and disable session persistence (`--ephemeral` / `--no-session-persistence`). Upstream CLIs that take prompt via argv (`agy`, `opencode`, `dsh`) or persist their own local session history follow their respective CLI storage behavior; `HOME` is still passed so CLIs can read their own auth stores.
 
 ## Run Unit Tests
