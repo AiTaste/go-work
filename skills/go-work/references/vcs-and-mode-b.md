@@ -59,4 +59,4 @@ Use only capabilities actually exposed by the installed CLI/session. Without nat
 | `codex` | Native agent tools when enabled | `codex review` or fresh read-only review agent | Bind to fixed base and include untracked files explicitly; check installed flags. |
 | `claude` | Agent/subagent tool when available | Fresh read-only review subagent (do not assume `claude review`) | Put `--` before prompt when using `--allowedTools`: `claude --allowedTools ... -- <prompt>`. |
 | `agy` | Native `invoke_subagent` when exposed | Fresh read-only subagent review (no dedicated CLI review) | `--model gemini-4-neon-high` conflicts with separate `--effort`; pick one, never mix. |
-| `opencode` | Task/subagent support when available | Fresh agent configured read-only (no dedicated CLI review) | Enforce read-only agent permissions; register optional MCP bridges manually per `mcp/ai-bridge-mcp/README.md`. |
+| `opencode` | Task/subagent support when available | Fresh agent configured read-only (no dedicated CLI review) | Enforce read-only agent permissions; register optional MCP bridges manually per the `AiTaste/go-work` repository's `mcp/ai-bridge-mcp/README.md`. |
