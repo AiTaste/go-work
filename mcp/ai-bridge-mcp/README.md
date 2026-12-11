@@ -31,8 +31,14 @@ Zero-dependency (Python 3.9+ standard library only; **POSIX / macOS / Linux** â€
 ### Register as an MCP Server
 
 ```bash
-# 1. Clone a pinned release once (if you only ran `npx skills add AiTaste/go-work`):
+# 1. Clone a pinned release once and verify its immutable commit SHA:
 git clone --branch v1.5.0 --depth 1 https://github.com/AiTaste/go-work.git "$HOME/.local/share/go-work"
+test "$(git -C "$HOME/.local/share/go-work" rev-parse HEAD)" = "97ce5a5ce3a15c203d09534e093143275f267e9d"
+
+# (Upgrading an existing clean checkout from v1.3.x / v1.4.x to v1.5.0:)
+# git -C "$HOME/.local/share/go-work" status --short   # confirm clean first
+# git -C "$HOME/.local/share/go-work" fetch --tags --depth 1 origin tag v1.5.0 && git -C "$HOME/.local/share/go-work" checkout --detach v1.5.0
+# test "$(git -C "$HOME/.local/share/go-work" rev-parse HEAD)" = "97ce5a5ce3a15c203d09534e093143275f267e9d"
 
 # 2. Expose Tier 1 sealed OS-sandboxed engines:
 python3 "$HOME/.local/share/go-work/mcp/ai-bridge-mcp/server.py" --mode codex,claude
@@ -43,13 +49,21 @@ python3 "$HOME/.local/share/go-work/mcp/ai-bridge-mcp/server.py" --mode codex,cl
 # Expose all 5 engines (Tier 2 write/profile guards stay fail-closed unless opted in):
 python3 "$HOME/.local/share/go-work/mcp/ai-bridge-mcp/server.py" --mode all
 
-# Or register specific bridges (native --env / -e flags):
+# Or register specific bridges (native --env / -e flags; pass AI_BRIDGE_PATH if CLI/node live outside /usr/bin:/bin):
 agy mcp add ai-codex -- python3 "$HOME/.local/share/go-work/mcp/ai-bridge-mcp/server.py" --mode codex
 # If your project's Worker tests need loopback sockets (e.g. Go net.Listen 127.0.0.1, Playwright),
 # opt in explicitly (note: Codex's sandbox flag also permits outbound network):
 agy mcp add --env AI_BRIDGE_CODEX_WRITE_NETWORK=1 ai-codex -- python3 "$HOME/.local/share/go-work/mcp/ai-bridge-mcp/server.py" --mode codex
 codex mcp add ai-agy -- python3 "$HOME/.local/share/go-work/mcp/ai-bridge-mcp/server.py" --mode agy
 claude mcp add --scope user ai-codex -- python3 "$HOME/.local/share/go-work/mcp/ai-bridge-mcp/server.py" --mode codex
+# OpenCode 2.5.1 (interactive global registration):
+# opencode mcp add --global
+
+# 3. Install the dashboard and zero-token wait CLI symlinks (put ~/.local/bin on PATH):
+mkdir -p "$HOME/.local/bin"
+chmod +x "$HOME/.local/share/go-work/mcp/ai-bridge-mcp/watch.py" "$HOME/.local/share/go-work/mcp/ai-bridge-mcp/wait.py"
+ln -sf "$HOME/.local/share/go-work/mcp/ai-bridge-mcp/watch.py" "$HOME/.local/bin/ai-bridge-watch"
+ln -sf "$HOME/.local/share/go-work/mcp/ai-bridge-mcp/wait.py" "$HOME/.local/bin/ai-bridge-wait"
 ```
 
 ### Exposed Tools (Per Enabled Engine `<e>`)

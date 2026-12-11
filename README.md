@@ -48,12 +48,13 @@
 
 ### 2. (Optional) Enable Cross-Model Pairing with `ai-bridge-mcp` + Live Dashboard
 
-`npx skills add` installs only the `skills/go-work/` skill (sufficient for single-tool native mode). To pair two AI tools across models (e.g., Antigravity planning + Codex coding/reviewing), **you can simply run `/go-work`, choose cross-model pairing, and approve the guided setup** (clones pinned release `v1.5.0`, detects your CLI `PATH`, registers the MCP bridge, and installs `ai-bridge-watch` + `ai-bridge-wait` — then restart once).
-
-Or set it up manually in your terminal:
+`npx skills add` installs only the `skills/go-work/` orchestration skill (sufficient for single-tool native mode; by design, the skill never downloads external code or modifies your host MCP config). To enable optional cross-model pairing (e.g., Antigravity planning + Codex coding/reviewing), run these commands in your own terminal once, verify the `v1.5.0` release commit SHA, and restart your AI session:
 
 ```bash
 git clone --branch v1.5.0 --depth 1 https://github.com/AiTaste/go-work.git "$HOME/.local/share/go-work"
+# Verify immutable v1.5.0 release commit SHA before registering:
+test "$(git -C "$HOME/.local/share/go-work" rev-parse HEAD)" = "97ce5a5ce3a15c203d09534e093143275f267e9d"
+
 agy mcp add ai-codex -- python3 "$HOME/.local/share/go-work/mcp/ai-bridge-mcp/server.py" --mode codex
 
 # Install the dashboard and zero-token wait commands (put ~/.local/bin on PATH)
@@ -76,7 +77,7 @@ Invoke `/go-work` in any Git or SVN repository. On the very first run, `go-work`
 `go-work` 是一套经过高并发跨端项目实战打磨的 **Leader–Worker 长期工程协作 Skill**，并附带零依赖 Python 多工具跨模型 MCP 桥接服务 **`ai-bridge-mcp`**（原生适配 **Codex / Antigravity / Claude Code / OpenCode / DeepSeek Harness** 五大主流编程工具，内置默认旗舰模型：`gpt-6.1-sol (high)`、`gemini-4-neon-high`、`claude-opus-5-5 (high)`、`deepseek-flash-max`）：
 
 - **双模式自动适配**：接入 `ai-bridge-mcp` 时自动走 **Mode A（只读总控 + 独立沙箱异步 Workers + 独立双审）**；单工具环境下（如纯 Codex / Claude Code / Cursor）自动走 **Mode B（原生多代理/隔离工作区）**。
-- **一次配置、自动安装、永久免重复提问**：首次运行用 2 个大白话问题把主力总控模型、施工模型、超时上限、默认调用预算和 SVN 隔离方式写入 `~/.config/go-work/config.json`（支持项目内 `local/go-work.json` 覆写）；选择跨工具协作时由 AI 自动拉取 `ai-bridge-mcp`、补全 CLI 路径、注册 MCP 并装好 `ai-bridge-watch` 看板和 `ai-bridge-wait` 等待命令，重启一次会话后永久零废话直接开工。
+- **一次配置、永久免重复提问**：首次运行用 2 个大白话问题把主力总控模型、施工模型、超时上限、默认调用预算和 SVN 隔离方式写入 `~/.config/go-work/config.json`（支持项目内 `local/go-work.json` 覆写）；Skill 本身严守供应链安全边界，绝不替用户下载外部代码或修改宿主 MCP 配置——如需跨工具协作，按上方命令在终端手动安装并校验 `v1.5.0` 提交 SHA、注册 MCP 与看板/等待命令，重启一次会话即可直接开工。
 - **五表跨会话记忆 + 防偷懒验收门禁**：3 张入库固定表（`AGENTS.md` / `docs/CURRENT-STATUS.md` / `docs/TODO.md`）+ 2 张私有表（`local/master-handoff-YYYYMMDD.md` + 随里程碑轮换的第 5 张阶段表及跨多轮必配的 `local/<phase>-criteria.json`），总控每轮巡检、人类拥有大目标最终签收权。
 - **Git 与大型 SVN 仓库通吃**：Git 用 `git worktree`；大型 SVN 仓库原生支持 **ZFS `zfs snapshot + clone`（毫秒级零盘耗）**、Btrfs 快照、APFS/XFS `--reflink=always`、单副本互斥目录 + `svn changelist` 及稀疏检出。
 - **三段式永续收口**：每轮收尾按条件输出三段式收口：① 简明汇报必需；② 有权限宿主 AI 合入/验证/上线 Prompt 仅在待宿主收尾或有人类专属步骤时输出；③ 下一任总控接力 Prompt 仅在多轮或后续任务未完时输出，并按里程碑/卡点/每 5 轮自动提醒执行 `/go-work retro` 进化工作环境。

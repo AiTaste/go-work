@@ -66,56 +66,22 @@ Aligned with `ai-bridge-mcp` `runner.py`. Always present these exact defaults du
 - Ask at most **2 questions** tailored to detected local CLIs:
   1. **How do you want to work?**
      - **Use my current AI tool directly** *(ready now, zero setup)* → `mode: "native"`, `mcp_bridge: "none"`.
-     - **Pair two AI tools across models** *(current AI plans/reviews, paired CLI codes in isolated worktrees; I install/register the bridge and dashboard, then you restart once)* → `mode: "mcp"` + chosen bridge.
+     - **Pair two AI tools across models** *(current AI plans/reviews, paired CLI codes in isolated worktrees; requires you to install & register `ai-bridge-mcp` manually per the project README and restart once)* → `mode: "mcp"` + chosen bridge.
   2. **Preferred models**: 2–3 options from the Flagship Presets above for planning/review (`leader_model`) and coding (`worker_model`, `worker_reasoning: "high"`). Add one short note that Other/Write-in supports custom wrappers, sandbox network opt-in, another model, or `cli-default` (CLI's own default model; not supported on OpenCode).
 - Silently fill remaining defaults (`worker_timeout_sec: 1680`, `default_call_cap: 15`, `svn_isolation: "auto"`, `host_integrator: "auto"`, `max_landing_cycles: "auto"`, `max_premerge_retries: 2`). Ask SVN isolation only in an SVN repo.
-- Save `~/.config/go-work/config.json`. If cross-model pairing was chosen and bridge tools are unloaded, confirm once before modifying host MCP config, then run §3 below so the user only restarts once.
+- Save `~/.config/go-work/config.json`. If cross-model pairing was chosen and the required bridge tools are not loaded in this session, stop and follow §3 below (never download code or edit host MCP configuration automatically).
 
-## 3. Guided `ai-bridge-mcp`, `ai-bridge-watch` & `ai-bridge-wait` Setup
+## 3. Missing or Outdated Mode A MCP Bridge (User-Executed Setup Only)
 
-Requires POSIX (macOS/Linux), Python >= 3.9, Git >= 2.30 recommended (Git >= 2.20 supported for core worktrees). Run only after explicit user approval.
+**Supply-chain boundary**: `go-work` is a pure orchestration skill. Never download external repositories/code, modify host MCP registration files, create system symlinks, or execute newly downloaded bridge scripts on the user's behalf. Installing, upgrading, and registering the optional `ai-bridge-mcp` (`v1.5.0`) bridge and `ai-bridge-watch` / `ai-bridge-wait` CLI tools is strictly a **user-executed terminal step** documented in the repository's `mcp/ai-bridge-mcp/README.md` (with immutable release commit SHA verification).
 
-1. **Inspect existing registration first**: run `<host> mcp list` (`agy`, `codex`, `claude`, or `opencode`). If the chosen bridge points to a `server.py`, verify its actual checkout and capabilities before requesting any restart:
-   - **Standard path** (`$HOME/.local/share/go-work`): check `git -C "$HOME/.local/share/go-work" describe --tags --exact-match HEAD` == `v1.5.0`, confirm `server.py` exposes `<engine>_review_start` and `candidate_inspect` (inspect source/schema without invoking an engine), `wait.py` exists, and both `ai-bridge-watch` / `ai-bridge-wait` symlinks resolve to this checkout's executables.
-   - **Already current at `v1.5.0`** with all capabilities/links → skip install/registration, run Step 6 self-checks, then request **one** restart if tools are missing. Still missing after a confirmed restart → report an MCP load failure with evidence; never loop install/restart.
-   - **Older standard checkout (`v1.3.x`/`v1.4.x`)** → run Step 2's confirmed clean-tree upgrade, then Step 5 and Step 6, then **one** restart. Missing capabilities or broken links on a current tag are setup defects: repair only with approval or report, never loop restarts.
-   - **Custom registered path** → report the exact path and ask whether to upgrade it or re-register the standard path; never silently overwrite, reset, or repoint it. Apply the same clean-tree, capability, and self-check gates to any approved custom upgrade.
-2. **Install or upgrade pinned `v1.5.0` checkout** *(default `$HOME/.local/share/go-work`; never point MCP config at a temporary project clone unless explicitly asked)*:
-   - Missing `server.py`:
-     ```bash
-     git clone --branch v1.5.0 --depth 1 https://github.com/AiTaste/go-work.git "$HOME/.local/share/go-work"
-     ```
-   - Older standard checkout: confirm upgrade **once**, verify `git -C "$HOME/.local/share/go-work" status --short` is empty (if dirty, stop and report edits—never stash/reset/discard), then:
-     ```bash
-     git -C "$HOME/.local/share/go-work" fetch --tags --depth 1 origin tag v1.5.0 && git -C "$HOME/.local/share/go-work" checkout --detach v1.5.0
-     ```
-     Preserve an existing valid registration and run Steps 5–6 before requesting one restart. Unknown/untagged checkouts or occupied paths require diagnosis and user choice.
-3. **Detect target CLI & `PATH`**: locate target CLI (`codex`/`claude`/`agy`/`opencode`/`dsh`) and runtime (e.g., `node`). If outside `/usr/bin:/bin:/usr/sbin:/sbin`, pass `--env AI_BRIDGE_PATH="<detected_dirs>:/usr/bin:/bin:/usr/sbin:/sbin"`. Add optional env vars only when user-requested:
-   - Wrapper script: `--env AI_BRIDGE_<ENGINE>_BIN="/path/to/wrapper"`
-   - Required daemon: `--env AI_BRIDGE_REQUIRED_PROCESS="<name>"`
-   - Codex write loopback/network *(OFF by default; only when user confirms tests need loopback sockets like `127.0.0.1` HTTP/RPC/Playwright; warn it also enables outbound network in Codex's sandbox)*: `--env AI_BRIDGE_CODEX_WRITE_NETWORK=1`
-4. **Register MCP bridge** *(on untrusted repos, prefer Tier-1 `codex` / `claude` bridges)*:
-   - **Antigravity (`agy`)** *(flags before `<name>`, `--` before `python3`)*:
-     `agy mcp add [--env KEY=VAL ...] ai-codex -- python3 "$HOME/.local/share/go-work/mcp/ai-bridge-mcp/server.py" --mode codex`
-   - **Codex (`codex`)**:
-     `codex mcp add [--env KEY=VAL ...] ai-agy -- python3 "$HOME/.local/share/go-work/mcp/ai-bridge-mcp/server.py" --mode agy`
-   - **Claude Code (`claude`)** *(`--scope user` persists across repos; `-e` after `<name>`)*:
-     `claude mcp add --scope user ai-codex [-e KEY=VAL ...] -- python3 "$HOME/.local/share/go-work/mcp/ai-bridge-mcp/server.py" --mode codex`
-   - **OpenCode 2.5.1 (`opencode`)**: run `opencode mcp add --global`, name server `ai-codex`, select local/stdio, enter expanded `python3 "$HOME/.local/share/go-work/mcp/ai-bridge-mcp/server.py" --mode codex` and env vars.
-   - **Other hosts**: back up MCP config and add stdio entry if path is known; else show minimal JSON/TOML snippet.
-5. **Install `ai-bridge-watch` & `ai-bridge-wait`**:
-   ```bash
-   mkdir -p "$HOME/.local/bin"
-   chmod +x "$HOME/.local/share/go-work/mcp/ai-bridge-mcp/watch.py" "$HOME/.local/share/go-work/mcp/ai-bridge-mcp/wait.py"
-   ln -sf "$HOME/.local/share/go-work/mcp/ai-bridge-mcp/watch.py" "$HOME/.local/bin/ai-bridge-watch"
-   ln -sf "$HOME/.local/share/go-work/mcp/ai-bridge-mcp/wait.py" "$HOME/.local/bin/ai-bridge-wait"
-   ```
-   Mention `$HOME/.local/bin` missing from `$PATH` in one line only if absent.
-6. **Self-check (read-only)**:
-   - Host `mcp list` shows expected bridge & `server.py` path; `python3 "$HOME/.local/share/go-work/mcp/ai-bridge-mcp/server.py" --help` exits 0.
-   - Both symlinks resolve to the `v1.5.0` executables; `ai-bridge-watch --once --color never` and `ai-bridge-wait --help` exit 0. *(Watch defaults: brief 20 rows, `-d/--detail` 6 rows; live keys: `b` brief, `d` detail, `Tab`/`Space` toggle, `a` all history, `n<digits><Enter>` row limit, `q` quit.)*
-   - `git --version` meets guidance and `git worktree list` succeeds in a Git repo; exact tag `v1.5.0`, `<engine>_review_start`, `candidate_inspect`, and `wait.py` verified.
-   - Report concise summary (path, tag, commit SHA). Request **one** restart only if tools need loading and record it in handoff; self-check failure blocks restart until diagnosed. Show manual commands only when shell is unavailable or automation fails.
+When Mode A is configured or requested, but any of the 8 required tools (`<engine>_ask`, `<engine>_task_start`, `<engine>_task_status`, `<engine>_task_cancel`, `<engine>_review`, `<engine>_review_start`, `candidate_inspect`, `worktree_cleanup`) are absent from the active session:
+
+1. **Report read-only**: list exactly which required tools are loaded vs missing (for example, an older `v1.3.x`/`v1.4.x` bridge lacks `<engine>_review_start` or `candidate_inspect`). Never silently downgrade or improvise.
+2. **Offer two choices via the interactive selector UI** *(AFK sessions pause and hand off without modifying config)*:
+   - **Option A — Pause for manual setup / upgrade**: direct the user to follow the `Quick Setup` instructions in `mcp/ai-bridge-mcp/README.md` (POSIX, Python >= 3.9, Git >= 2.30 recommended / >= 2.20 supported for core worktrees; pin `v1.5.0` and verify the release commit SHA, register the chosen bridge in their host CLI, optionally link `ai-bridge-watch` and `ai-bridge-wait`), then restart the AI session **once** and re-run `/go-work`.
+   - **Option B — Continue natively in Mode B (this session only)**: proceed with native subagents/worktrees without editing `~/.config/go-work/config.json`.
+3. **No restart loops**: if tools remain missing after a user-confirmed restart, report an MCP load/configuration failure (asking the user to inspect their host MCP list/logs and verify the registered checkout is clean and matches `v1.5.0`), rather than asking to restart again.
 
 ## 4. Runtime Failure & Human-Confirmed Fallback
 
