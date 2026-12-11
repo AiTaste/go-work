@@ -99,7 +99,7 @@ Every Worker brief specifies:
 7. **Summary**: `<= 15` lines, quantitative, explicit boundaries.
 
 Execution & settlement:
-- **Mode A**: launch disjoint tracks via `*_task_start` (`model`, `reasoning_effort`/`effort`, `timeout_sec=1680`, `keep_worktree=true`, `branch_name="ai-bridge/<track>"` or `"ai-bridge/<topic>/<track>"`, `allowed_paths=[...]`). Respect RPC limits and the bridge job cap; no extra workflow job cap.
+- **Mode A**: launch disjoint tracks via `*_task_start` using merged config values (`model`, `reasoning_effort`/`effort`, `timeout_sec` from `worker_timeout_sec`, default `1680`), `keep_worktree=true`, `branch_name="ai-bridge/<track>"` or `"ai-bridge/<topic>/<track>"`, `allowed_paths=[...]`. Respect RPC limits and the bridge job cap; no extra workflow job cap.
 - **Mode A waiting ladder (Workers & Step 4.5)**: primary background shell `ai-bridge-wait --job-id <id...> --mode any|all --timeout-sec ...` → reconcile once per completed ID with `*_task_status(job_id, wait_sec=0)`; fallback `wait_sec=90..120`; **never** read/cat/grep raw `~/.local/state/ai-bridge-mcp/` files ([vcs-and-mode-b.md](./references/vcs-and-mode-b.md) §2, HI §1.9).
 - **Mode B**: native isolation, `.owner.json` sidecars, and locks ([vcs-and-mode-b.md](./references/vcs-and-mode-b.md) §3).
 - **Settlement**: checkpoint each wave (`job_id`/`branch`/`worktree_path`/`base_sha`/`allowed_paths`/deps) to Table 4 right after dispatch. On unknown state, inspect (`git worktree list`/status) first—never fabricate terminal state or blindly re-dispatch. On cancel/timeout, confirm terminal state and salvage edits. Mid-run outages → [setup.md](./references/setup.md) §4. Always proceed to Step 4 (or escalate), never straight to Step 5.
