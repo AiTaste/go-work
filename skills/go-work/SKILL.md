@@ -71,6 +71,8 @@ Rules:
 ## Step 2 — Mission, Vertical Decomposition & Budget
 
 1. **Mission**: verify handed-off goal against Tables 2–4; clarify with the user before decomposing if vague or needing a product decision.
+   - **Locked vs challengeable constraints**: user-level security invariants, review gates, `local/` anti-leak, and declared code scope stay strictly locked; test topologies, gate thresholds, peripheral scripts, and temporary workarounds inherited from prior handoffs are engineering assumptions, not laws of physics.
+   - **2-Strike Premise Check**: when the same peripheral blocker or workaround (e.g., environment calibration, cross-region link, harness adaptation) trips or triggers rollback **2 consecutive times**, forbid stacking a 3rd patch on that path. Stop, check physical floors (real RTT/bandwidth/host limits), ask whether that dependency can be removed or the topology/test method replaced, and propose **1–2 dependency-removing fundamental alternatives** for user confirmation (never silently weaken `criteria.json` or safety gates; AFK sessions pause and hand off listing the alternatives).
 2. **Bounded investigation & vertical slicing**:
    - **Leader reads**: routine rounds → 1–2 targeted reads then dispatch; deep root-cause → confirm cap and delegate 1 read-only Worker (or diagnosis + RED→GREEN in one track). Avoid multi-minute Leader `research` subagents or 10+ raw-log turns (exception: unclear track independence or conflicting Worker findings).
    - **Sync `*_ask` guard (~180s RPC ceiling)**: 1 narrow call at a time (never concurrent), `"medium"`, `timeout_sec <= 150`, returning `<= 25` lines of `file:line`.
@@ -83,7 +85,7 @@ Rules:
    - Before the first Worker of a session, **ask once** via selector UI: *"How many Worker/review calls max for this session/round?"* Recommend `15` for single-cycle / light Mode B; list **`25`** first (with `15`/`20`/`30`) for Mode A multi-cycle with `host_integrator: "auto"` (leave saved `config.json` unchanged).
    - Initialize `"auto"` `max_landing_cycles` from the confirmed startup cap: `max(1, call_cap // 3)` (`15→5`, `20→6`, `25→8`, `30→10`; explicit config `1..33` overrides; AFK uses AFK cap or `default_call_cap`). All waves share **one cumulative cap** (never reset per wave; re-confirm only for a new goal or Step 4.5 top-up).
    - **Counting**: 1 call = 1 Worker launch, diagnostic `*_ask`, independent review, or Host-Integrator run (reads, status, `candidate_inspect`, cleanup are free). `max_landing_cycles` increments only on `run_kind: landing` + `landing_status: landed`; candidate blocks are bounded by `max_premerge_retries` (default `2`; HI §5). Reserve headroom for reviews, landing, and 1 remediation pass.
-   - **Stop rules**: done early → Step 4; stuck on code/design → try distinct approaches then escalate; outages → Pre-Flight Runtime Failure Gate.
+   - **Stop rules**: done early → Step 4; same peripheral blocker 2× → **2-Strike Premise Check** above; stuck on code/design → try distinct approaches then escalate; outages → Pre-Flight Runtime Failure Gate.
 
 **Done when**: mission, vertical slices, isolation/dependencies, and session cap are confirmed.
 
