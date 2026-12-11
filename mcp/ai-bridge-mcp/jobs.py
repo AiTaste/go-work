@@ -10,6 +10,7 @@ import datetime
 import fcntl
 import hashlib
 import json
+import math
 import os
 from pathlib import Path
 import re
@@ -117,6 +118,9 @@ def load(job_id, engine=None):
             data = json.load(stream)
     except (OSError, ValueError):
         raise runner.BridgeError('unknown or unreadable job_id')
+    if (not isinstance(data, dict) or not isinstance(data.get('status'), str)
+            or data['status'] not in TERMINAL | ACTIVE_OR_UNSETTLED):
+        raise runner.BridgeError('invalid job receipt')
     if data.get('job_id') != job_id or (engine and data.get('engine') != engine):
         raise runner.BridgeError('job ownership mismatch')
     return data
@@ -389,6 +393,24 @@ def worker_group_state(data):
     return 'unknown'
 
 
+def _has_active_ownership(data):
+    target = (isinstance(data.get('worktree_path'), str) and bool(data['worktree_path'])) or (
+        isinstance(data.get('candidates'), list) and any(
+            isinstance(c, dict) and isinstance(c.get('worktree_path'), str) and c['worktree_path']
+            for c in data['candidates']))
+    pids = [data[key] for key in ('worker_pid', 'cli_pid') if key in data]
+    return bool(target and pids and all(type(pid) is int and pid > 1 for pid in pids)
+                and isinstance(data.get('recent_events'), list))
+
+
+def _reconcile_for_dispatch(job_id):
+    try:
+        return reconcile(job_id)
+    except Exception as exc:
+        raise runner.BridgeError('corrupt or unreadable job receipt (' + job_id +
+                                 '); manual reconciliation required before cleanup or dispatch') from exc
+
+
 def active_job_for_worktree(worktree_path):
     """Return job_id if any job targeting worktree_path is still running or unsettled."""
     jobs_dir = runner.STATE / 'jobs'
@@ -398,14 +420,13 @@ def active_job_for_worktree(worktree_path):
     for path in jobs_dir.glob('*.json'):
         if not JOB_ID.fullmatch(path.stem):
             continue
-        try:
-            data = reconcile(path.stem)
-        except Exception:
-            continue
+        data = _reconcile_for_dispatch(path.stem)
         wt = data.get('worktree_path')
-        paths = [wt] + [c.get('worktree_path') for c in (data.get('candidates') or []) if isinstance(c, dict)]
+        candidates = data.get('candidates')
+        paths = [wt] + [c.get('worktree_path') for c in
+                        (candidates if isinstance(candidates, list) else []) if isinstance(c, dict)]
         if data.get('status') in ACTIVE_OR_UNSETTLED and any(
-                p and str(Path(p).resolve()) == target for p in paths):
+                isinstance(p, str) and p and str(Path(p).resolve()) == target for p in paths):
             return data['job_id']
     return None
 
@@ -418,10 +439,7 @@ def running_count():
     for path in jobs_dir.glob('*.json'):
         if not JOB_ID.fullmatch(path.stem):
             continue
-        try:
-            data = reconcile(path.stem)
-        except Exception:
-            continue
+        data = _reconcile_for_dispatch(path.stem)
         if data.get('status') in ACTIVE_OR_UNSETTLED:
             count += 1
     return count
@@ -632,6 +650,20 @@ def inspect_candidate(arguments):
                 candidate_scope='base', **{key: snapshot[key] for key in fields if key in snapshot})
 
 
+def _candidate_snapshot(path, record):
+    before = worktree.candidate_digest(path, target='base', ref=record['base_sha'])
+    if record.get('allowed_paths') is not None:
+        allowed = worktree.normalize_allowed_paths(record['allowed_paths'])
+        outside = [f for f in worktree.changed_files(path, record['base_sha'])
+                   if not worktree.path_in_allowed(f, allowed)]
+        if outside:
+            raise runner.BridgeError('candidate has out-of-scope edits: ' + ', '.join(outside))
+    after = worktree.candidate_digest(path, target='base', ref=record['base_sha'])
+    if after != before:
+        raise runner.BridgeError('candidate changed during snapshot verification')
+    return before
+
+
 def approve_candidate(arguments):
     """Record the Leader's explicit Step 4 GO for one exact candidate snapshot (full-access mode only)."""
     runner.depth()
@@ -641,15 +673,22 @@ def approve_candidate(arguments):
     if not note:
         raise runner.BridgeError('approval note must summarize the GO verdict')
     repo = worktree.repository(arguments['repo_path'])
-    path, record = _load_owned_candidate(repo, arguments['worktree_path'])
-    digest = worktree.candidate_digest(path, target='base', ref=record['base_sha'])
-    if digest['candidate_digest'] != arguments['expected_digest']:
-        raise runner.BridgeError('candidate_digest mismatch; approve only the snapshot that was reviewed')
-    receipt = dict(repo_path=repo, worktree_path=path, branch_name=record['branch_name'],
-                   base_sha=record['base_sha'], head_sha=digest['candidate_head_sha'],
-                   candidate_digest=digest['candidate_digest'], note=note,
-                   approved_epoch=time.time(), consumed_by=None)
-    atomic(_approval_path(path), receipt)
+    worktree._reject_symlink_components(arguments['worktree_path'])
+    path = runner.cwd_path(arguments['worktree_path'])
+    with dispatch_locked():
+        lease = worktree._try_exclusive_lease(Path(path))
+        try:
+            path, record = _load_owned_candidate(repo, path)
+            digest = _candidate_snapshot(path, record)
+            if digest['candidate_digest'] != arguments['expected_digest']:
+                raise runner.BridgeError('candidate_digest mismatch; approve only the snapshot that was reviewed')
+            receipt = dict(repo_path=repo, worktree_path=path, branch_name=record['branch_name'],
+                           base_sha=record['base_sha'], head_sha=digest['candidate_head_sha'],
+                           candidate_digest=digest['candidate_digest'], note=note,
+                           approved_epoch=time.time(), consumed_by=None)
+            atomic(_approval_path(path), receipt)
+        finally:
+            worktree.release_lease(lease)
     runner.metadata('candidate-approval', {k: receipt[k] for k in (
         'repo_path', 'worktree_path', 'branch_name', 'base_sha', 'head_sha', 'candidate_digest')})
     return dict(ok=True, approved=True, expires_in_sec=APPROVAL_TTL,
@@ -672,7 +711,9 @@ def _check_approval(repo, path, record, digest):
     if receipt.get('consumed_by'):
         raise runner.BridgeError('approval receipt already used by a landing job; re-approve before retrying')
     approved = receipt.get('approved_epoch')
-    if not isinstance(approved, (int, float)) or time.time() - approved > APPROVAL_TTL:
+    now = time.time()
+    if (type(approved) not in (int, float) or approved > now + 1
+            or approved < now - APPROVAL_TTL or not math.isfinite(approved)):
         raise runner.BridgeError('approval receipt expired; re-review and re-approve')
 
 
@@ -691,7 +732,7 @@ def _verify_land_candidates(repo, worktrees, digests):
         if path in seen:
             raise runner.BridgeError('duplicate candidate worktree')
         seen.add(path)
-        digest = worktree.candidate_digest(path, target='base', ref=record['base_sha'])
+        digest = _candidate_snapshot(path, record)
         if digest['candidate_digest'] != expected:
             raise runner.BridgeError('candidate_digest mismatch; re-review the current candidate before landing')
         _check_approval(repo, path, record, digest)
@@ -716,7 +757,7 @@ def _lease_candidates(repo, worktrees):
         paths.append(path)
     leases = []
     try:
-        for path in paths:
+        for path in sorted(paths):
             leases.append(worktree._try_exclusive_lease(Path(path)))
     except Exception:
         for stream in leases:
@@ -1063,6 +1104,9 @@ def land_worker(job_id, payload, stop):
 def reconcile(job_id, engine=None):
     with locked(job_id):
         data = load(job_id, engine)
+        if data['status'] in ACTIVE_OR_UNSETTLED and not _has_active_ownership(data):
+            raise runner.BridgeError('incomplete or corrupt active job receipt (' + job_id +
+                                     '); manual reconciliation required')
         if data['status'] == 'running':
             wstate = worker_state(data)
             if wstate in ('alive', 'unknown'):

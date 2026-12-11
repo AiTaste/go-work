@@ -5,10 +5,12 @@ Examples: ai-bridge-watch (latest 6, live) | -n 20 | --all --brief --once (full 
 """
 import argparse
 import datetime
+import math
 import os
 import sys
 import time
 import jobs
+from runner import BridgeError
 
 PHASES = {'running': 'RUNNING', 'preparing': 'PREPARING', 'thinking': 'THINKING', 'files': 'EDITING',
           'command': 'COMMAND', 'finishing': 'FINISHING', 'done': 'DONE', 'failed': 'FAILED',
@@ -70,18 +72,50 @@ def scan_job_ids(limit=None):
     return [job_id for _, job_id in (candidates if limit is None else candidates[:limit])]
 
 
-def render(color=False, limit=DEFAULT_LIMIT, brief=False):
+def _valid_row(row, job_id):
+    if not isinstance(row, dict) or row.get('job_id') != job_id:
+        return False
+    if not isinstance(row.get('status'), str) or row['status'] not in jobs.TERMINAL | jobs.ACTIVE_OR_UNSETTLED:
+        return False
+    if row['status'] in jobs.ACTIVE_OR_UNSETTLED and not jobs._has_active_ownership(row):
+        return False
+    for key in ('started_epoch', 'finished_epoch'):
+        value = row.get(key)
+        if key == 'finished_epoch' and key not in row:
+            continue
+        if type(value) not in (int, float):
+            return False
+        try:
+            if not math.isfinite(value):
+                return False
+        except OverflowError:
+            return False
+    try:
+        elapsed = row.get('finished_epoch', time.time()) - row['started_epoch']
+        if not math.isfinite(elapsed):
+            return False
+    except OverflowError:
+        return False
+    return (all(isinstance(row.get(key), str) for key in ('branch_name', 'phase', 'reasoning_effort'))
+            and isinstance(row.get('recent_events'), list)
+            and (row.get('model') is None or isinstance(row['model'], str))
+            and type(row.get('changed_files_count')) is int and row['changed_files_count'] >= 0)
+
+
+def render(color=False, limit=DEFAULT_LIMIT, brief=False, once=False):
     """Render the newest `limit` jobs (None = full history from every job file on disk)."""
     recent_ids = jobs.load_recent_ids() if limit is not None and limit <= jobs.RECENT_INDEX_LIMIT else None
     if recent_ids is not None:
         job_ids = recent_ids
     else:
-        job_ids = scan_job_ids(None if limit is None else max(limit, jobs.RECENT_INDEX_LIMIT))
+        job_ids = scan_job_ids(None)
     rows = []
     for job_id in job_ids:
         try:
-            rows.append(jobs.load(job_id))
-        except (ValueError, OSError):
+            row = jobs.load(job_id)
+            if _valid_row(row, job_id):
+                rows.append(row)
+        except (BridgeError, ValueError, OSError):
             continue
     ordered = sorted(rows, key=lambda r: (r.get('started_epoch', 0), r['job_id']), reverse=True)
     recent = ordered if limit is None else ordered[:limit]
@@ -92,12 +126,16 @@ def render(color=False, limit=DEFAULT_LIMIT, brief=False):
     scope = 'All %d jobs' % len(recent) if limit is None else 'Latest %d jobs' % limit
     lines = [tint('◆ ai-bridge-mcp Live Task Dashboard', 'heading') + '  ' +
              tint(datetime.datetime.now().strftime('%Y-%m-%d %H:%M:%S'), 'muted'),
-             tint('Refreshes every 1s · Ctrl+C to quit · %s (newest first)' % scope, 'muted'), '']
+             tint(('Snapshot · ' if once else 'Refreshes every 1s · Ctrl+C to quit · ') +
+                  '%s (newest first)' % scope, 'muted'), '']
     for row in recent:
+        job_id = row['job_id']
         try:
-            row = jobs.reconcile(row['job_id'])
-        except Exception:
-            pass
+            row = jobs.reconcile(job_id)
+        except (BridgeError, ValueError, OSError):
+            continue
+        if not _valid_row(row, job_id):
+            continue
         elapsed = max(0, row.get('finished_epoch', time.time()) - row['started_epoch'])
         if brief:
             lines.append(tint(timestamp(row.get('started_epoch'), row.get('started_at')), 'muted') + '  ' +
@@ -152,7 +190,7 @@ def main():
         while True:
             if not args.once and sys.stdout.isatty():
                 print('\033[2J\033[H', end='')
-            print(render(color=color, limit=limit, brief=args.brief), flush=True)
+            print(render(color=color, limit=limit, brief=args.brief, once=args.once), flush=True)
             if args.once:
                 break
             time.sleep(1)
