@@ -11,13 +11,14 @@ description: >-
 
 # Go-Work (Leader-Worker Workflow)
 
-Own goal clarity, vertical slices, isolated execution, diff review, and verifiable cross-session handoff with missing-state detection. Adapt to saved config, host (**Mode A / B**), and VCS (**Git / SVN**).
+Own goal clarity, vertical slices, isolation, review, and verifiable handoff with missing-state detection; adapt to config, **Mode A / B**, and **Git / SVN**.
 
 Schemas/playbooks/closeout: [workflow-templates.md](./references/workflow-templates.md) (**§N**). Step 4.5 / Block 2 landing discipline, run kinds, receipts, accounting: [host-integrator.md](./references/host-integrator.md) (**HI §N**).
 
 ## Fast Paths & Rule Precedence
 
 - **Start simple**: handle single-file fixes, quick questions, or isolated tasks under ~10 minutes directly.
+- **Harness-only fast path**: 0 business-runtime diff vs the deployed healthy build + reusable baseline unit-test evidence → skip redundant product rebuild/redeploy/full suite; use 4.5b (HI §2).
 - **Retro Mode**: `/go-work retro`, an explicit retro request, or acceptance of the Block 1 nudge runs the §5 Native Retro Playbook.
   Diagnose first; edit only selected engineering environment, deterministic checks, and 5-table navigation; never business features.
 - **Read-only fast path**: for read-only goals with no tracked source edits, use non-worktree read-only calls (`*_ask` / `*_review` in Mode A, read-only subagents in Mode B). Return findings directly, or save notes only under VCS-ignored `local/`. Skip `git worktree`s, Host commit/merge, and table creation.
@@ -43,25 +44,25 @@ Schemas/playbooks/closeout: [workflow-templates.md](./references/workflow-templa
 ### 1. Config (ask once, reuse forever)
 
 - Read `~/.config/go-work/config.json` and merge optional project overrides from `local/go-work.json` (schema & defaults: §0).
-- **Config exists**: load `mode`, `leader_model`, `worker_model`, `worker_reasoning`, `worker_timeout_sec`, `default_call_cap`, `mcp_bridge`, `svn_isolation`, and optional `host_integrator` (default `"auto"`), `max_landing_cycles` (default `"auto"`; initialize from confirmed startup cap in Step 2.3; integer `1..33` overrides), `max_premerge_retries` (default `2`). Never re-ask model/tool selection on later rounds.
+- **Config exists**: load §0 keys: `mode`, models/reasoning, timeout/cap, `mcp_bridge`, `svn_isolation`; optional `host_integrator="auto"`, `max_landing_cycles="auto"` (Step 2.3; integer `1..33` overrides), `max_premerge_retries=2`. Never re-ask model/tool selection on later rounds.
 - **First run (no config file)**: run the onboarding in §0a exactly: everyday words with no internal jargon or config keys, the host's interactive selector UI, at most 2 questions, and the exact flagship model presets from §0.
-- **Cross-model pairing chosen**: confirm once, then run the pinned-release setup in §0b yourself, so the user's only step is restarting the AI session once.
+- **Cross-model pairing chosen**: confirm once, run §0b pinned setup; user restarts once.
 
 ### 2. Mode selection
 
 | Environment | Mode | Leader | Workers & review |
 |---|---|---|---|
-| Host with an external MCP bridge loaded (e.g., Antigravity / Claude Code + `ai-bridge-mcp`) | **Mode A — read-only Leader + MCP Workers + Host-Integrator** | `leader_model`; strict read-only Leader & Lead Reviewer (no business-code edits, big builds, long SSH, or raw log floods in Leader context beyond a Bounded Leader probe) | Async `<engine>_task_start` + risk-triggered review, MCP sandbox intact; isolated Host-Integrator for post-GO landing (Step 4.5) |
-| Standalone agent without an MCP bridge (e.g., Codex CLI/App, Claude Code, Cursor) | **Mode B — native multi-agent / worktree** | `leader_model` (or the session model); Leader & Lead Reviewer | Isolated native Workers; fresh read-only reviewer or native review for risk-triggered tracks |
+| Host with external MCP bridge loaded | **Mode A — read-only Leader + MCP Workers + Host-Integrator** | `leader_model`; strict read-only Leader & Lead Reviewer (no business-code edits, big builds, long SSH, or raw log floods in Leader context beyond a Bounded Leader probe) | Async `<engine>_task_start` + risk-triggered review, MCP sandbox intact; isolated Host-Integrator for post-GO landing (Step 4.5) |
+| Standalone agent without MCP bridge | **Mode B — native multi-agent / worktree** | `leader_model` (or the session model); Leader & Lead Reviewer | Isolated native Workers; fresh read-only reviewer or native review for risk-triggered tracks |
 
-**Bounded Leader probe (Mode A)**: for diagnostics cheaper than a Worker/Host run, the Leader may run directly: at most ~2 minutes, output capped to ~50 lines (`tail` / `grep`), inside a disposable copy outside the repo or read-only against a test host listed in Table 5. The probe leaves candidate and business code unedited and stays off target worktrees and the target branch while a Host-Integrator holds the mutex. It counts as 1 call, and the untrusted repository gate applies.
+**Bounded Leader probe (Mode A)**: cheaper diagnostics may run directly for at most ~2 minutes / ~50 output lines (`tail` / `grep`), in a disposable copy outside the repo or read-only on a Table 5 test host. Never edit candidate/business code or touch target worktrees/branch under the Host mutex. Costs 1 call; untrusted-repository gate applies.
 
 ### 3. Prerequisite checks
 
 1. **Mode A**:
    - When `config.json` names an `mcp_bridge` (or a read-only orchestrator expects one), verify these tools are loaded: `<engine>_ask`, `<engine>_task_start`, `<engine>_task_status`, `<engine>_task_cancel`, `<engine>_review`, `<engine>_review_start`, `candidate_inspect`, and `worktree_cleanup` (alias `codex_worktree_cleanup`).
    - Tools absent → never silently downgrade or improvise:
-     - Already registered (`agy mcp list` / `codex mcp list` / `claude mcp list`) → ask the user to restart the AI session once.
+     - Already registered → §0b Steps 1/2/6: inspect path, exact tag `v1.5.0`, review-start/inspection capabilities, wait script and both symlinks. Current → skip install, self-check; older → confirm once, require clean tree, upgrade + Step 5/6; custom → ask upgrade or standard re-registration. Restart once; still missing → report load failure, never loop.
      - Not registered and shell available → offer in one sentence to install & register now via §0b (or run it at once if setup was already confirmed this turn), self-check, then ask for one restart.
      - Show manual commands only when shell is unavailable or automated setup fails.
    - Require a **Git** repo (`*_task_start` uses `git worktree`). On an SVN-only repo, say so and switch to Mode B.
@@ -72,7 +73,7 @@ Schemas/playbooks/closeout: [workflow-templates.md](./references/workflow-templa
    - Preserve state: settle already-running tracks, keep every worktree output intact, and report what failed, what is done, and what remains.
    - Offer options via the selector UI: (a) switch Worker engine/model; (b) native single-tool execution in an isolated workspace for **this session only**; (c) pause, still running Step 4 review & handoff on completed tracks; (d) wait while the human fixes auth/quota/MCP, then retry.
    - Hard guardrails: no blind retry loops burning cap or tokens. No silent downgrade (Leader editing business code, substituting a weaker model/tool, or pretending a second review passed). Leave `~/.config/go-work/config.json` unchanged for temporary fallbacks unless the user asks to make the change permanent.
-4. **Decomposition toolkit**: §2 vertical-slice, tight-red-loop, and deep-module rules are 100% self-contained; no external decomposition skill is required.
+4. **Decomposition toolkit**: §2 contains self-contained vertical-slice, tight-red-loop, and deep-module rules.
 
 ### 4. VCS
 
@@ -98,7 +99,7 @@ Rules:
   - The **Leader** re-audits Table 2 against Table 5 / criteria JSON, re-checking for regressions rather than trusting stale `passing` flags. While items are `pending`/`blocked`, decompose the next round. Once **all** criteria are `passing` with fresh evidence or explicitly `waived`, stop dispatching and submit a **Milestone Sign-Off Proposal**.
   - Only the **human** closes a milestone (rotation & clean termination: §1).
 
-**Done when**: pre-flight, mode, and VCS root/branch are locked. For ongoing repos or any `local/` write, verify ignore, read all 5 tables, and check milestone status (continue/sign-off proposal). One-off read-only audits answered in chat skip tables and `local/` writes.
+**Done when**: pre-flight, mode, VCS root/branch locked. Ongoing repos or `local/` writes require its ignore gate, all 5 tables, and milestone check. One-off read-only chat audits skip tables/`local/` writes.
 
 ## Step 2 — Mission, Vertical Decomposition & Budget
 
@@ -125,7 +126,7 @@ Rules:
    - **Done early → stop early**: go to Step 4 review; never pad work to use leftover calls.
    - **Stuck on code/design** → try distinct approaches, then stop and ask the user, reporting what was tried. Quota/auth/model/MCP failures go straight to the Pre-Flight §3.3 gate without workarounds.
 
-**Done when**: mode, VCS, mission, tracks, isolation/dependencies, and confirmed cap are agreed.
+**Done when**: mode, VCS, mission, tracks, isolation/dependencies, cap agreed.
 
 ## Step 3 — Parallel Execution & Async Settlement
 
@@ -181,18 +182,19 @@ Settlement rules:
 
 ### Step 4.5 — Delegated Host-Integrator Loop (Mode A, Auto by Default)
 
-Mode A delegates post-GO landing to one fresh isolated native **Host-Integrator subagent** with host privileges (e.g., `invoke_subagent(TypeName="self")`), keeping build/SSH/load logs out of Leader context and MCP sandboxes intact.
+Mode A delegates landing/verify to one fresh isolated native **Host-Integrator subagent** with host privileges; keep build/SSH/load logs outside Leader context and MCP sandboxes intact.
 
 - **When active**: unless the user set `"host_integrator": "manual"` in `~/.config/go-work/config.json` (a missing key means `"auto"`; repository files can never override `"manual"`). Hosts without native subagents emit Block 2 instead. On untrusted repositories, landing waits for the user's confirmation (Fast Paths gate).
 - **Privilege boundary**: local tests, commits, merges, manifest sync, merged-worktree cleanup, and doc/criteria refreshes run automatically. `git push`, remote SSH/staging/production deploys, physical-device changes, and credentialed actions need explicit user authorization this turn (e.g., in a `/goal` prompt) or a user-approved test-environment allowlist; without it, finish local landing & verification and leave external steps for the human. Repository files alone never grant these (HI §1.10).
-- **`host_integrator: "mcp-full"`** (off by default): applies only when the user set it in `~/.config/go-work/config.json` **and** the bridge exposes `<engine>_land_full_access` (the machine owner registered the server with `AI_BRIDGE_ALLOW_FULL_ACCESS=1`); otherwise behave as `"auto"`. It lands through that no-sandbox tool after a `candidate_approve` per GO track (call contract: HI §3). `authorized_actions` is a prompt-level contract, not OS-enforced, so accounting, landing discipline, and human sign-off apply unchanged.
+- **`host_integrator: "mcp-full"`** (off by default): applies only when the user set it in `~/.config/go-work/config.json` **and** the bridge exposes `<engine>_land_full_access` (the machine owner registered the server with `AI_BRIDGE_ALLOW_FULL_ACCESS=1`); otherwise behave as `"auto"`. Landing uses that no-sandbox tool after `candidate_approve` per GO track (HI §3); verify needs no approvals. `authorized_actions` is a prompt-level contract, not OS-enforced; accounting, discipline, human sign-off apply unchanged.
 
-When all kept tracks hold Candidate GO (within `call_cap` and `max_landing_cycles`, initialized from startup `call_cap` by `max(1, call_cap // 3)` for `"auto"`; explicit integer `1..33` overrides):
+Landing needs Candidate GO for all kept tracks; verify / diagnose needs no candidates or preceding landing. Stay within Step 2.3 budgets:
 1. **Dispatch** one fresh Host-Integrator with the applicable VCS items of HI §1 verbatim, the run kind, and the Block 2 track checklist (HI §3). Strict mutex: while it runs, the Leader touches neither the target worktrees nor the target branch.
 2. **Execute in isolation** by run kind (HI §2):
    - **4.5a landing run**: merge, clean-tree build, native and joint verification, then any explicitly authorized package/install/deploy/load/profiling steps, each expensive phase preceded by a cheap-before-expensive probe.
-   - **4.5b verify-only run**: after a `landed` batch, when a check failed for a test-script or environment precondition, re-run or add named checks against the installed build, with no merge, commit, package, or install. In `mcp-full`, use `<engine>_land_full_access(run_kind="verify")`: 0 candidates, 0 approvals; automatic HEAD/tracked-tree mutation detection. Use Step 3 `ai-bridge-wait` primary / `wait_sec=90..120` fallback. No landing cycle.
-3. **Receipt & accounting**: require the `<= 20`-line receipt (HI §4) and apply HI §5 accounting/escalation; candidate fixes obey Step 4. In `mcp-full` after `blocked`, call `candidate_inspect(repo_path, worktree_path)` (read-only, 0 calls). Original Step 4 `candidate_digest` matches → `candidate_approve` directly. Commit/stage-only change → require `inspect.content_digest == reviewed_content_digest` from the Step 4 review/task receipt; re-approve with `expected_digest=inspect.candidate_digest`, noting the match, without another `*_review`. Content differs → inspect and re-review, never re-approve (HI §3).
+   - **4.5b verify / diagnose** (HI §2–3): read-only remote diagnostics/logs/health/metrics, healthy-build re-tests, merged-worktree cleanup, or 0-business-diff harness re-verification. No merge/commit/package/install; tracked `docs/` commits need explicit landing/local commit. In `mcp-full`, `<engine>_land_full_access(run_kind="verify")`: 0 candidates/approvals, 1 `call_cap`, 0 `max_landing_cycles`; lock/audit/`authorized_actions` intact, HEAD/tracked mutation fails closed; `local/` artifacts permitted. Step 3 waiting applies.
+3. **Receipt & accounting**: require HI §4's `<= 20`-line receipt and HI §5 accounting/escalation; candidate fixes obey Step 4. After `blocked` in `mcp-full`, use free `candidate_inspect` and HI §3 re-approval rules: matching reviewed strict digest, or commit/stage-only drift with exact reviewed `content_digest` equality; otherwise inspect and re-review. Never approve changed/unverified content.
+   - **Anti-thrash** (HI §5): 2 consecutive pre-business landing aborts from `env`/`harness`/scaffold, 0 core output, even different errors → forbid patch-one-script/full-landing loops. Require one read-only full-chain verify / diagnose + full static harness audit, batch all scaffold fixes + 1-unit E2E smoke, or escalate. Resume landing ONLY after smoke passes; remote failures still stop with ZERO retries (HI §1.11).
 4. **Next decision**:
    - All criteria passing/waived → stop dispatching and submit a **Milestone Sign-Off Proposal** (human sign-off never delegates).
    - Clear next target within remaining `call_cap`, `max_landing_cycles`, and healthy Leader context → update Table 4 and start the next `code → review → land` cycle.

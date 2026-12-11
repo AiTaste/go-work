@@ -1,6 +1,6 @@
 # ai-bridge-mcp
 
-Zero-dependency (Python 3.9+ standard library only; **POSIX / macOS / Linux** — requires `fcntl`, `os.killpg`, `ps`, and Git >= 2.30) stdio JSON-RPC 2.0 MCP server that bridges **5 mainstream CLI coding agents** across **owned isolated Git worktrees** with detached async workers, process-group cleanup, cross-model review, and a live terminal dashboard.
+Zero-dependency (Python 3.9+ standard library only; **POSIX / macOS / Linux** — requires `fcntl`, `os.killpg`, `ps`; Git >= 2.30 recommended; Git >= 2.20 supported for core worktrees) stdio JSON-RPC 2.0 MCP server that bridges **5 mainstream CLI coding agents** across **owned isolated Git worktrees** with detached async workers, process-group cleanup, cross-model review, and a live terminal dashboard.
 
 ## Supported Engines, Isolation Tiers & Default Models
 
@@ -24,7 +24,7 @@ Zero-dependency (Python 3.9+ standard library only; **POSIX / macOS / Linux** �
 ## Quick Setup
 
 ### Prerequisites
-- macOS or Linux (POSIX), Python >= 3.9, Git >= 2.30
+- macOS or Linux (POSIX), Python >= 3.9; Git >= 2.30 recommended; Git >= 2.20 supported for core worktrees
 - Installed & authenticated CLI(s) for the engine(s) you enable
 - Claude Code sandboxed writes on Linux require `bwrap` (Bubblewrap) and `socat` on the CLI's `PATH`. Missing or failed sandbox dependencies fail closed with `error_kind=sandbox-unavailable`; install the prerequisites rather than disabling sandbox enforcement.
 
@@ -49,7 +49,7 @@ agy mcp add ai-codex -- python3 "$HOME/.local/share/go-work/mcp/ai-bridge-mcp/se
 # opt in explicitly (note: Codex's sandbox flag also permits outbound network):
 agy mcp add --env AI_BRIDGE_CODEX_WRITE_NETWORK=1 ai-codex -- python3 "$HOME/.local/share/go-work/mcp/ai-bridge-mcp/server.py" --mode codex
 codex mcp add ai-agy -- python3 "$HOME/.local/share/go-work/mcp/ai-bridge-mcp/server.py" --mode agy
-claude mcp add ai-codex -- python3 "$HOME/.local/share/go-work/mcp/ai-bridge-mcp/server.py" --mode codex
+claude mcp add --scope user ai-codex -- python3 "$HOME/.local/share/go-work/mcp/ai-bridge-mcp/server.py" --mode codex
 ```
 
 ### Exposed Tools (Per Enabled Engine `<e>`)
@@ -68,7 +68,7 @@ Stats, task receipts, and inspection also return `ignored_new_entries` (sorted, 
 
 ### Tool Parameters & v1.5.0 Micro-Rework
 
-All tools reject unknown arguments. Paths are existing absolute directories. Engine calls accept `model` and `reasoning_effort` (Codex) or `effort` (other engines), using the configured engine defaults above; effort values are `low`/`medium`/`high`/`xhigh`. Timeout values below are positive seconds.
+All tools reject unknown arguments. Input directories `repo_path`, `cwd`, `worktree_path`, and `resume_worktree` must already exist and be absolute. `worktree_root` must be absolute but is created with mode `0700` if absent, subject to the existing ownership/placement checks. POSIX paths use lossless JSON-safe serialization (`non-utf8:hex:...` for non-UTF-8 paths); `allowed_paths` scope matching uses strict raw bytes, never lossy replacement decoding. Engine calls accept `model` and `reasoning_effort` (Codex) or `effort` (other engines), using the configured engine defaults above; effort values are `low`/`medium`/`high`/`xhigh`. Timeout values below are positive seconds.
 
 | Tool | Required parameters | Optional parameters and defaults |
 |---|---|---|
@@ -93,6 +93,8 @@ Save returned `resumed`, `prior_digest`, `prior_content_digest`, `snapshot_ref`,
 ### Structured Heartbeat & Graceful Cancel
 
 Detached CLI children receive `AI_BRIDGE_PROGRESS_FILE` and `AI_BRIDGE_PAUSE_FILE`. Cooperative scripts write JSON such as `{"stage":"native_tests","progress":50}` to the progress file. Reads accept only a regular file of at most 4096 bytes (4KB), opened with `O_NOFOLLOW`/`O_NONBLOCK`/`O_CLOEXEC`. `STAGE_RE` is `^[a-z0-9_:-]{1,40}$`; optional `progress` must be an integer `0..100` (booleans rejected). Invalid data is ignored. Status exposes `stage` and `stage_progress`.
+
+`AI_BRIDGE_PROGRESS_FILE` defaults to `~/.local/state/ai-bridge-mcp/progress/<job_id>/progress.json`: an isolated per-job `0700` directory separate from `jobs/` (relocated with `AI_BRIDGE_STATE_DIR`). Sandboxed write tasks (`codex_task_start` / `claude_task_start`) receive a narrow `--add-dir` write grant for only that job's progress directory, never the state root or `jobs/`; read-only calls receive no such write grant. The progress directory is automatically cleaned up on finish/reconcile. `AI_BRIDGE_PAUSE_FILE` stays at `jobs/<job_id>.pause`, outside the sandbox write scope, so a child cannot modify cancellation flags or job receipts through the progress grant.
 
 `command_category` classifies the first executable into `test`, `build`, `lint`, `git`, `python`, `node`, `go`, `rust`, `shell`, or `other`; only this allowlisted category and `command_elapsed_sec` are exposed, with zero argument/path/command-text leakage from command telemetry. This does not redact arbitrary user-authored final summaries or stage names.
 
@@ -134,6 +136,8 @@ The bridge also generates per-run settings: OpenCode receives `OPENCODE_CONFIG_C
 ### Custom CLI Wrapper Contracts
 
 `AI_BRIDGE_<ENGINE>_BIN` may select an executable wrapper. It must forward the bridge's arguments, stdin, selected environment, exit status, and output formats without weakening isolation or injecting user configuration. Wrappers are trusted executable code; detection of a reported downgrade cannot prove that a wrapper enforces its sandbox.
+
+`_SandboxObserver` is a defense-in-depth wrapper-override check, **not proof of OS kernel isolation**. Its bounded 64 KiB observation buffer retains a prefix + rolling tail, so oversized lines (>64 KiB) cannot silently hide downgrade banners by overflowing a prefix-only buffer. This output check does not replace the sandbox or make an untrusted wrapper safe.
 
 - **Codex**: preserve `-s read-only` / `-s workspace-write`, sealed config/rules flags, and `-o` final-answer output; async calls also require `--json` progress on stdout. Do not replace the sandbox with `danger-full-access`. Reported downgrade banners on stdout/stderr, and sandbox configuration events in async stdout, fail closed with `error_kind=sandbox-mismatch` even on exit 0 and discard the answer/review. Detection ignores ordinary review sentences and agent-message/item events quoting those settings.
 - **Claude Code**: preserve stdin prompts, JSON stdout, disabled hooks/MCP inheritance, and the read-only restrictions or fail-closed write sandbox settings. Supply authentication through the allowlisted variables or the CLI's auth store; missing Linux sandbox dependencies never authorize an unsandboxed retry.
@@ -199,7 +203,7 @@ agy mcp add --env AI_BRIDGE_ALLOW_FULL_ACCESS=1 ai-codex -- python3 "$HOME/.loca
 - Forwards only the minimal environment plus `SSH_AUTH_SOCK` / `SSH_AGENT_PID` and names you list in `AI_BRIDGE_FULL_ACCESS_PASS_ENV`.
 - Writes an audit receipt to the state `logs/` directory (job, engine, model, candidates and digests, authorized actions, start/end `HEAD`, exit status, duration) without the prompt or command output. `ai-bridge-watch` marks these jobs `[FULL-ACCESS]`.
 
-- **Verify-only (`run_kind="verify"`)** uses 0 candidates and 0 `candidate_approve` calls: omit `candidate_worktrees`/`expected_digests` or pass `[]` for both. Nonempty arrays are rejected. Runs detached in the repository root with `mode="verify"`; repository-root concurrency protection and full-access opt-in still apply. Automatic before/after `tracked_tree_snapshot` checks HEAD, branch, index identity/flags, and tracked staged/working changes with executable-bit detection, external diff/textconv disabled, and submodules included. Untracked artifacts (including `local/`) are excluded. `assume-unchanged`/`skip-worktree`, unmerged/special index entries, or an unsafe snapshot fail closed; a post-run mutation sets `ok=False`, `verify_mutation_detected=True` (including snapshot failure), with `head_mutated`, `tracked_tree_mutated`, `pre_verify_head`, `post_verify_head`. The verify contract forbids merge/commit/branch/index/tracked edits and worktree cleanup. Detection does not prevent mutation or roll it back, and before/after checks cannot prove no transient mutation occurred. Read status via the wait ladder above, including stage/cancel fields.
+- **Verify / diagnose (`run_kind="verify"`)** uses 0 candidates and 0 `candidate_approve` calls: omit `candidate_worktrees`/`expected_digests` or pass `[]` for both. Nonempty arrays are rejected. Runs detached in the repository root with `mode="verify"`; repository-root concurrency protection and full-access opt-in still apply. Automatic before/after `tracked_tree_snapshot` checks HEAD, branch, index identity/flags, and tracked staged/working changes with executable-bit detection, external diff/textconv disabled, and submodules included. Untracked artifacts (including `local/`) are excluded. `assume-unchanged`/`skip-worktree`, unmerged/special index entries, or an unsafe snapshot fail closed; a post-run mutation sets `ok=False`, `verify_mutation_detected=True` (including snapshot failure), with `head_mutated`, `tracked_tree_mutated`, `pre_verify_head`, `post_verify_head`. The verify contract forbids merge/commit/branch/index/tracked edits and cleanup of unmerged, unowned, or active worktrees. Only ownership-checked, idle leftover merged worktrees may be cleaned under the landing lock without changing target HEAD or tracked state; preserve all required evidence. Tracked docs/harness commits remain separate landing/local commits, never verify exceptions. Detection does not prevent mutation or roll it back, and before/after checks cannot prove no transient mutation occurred. Read status via the wait ladder above, including stage/cancel fields.
 
 **What it does not enforce**
 - The GO receipt proves the Leader explicitly approved this exact snapshot; it cannot judge whether the Leader's review was thorough.
