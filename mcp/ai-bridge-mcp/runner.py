@@ -89,7 +89,8 @@ def full_access_pass_names():
 
 
 def full_access_env_extra():
-    return {name: os.environ[name] for name in full_access_pass_names() if name in os.environ}
+    names = full_access_pass_names() + ['AI_BRIDGE_PROGRESS_FILE', 'AI_BRIDGE_PAUSE_FILE']
+    return {name: os.environ[name] for name in names if name in os.environ}
 
 
 def require_full_access(engine, write=True):
@@ -454,6 +455,9 @@ def minimal_env(next_depth, engine=None, extra=None):
     job_marker = os.environ.get('AI_BRIDGE_JOB_ID', '')
     if re.fullmatch(r'[a-f0-9]{32}', job_marker):
         env['AI_BRIDGE_JOB_ID'] = job_marker
+    for key in ('AI_BRIDGE_PROGRESS_FILE', 'AI_BRIDGE_PAUSE_FILE'):
+        if key in os.environ:
+            env[key] = os.environ[key]
     if extra:
         env.update(extra)
     return env

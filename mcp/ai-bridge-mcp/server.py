@@ -41,6 +41,15 @@ LAND_CONTRACT = ('FULL-ACCESS HOST LANDING (NO SANDBOX, operator opt-in). Land e
                  'Finish with a receipt of at most 20 lines: landing_status, acceptance_verdict, block_cause, '
                  'remote_side_effects, run_kind, new_base_sha, merged_tracks, candidates_restored, shared_manifest_sync, '
                  'checks, harness_fixes, key_metrics, artifact_paths, docs_updated, blockers_or_anomalies.')
+VERIFY_CONTRACT = ('FULL-ACCESS HOST VERIFY-ONLY (NO SANDBOX, operator opt-in). Run verification against the '
+                   'existing repository HEAD and tracked working tree. Zero candidates and zero approvals are '
+                   'required. Do not merge, commit, change branches, modify tracked files or index flags, or clean '
+                   'up worktrees. Keep local verification artifacts untracked or ignored. HEAD and tracked-tree '
+                   'mutations will be flagged as violations, including assume-unchanged and skip-worktree flags. '
+                   'Only perform external actions explicitly listed as authorized below. Never print or read '
+                   'credentials. Do not invoke other AI tools, spawn agents, or use MCP bridges. '
+                   'Honor AI_BRIDGE_PAUSE_FILE by stopping at a safe boundary; publish structured stages to '
+                   'AI_BRIDGE_PROGRESS_FILE. Report run_kind: verify, checks, artifacts and blockers.')
 
 
 def prop(kind, **extra):
@@ -131,15 +140,18 @@ for _engine in runner.ENGINES:
              {'job_id': prop('string', minLength=1, maxLength=64),
               'wait_sec': prop('number', minimum=0, maximum=120, default=0)}, ['job_id'], True),
         tool(_engine + '_task_cancel', f'Cancel owned detached {_engine} task and settle its process group.',
-             {'job_id': prop('string', minLength=1, maxLength=64)}, ['job_id']),
+             {'job_id': prop('string', minLength=1, maxLength=64),
+              'graceful': prop('boolean', default=False),
+              'drain_sec': prop('number', minimum=0, maximum=120, default=30)}, ['job_id']),
     ])
     if _engine in runner.FULL_ACCESS_ENGINES:
         _land_props = {'prompt': COMMON['prompt'], 'model': COMMON['model'], _ek: COMMON[_ek],
                        'repo_path': PATH_PROP,
-                       'candidate_worktrees': prop('array', minItems=1, maxItems=jobs.LAND_MAX_CANDIDATES,
+                       'run_kind': prop('string', enum=['landing', 'verify'], default='landing'),
+                       'candidate_worktrees': prop('array', minItems=0, maxItems=jobs.LAND_MAX_CANDIDATES,
                                                    items=prop('string', minLength=1, maxLength=4096),
                                                    description='Absolute paths of owned candidate worktrees that passed Step 4 review'),
-                       'expected_digests': prop('array', minItems=1, maxItems=jobs.LAND_MAX_CANDIDATES,
+                       'expected_digests': prop('array', minItems=0, maxItems=jobs.LAND_MAX_CANDIDATES,
                                                 items=prop('string', minLength=71, maxLength=71,
                                                            pattern=r'^sha256:[a-f0-9]{64}$'),
                                                 description='candidate_digest per candidate, same order; any byte change refuses landing'),
@@ -153,8 +165,9 @@ for _engine in runner.ENGINES:
             f'DANGEROUS, NO SANDBOX: start a detached {_engine} host landing job in the repository root with your '
             'full user privileges (can run any command, push, or reach the network). Exposed only when the machine '
             'owner set AI_BRIDGE_ALLOW_FULL_ACCESS=1. Lands only digest-verified reviewed candidates. '
+            'run_kind=verify requires zero candidates and approvals; detects HEAD or tracked-tree mutations. '
             f'Poll with {_engine}_task_status; stop with {_engine}_task_cancel.',
-            _land_props, ['prompt', 'repo_path', 'candidate_worktrees', 'expected_digests'], open_world=True))
+            _land_props, ['prompt', 'repo_path'], open_world=True))
 
 
 def parse_mode(mode):
@@ -245,9 +258,9 @@ def validate(spec, values):
         if 'enum' in rule and value not in rule['enum']:
             raise runner.BridgeError('invalid value for ' + key)
         if kind == 'number':
-            if key == 'wait_sec':
+            if key in ('wait_sec', 'drain_sec'):
                 if not math.isfinite(value) or not 0 <= value <= 120:
-                    raise runner.BridgeError('wait_sec outside allowed range')
+                    raise runner.BridgeError(key + ' outside allowed range')
             else:
                 runner.timeout_value(value, rule['maximum'])
 
@@ -270,7 +283,7 @@ def execute(name, a, cancel=None):
     if action == 'land_full_access':
         # Defense in depth: refuse even if a caller bypasses tools/list filtering.
         runner.require_full_access(engine)
-        return jobs.start_land(engine, a, LAND_CONTRACT)
+        return jobs.start_land(engine, a, VERIFY_CONTRACT if a.get('run_kind') == 'verify' else LAND_CONTRACT)
     if action == 'review_start':
         return jobs.start_review(engine, a, CONTRACT)
     if action == 'review':
@@ -280,7 +293,7 @@ def execute(name, a, cancel=None):
     if action == 'task_status':
         return jobs.status(a['job_id'], a.get('wait_sec', 0), engine, cancel)
     if action == 'task_cancel':
-        return jobs.cancel(a['job_id'], engine)
+        return jobs.cancel(a['job_id'], engine, graceful=a.get('graceful', False), drain_sec=a.get('drain_sec', 30))
     ek = effort_key(engine)
     model, effort = runner.selection(engine, a.get('model'), a.get(ek))
     prompt = CONTRACT + '\n' + a['prompt']

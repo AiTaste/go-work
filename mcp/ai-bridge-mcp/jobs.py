@@ -14,8 +14,10 @@ import math
 import os
 from pathlib import Path
 import re
+import shlex
 import shutil
 import signal
+import stat
 import struct
 import subprocess
 import sys
@@ -44,6 +46,20 @@ LAND_MAX_TIMEOUT = 7200
 LAND_MAX_CANDIDATES = 16
 APPROVAL_TTL = 24 * 3600
 APPROVAL_NOTE_LIMIT = 1000
+STAGE_RE = re.compile(r'^[a-z0-9_:-]{1,40}$')
+PROGRESS_FILE_MAX_BYTES = 4096
+COMMAND_CATEGORIES = {
+    name: category for category, names in (
+        ('test', 'pytest unittest vitest jest ctest'),
+        ('build', 'make cmake cargo gradle mvn xcodebuild dotnet msbuild tsc vite webpack esbuild'),
+        ('lint', 'ruff flake8 eslint mypy shellcheck pylint prettier black'),
+        ('git', 'git'), ('python', 'python python3'),
+        ('node', 'node npm pnpm yarn bun npx'), ('go', 'go'),
+        ('rust', 'rustc rustup'), ('shell', 'sh bash zsh')) for name in names.split()
+}
+VERIFY_FIELDS = ('verify_mutation_detected', 'head_mutated', 'tracked_tree_mutated',
+                 'pre_verify_head', 'post_verify_head')
+GRACEFUL_FIELDS = ('graceful_cancel', 'graceful_drained')
 
 
 def max_concurrent_jobs():
@@ -91,6 +107,73 @@ def job_path(job_id):
     if not isinstance(job_id, str) or not JOB_ID.fullmatch(job_id):
         raise runner.BridgeError('invalid job_id')
     return directory() / (job_id + '.json')
+
+
+def progress_path(job_id):
+    return job_path(job_id).with_suffix('.progress.json')
+
+
+def pause_path(job_id):
+    return job_path(job_id).with_suffix('.pause')
+
+
+def read_progress_file(job_id):
+    """Read a bounded regular receipt without following links or blocking on FIFOs."""
+    try:
+        fd = os.open(str(progress_path(job_id)), os.O_RDONLY | os.O_NOFOLLOW |
+                     os.O_NONBLOCK | os.O_CLOEXEC)
+        with os.fdopen(fd, 'rb') as stream:
+            if not stat.S_ISREG(os.fstat(stream.fileno()).st_mode):
+                return {}
+            raw = stream.read(PROGRESS_FILE_MAX_BYTES + 1)
+        if len(raw) > PROGRESS_FILE_MAX_BYTES:
+            return {}
+        data = json.loads(raw)
+        if not isinstance(data, dict) or not isinstance(data.get('stage'), str):
+            return {}
+        if not STAGE_RE.fullmatch(data['stage']):
+            return {}
+        if 'progress' in data and (type(data['progress']) is not int or not 0 <= data['progress'] <= 100):
+            return {}
+        result = {'stage': data['stage']}
+        if 'progress' in data:
+            result['stage_progress'] = data['progress']
+        return result
+    except (OSError, ValueError, UnicodeError, RecursionError, runner.BridgeError):
+        return {}
+
+
+def sync_stage(job_id):
+    progress = read_progress_file(job_id)
+    update(job_id, stage=progress.get('stage'), stage_progress=progress.get('stage_progress'))
+
+
+def _clear_signals(job_id):
+    for path in (progress_path(job_id), pause_path(job_id)):
+        try:
+            path.unlink()
+        except FileNotFoundError:
+            pass
+
+
+def classify_command_category(command_text):
+    """Inspect argv[0] only. Never retain shell arguments or recursively inspect wrappers."""
+    if not isinstance(command_text, str):
+        return 'other'
+    try:
+        tokens = shlex.shlex(command_text, posix=True, punctuation_chars=True)
+        tokens.whitespace_split = True
+        tokens.commenters = ''
+        for token in tokens:
+            if re.match(r'^[A-Za-z_][A-Za-z0-9_]*=', token):
+                continue
+            name = os.path.basename(token)
+            if name == 'env':
+                continue
+            return COMMAND_CATEGORIES.get(name, 'other')
+    except ValueError:
+        pass
+    return 'other'
 
 
 def atomic(path, data):
@@ -432,6 +515,10 @@ def active_job_for_worktree(worktree_path):
         candidates = data.get('candidates')
         paths = [wt] + [c.get('worktree_path') for c in
                         (candidates if isinstance(candidates, list) else []) if isinstance(c, dict)]
+        if data.get('mode') == 'review':
+            paths.append(data.get('cwd'))
+        if data.get('mode') in ('land', 'verify'):
+            paths.append(data.get('repo_path'))
         if data.get('status') in ACTIVE_OR_UNSETTLED and any(
                 isinstance(p, str) and p and str(Path(p).resolve()) == target for p in paths):
             return data['job_id']
@@ -456,6 +543,8 @@ def worker_env(engine=None, job_id=None):
     env = runner.minimal_env(0, engine=engine)
     if job_id and JOB_ID.fullmatch(job_id):
         env['AI_BRIDGE_JOB_ID'] = job_id
+        env['AI_BRIDGE_PROGRESS_FILE'] = str(progress_path(job_id))
+        env['AI_BRIDGE_PAUSE_FILE'] = str(pause_path(job_id))
     for key in ('AI_BRIDGE_REQUIRED_PROCESS', 'AI_BRIDGE_WORKTREE_ROOT', 'AI_BRIDGE_PATH',
                 'AI_BRIDGE_STATE_DIR', 'AI_BRIDGE_CODEX_WRITE_NETWORK',
                 'AI_BRIDGE_ALLOW_UNSANDBOXED_WRITE', 'AI_BRIDGE_ALLOW_OPENCODE_APP_POLICY',
@@ -474,6 +563,10 @@ def worker_env(engine=None, job_id=None):
         if runner.FULL_ACCESS_PASS_ENV in os.environ:
             env[runner.FULL_ACCESS_PASS_ENV] = os.environ[runner.FULL_ACCESS_PASS_ENV]
         env.update(runner.full_access_env_extra())
+    if job_id and JOB_ID.fullmatch(job_id):
+        # Per-job paths must win over inherited full-access extras.
+        env['AI_BRIDGE_PROGRESS_FILE'] = str(progress_path(job_id))
+        env['AI_BRIDGE_PAUSE_FILE'] = str(pause_path(job_id))
     return env
 
 
@@ -677,6 +770,7 @@ def review_worker(job_id, payload, stop):
     def monitor():
         while not monitor_stop.wait(.2):
             try:
+                sync_stage(job_id)
                 if load(job_id).get('cancel_requested'):
                     stop.set()
             except Exception:
@@ -690,7 +784,8 @@ def review_worker(job_id, payload, stop):
             stop.set()
         thread.start()
         emit('thinking', 'starting review')
-        result = run_review(context, payload['contract'], cancel=stop, progress=Progress(emit),
+        result = run_review(context, payload['contract'], cancel=stop,
+                            progress=Progress(emit, lambda **fields: update(job_id, **fields)),
                             on_spawn=on_spawn, revalidate=True)
         result['summary'] = result.get('review', '')
         terminal = ('unsettled' if result.get('unsettled') else 'cancelled' if stop.is_set() else
@@ -968,10 +1063,50 @@ def _land_prompt(contract, user_prompt, candidates, actions, repo, branch):
             '\nAuthorized external actions: ' + allowed + '\n\n' + user_prompt)
 
 
+def tracked_tree_snapshot(repo_root):
+    """Hash HEAD, branch, index identity/flags and tracked changes; exclude local artifacts."""
+    try:
+        return _tracked_tree_snapshot(repo_root)
+    except (OSError, subprocess.TimeoutExpired) as exc:
+        raise runner.BridgeError('unable to snapshot tracked tree safely') from exc
+
+
+def _tracked_tree_snapshot(repo_root):
+    worktree._assert_clean_index_flags(repo_root)
+    head = worktree.git(repo_root, 'rev-parse', '--verify', 'HEAD')
+    branch = worktree.git(repo_root, 'rev-parse', '--abbrev-ref', 'HEAD')
+    stage = worktree._git_bytes(repo_root, ['ls-files', '--stage', '-z'])
+    flags = worktree._git_bytes(repo_root, ['ls-files', '-v', '-z'])
+    for row in stage.split(b'\0'):
+        if row:
+            meta = row.split(b'\t', 1)[0].split()
+            if len(meta) != 3 or meta[2] != b'0' or meta[0] not in (b'100644', b'100755', b'120000', b'160000'):
+                raise runner.BridgeError('cannot verify special or unmerged index entries')
+    if any(row and row[:2] != b'H ' for row in flags.split(b'\0')):
+        raise runner.BridgeError('cannot verify special index flags')
+    parts = [head.encode(), branch.encode(), stage, flags]
+    for args in (['--cached', '--raw', '-z'], ['--cached', '--binary'], ['--raw', '-z'], ['--binary']):
+        parts.append(worktree._git_bytes(repo_root, ['-c', 'core.fileMode=true', 'diff',
+            '--ignore-submodules=none', '--no-ext-diff', '--no-textconv', *args, '--']))
+    digest = hashlib.sha256()
+    for part in parts:
+        digest.update(struct.pack('!Q', len(part)))
+        digest.update(part)
+    return {'head_sha': head, 'branch': branch, 'tracked_tree_digest': digest.hexdigest()}
+
+
 def start_land(engine, arguments, contract):
     """Start a detached NO-SANDBOX host landing job (operator opt-in only)."""
     runner.depth()
     runner.require_full_access(engine)
+    run_kind = arguments.get('run_kind', 'landing')
+    if run_kind not in ('landing', 'verify'):
+        raise runner.BridgeError('run_kind must be landing or verify')
+    verify = run_kind == 'verify'
+    worktrees = arguments.get('candidate_worktrees', [])
+    digests = arguments.get('expected_digests', [])
+    if verify and (not isinstance(worktrees, list) or not isinstance(digests, list) or worktrees or digests):
+        raise runner.BridgeError('verify requires zero candidate_worktrees and expected_digests')
     model, effort = runner.selection(engine, arguments.get('model'),
         arguments.get('reasoning_effort' if engine == 'codex' else 'effort'))
     timeout = runner.timeout_value(arguments.get('timeout_sec', 3600), LAND_MAX_TIMEOUT)
@@ -986,22 +1121,29 @@ def start_land(engine, arguments, contract):
             raise runner.BridgeError('max concurrent jobs reached; wait or cancel active jobs first')
         if active_job_for_worktree(repo):
             raise runner.BridgeError('another active job already targets this repository root')
-        leases = _lease_candidates(repo, arguments.get('candidate_worktrees'))
+        leases = [] if verify else _lease_candidates(repo, worktrees)
         try:
-            candidates = _verify_land_candidates(repo, arguments.get('candidate_worktrees'),
-                                                 arguments.get('expected_digests'))
+            candidates = [] if verify else _verify_land_candidates(repo, worktrees, digests)
+            before = tracked_tree_snapshot(repo) if verify else None
             head = worktree.git(repo, 'rev-parse', 'HEAD')
             branch = worktree.git(repo, 'rev-parse', '--abbrev-ref', 'HEAD')
             now = time.time()
-            data = dict(job_id=job_id, engine=engine, mode='land', status='running', phase='preparing',
+            mode = 'verify' if verify else 'land'
+            data = dict(job_id=job_id, engine=engine, mode=mode, run_kind=run_kind, full_access=True,
+                        status='running', phase='preparing',
                         model=model, reasoning_effort=effort, started_at=datetime.datetime.now(
                             datetime.timezone.utc).isoformat(), started_epoch=now, updated_at=now,
                         recent_events=[], changed_files_count=0, timeout_sec=timeout,
                         title=task_title(arguments.get('title'), engine=engine + '-land', job_id=job_id),
                         repo_path=repo, worktree_path=repo, branch_name=branch, base_sha=head,
                         candidates=candidates, authorized_actions=actions)
-            payload = dict(mode='land', repo_path=repo,
-                           prompt=_land_prompt(contract, arguments['prompt'], candidates, actions, repo, branch))
+            if verify:
+                data['pre_verify_snapshot'] = before
+            payload = dict(mode=mode, repo_path=repo,
+                           prompt=(contract + '\nRepository: ' + repo + '\nTarget branch: ' + branch +
+                                   '\nAuthorized external actions: ' + (', '.join(actions) or 'none') +
+                                   '\n\n' + arguments['prompt']) if verify else
+                           _land_prompt(contract, arguments['prompt'], candidates, actions, repo, branch))
             # Consume approvals before launch so a receipt can never authorize two landings.
             for c in candidates:
                 ap = _approval_path(c['worktree_path'])
@@ -1013,12 +1155,13 @@ def start_land(engine, arguments, contract):
             # The job receipt is published (or launch failed) before releasing: cleanup then sees the job.
             for stream in leases:
                 worktree.release_lease(stream)
-    runner.metadata('full-access-land-start', {
+    runner.metadata('full-access-verify-start' if verify else 'full-access-land-start', {
         'job_id': job_id, 'engine': engine, 'model': model, 'reasoning_effort': effort,
+        'run_kind': run_kind, 'mode': mode,
         'repo_path': repo, 'branch_name': branch, 'base_sha': head, 'authorized_actions': actions,
         'candidates': [{'worktree_path': c['worktree_path'], 'candidate_digest': c['candidate_digest']}
                        for c in candidates]})
-    return dict(ok=True, mode='land', full_access=True,
+    return dict(ok=True, mode=mode, run_kind=run_kind, full_access=True,
                 warning='NO SANDBOX: this job can run arbitrary commands with your user privileges',
                 candidates=candidates, authorized_actions=actions,
                 **{key: data[key] for key in ('job_id', 'status', 'repo_path', 'branch_name', 'base_sha',
@@ -1027,8 +1170,15 @@ def start_land(engine, arguments, contract):
 
 class Progress:
     """Bounded JSONL decoder: never echo arbitrary model text, paths or commands."""
-    def __init__(self, emit):
+    def __init__(self, emit, metadata=None):
         self.emit, self.buffer, self.discarding = emit, bytearray(), False
+        self.metadata = metadata
+
+    def report(self, phase, label, command=None):
+        if self.metadata:
+            self.metadata(command_category=classify_command_category(command) if command is not None else None,
+                          command_started_epoch=time.time() if command is not None else None)
+        self.emit(phase, label)
 
     def __call__(self, chunk):
         for piece in chunk.splitlines(keepends=True):
@@ -1051,21 +1201,26 @@ class Progress:
     def event(self, event):
         kind = event.get('type')
         if kind in ('thread.started', 'turn.started'):
-            self.emit('thinking', 'thinking')
+            self.report('thinking', 'thinking')
         elif kind in ('error', 'turn.failed'):
-            self.emit('failed', 'model reported error (details suppressed)')
+            self.report('failed', 'model reported error (details suppressed)')
         elif kind == 'turn.completed':
-            self.emit('finishing', 'model completed, finalizing')
+            self.report('finishing', 'model completed, finalizing')
         elif kind in ('item.started', 'item.completed', 'item.updated'):
             item = event.get('item', {})
             labels = {'reasoning': ('thinking', 'thinking'),
-                      'command_execution': ('command', 'running command' if kind == 'item.started' else 'command finished'),
+                      'command_execution': ('command', 'command finished' if kind == 'item.completed' else 'running command'),
                       'file_change': ('files', 'editing files'),
                       'mcp_tool_call': ('command', 'calling tool'),
                       'web_search': ('command', 'searching web'),
                       'agent_message': ('thinking', 'drafting response')}
             if item.get('type') in labels:
-                self.emit(*labels[item['type']])
+                command = ((item.get('command') or '') if item['type'] == 'command_execution'
+                           and kind == 'item.started' else None)
+                if item['type'] == 'command_execution' and kind == 'item.updated':
+                    self.emit(*labels[item['type']])
+                else:
+                    self.report(*labels[item['type']], command=command)
 
 
 def changed_count(record):
@@ -1079,7 +1234,8 @@ def compact_result(result):
     output = {key: result[key] for key in ('head_sha', 'log_path', 'cleaned', 'cleanup_error',
               'error', 'error_kind', 'exit_code', 'timed_out', 'unsettled', 'unsettled_pgid',
               'candidate_digest', 'content_digest', 'changed_files_count', 'ignored_new_count',
-              'out_of_scope_count', 'scope_ok', 'ok') + RESUME_FIELDS + REVIEW_FIELDS if key in result}
+              'out_of_scope_count', 'scope_ok', 'ok') + RESUME_FIELDS + REVIEW_FIELDS + VERIFY_FIELDS
+              + GRACEFUL_FIELDS if key in result}
     for key, limit in limits.items():
         output[key] = result.get(key, '')[:limit]
     output['commits'] = [line[:200] for line in result.get('commits', [])[:20]]
@@ -1095,7 +1251,7 @@ def compact_result(result):
 def worker(job_id, payload, stop):
     if payload.get('mode') == 'review':
         return review_worker(job_id, payload, stop)
-    if payload.get('mode') == 'land':
+    if payload.get('mode') in ('land', 'verify'):
         return land_worker(job_id, payload, stop)
     os.environ['AI_BRIDGE_JOB_ID'] = job_id
     update(job_id, worker_ready=True)
@@ -1124,6 +1280,7 @@ def worker(job_id, payload, stop):
     def monitor():
         while not monitor_stop.wait(1):
             try:
+                sync_stage(job_id)
                 if load(job_id).get('cancel_requested'):
                     stop.set()
                 update(job_id, changed_files_count=changed_count(record))
@@ -1155,7 +1312,8 @@ def worker(job_id, payload, stop):
                 result = runner.run_engine(
                     data['engine'], payload['prompt'], record['worktree_path'], remaining,
                     model=data.get('model'), effort=data['reasoning_effort'], write=True,
-                    cancel=stop, progress=Progress(emit) if data['engine'] == 'codex' else None,
+                    cancel=stop, progress=Progress(emit, lambda **fields: update(job_id, **fields))
+                    if data['engine'] == 'codex' else None,
                     on_spawn=record_cli_pid)
                 result['summary'] = result.pop('answer', '')
             if result.get('unsettled'):
@@ -1218,6 +1376,7 @@ def worker(job_id, payload, stop):
 
 
 def _finish(job_id, result, terminal, stop):
+    progress = read_progress_file(job_id)
     with locked(job_id):
         current = load(job_id)
         if terminal != 'unsettled' and (current.get('cancel_requested') or stop.is_set()):
@@ -1226,12 +1385,21 @@ def _finish(job_id, result, terminal, stop):
             current['cli_pid'] = result['unsettled_pgid']
         if terminal != 'done':
             result['ok'] = False
+        if current.get('graceful_cancel'):
+            current['graceful_drained'] = (terminal in ('done', 'failed') and
+                                           not current.get('cancel_requested') and not stop.is_set())
+            result.update({key: current[key] for key in GRACEFUL_FIELDS})
         atomic(job_path(job_id).with_suffix('.result.json'), compact_result(result))
-        patch = dict(status=terminal, phase=terminal, updated_at=time.time())
+        patch = dict(status=terminal, phase=terminal, updated_at=time.time(),
+                     command_category=None, command_started_epoch=None)
+        if progress:
+            patch.update(stage=progress['stage'], stage_progress=progress.get('stage_progress'))
         if terminal != 'unsettled':
             patch['finished_epoch'] = time.time()
         current.update(patch)
+        current.update({key: result[key] for key in VERIFY_FIELDS if key in result})
         atomic(job_path(job_id), current)
+        _clear_signals(job_id)
     return terminal
 
 
@@ -1248,6 +1416,8 @@ def land_worker(job_id, payload, stop):
     monitor_stop = threading.Event()
     event_lock = threading.Lock()
     events = list(data['recent_events'])
+    verify = data.get('mode') == 'verify'
+    before = data.get('pre_verify_snapshot') if verify else None
 
     def emit(phase, label):
         with event_lock:
@@ -1262,6 +1432,7 @@ def land_worker(job_id, payload, stop):
     def monitor():
         while not monitor_stop.wait(1):
             try:
+                sync_stage(job_id)
                 if load(job_id).get('cancel_requested'):
                     stop.set()
             except Exception:
@@ -1270,14 +1441,17 @@ def land_worker(job_id, payload, stop):
     thread = threading.Thread(target=monitor, daemon=True)
     started = time.monotonic()
     try:
+        if verify and before is None:
+            before = tracked_tree_snapshot(repo)
         if data.get('cancel_requested'):
             stop.set()
         thread.start()
-        emit('thinking', 'starting full-access landing')
+        emit('thinking', 'starting full-access verification' if verify else 'starting full-access landing')
         result = runner.run_engine(
             engine, payload['prompt'], repo, max(.001, deadline - time.monotonic()),
             model=data.get('model'), effort=data['reasoning_effort'], write=True, full_access=True,
-            cancel=stop, progress=Progress(emit) if engine == 'codex' else None, on_spawn=record_cli_pid)
+            cancel=stop, progress=Progress(emit, lambda **fields: update(job_id, **fields))
+            if engine == 'codex' else None, on_spawn=record_cli_pid)
         result['summary'] = result.pop('answer', '')
         if result.get('unsettled'):
             terminal = 'unsettled'
@@ -1303,8 +1477,30 @@ def land_worker(job_id, payload, stop):
             result['head_sha'] = worktree.git(repo, 'rev-parse', 'HEAD')
         except Exception:
             pass
-        result['log_path'] = runner.metadata('full-access-land', {
+        if verify:
+            result.update(pre_verify_head=before.get('head_sha') if before else None,
+                          post_verify_head=result.get('head_sha'))
+            try:
+                after = tracked_tree_snapshot(repo)
+                result['post_verify_head'] = after['head_sha']
+                result.update(head_mutated=not before or before['head_sha'] != after['head_sha'],
+                              tracked_tree_mutated=not before or before != after)
+                result['verify_mutation_detected'] = result['head_mutated'] or result['tracked_tree_mutated']
+            except runner.BridgeError:
+                # Index flag tampering must never erase the violation marker from the receipt.
+                result.update(verify_mutation_detected=True, tracked_tree_mutated=True,
+                              head_mutated=not before or before['head_sha'] != result.get('head_sha'),
+                              ok=False,
+                              error='verify-only run mutated target HEAD or tracked working tree; violation flagged')
+            if result['verify_mutation_detected']:
+                result.update(ok=False,
+                              error='verify-only run mutated target HEAD or tracked working tree; violation flagged')
+                if terminal not in ('cancelled', 'unsettled'):
+                    terminal = 'failed'
+        result['log_path'] = runner.metadata('full-access-verify' if verify else 'full-access-land', {
             'job_id': job_id, 'engine': engine, 'model': data.get('model'),
+            'mode': data['mode'], 'run_kind': data.get('run_kind', 'landing'),
+            **{key: result[key] for key in VERIFY_FIELDS if key in result},
             'reasoning_effort': data.get('reasoning_effort'), 'repo_path': repo,
             'base_sha': data.get('base_sha'), 'head_sha': result.get('head_sha'),
             'authorized_actions': data.get('authorized_actions', []),
@@ -1349,6 +1545,8 @@ def reconcile(job_id, engine=None):
               and worker_group_state(data) == 'dead' and cli_group_state(data) == 'dead'):
             data.update(status='failed', phase='failed', finished_epoch=time.time(), updated_at=time.time())
             atomic(job_path(job_id), data)
+        if data['status'] in TERMINAL:
+            _clear_signals(job_id)
         return data
 
 
@@ -1358,10 +1556,22 @@ def view(data):
     result['elapsed_sec'] = round(max(0, data.get('finished_epoch', time.time()) - data['started_epoch']), 1)
     result['recent_events'] = data['recent_events'][-5:]
     result.update({key: data[key] for key in RESUME_FIELDS if key in data})
+    progress = read_progress_file(data['job_id']) if data['status'] == 'running' else {}
+    result.update(stage=progress.get('stage', data.get('stage')),
+                  stage_progress=progress.get('stage_progress') if progress else data.get('stage_progress'),
+                  command_category=data.get('command_category'), command_elapsed_sec=None,
+                  pause_requested=bool(data.get('pause_requested')))
+    command_start = data.get('command_started_epoch')
+    if (data['status'] == 'running' and result['command_category'] in set(COMMAND_CATEGORIES.values()) | {'other'}
+            and type(command_start) in (int, float) and math.isfinite(command_start)):
+        result['command_elapsed_sec'] = round(max(0, time.time() - command_start), 1)
+    else:
+        result['command_category'] = None
+    result.update({key: data[key] for key in GRACEFUL_FIELDS + VERIFY_FIELDS if key in data})
     if data.get('mode') == 'review':
         result.update(mode='review', cwd=data['cwd'])
-    if data.get('mode') == 'land':
-        result.update(mode='land', full_access=True)
+    if data.get('mode') in ('land', 'verify'):
+        result.update(mode=data['mode'], run_kind=data.get('run_kind', 'landing'), full_access=True)
     if data['status'] in TERMINAL:
         path = job_path(data['job_id']).with_suffix('.result.json')
         if path.exists() and not path.is_symlink():
@@ -1418,8 +1628,72 @@ def _settle_cli_group(data):
     return _settle_pgroup(data['cli_pid'])
 
 
-def cancel(job_id, engine=None):
+def _graceful_cancel(job_id, engine, drain_sec):
+    with locked(job_id):
+        data = load(job_id, engine)
+        if data['status'] in TERMINAL:
+            return view(data)
+        if not _has_active_ownership(data):
+            raise runner.BridgeError('incomplete or corrupt active job receipt (' + job_id +
+                                     '); manual reconciliation required')
+        # Creating the empty flag is atomic; never follow a pre-existing symlink or block on a FIFO.
+        fd = os.open(str(pause_path(job_id)), os.O_WRONLY | os.O_CREAT | os.O_NOFOLLOW |
+                     os.O_NONBLOCK | os.O_CLOEXEC, 0o600)
+        try:
+            if not stat.S_ISREG(os.fstat(fd).st_mode):
+                raise runner.BridgeError('invalid pause file')
+            os.fchmod(fd, 0o600)
+        finally:
+            os.close(fd)
+        data.update(pause_requested=True, graceful_cancel=True, updated_at=time.time())
+        atomic(job_path(job_id), data)
+    deadline = time.monotonic() + drain_sec
+    while True:
+        data = reconcile(job_id, engine)
+        if data['status'] in TERMINAL:
+            return _graceful_receipt(job_id, engine, not data.get('cancel_requested') and
+                                     data['status'] in ('done', 'failed'))
+        remaining = deadline - time.monotonic()
+        if remaining <= 0:
+            break
+        time.sleep(min(.1, remaining))
+    # Existing hard-cancel ownership verification and escalation remain authoritative.
+    with locked(job_id):
+        data = load(job_id, engine)
+        drained = data['status'] in TERMINAL
+        if not drained:
+            data.update(cancel_requested=True, graceful_drained=False, updated_at=time.time())
+            atomic(job_path(job_id), data)
+    if drained:
+        return _graceful_receipt(job_id, engine, not data.get('cancel_requested') and
+                                 data['status'] in ('done', 'failed'))
+    cancel(job_id, engine)
+    return _graceful_receipt(job_id, engine, False)
+
+
+def _graceful_receipt(job_id, engine, drained):
+    with locked(job_id):
+        data = load(job_id, engine)
+        data.update(graceful_cancel=True, graceful_drained=drained, updated_at=time.time())
+        path = job_path(job_id).with_suffix('.result.json')
+        if path.exists() and not path.is_symlink():
+            result = json.loads(path.read_text())
+            result.update(graceful_cancel=True, graceful_drained=drained)
+            atomic(path, result)
+        atomic(job_path(job_id), data)
+        if data['status'] in TERMINAL:
+            _clear_signals(job_id)
+    return view(data)
+
+
+def cancel(job_id, engine=None, graceful=False, drain_sec=30):
     runner.depth()
+    if not isinstance(graceful, bool):
+        raise runner.BridgeError('graceful must be a boolean')
+    if (type(drain_sec) not in (int, float) or not 0 <= drain_sec <= 120 or not math.isfinite(drain_sec)):
+        raise runner.BridgeError('drain_sec outside allowed range')
+    if graceful:
+        return _graceful_cancel(job_id, engine, drain_sec)
     with locked(job_id):
         data = load(job_id, engine)
         if data['status'] in TERMINAL:
