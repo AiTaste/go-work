@@ -191,7 +191,10 @@ def tools_for(mode):
         model, effort = runner.selection(engine)
         properties = spec['inputSchema']['properties']
         properties['model']['default'] = model
-        properties[effort_key(engine)]['default'] = effort
+        if effort in runner.EFFORTS:
+            properties[effort_key(engine)]['default'] = effort
+        else:
+            properties[effort_key(engine)].pop('default', None)
     return specs
 
 
@@ -318,8 +321,8 @@ def execute(name, a, cancel=None):
     # Pre-check write opt-ins before creating a worktree on synchronous tasks.
     if engine == 'opencode' and os.environ.get('AI_BRIDGE_ALLOW_UNSANDBOXED_WRITE') != '1':
         raise runner.BridgeError('opencode write tasks require AI_BRIDGE_ALLOW_UNSANDBOXED_WRITE=1')
-    if engine == 'deepseek' and not os.environ.get('AI_BRIDGE_DEEPSEEK_WRITE_PROFILE', '').strip():
-        raise runner.BridgeError('deepseek write tasks require explicit AI_BRIDGE_DEEPSEEK_WRITE_PROFILE')
+    if engine == 'deepseek':
+        runner.require_deepseek_profile(write=True)
     record = worktree.create(a['repo_path'], a.get('base_ref', 'HEAD'), a.get('branch_name'),
                              a.get('worktree_root'), allowed_paths=a.get('allowed_paths'))
     result = dict(ok=False, exit_code=None, timed_out=False, duration_ms=0,

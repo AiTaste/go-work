@@ -33,6 +33,7 @@ def model_flag(flag, model):
     """Return [flag, model], or [] for the cli-default sentinel."""
     return [] if model == CLI_DEFAULT else [flag, model]
 SAFE_TOKEN = re.compile(r'[A-Za-z0-9._-]{1,64}\Z')
+SAFE_PROFILE = re.compile(r'[A-Za-z0-9][A-Za-z0-9._-]{0,63}\Z')
 
 ENGINES = ('codex', 'agy', 'claude', 'opencode', 'deepseek')
 # Operator-only opt-in for the no-sandbox host landing tool. Set ONLY in the MCP server
@@ -59,7 +60,8 @@ DEFAULT_BINARIES = {
 ENGINE_ENV_ALLOWLIST = {
     'codex': ('OPENAI_API_KEY', 'OPENAI_BASE_URL', 'CODEX_HOME'),
     'agy': ('GEMINI_API_KEY', 'GOOGLE_API_KEY'),
-    'claude': ('ANTHROPIC_API_KEY', 'ANTHROPIC_BASE_URL', 'CLAUDE_CODE_USE_BEDROCK', 'CLAUDE_CODE_USE_VERTEX'),
+    'claude': ('ANTHROPIC_API_KEY', 'ANTHROPIC_AUTH_TOKEN', 'ANTHROPIC_BASE_URL',
+               'CLAUDE_CODE_USE_BEDROCK', 'CLAUDE_CODE_USE_VERTEX'),
     'opencode': ('ANTHROPIC_API_KEY', 'OPENAI_API_KEY', 'DEEPSEEK_API_KEY', 'GEMINI_API_KEY',
                  'OPENROUTER_API_KEY'),
     'deepseek': ('DEEPSEEK_API_KEY', 'DEEPSEEK_BASE_URL'),
@@ -139,6 +141,7 @@ def resolve_binary(engine):
 def selection(engine, model=None, effort=None):
     if engine not in ENGINES:
         raise BridgeError('unknown engine')
+    explicit_effort = effort
     prefix = 'AI_BRIDGE_' + engine.upper()
     if model is None:
         env_model = os.environ.get(prefix + '_MODEL', '').strip()
@@ -148,6 +151,19 @@ def selection(engine, model=None, effort=None):
     if (not isinstance(model, str) or not MODEL_PATTERN.fullmatch(model)
             or '..' in model or '//' in model):
         raise BridgeError('model must match [A-Za-z0-9][A-Za-z0-9._/:#-]{0,127} without .. or //')
+    if engine == 'opencode' and '#' in model:
+        base, _, variant = model.partition('#')
+        if not base or '#' in variant:
+            raise BridgeError('invalid OpenCode model variant')
+        if variant == '':
+            if explicit_effort is not None:
+                raise BridgeError('variantless OpenCode model cannot specify effort')
+            return model, 'none'
+        if variant not in EFFORTS:
+            raise BridgeError('OpenCode variant must be low, medium, high or xhigh')
+        if explicit_effort is not None and explicit_effort != variant:
+            raise BridgeError('OpenCode model variant conflicts with explicit effort')
+        return base + '#' + variant, variant
     if effort not in EFFORTS:
         raise BridgeError('effort must be low, medium, high or xhigh')
     if model == CLI_DEFAULT:
@@ -415,10 +431,11 @@ def check_required_process():
     required = os.environ.get('AI_BRIDGE_REQUIRED_PROCESS', '').strip()
     if not required:
         return
-    if not SAFE_TOKEN.fullmatch(required):
+    if required.startswith('-') or not SAFE_TOKEN.fullmatch(required):
         raise BridgeError('invalid AI_BRIDGE_REQUIRED_PROCESS name')
     pgrep = shutil.which('pgrep') or '/usr/bin/pgrep'
-    if subprocess.run([pgrep, '-x', required], stdout=subprocess.DEVNULL,
+    escaped = re.sub(r'([.^$*+?{}\[\]\\|()])', r'\\\1', required)
+    if subprocess.run([pgrep, '-x', '--', escaped], stdout=subprocess.DEVNULL,
                       stderr=subprocess.DEVNULL).returncode:
         raise BridgeError('required background process not running: ' + required)
 
@@ -459,12 +476,121 @@ def run_cli(engine, args, cwd, timeout, stdin='', cancel=None, progress=None, ex
     return result, output
 
 
+def _failure_kind(engine, result, output):
+    """Classify transient CLI diagnostics in memory; return only a fixed vocabulary."""
+    text = (output.get('stderr', '') + '\n' + output.get('stdout', '')).lower()
+    if engine == 'codex' and (result.get('timed_out') or 'timed out' in text or 'timeout' in text):
+        return 'timeout'
+    if engine == 'claude' and (any(word in text for word in ('bwrap', 'bubblewrap', 'socat', 'sandbox'))
+            and any(word in text for word in ('unavailable', 'not found', 'required', 'failed'))):
+        return 'sandbox-unavailable'
+    if engine in ('codex', 'opencode') and any(word in text for word in (
+            '--standalone', '2 occurrences', 'unknown flag', 'invalid flag', 'unknown option',
+            'invalid value for flag', 'unrecognized option', 'unknown argument',
+            'unrecognized argument', 'unexpected argument', 'cannot be used with')):
+        return 'flag-conflict'
+    if engine == 'opencode' and 'variant' in text and any(word in text for word in (
+            'unavailable', 'not available', 'not found', 'unsupported', 'not supported', 'invalid', 'unknown')):
+        return 'variant-unavailable'
+    if any(word in text for word in ('authentication', 'unauthorized', 'api key', 'api_key',
+            'authorization', 'oauth', 'credentials', 'access token', 'bearer token',
+            'invalid token', 'token expired', 'auth failed', 'not authenticated',
+            'login required', 'please log in', 'please login', 'not logged in', '401', '403')):
+        return 'auth'
+    if engine == 'codex' and any(word in text for word in (
+            'network', 'connection', 'dns', 'resolve host', 'name resolution', 'tls', 'socket',
+            'error sending request', 'failed to connect', 'stream disconnected')):
+        return 'network'
+    return 'cli-error'
+
+
+def _classify_failure(engine, result, output):
+    result['error_kind'] = _failure_kind(engine, result, output)
+    result.setdefault('error', engine.capitalize() + ' failed; raw CLI output intentionally not persisted (credential safety)')
+
+
+def _sandbox_banner(line):
+    return bool(re.match(r'^\s*sandbox\s*[:=]\s*danger-full-access\b', line, re.IGNORECASE))
+
+
+def _sandbox_config_line(line):
+    """Accept config fields, never agent text or item payloads, as sandbox evidence."""
+    if _sandbox_banner(line):
+        return True
+    try:
+        event = json.loads(line)
+    except (ValueError, RecursionError):
+        return False
+    if not isinstance(event, dict):
+        return False
+    kind = event.get('type', '')
+    if not isinstance(kind, str) or kind.startswith('item.') or kind == 'agent_message':
+        return False
+    fields = ('sandbox', 'sandbox_mode', 'sandbox_policy')
+    # Only session/config events may carry nested configuration. Other events must
+    # explicitly declare a top-level sandbox field, rather than quoting review text.
+    config_event = kind in ('config', 'thread.started') or kind.startswith(('session.', 'config.'))
+    pending = [event]
+    while pending:
+        value = pending.pop()
+        if isinstance(value, dict):
+            for key, child in value.items():
+                if key in fields and 'danger-full-access' in json.dumps(child).lower():
+                    return True
+                if config_event and isinstance(child, (dict, list)):
+                    pending.append(child)
+        elif isinstance(value, list):
+            pending.extend(value)
+    return False
+
+
+class _SandboxObserver:
+    """Bounded stdout line observer that preserves the progress callback contract."""
+    LIMIT = 65536
+
+    def __init__(self, progress):
+        self.progress = progress
+        self.buffer = bytearray()
+        self.skipping = False
+        self.detected = False
+
+    def __call__(self, data):
+        # Inspect bytes without accumulating an unbounded line or retaining CLI output.
+        for part in data.splitlines(keepends=True):
+            ended = part.endswith((b'\n', b'\r'))
+            if not self.skipping:
+                if len(self.buffer) + len(part) > self.LIMIT:
+                    self.buffer.clear()
+                    self.skipping = True
+                else:
+                    self.buffer.extend(part)
+            if ended:
+                self.finish_line()
+        self.progress(data)
+
+    def finish_line(self):
+        if not self.skipping and self.buffer:
+            self.detected |= _sandbox_config_line(self.buffer.decode('utf-8', errors='replace'))
+        self.buffer.clear()
+        self.skipping = False
+
+
+def _check_codex_sandbox(result, output, field, observed=False):
+    mismatch = observed or any(_sandbox_banner(line)
+        for stream in ('stdout', 'stderr') for line in output.get(stream, '').splitlines())
+    if mismatch:
+        result.update(ok=False, error_kind='sandbox-mismatch',
+                      error='Codex sandbox downgrade detected (custom wrapper overrode -s sandbox); refusing untrusted result')
+        result[field] = ''
+
+
 def codex_exec(prompt, cwd, timeout, model=None, reasoning_effort=None, write=False,
                cancel=None, progress=None, on_spawn=None, full_access=False):
     depth()
     if full_access:
         require_full_access('codex', write)
     model, effort = selection('codex', model, reasoning_effort)
+    observer = _SandboxObserver(progress) if not full_access and progress is not None else None
     directory = private_dir(STATE / 'runtime')
     fd, output_path = tempfile.mkstemp(prefix='answer-', dir=str(directory))
     os.close(fd)
@@ -476,26 +602,30 @@ def codex_exec(prompt, cwd, timeout, model=None, reasoning_effort=None, write=Fa
             if os.environ.get('AI_BRIDGE_CODEX_WRITE_NETWORK') == '1':
                 args += ['-c', 'sandbox_workspace_write.network_access=true']
         args += ['-c', 'approval_policy="never"']
-        if progress:
+        if progress is not None:
             args += ['--json']
         args += codex_options(model, effort)
         args += ['-']
         kw = {}
-        if progress:
-            kw['progress'] = progress
+        if progress is not None:
+            kw['progress'] = observer if observer is not None else progress
         if on_spawn:
             kw['on_spawn'] = on_spawn
         if full_access:
             kw['extra_env'] = full_access_env_extra()
         result, output = run_cli('codex', args, cwd, timeout, prompt, cancel, **kw)
+        if observer is not None:
+            observer.finish_line()
         with open(output_path, 'rb') as f:
             answer = f.read(MAX_OUTPUT + 1)
         if len(answer) > MAX_OUTPUT:
             result.update(ok=False, error='answer output limit exceeded')
         result['answer'] = answer[:MAX_OUTPUT].decode('utf-8', errors='replace')
         result.update(model=model, reasoning_effort=effort)
+        if not full_access:
+            _check_codex_sandbox(result, output, 'answer', observer.detected if observer is not None else False)
         if not result['ok'] and 'error' not in result:
-            result['error'] = 'Codex failed; raw stderr intentionally not persisted (credential safety)'
+            _classify_failure('codex', result, output)
         return result
     finally:
         os.unlink(output_path)
@@ -525,6 +655,10 @@ def codex_review_exec(cwd, timeout, target, value=None, model=None, reasoning_ef
         result.update(model=model, reasoning_effort=effort)
         if result['ok'] and not result['review']:
             result.update(ok=False, error='Codex review returned no review text')
+        _check_codex_sandbox(result, output, 'review')
+        if not result['ok'] and 'error' not in result:
+            _classify_failure('codex', result, output)
+            result['review'] = ''
         return result
     finally:
         os.unlink(output_path)
@@ -605,7 +739,11 @@ def claude_exec(prompt, cwd, timeout, model=None, effort=None, write=False, canc
         if result['ok'] and not result['answer']:
             result.update(ok=False, error='Claude Code JSON contained no result')
     except (ValueError, AttributeError):
-        result.update(ok=False, answer='', error='Claude Code returned no valid JSON result')
+        if not result['ok']:
+            _classify_failure('claude', result, output)
+            result['answer'] = ''
+        else:
+            result.update(ok=False, answer='', error='Claude Code returned no valid JSON result')
     return result
 
 
@@ -657,7 +795,7 @@ def opencode_exec(prompt, cwd, timeout, model=None, effort=None, write=False, ca
     if write and os.environ.get('AI_BRIDGE_ALLOW_UNSANDBOXED_WRITE') != '1':
         raise BridgeError('opencode write tasks require AI_BRIDGE_ALLOW_UNSANDBOXED_WRITE=1 '
                           '(OpenCode has no OS kernel sandbox for shell commands)')
-    effective_model = model if '#' in model else model + '#' + effort
+    effective_model = model[:-1] if model.endswith('#') else (model if '#' in model else model + '#' + effort)
     ro_perms = {
         '*': 'deny',
         'read': 'allow',
@@ -694,7 +832,10 @@ def opencode_exec(prompt, cwd, timeout, model=None, effort=None, write=False, ca
     text, parse_err = _parse_opencode_output(output['stdout'])
     result['answer'] = text
     if parse_err:
-        result.update(ok=False, error=parse_err)
+        if not result['ok']:
+            _classify_failure('opencode', result, output)
+        else:
+            result.update(ok=False, error=parse_err)
     elif not result['ok'] and 'error' not in result:
         result['error'] = 'OpenCode failed; raw stderr intentionally not persisted (credential safety)'
     elif result['ok'] and not result['answer']:
@@ -702,23 +843,24 @@ def opencode_exec(prompt, cwd, timeout, model=None, effort=None, write=False, ca
     return result
 
 
-def deepseek_exec(prompt, cwd, timeout, model=None, effort=None, write=False, cancel=None, on_spawn=None):
-    """Run DeepSeek Harness (dsh) using verified, explicit read-only / write profiles.
-
-    Upstream dsh --profile headless defaults to workspace-write and does not accept a
-    CLI --model flag. Fail closed unless the operator configures verified profiles via
-    AI_BRIDGE_DEEPSEEK_READONLY_PROFILE / AI_BRIDGE_DEEPSEEK_WRITE_PROFILE.
-    """
-    depth()
-    model, effort = selection('deepseek', model, effort)
+def require_deepseek_profile(write=False):
+    """Validate an operator-selected profile before any worktree or process creation."""
     env_var = 'AI_BRIDGE_DEEPSEEK_WRITE_PROFILE' if write else 'AI_BRIDGE_DEEPSEEK_READONLY_PROFILE'
     profile = os.environ.get(env_var, '').strip()
     if not profile:
         raise BridgeError(
             'deepseek requires explicit ' + env_var +
             ' (upstream dsh --profile headless defaults to workspace-write and does not enforce read-only)')
-    if not SAFE_TOKEN.fullmatch(profile):
+    if not SAFE_PROFILE.fullmatch(profile):
         raise BridgeError('invalid ' + env_var + ' value')
+    return profile
+
+
+def deepseek_exec(prompt, cwd, timeout, model=None, effort=None, write=False, cancel=None, on_spawn=None):
+    """Run dsh with an explicit verified profile; headless defaults to workspace-write."""
+    depth()
+    model, effort = selection('deepseek', model, effort)
+    profile = require_deepseek_profile(write=write)
     args = ['--profile', profile, prompt]
     extra_env = {'DEEPSEEK_EFFORT': effort}
     if model != CLI_DEFAULT:
@@ -762,4 +904,6 @@ def run_engine(engine, prompt, cwd, timeout, model=None, effort=None, write=Fals
             kw['progress'] = progress
         return codex_exec(prompt, cwd, timeout, reasoning_effort=effort, **kw)
     fn = globals()[engine + '_exec']
+    if engine == 'opencode' and model is not None and model.endswith('#') and effort == 'none':
+        effort = None
     return fn(prompt, cwd, timeout, effort=effort, **kw)
