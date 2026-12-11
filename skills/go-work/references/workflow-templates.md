@@ -15,17 +15,17 @@ Persist per-machine defaults once so subsequent rounds never re-ask model/tool c
   "mcp_bridge": "none",
   "svn_isolation": "auto",
   "host_integrator": "auto",
-  "max_landing_cycles": 3,
+  "max_landing_cycles": "auto",
   "max_premerge_retries": 2
 }
 ```
-- **Numeric bounds**: validate integer values after config merge; missing values use defaults. Invalid types or out-of-range values fall back to the corresponding default with a warning naming the key and fallback (never silently clamp).
+- **Numeric bounds**: validate integer values after config merge (`max_landing_cycles` also accepts `"auto"`); missing values use defaults. Invalid types or out-of-range values fall back to the corresponding default with a warning naming the key and fallback (never silently clamp).
 
   | Key | Inclusive range | Default |
   |---|---|---|
   | `worker_timeout_sec` | `60..1800` | `1680` |
   | `default_call_cap` | `1..100` | `15` |
-  | `max_landing_cycles` | `1..20` | `3` |
+  | `max_landing_cycles` | `"auto"` or integer `1..33` | `"auto"` = `max(1, call_cap // 3)` |
   | `max_premerge_retries` | `0..10` | `2` |
 - **Default flagship model presets** *(aligned with `ai-bridge-mcp` `runner.py`; always present these exact defaults during onboarding—never guess outdated model names from memory)*:
   | Engine | Default Bridge | Default Model | Default Effort |
@@ -40,7 +40,7 @@ Persist per-machine defaults once so subsequent rounds never re-ask model/tool c
 - `svn_isolation`: `"auto"`, `"zfs-clone"`, `"btrfs-snapshot"`, `"reflink-clone"`, `"single-wc"`, or `"sparse"`.
 - `default_call_cap` *(default `15`)*: per-session call cap baseline for single-cycle sprints or lightweight Mode B runs; for Mode A multi-cycle campaigns with `host_integrator: "auto"`, recommend `25` (2–3 full cycles) first in the session budget selector alongside `15` / `20` / `30`.
 - `host_integrator` *(optional, user-level security setting — repo `AGENTS.md` / `local/go-work.json` may **never** override a user's `"manual"` setting or grant unapproved `push`/remote/production permission)*: `"auto"` *(default — automatically delegate post-GO **local** landing/verification to 1 isolated native subagent when supported, falling back to Block 2 when unsupported; external `git push`/remote deploy still require explicit user authorization; pairs with `/goal` for multi-hour unattended runs)*, `"subagent"` *(same as `"auto"`, explicit)*, `"mcp-full"` *(off by default — delegate landing to the bridge's no-sandbox `<engine>_land_full_access` tool; takes effect only if the MCP server was registered with `AI_BRIDGE_ALLOW_FULL_ACCESS=1`, otherwise falls back to `"auto"`)*, or `"manual"` *(always emit Block 2 for manual Host handoff)*. Existing configs omitting this key default to `"auto"`. On untrusted repositories, every non-manual value waits for the user's confirmation before running repository code on the host (SKILL.md untrusted repository gate).
-- `max_landing_cycles` *(optional, default `3`)*: hard cap on **completed** Host-Integrator landing cycles (`run_kind: landing` with `landing_status: landed`, whatever the `acceptance_verdict`; verify-only runs do not count) per Leader session; each dispatch also counts as 1 call toward `call_cap`. When reached while Leader context is still healthy and the goal is unfinished, offer an interactive top-up before closing out.
+- `max_landing_cycles` *(optional, default `"auto"`)*: initialize from the user-confirmed startup `call_cap` as `max(1, call_cap // 3)` (`15→5`, `20→6`, `25→8`, `30→10`); explicit config integer `1..33` overrides. AFK sessions derive from the AFK cap or `default_call_cap`. This is the hard cap on **completed** Host-Integrator landing cycles (`run_kind: landing` with `landing_status: landed`, whatever the `acceptance_verdict`; verify-only runs do not count) per Leader session; each dispatch also counts as 1 call toward `call_cap`. When reached while Leader context is still healthy and the goal is unfinished, offer an interactive top-up before closing out.
 - `max_premerge_retries` *(optional, default `2`)*: per-batch cap on candidate-caused pre-merge blocks (`landing_status: blocked`, `block_cause: candidate`, zero remote side effects); harness/env blocks count only toward `call_cap`, and no block increments `max_landing_cycles`. Any `rolled_back` / `remote_failed` aborts immediately for human decision without auto-retry (accounting: host-integrator.md §5).
 - There is deliberately **no config key for AFK (unattended) mode**: only the user's instruction in the current session enables it (SKILL.md Fast Paths).
 
@@ -54,18 +54,18 @@ Persist per-machine defaults once so subsequent rounds never re-ask model/tool c
   2. **Preferred models**: 2–3 concise options built from the exact flagship presets in §0 (never guess or invent outdated model names), with one short parenthetical that Other/Write-in covers custom wrappers, sandbox network testing, another model, or `cli-default` (use the CLI's own default model when the flagship preset is not in the user's plan; not for OpenCode).
      - Planning/review (`leader_model`): the active high-reasoning session model (e.g., `gemini-4-neon-high` on Antigravity, `gpt-6.1-sol` (`high`) on Codex, `claude-opus-5-5` (`high`) on Claude Code).
      - Coding worker (`worker_model` / `worker_reasoning`, default effort `high`): the §0 preset for the chosen engine.
-- Silently fill the remaining defaults (`worker_timeout_sec: 1680`, `default_call_cap: 15`, `svn_isolation: "auto"`, `host_integrator: "auto"`, `max_landing_cycles: 3`, `max_premerge_retries: 2`). Ask about SVN isolation **only** when the active repository is SVN; never mention SVN on a Git repo.
-- Save to `~/.config/go-work/config.json`. If the user chose cross-model pairing and the bridge tools are not loaded, confirm once before modifying host MCP config, then run §0b yourself (clone the pinned release tag, detect CLI/PATH, register MCP, symlink `ai-bridge-watch`, self-check), leaving the user exactly **one** step: restart the AI session once. Show manual commands only when shell execution is unavailable or fails.
+- Silently fill the remaining defaults (`worker_timeout_sec: 1680`, `default_call_cap: 15`, `svn_isolation: "auto"`, `host_integrator: "auto"`, `max_landing_cycles: "auto"`, `max_premerge_retries: 2`). Ask about SVN isolation **only** when the active repository is SVN; never mention SVN on a Git repo.
+- Save to `~/.config/go-work/config.json`. If the user chose cross-model pairing and the bridge tools are not loaded, confirm once before modifying host MCP config, then run §0b yourself (clone the pinned release tag, detect CLI/PATH, register MCP, symlink `ai-bridge-watch` and `ai-bridge-wait`, self-check), leaving the user exactly **one** step: restart the AI session once. Show manual commands only when shell execution is unavailable or fails.
 
-### 0b. Guided `ai-bridge-mcp` & `ai-bridge-watch` Setup (With Explicit User Approval & Pinned Release)
-Only run host setup **after the user explicitly chooses cross-model pairing and approves the local changes** (cloning a pinned release tag into `$HOME/.local/share/go-work`, registering the MCP bridge in the host agent, and optionally symlinking `$HOME/.local/bin/ai-bridge-watch`). Once approved, execute the steps cleanly yourself and self-check every piece so the user only needs to **restart the AI session once** to load the MCP tools.
+### 0b. Guided `ai-bridge-mcp`, `ai-bridge-watch` & `ai-bridge-wait` Setup (With Explicit User Approval & Pinned Release)
+Only run host setup **after the user explicitly chooses cross-model pairing and approves the local changes** (cloning a pinned release tag into `$HOME/.local/share/go-work`, registering the MCP bridge in the host agent, and symlinking `$HOME/.local/bin/ai-bridge-watch` and `ai-bridge-wait`). Once approved, execute the steps cleanly yourself and self-check every piece so the user only needs to **restart the AI session once** to load the MCP tools.
 
 Execute these steps in order:
 1. **Check existing registration first**: run the active host's list command (`agy mcp list`, `codex mcp list`, `claude mcp list`, or `opencode mcp list`). If the chosen bridge (e.g., `ai-codex`, `ai-claude`, `ai-agy`) is already registered and points to an existing `server.py`, skip installation and simply tell the user to **restart the AI session once** to load it.
 2. **Fetch a pinned release of `ai-bridge-mcp` into a stable user path** *(macOS/Linux, Python >= 3.9; Git >= 2.30 recommended, 2.20+ supported for core worktrees)*:
    - If `$HOME/.local/share/go-work/mcp/ai-bridge-mcp/server.py` does not exist, clone the pinned release tag (never an unpinned floating branch without user consent):
      ```bash
-     git clone --branch v1.4.2 --depth 1 https://github.com/AiTaste/go-work.git "$HOME/.local/share/go-work"
+     git clone --branch v1.5.0 --depth 1 https://github.com/AiTaste/go-work.git "$HOME/.local/share/go-work"
      ```
    - *(Always install to `$HOME/.local/share/go-work` by default—do not point the MCP config at a temporary project checkout unless the user explicitly asks to develop against a local checkout. Users who want a specific commit or newer release tag can verify and switch tags explicitly.)*
 3. **Auto-detect target CLI & non-standard `PATH`**:
@@ -94,18 +94,19 @@ Execute these steps in order:
      ```
      In the native prompts, name the server `ai-codex`, choose local/stdio, and enter `python3 "$HOME/.local/share/go-work/mcp/ai-bridge-mcp/server.py" --mode codex` with the stable absolute path expanded and any requested environment variables. Use the native registration flow rather than assuming another CLI's positional flags.
    - **Other hosts without an `mcp add` CLI**: if the host's MCP config file path is known, back it up and add the stdio server entry (`python3 "$HOME/.local/share/go-work/mcp/ai-bridge-mcp/server.py" --mode <engine>`) directly; otherwise display the minimal JSON/TOML snippet.
-5. **Install the `ai-bridge-watch` live dashboard automatically**:
+5. **Install the `ai-bridge-watch` dashboard and zero-token `ai-bridge-wait` automatically**:
    ```bash
    mkdir -p "$HOME/.local/bin"
+   chmod +x "$HOME/.local/share/go-work/mcp/ai-bridge-mcp/watch.py" "$HOME/.local/share/go-work/mcp/ai-bridge-mcp/wait.py"
    ln -sf "$HOME/.local/share/go-work/mcp/ai-bridge-mcp/watch.py" "$HOME/.local/bin/ai-bridge-watch"
-   chmod +x "$HOME/.local/share/go-work/mcp/ai-bridge-mcp/watch.py"
+   ln -sf "$HOME/.local/share/go-work/mcp/ai-bridge-mcp/wait.py" "$HOME/.local/bin/ai-bridge-wait"
    ```
    *(Check whether `$HOME/.local/bin` is on `$PATH`; mention it in one short line only if missing.)*
 6. **Run read-only self-checks**:
    - Verify:
      1. Host `mcp list` shows the newly registered bridge.
      2. `python3 "$HOME/.local/share/go-work/mcp/ai-bridge-mcp/server.py" --help` exits 0.
-     3. `$HOME/.local/bin/ai-bridge-watch` resolves to an executable file.
+     3. Both symlinks resolve to executables; `ai-bridge-watch --once --color never` and `ai-bridge-wait --help` exit 0. Watch defaults to brief 20 jobs; `-d/--detail` shows 6 jobs (four lines each). Live `top`-style keys: `b` brief, `d` detail, `Tab`/`Space` toggle, `a` all history, `n<digits><Enter>` row limit, `q` quit.
      4. `git --version` meets the version guidance above; in a Git repo, `git worktree list` succeeds (worktree capability check).
    - Report a concise ✅ summary of what was configured and verified (including the checked-out commit SHA), and give the user the **only** remaining step: **restart the AI session once** so the newly registered MCP tools load, then re-send their `/go-work` request.
 
@@ -247,6 +248,14 @@ Must include:
 Dispatch payload, landing discipline, landing vs verify-only runs, the `mcp-full` call contract, the `<= 20`-line receipt (`landing_status` + `acceptance_verdict` + `block_cause`), and cycle accounting all live in [host-integrator.md](./host-integrator.md).
 
 ## 4. VCS Command Matrix (Git vs SVN)
+
+### Mode A execution, waiting & micro-rework
+
+- **Step 3 Workers and Step 4.5 Host-Integrators**: primary wait is a background shell command, `ai-bridge-wait --job-id <id...> --mode any|all --timeout-sec ...` (choose `any` or `all`), giving zero-token <1s wakeup. Exit `0` means the wait condition was met, including `unsettled`, `corrupt`, or `needs_reconcile`; it does not imply job success. Exit `124` means timeout; `2` means invalid input or missing/unreadable receipt. After wakeup, call `*_task_status(job_id, wait_sec=0)` once per completed ID to reconcile (especially `needs_reconcile`) and read compact results; never treat unsettled/unknown work as safe to clean up.
+- **Fallback** when `ai-bridge-wait` is unavailable: poll `*_task_status(job_id, wait_sec=90..120)`. NEVER read/cat/grep raw undocumented state files under `~/.local/state/ai-bridge-mcp/` directly. `stage`, `stage_progress`, and `command_category` supply structured heartbeat; graceful cancellation is described in host-integrator.md §1.9.
+- **Step 4 P0/P1 micro-rework**: `*_task_start(repo_path=..., prompt=..., resume_worktree=..., expected_digest=...)` reuses an owned idle worktree. Supply both resume parameters; omit `base_ref`, `branch_name`, and `worktree_root`, retain `keep_worktree=true`, and never widen manifest `allowed_paths`. Save `prior_digest` and pre-resume `snapshot_ref`; final results add `delta_files` (up to 200) and full `delta_files_count`. Re-review via `*_review(cwd=..., since_snapshot=<snapshot_ref>, expected_digest=<new candidate_digest>)` or `*_review_start(...)`; `since_snapshot` excludes `base`, `commit`, and `uncommitted`. Snapshot refs under `refs/ai-bridge-snap/` reject symbolic refs and use a zero-OID creation guard; `worktree_cleanup` removes owned snapshot refs automatically.
+- **Async reviews**: `*_review_start` detaches a read-only review without creating a worktree. Use the same wait/status/cancel tools; its default timeout is 600s (maximum 900s), avoiding the 150s synchronous RPC budget without silently lowering effort.
+
 
 Discover the root (`git rev-parse --show-toplevel` / `svn info`) and the actual target branch dynamically; never assume `main`.
 
