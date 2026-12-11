@@ -115,24 +115,28 @@ def manifest_path(path):
 
 
 def owned_worktree_path(cwd):
-    """Find an owned worktree from any directory inside it, including subdirectories."""
+    """Find an owned worktree from any directory inside it, including subdirectories and nested repos."""
     try:
-        root = Path(git(cwd, 'rev-parse', '--show-toplevel')).resolve()
-    except (BridgeError, OSError, subprocess.TimeoutExpired):
+        cur = Path(cwd).resolve()
+    except OSError:
         return None
-    mp = manifest_path(root)
-    if not mp.exists() or mp.is_symlink():
+    if not cur.is_dir():
         return None
-    try:
-        record = json.loads(mp.read_text())
-        if (not isinstance(record, dict) or record.get('worktree_path') != str(root)
-                or record.get('state') not in ('active', 'in_use', 'unsettled')
-                or not isinstance(record.get('repo_path'), str)):
-            raise BridgeError('invalid worktree ownership manifest')
-        verify_registered_branch(record['repo_path'], root, branch(record.get('branch_name')))
-    except (OSError, ValueError, TypeError, KeyError) as exc:
-        raise BridgeError('invalid worktree ownership manifest') from exc
-    return root
+    for root in (cur, *cur.parents):
+        mp = manifest_path(root)
+        if not mp.exists() or mp.is_symlink():
+            continue
+        try:
+            record = json.loads(mp.read_text())
+            if (not isinstance(record, dict) or record.get('worktree_path') != str(root)
+                    or record.get('state') not in ('active', 'in_use', 'unsettled')
+                    or not isinstance(record.get('repo_path'), str)):
+                raise BridgeError('invalid worktree ownership manifest')
+            verify_registered_branch(record['repo_path'], root, branch(record.get('branch_name')))
+        except (OSError, ValueError, TypeError, KeyError) as exc:
+            raise BridgeError('invalid worktree ownership manifest') from exc
+        return root
+    return None
 
 
 def lease_path(path):

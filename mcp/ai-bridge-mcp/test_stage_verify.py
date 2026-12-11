@@ -754,6 +754,40 @@ class StageVerifyTests(_Fixture):
         self.assertTrue(receipt['verify_mutation_detected'])
         self.assertFalse(receipt['ok'])
 
+    def test_verify_forbids_remote_write_actions_and_aligns_contract(self):
+        repo, _ = self.repo()
+        for bad in (['push'], ['remote-deploy'], ['credentialed', 'remote-deploy']):
+            with self.subTest(actions=bad), mock.patch.object(jobs, '_launch_worker') as launch:
+                with self.assertRaisesRegex(runner.BridgeError, 'verify forbids remote write actions'):
+                    server.execute('codex_land_full_access', dict(
+                        prompt='verify', repo_path=str(repo), run_kind='verify', authorized_actions=bad))
+                launch.assert_not_called()
+        with mock.patch.object(jobs, '_launch_worker') as launch:
+            row = server.execute('codex_land_full_access', dict(
+                prompt='verify', repo_path=str(repo), run_kind='verify',
+                authorized_actions=['credentialed', 'load-test']))
+        self.assertEqual(row['authorized_actions'], ['credentialed', 'load-test'])
+        launch.assert_called_once()
+        self.assertIn('Remote writes', server.VERIFY_CONTRACT)
+        self.assertIn('already-merged worktrees', server.VERIFY_CONTRACT)
+
+    def test_progress_supports_top_level_os_alias_state_dir(self):
+        if not Path('/tmp').is_symlink():
+            self.skipTest('/tmp is not a top-level OS symlink on this host')
+        with tempfile.TemporaryDirectory(prefix='ai-bridge-tmp-alias-', dir='/tmp') as raw_tmp:
+            unnormalized_state = Path('/tmp') / Path(raw_tmp).name / 'state'
+            with mock.patch.object(runner, 'STATE', unnormalized_state), \
+                    mock.patch.object(worktree, 'STATE', unnormalized_state):
+                pdir = runner.private_dir(jobs.progress_dir(self.jid))
+                pfile = pdir / 'progress.json'
+                pfile.write_text('{"stage":"alias_ok","progress":88}')
+                for env_val in (str(pfile), str(unnormalized_state / 'progress' / self.jid / 'progress.json')):
+                    with mock.patch.dict(os.environ, {'AI_BRIDGE_PROGRESS_FILE': env_val}):
+                        self.assertEqual(runner._validated_progress_dir(), pdir)
+                self.assertEqual(jobs.read_progress_file(self.jid), {'stage': 'alias_ok', 'stage_progress': 88})
+                jobs._clear_signals(self.jid)
+                self.assertFalse(pdir.exists())
+
 
 class AsyncStageVerifyTests(_Fixture):
     """Always discovered on Host; no opt-in environment variable or ps-based skip."""

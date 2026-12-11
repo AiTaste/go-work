@@ -241,14 +241,29 @@ def private_dir(path):
     return cur
 
 
+def _resolve_top_os_alias(path):
+    """Resolve only a top-level OS symlink (e.g. /tmp -> /private/tmp); never follow deeper links."""
+    path = Path(path)
+    if not path.is_absolute() or '..' in path.parts:
+        raise BridgeError('state directory must be absolute')
+    parts = path.parts[1:]
+    if not parts:
+        raise BridgeError('state directory must not be root')
+    top = Path(path.anchor) / parts[0]
+    try:
+        if stat.S_ISLNK(os.lstat(str(top)).st_mode):
+            top = Path(os.path.realpath(str(top)))
+    except OSError:
+        pass
+    return top.joinpath(*parts[1:])
+
+
 def _open_progress_dir(job_id=None):
-    """Pin the private STATE/progress[/job] directory without following links."""
+    """Pin the private STATE/progress[/job] directory without following user-level links."""
     if job_id is not None and (not isinstance(job_id, str) or not re.fullmatch(r'[a-f0-9]{32}', job_id)):
         raise BridgeError('invalid job_id')
     flags = os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW | os.O_CLOEXEC
-    state = Path(STATE)
-    if not state.is_absolute():
-        raise BridgeError('state directory must be absolute')
+    state = _resolve_top_os_alias(STATE)
     fd = os.open('/', flags)
     components = (*state.parts[1:], 'progress', *((job_id,) if job_id is not None else ()))
     try:
@@ -301,10 +316,16 @@ def _validated_progress_dir():
     raw = os.environ.get('AI_BRIDGE_PROGRESS_FILE')
     if not raw:
         return None
-    path = Path(raw)
-    expected = Path(STATE) / 'progress'
-    if (not path.is_absolute() or path.name != 'progress.json' or path.parent.parent != expected
-            or str(path) != raw or not re.fullmatch(r'[a-f0-9]{32}', path.parent.name)):
+    raw_path = Path(raw)
+    if not raw_path.is_absolute() or str(raw_path) != raw or '..' in raw_path.parts:
+        return None
+    try:
+        path = _resolve_top_os_alias(raw_path)
+        expected = _resolve_top_os_alias(STATE) / 'progress'
+    except BridgeError:
+        return None
+    if (path.name != 'progress.json' or path.parent.parent != expected
+            or not re.fullmatch(r'[a-f0-9]{32}', path.parent.name)):
         return None
     try:
         fd = _open_progress_dir(path.parent.name)

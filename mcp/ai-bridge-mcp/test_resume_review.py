@@ -683,6 +683,42 @@ class ReviewTests(Fixture):
         self.assertEqual(jobs.view(data)['error'], 'supervisor exited')
         self.assertEqual(jobs.view(data)['review'], 'receipt')
 
+    def test_nested_git_repo_inside_owned_worktree_still_leases_outer_worktree(self):
+        repo, _, rec, path = self.candidate()
+        nested = path / 'nested-repo'
+        nested.mkdir()
+        subprocess.check_call(['git', '-C', str(nested), 'init'], stdout=subprocess.PIPE, stderr=subprocess.PIPE)
+        subprocess.check_call(['git', '-C', str(nested), 'config', 'user.email', 't@local'])
+        subprocess.check_call(['git', '-C', str(nested), 'config', 'user.name', 'T'])
+        (nested / 'file.txt').write_text('hello\n')
+        subprocess.check_call(['git', '-C', str(nested), 'add', 'file.txt'])
+        subprocess.check_call(['git', '-C', str(nested), 'commit', '-m', 'init'], stdout=subprocess.PIPE, stderr=subprocess.PIPE)
+        self.assertEqual(worktree.owned_worktree_path(nested), path)
+        # Exclusive cleanup lease must reject both async and sync reviews targeting the nested repo.
+        with worktree.hold_lease(path, exclusive=True):
+            with self.assertRaisesRegex(runner.BridgeError, 'leased'):
+                server.execute('codex_review_start', {'cwd': str(nested)})
+            with self.assertRaisesRegex(runner.BridgeError, 'leased'):
+                server.execute('codex_review', {'cwd': str(nested)})
+        # Active async review targeting the nested repo must block outer cleanup.
+        def fake_launch(jid, data, payload, engine):
+            data.update(worker_pid=999999, worker_identity='fixture')
+            jobs.atomic(jobs.job_path(jid), data)
+        with mock.patch.object(jobs, '_launch_worker', side_effect=fake_launch), \
+                mock.patch.object(jobs, '_reconcile_for_dispatch', side_effect=lambda jid: jobs.load(jid)):
+            started = server.execute('codex_review_start', {'cwd': str(nested)})
+            self.assertEqual(jobs.load(started['job_id'])['owned_worktree'], str(path))
+            with self.assertRaisesRegex(runner.BridgeError, 'active or unsettled'):
+                worktree.cleanup(str(repo), str(path), rec['branch_name'])
+        # Synchronous review targeting the nested repo must also hold the outer shared lease.
+        def fake_run(context, contract, cancel=None):
+            with self.assertRaisesRegex(runner.BridgeError, 'leased'):
+                worktree.cleanup(str(repo), str(path), rec['branch_name'])
+            return dict(ok=True, review='ok')
+        with mock.patch.object(jobs, 'run_review', side_effect=fake_run):
+            res = server.execute('codex_review', {'cwd': str(nested)})
+        self.assertTrue(res['ok'])
+
     def test_async_review_delta_receipt_and_native_sync_codex_scope(self):
         _, _, rec, path = self.candidate()
         snap = self.resumed(rec)

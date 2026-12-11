@@ -42,6 +42,7 @@ DEFAULT_MAX_CONCURRENT = 8
 HARD_MAX_CONCURRENT = 32
 RECENT_INDEX_LIMIT = 64
 LAND_ACTIONS = ('push', 'remote-deploy', 'load-test', 'physical-device', 'credentialed')
+VERIFY_FORBIDDEN_ACTIONS = ('push', 'remote-deploy')
 LAND_MAX_TIMEOUT = 7200
 LAND_MAX_CANDIDATES = 16
 APPROVAL_TTL = 24 * 3600
@@ -1279,6 +1280,8 @@ def start_land(engine, arguments, contract):
     if not isinstance(actions, list) or any(a not in LAND_ACTIONS for a in actions):
         raise runner.BridgeError('authorized_actions entries must be one of: ' + ', '.join(LAND_ACTIONS))
     actions = sorted(set(actions))
+    if verify and any(a in VERIFY_FORBIDDEN_ACTIONS for a in actions):
+        raise runner.BridgeError('verify forbids remote write actions: ' + ', '.join(VERIFY_FORBIDDEN_ACTIONS))
     repo = worktree.repository(arguments['repo_path'])
     job_id = uuid.uuid4().hex
     with dispatch_locked():

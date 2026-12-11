@@ -43,10 +43,13 @@ LAND_CONTRACT = ('FULL-ACCESS HOST LANDING (NO SANDBOX, operator opt-in). Land e
                  'checks, harness_fixes, key_metrics, artifact_paths, docs_updated, blockers_or_anomalies.')
 VERIFY_CONTRACT = ('FULL-ACCESS HOST VERIFY-ONLY (NO SANDBOX, operator opt-in). Run verification against the '
                    'existing repository HEAD and tracked working tree. Zero candidates and zero approvals are '
-                   'required. Do not merge, commit, change branches, modify tracked files or index flags, or clean '
-                   'up worktrees. Keep local verification artifacts untracked or ignored. HEAD and tracked-tree '
-                   'mutations will be flagged as violations, including assume-unchanged and skip-worktree flags. '
-                   'Only perform external actions explicitly listed as authorized below. Never print or read '
+                   'required. Do not merge, commit, change branches, or modify tracked files or index flags; '
+                   'only ownership-checked cleanup of idle, already-merged worktrees under the landing lock is '
+                   'permitted (never remove unmerged or active worktrees). Keep local verification artifacts '
+                   'untracked or ignored. HEAD and tracked-tree mutations will be flagged as violations, '
+                   'including assume-unchanged and skip-worktree flags. Remote writes (git push, remote deploy, '
+                   'quota/grant mutation, or service restart) are strictly forbidden; only perform read-only or '
+                   'diagnostic external actions explicitly listed as authorized below. Never print or read '
                    'credentials. Do not invoke other AI tools, spawn agents, or use MCP bridges. '
                    'Honor AI_BRIDGE_PAUSE_FILE by stopping at a safe boundary; publish structured stages to '
                    'AI_BRIDGE_PROGRESS_FILE. Report run_kind: verify, checks, artifacts and blockers.')
