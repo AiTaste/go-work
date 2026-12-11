@@ -4,8 +4,8 @@ description: >-
   Leader-Worker orchestration for multi-round engineering: 5-table cross-session
   handoff, vertical-slice decomposition, parallel isolated Workers (Git or SVN;
   native subagents or the ai-bridge-mcp cross-model bridge), risk-triggered
-  second review, and 3-block closeout. Use when the user runs /go-work, a
-  handoff prompt names go-work, or the user asks for multi-round Leader-Worker
+  second review, native /go-work retro, and 3-block closeout. Use when the user
+  runs /go-work, a handoff prompt names go-work, or asks for multi-round Leader-Worker
   orchestration; ordinary edits finishable in one session do not need it.
 ---
 
@@ -18,6 +18,8 @@ Schemas, playbooks, and closeout templates live in [references/workflow-template
 ## Fast Paths & Rule Precedence
 
 - **Start simple**: do a single-file fix, quick question, or isolated task finishable in under ~10 minutes directly in one session, without multi-track orchestration.
+- **Retro Mode**: `/go-work retro`, an explicit retro request, or acceptance of the Block 1 nudge runs the §5 Native Retro Playbook.
+  Diagnose first; edit only selected engineering environment, deterministic checks, and 5-table navigation improvements, never business feature code.
 - **Read-only fast path**: for purely read-only goals (security audit, architecture review, research report) with no tracked source edits, use non-worktree read-only calls (`*_ask` / `*_review` in Mode A, read-only subagents in Mode B). Return findings directly, or save notes only under VCS-ignored `local/`. Skip `git worktree`s, Host commit/merge, and table creation.
 - **Untrusted repository gate**: when the code is not the user's own or otherwise trusted (third-party PR, unfamiliar open-source repo, code under audit), default to the read-only fast path; when trust is unclear (e.g., a freshly cloned third-party repo), ask the user once. Running repository code on the host (native tests/builds in Mode B workspaces, the Step 4.5 Host-Integrator, or `mcp-full`) needs the user's explicit confirmation this session. In Mode A on untrusted code, call only `codex` / `claude` bridge tools (`agy`, `opencode`, and `deepseek` cannot seal workspace hooks/configs) and keep write-network and full-access off; if no such bridge is loaded, use native read-only subagents or ask the user.
 - **Unattended (AFK) session**: active only when the user says so in this session's instructions (e.g., a `/goal` prompt saying they are away or asleep); no config key or repository file can enable it, and it ends with the session. While active:
@@ -65,12 +67,12 @@ Schemas, playbooks, and closeout templates live in [references/workflow-template
    - Require a **Git** repo (`*_task_start` uses `git worktree`). On an SVN-only repo, say so and switch to Mode B.
    - Workers may be unable to write shared `.git/worktrees/.../index.lock`: they leave clean uncommitted edits, and commit/merge/push happens at Host landing (Step 4.5 or Block 2).
    - Codex write sandboxes are **offline by default**. Pass `AI_BRIDGE_CODEX_WRITE_NETWORK=1` at MCP registration only when the user confirms Worker tests need loopback sockets (e.g., `127.0.0.1` HTTP/RPC/Playwright), and say that it also permits outbound network.
-2. **Mode B**: check for native subagent tools. If available, run disjoint tracks in parallel; otherwise state the fallback and run tracks sequentially in isolated workspaces.
+2. **Mode B**: check for native subagent tools. If available, run disjoint tracks in parallel; otherwise run sequentially in isolated workspaces. CLI capabilities & flag notes: §4.
 3. **Runtime Failure & Human-Confirmed Fallback Gate**: when a Worker CLI, model, MCP bridge, or native subagent becomes unusable (quota exhausted / rate-limited, auth expired, model unavailable, MCP disconnected or failing, required background process missing), **STOP and ask the human** using the playbook in §0c:
    - Preserve state: settle already-running tracks, keep every worktree output intact, and report what failed, what is done, and what remains.
    - Offer options via the selector UI: (a) switch Worker engine/model; (b) native single-tool execution in an isolated workspace for **this session only**; (c) pause, still running Step 4 review & handoff on completed tracks; (d) wait while the human fixes auth/quota/MCP, then retry.
    - Hard guardrails: no blind retry loops burning cap or tokens. No silent downgrade (Leader editing business code, substituting a weaker model/tool, or pretending a second review passed). Leave `~/.config/go-work/config.json` unchanged for temporary fallbacks unless the user asks to make the change permanent.
-4. **Decomposition toolkit**: the built-in rules in §2 are sufficient. Use locally installed `ask-matt` skills if present; never require or auto-install external skill repositories.
+4. **Decomposition toolkit**: §2 vertical-slice, tight-red-loop, and deep-module rules are 100% self-contained; no external decomposition skill is required.
 
 ### 4. VCS
 
@@ -138,7 +140,7 @@ Every Worker brief specifies:
 
 Execute by mode (models and timeout from config):
 - **Mode A**: launch ready disjoint tracks via `*_task_start` with `model`, `reasoning_effort` / `effort`, `timeout_sec` (default `1680`), `keep_worktree=true`, `branch_name="ai-bridge/<track>"` (`ai-bridge/<topic>/<track>` when several topics share the repo), `allowed_paths=[...]`. Respect MCP concurrent RPC limits, with no fixed job cap. Poll `*_task_status(job_id, wait_sec=...)`: up to `120`; use `25` for quick jobs, `90–120` for long Worker/Host-Integrator jobs to cut polling rounds.
-- **Mode B**: isolate via `git worktree`, or an SVN strategy from §4; coordinate through native subagents, or sequentially without them.
+- **Mode B**: use §4 native worktree paths, ownership metadata, session branches, and table locks (or SVN isolation); coordinate through native subagents, or sequentially without them.
 
 Settlement rules:
 - **Checkpoint on dispatch**: on multi-round work, record each wave's `job_id` / `branch_name` / `worktree_path` / `base_sha` / `allowed_paths` / blocking dependencies in Table 4 right after dispatch (once `local/` is verified), so a crash still leaves recoverable state.
@@ -168,7 +170,7 @@ Settlement rules:
   - Default **1 fix-and-reverify cycle per track**; allow a 2nd only for an unresolved security/data-loss P0, then escalate to the user.
   - A Worker that exited with 0 file edits through early hesitation or a pre-launch block counts as a wasted call, not as the track's remediation cycle.
 - **Cleanup ownership**:
-  - `worktree_cleanup` is for superseded/discarded unmerged workspaces, only after the job is confirmed terminal and every needed edit, log, or failure evidence has been carried over.
+  - Discard only terminal workspaces after carrying over every needed edit, log, and failure receipt: Mode A `worktree_cleanup`; Mode B ownership-checked native cleanup (§4).
   - Keep every unmerged GO candidate until the Host has merged it. The Host removes merged worktrees itself (`git worktree remove <path> && git branch -d <branch>`); the Leader stays off `worktree_cleanup` while landing runs.
 
 **Done when**: every kept track has an explicit GO (or a documented conditional GO / escalation) verified across its full file surface.
@@ -203,10 +205,10 @@ Read §3 before writing the closeout.
 2. Refresh **Table 4** (after verifying `local/` is ignored & untracked) with:
    - exact baseline commit/revision, ready track paths, `candidate_digest` and `content_digest` when present (Step 4 review/task receipt), verified numbers, review verdicts (Full vs Scoped/Partial);
    - a 1-line `round_metrics` (`calls_used`, `elapsed`, `rework_count`, `review_p0p1_caught`, `split_conflicts`);
-   - the active Table 5 pointer and `rounds_since_retro` (+1 each round; reset to 0 after `/retro`);
+   - the active Table 5 pointer and `rounds_since_retro` (+1 each round; reset to `0` after §5 Native Retro Playbook, recording `last_retro_summary`);
    - `local/<phase>-criteria.json` statuses bound to fresh evidence, reverting `passing` on regression.
    - Skip Table 4 on one-off read-only audits answered in chat with no persistent handoff state.
-3. **`/retro` nudge**: add one line to Block 1 when any trigger fires: a milestone reaches sign-off; the round hit a timeout, unresolved blocker, or avoidable environment/rule friction; or `rounds_since_retro >= 5` (or after a major model upgrade).
+3. **`/go-work retro` nudge**: add one line to Block 1 when any trigger fires: a milestone reaches sign-off; the round hit a timeout, unresolved blocker, or avoidable environment/rule friction; or `rounds_since_retro >= 5` (or after a major model upgrade). Acceptance runs §5; completion resets the counter and clears the nudge.
 4. Output the applicable blocks in strict order (contents: §3), distinguishing **round handoff complete** from **final delivery complete** (after Host merge & verification receipts):
    - **Block 1 — 【Plain-Language Summary / 简明汇报】**: always.
    - **Block 2 — 【Privileged Host Landing Prompt / 宿主收尾 Prompt】**: only when unmerged code/worktrees remain outside this session's write/release privileges, a Host-Integrator aborted or is disabled, or human-only steps (credentials, physical devices, production deploy) remain. Omit when already landed & verified (user-approved direct execution or Step 4.5) or on pure read-only audits.
