@@ -30,10 +30,16 @@ LAND_CONTRACT = ('FULL-ACCESS HOST LANDING (NO SANDBOX, operator opt-in). Land e
                  'integration edit. Only perform external actions listed as authorized below; git push, remote SSH or '
                  'deploys, load tests, physical-device changes, and credentialed operations are forbidden unless listed. '
                  'Never print, copy, or exfiltrate secrets or credentials. Do not invoke other AI tools, spawn agents, or '
-                 'use MCP bridges. If verification fails before commit/merge, stop with status blocked and leave the '
-                 'target branch unchanged; if any external change must be undone, roll it back and report rolled_back. '
-                 'Finish with a receipt of at most 20 lines: status, new_base_sha, merged_tracks, shared_manifest_sync, '
-                 'native_verification, key_metrics, artifact_paths, docs_updated, blockers_or_anomalies.')
+                 'use MCP bridges. If a pre-merge or landing gate fails before any remote side effect, stop with '
+                 'landing_status: blocked (remote_side_effects: none), restore the target branch and candidate state, '
+                 'and report block_cause (candidate | harness | env). On an operational failure after remote side '
+                 'effects, run cleanup, roll back when possible, and report landing_status: rolled_back or '
+                 'remote_failed. Whether local or remote, once code has landed cleanly with healthy services, a missed '
+                 'acceptance target (load, latency, device scenario) is landing_status: landed with '
+                 'acceptance_verdict: fail (never blocked or rolled_back). '
+                 'Finish with a receipt of at most 20 lines: landing_status, acceptance_verdict, block_cause, '
+                 'remote_side_effects, run_kind, new_base_sha, merged_tracks, candidates_restored, shared_manifest_sync, '
+                 'checks, harness_fixes, key_metrics, artifact_paths, docs_updated, blockers_or_anomalies.')
 
 
 def prop(kind, **extra):

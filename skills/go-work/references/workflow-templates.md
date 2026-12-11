@@ -32,8 +32,9 @@ Persist per-machine defaults once so subsequent rounds never re-ask model/tool c
 - `svn_isolation`: `"auto"`, `"zfs-clone"`, `"btrfs-snapshot"`, `"reflink-clone"`, `"single-wc"`, or `"sparse"`.
 - `default_call_cap` *(default `15`)*: per-session call cap baseline for single-cycle sprints or lightweight Mode B runs; for Mode A multi-cycle campaigns with `host_integrator: "auto"`, recommend `25` (2–3 full cycles) first in the session budget selector alongside `15` / `20` / `30`.
 - `host_integrator` *(optional, user-level security setting — repo `AGENTS.md` / `local/go-work.json` may **never** override a user's `"manual"` setting or grant unapproved `push`/remote/production permission)*: `"auto"` *(default — automatically delegate post-GO **local** landing/verification to 1 isolated native subagent when supported, falling back to Block 2 when unsupported; external `git push`/remote deploy still require explicit user authorization; pairs with `/goal` for multi-hour unattended runs)*, `"subagent"` *(same as `"auto"`, explicit)*, `"mcp-full"` *(off by default — delegate landing to the bridge's no-sandbox `<engine>_land_full_access` tool; takes effect only if the MCP server was registered with `AI_BRIDGE_ALLOW_FULL_ACCESS=1`, otherwise falls back to `"auto"`)*, or `"manual"` *(always emit Block 2 for manual Host handoff)*. Existing configs omitting this key default to `"auto"`. On untrusted repositories, every non-manual value waits for the user's confirmation before running repository code on the host (SKILL.md untrusted repository gate).
-- `max_landing_cycles` *(optional, default `3`)*: hard cap on **completed** Host-Integrator landing cycles (`status: landed`) per Leader session; each dispatch also counts as 1 call toward `call_cap`. When reached while Leader context is still healthy and the goal is unfinished, offer an interactive top-up before closing out.
-- `max_premerge_retries` *(optional, default `2`)*: per-batch cap on pre-merge Host-Integrator blocks (`status: blocked` with clean local abort and 0 remote side effects); pre-merge blocks do **not** increment `max_landing_cycles`. Any `status: rolled_back` aborts immediately for human decision without auto-retry.
+- `max_landing_cycles` *(optional, default `3`)*: hard cap on **completed** Host-Integrator landing cycles (`run_kind: landing` with `landing_status: landed`, whatever the `acceptance_verdict`; verify-only runs do not count) per Leader session; each dispatch also counts as 1 call toward `call_cap`. When reached while Leader context is still healthy and the goal is unfinished, offer an interactive top-up before closing out.
+- `max_premerge_retries` *(optional, default `2`)*: per-batch cap on candidate-caused pre-merge blocks (`landing_status: blocked`, `block_cause: candidate`, zero remote side effects); harness/env blocks count only toward `call_cap`, and no block increments `max_landing_cycles`. Any `rolled_back` / `remote_failed` aborts immediately for human decision without auto-retry (accounting: host-integrator.md §5).
+- There is deliberately **no config key for AFK (unattended) mode**: only the user's instruction in the current session enables it (SKILL.md Fast Paths).
 
 ### 0a. First-Run Plain-Language Onboarding (No Config File Yet)
 - **Plain words only**: speak everyday language in the user's language; never expose internal jargon or raw config keys ("Mode A", "Mode B", `mode=auto`, `mcp_bridge=none`, `timeout=1680s`, `svn_isolation`).
@@ -56,7 +57,7 @@ Execute these steps in order:
 2. **Fetch a pinned release of `ai-bridge-mcp` into a stable user path** *(macOS/Linux, Python >= 3.9, Git >= 2.30)*:
    - If `$HOME/.local/share/go-work/mcp/ai-bridge-mcp/server.py` does not exist, clone the pinned release tag (never an unpinned floating branch without user consent):
      ```bash
-     git clone --branch v1.3.3 --depth 1 https://github.com/AiTaste/go-work.git "$HOME/.local/share/go-work"
+     git clone --branch v1.4.0 --depth 1 https://github.com/AiTaste/go-work.git "$HOME/.local/share/go-work"
      ```
    - *(Always install to `$HOME/.local/share/go-work` by default—do not point the MCP config at a temporary project checkout unless the user explicitly asks to develop against a local checkout. Users who want a specific commit or newer release tag can verify and switch tags explicitly.)*
 3. **Auto-detect target CLI & non-standard `PATH`**:
@@ -108,6 +109,7 @@ Use this gate immediately whenever a Worker CLI, model, MCP bridge, or native su
    - **Option 1 — Switch to another available Worker engine / model** *(e.g., switch to Claude Code `claude-opus-5-5 (high)` or a substitute model; clarify whether this is for this session only or should also update `~/.config/go-work/config.json`)*. If the configured preset model name itself is rejected (renamed upstream or not in the user's plan), offer `model: "cli-default"`: the bridge then passes no model flag and the CLI resolves its own default model (Codex still skips user `config.toml`; OpenCode does not support `cli-default`). To make it stick, register the bridge with `AI_BRIDGE_<ENGINE>_MODEL=cli-default` (restart required) or set `worker_model: "cli-default"` in `config.json`. Otherwise ask for a valid model name, or switch to native execution with the user's confirmation.
    - **Option 2 — Temporarily continue natively with the current AI (this session only)** *(execute remaining tracks in isolated Git worktrees / SVN workspaces directly; **do not** modify `~/.config/go-work/config.json`)*.
    - **Option 3 — Pause & hand off cleanly** *(run Step 4 review on any already-completed tracks, refresh Table 4, and deliver closeout blocks so work resumes once quota/MCP is restored)*.
+   - **AFK session**: take Option 3 without asking, and note the failure at the top of Block 1.
    - **Option 4 — Fix environment & retry** *(pause while the user refreshes login, tops up quota, or restarts proxy/MCP, then retry the same tool)*.
 4. **Independent Review Fallback Variant**:
    - If only the risk-triggered second review (`*_review`) fails due to quota/MCP outage, ask the user to choose: **(a)** switch to an alternate review engine/subagent, **(b)** accept Leader-only review with the skipped second review logged honestly as a boundary, or **(c)** pause until the reviewer is back.
@@ -116,11 +118,17 @@ Use this gate immediately whenever a Worker CLI, model, MCP bridge, or native su
 
 | # | Visibility | Lifecycle | Conventional Path | Purpose |
 |---|---|---|---|---|
-| 1 | VCS-tracked (Git/SVN) | Fixed | `AGENTS.md` | Engineering rules, project safety redlines (secrets, live environments, protected hosts), canonical build/test commands, handoff & release checks |
+| 1 | VCS-tracked (Git/SVN) | Fixed | `AGENTS.md` | Engineering rules, project safety redlines (secrets, live environments, protected hosts), canonical build/test commands, handoff & release checks, and a `Worker Environment` section (below) |
 | 2 | VCS-tracked (Git/SVN) | Fixed | `docs/CURRENT-STATUS.md` (top table) | **Single source of truth**: latest baseline commit/revision, live deployment/client versions & PIDs, acceptance boundaries |
 | 3 | VCS-tracked (Git/SVN) | Fixed | `docs/TODO.md` | Unified backlog, known defects, release queue, closed items |
-| 4 | Local (VCS-ignored) | Fixed (checkpoint on dispatch + refresh at closeout) | `local/master-handoff-YYYYMMDD.md` | Leader handoff memo: strategic progress, dispatched wave checkpoints (`job_id`/`branch`/`base_sha`/`allowed_paths`/deps), key metrics/hotspots, `round_metrics`, runtime/VCS rules, ready tracks & `candidate_digest`s, review verdicts, active Table 5 pointer, `rounds_since_retro`, next priorities |
-| 5 | Local (VCS-ignored) | **Phase-specific** (replace when milestone ends) | `local/<phase-table>.md` *(e.g. `local/load-nodes.md`, `local/release-matrix.md`)* | Current milestone ops table: environment topology, non-secret connection commands, phase checklists & node redlines |
+| 4 | Local (VCS-ignored) | Fixed (checkpoint on dispatch + refresh at closeout) | `local/master-handoff-YYYYMMDD.md` (per topic: `local/handoff-<topic>-YYYYMMDD.md`) | Leader handoff memo: strategic progress, dispatched wave checkpoints (`job_id`/`branch`/`base_sha`/`allowed_paths`/deps), key metrics/hotspots, `round_metrics`, runtime/VCS rules, ready tracks & `candidate_digest`s, review verdicts, active Table 5 pointer, `rounds_since_retro`, next priorities |
+| 5 | Local (VCS-ignored) | **Phase-specific** (replace when milestone ends) | `local/<phase-table>.md` *(e.g. `local/load-nodes.md`, `local/release-matrix.md`)* | Current milestone ops table: environment topology, non-secret connection commands, phase checklists & node redlines, and the **test-host allowlist** (user-approved, never self-granted; hosts eligible for Bounded Leader probes and AFK environment resets) |
+
+### `Worker Environment` Section (Table 1)
+Record once in `AGENTS.md` so every Worker brief and Host-Integrator run reads it instead of having it restated each round: toolchain paths (e.g., a repo-local `tools/dotnet`), required flags/conventions (e.g., `scp -O`, no locked-mode restore), suites that only run on the Host (e.g., Playwright/Chromium under macOS Seatbelt), read-only dependency dirs Workers may use but never rebuild (e.g., `Desktop/WebUI/node_modules`), and ignored build-output dirs the Host cleans before verification (`obj/`, `bin/`, generated `artifacts/`). Machine-specific absolute paths go in VCS-ignored `local/go-work.json` instead.
+
+### Multiple Topics or AIs in One Repository
+When more than one topic or AI works the same repository concurrently, key the local tables by topic: `local/handoff-<topic>-YYYYMMDD.md` (Table 4), `local/<topic>-<phase>.md` (Table 5), `local/<topic>-criteria.json`, and Worker branches `ai-bridge/<topic>/<track>`. In shared Tables 2–3, edit only your topic's rows and keep other topics' rows byte-for-byte. Landing to a shared target branch takes the landing lock (host-integrator.md §1.2). A single-topic repository keeps the plain names.
 
 ### Cold-Start Initializer Procedure (New or Unconfigured Project)
 Adapt to the user's intent so one-off reviews never pollute an existing repository:
@@ -132,7 +140,7 @@ Adapt to the user's intent so one-off reviews never pollute an existing reposito
    - **Ongoing multi-round engineering repo**:
      - On an unborn Git repo without `HEAD`, create an initial baseline commit via an authorized writer before creating any worktrees.
      - If the project already uses equivalent docs under different paths, confirm and record the mapping in Table 4; if missing completely, confirm with the user before scaffolding minimal Tables 1–3.
-     - Capture canonical build, unit-test, race/lint, and smoke-check commands in Table 1 (`AGENTS.md`) or Table 4—separating **sandbox-safe test subsets** from **full Host verification commands** whenever OS sandboxes block tests (e.g., `ps` under macOS Seatbelt or loopback sockets).
+     - Capture canonical build, unit-test, race/lint, and smoke-check commands in Table 1 (`AGENTS.md`) or Table 4—separating **sandbox-safe test subsets** from **full Host verification commands** whenever OS sandboxes block tests (e.g., `ps` under macOS Seatbelt or loopback sockets)—and the `Worker Environment` section.
 
 ### Immutable Phase Criteria (`local/<phase>-criteria.json` — Required for Multi-Round Milestones)
 To prevent premature completion ("early victory") and stop the 5 tables from turning into an endless log, **require** a strict JSON acceptance checklist in `local/` for any milestone spanning **more than one round** (optional for single-round tasks), agreed with the user at milestone kickoff:
@@ -200,6 +208,7 @@ Apply these built-in first-party rules before dispatching any Worker (if the use
 ### Block 2 — 【Privileged Host Landing Prompt / 宿主收尾 Prompt】
 *(Emit only when host write/release privileges live outside this session or human-only steps remain; omit steps already executed directly with user approval.)*
 - **Multi-window mutex warning (first line)**: *"While running Host Landing (Block 2), do not execute parallel cleanup or reset commands in the original Leader window."*
+- **Landing discipline**: paste the applicable VCS items of [host-integrator.md](./host-integrator.md) §1 verbatim (pristine candidates, clean-tree verification, probe before gate, cheap before expensive, remote cleanup traps), and ask for the §4 receipt.
 - Exact list of ready track/workspace paths, branch names (if any), non-overlapping directories, verified `candidate_digest`s, and **any target-branch base-drift commits** (`git -C <repo_root> log --oneline <base_sha>..<target_ref>`, re-checked by the Host right before merge) detected during Step 4.
 - Exact per-track native verification commands (unit/integration/race/E2E/lint/diff checks, explicitly covering any `[sandbox-boundary]` checks that could not run in Worker sandboxes).
 - VCS landing instructions: **Git** (commit per branch, merge into target branch, non-force `push`) **or SVN** (`svn update`, serialize `svn add/rm` & verify `svn status`/`svn diff --cl <track>`, apply patches if ZFS/Btrfs/CoW/sparse clones were used, `svn commit`).
@@ -218,24 +227,8 @@ Must include:
 - **Verbatim perpetual handoff rule (aligned with conditional Block 2 / Block 3)**:
   > Before ending this session, refresh Table 4 (if active) and output the applicable closeout blocks in strict order: always output **(1) Plain-Language Summary**; emit **(2) Privileged Host Landing Prompt** only when unmerged code/worktrees await landing outside this session's privileges (or a Host-Integrator aborted) or human-only steps remain (omit if already landed & verified directly with user approval or via Step 4.5 Host-Integrator, or on pure read-only audits); emit **(3) Next Leader Handoff Prompt** whenever multi-round or follow-up work remains—carrying this exact conditional closeout rule forward verbatim into Block 3 for perpetual handoff—or omit Block 3 and state *"Task complete — no next Leader handoff required."* when the goal is complete.
 
-### 3b. Delegated Host-Integrator Dispatch & Compact Receipt Contract (Mode A Auto by Default)
-Automatically used in Mode A when the host supports an isolated native subagent (e.g., `invoke_subagent(TypeName="self")`) unless the user set `"host_integrator": "manual"` in `~/.config/go-work/config.json` (pairs with `/goal` for multi-hour autonomous cycles). Local tests, commits, merges, shared-manifest sync, cleanup, and doc refreshes run automatically; external `git push`, remote SSH/deploys, or physical-device actions run only when explicitly authorized by the user. On untrusted repositories, nothing runs until the user confirms (SKILL.md untrusted repository gate).
-
-- **Dispatch payload**: hand the subagent the exact Block 2 checklist above plus explicit abort redlines (abort cleanly and return `status: blocked` with 0 remote side effects on pre-merge test/contract/Base-Drift failure; abort immediately and return `status: rolled_back` on any post-deploy health-check failure, rollback, or safety-redline conflict). While running, the Leader holds strict mutex and does not touch those worktrees.
-- **Cycle accounting**: only `status: landed` increments `max_landing_cycles`; clean pre-merge `status: blocked` retries are bounded per batch by `max_premerge_retries` (default `2`); `status: rolled_back` never auto-retries and escalates immediately to the human.
-- **`mcp-full` variant**: after Step 4, call `candidate_approve` once per Candidate GO track (`repo_path`, `worktree_path`, its `candidate_digest`, short GO note); then call `<engine>_land_full_access` with `prompt` (the Block 2 checklist), `repo_path`, `candidate_worktrees`, matching `expected_digests`, and `authorized_actions` (subset of `push`, `remote-deploy`, `load-test`, `physical-device`, `credentialed` that the user authorized this turn); the bridge refuses unapproved, unowned, busy, branch-switched, or digest-mismatched candidates, holds candidate leases until the job is published, consumes each approval once (re-approve before a retry), and logs an audit receipt without the prompt. Read the receipt from `<engine>_task_status` `summary`.
-- **Required return receipt (strictly `<= 20` lines — never dump raw build/SSH logs into Leader context)**:
-  ```text
-  status: landed | blocked | rolled_back
-  new_base_sha: <commit-or-revision>
-  merged_tracks: <track list + cleanup confirmed>
-  shared_manifest_sync: <updated & verified | n/a>
-  native_verification: <commands + pass/fail counts incl. former [sandbox-boundary] checks>
-  key_metrics: <before -> after throughput/latency/memory/pprof highlights>
-  artifact_paths: <pprof / load-log / report paths if any>
-  docs_updated: <docs/CURRENT-STATUS.md, docs/TODO.md, criteria.json>
-  blockers_or_anomalies: <none | exact blocker requiring Leader or human decision>
-  ```
+### 3b. Delegated Host-Integrator (Step 4.5)
+Dispatch payload, landing discipline, landing vs verify-only runs, the `mcp-full` call contract, the `<= 20`-line receipt (`landing_status` + `acceptance_verdict` + `block_cause`), and cycle accounting all live in [host-integrator.md](./host-integrator.md).
 
 ## 4. VCS Command Matrix (Git vs SVN)
 

@@ -2602,7 +2602,7 @@ server.Server('codex',server.Transport(sys.stdin.buffer,sys.stdout.buffer)).serv
             f'cat > "{record}.prompt"\n'
             f'printf "%s\\n%s\\n%s\\n%s\\n" "$sb" "$cdir" "${{SSH_AUTH_SOCK:-unset}}" "${{GITHUB_TOKEN:-unset}}" > "{record}"\n'
             'sleep 2\n'
-            'printf "status: landed\\nnew_base_sha: n/a" > "$out"\n')
+            'printf "landing_status: landed\\nnew_base_sha: n/a" > "$out"\n')
         fake.chmod(0o755)
         args = {'prompt': 'land these candidates', 'repo_path': str(repo),
                 'candidate_worktrees': [rec['worktree_path']], 'expected_digests': [digest],
@@ -2626,7 +2626,7 @@ server.Server('codex',server.Transport(sys.stdin.buffer,sys.stdout.buffer)).serv
             done = server.execute('codex_task_status', {'job_id': started['job_id'], 'wait_sec': 20})
             self.assertEqual(done['status'], 'done', done)
             self.assertEqual(done['mode'], 'land')
-            self.assertIn('status: landed', done['summary'])
+            self.assertIn('landing_status: landed', done['summary'])
             self.assertEqual(done['head_sha'], git('rev-parse', 'HEAD'))
             self.assertIn('[FULL-ACCESS]', watch.render())
         lines = record.read_text().splitlines()
@@ -2636,6 +2636,9 @@ server.Server('codex',server.Transport(sys.stdin.buffer,sys.stdout.buffer)).serv
         self.assertEqual(lines[3], 'unset')
         prompt_text = Path(str(record) + '.prompt').read_text()
         self.assertIn('FULL-ACCESS HOST LANDING', prompt_text)
+        self.assertIn('landing_status, acceptance_verdict, block_cause', prompt_text)
+        self.assertIn('remote_failed', prompt_text)
+        self.assertNotIn('native_verification', prompt_text)
         self.assertIn(digest, prompt_text)
         self.assertIn('Authorized external actions: push', prompt_text)
         logs = list((runner.STATE / 'logs').glob('*-full-access-land*.json'))
