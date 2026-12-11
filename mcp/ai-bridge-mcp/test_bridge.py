@@ -311,14 +311,14 @@ class BridgeTests(unittest.TestCase):
     def test_schema_modes_and_defaults(self):
         # Each engine exposes 6 tools (ask, review, task, task_start, task_status, task_cancel)
         # plus candidate_inspect and worktree_cleanup (+ codex compatibility alias).
-        self.assertEqual(len(server.tools_for('codex')), 9)
-        self.assertEqual(len(server.tools_for('agy')), 8)
-        self.assertEqual(len(server.tools_for('claude')), 8)
-        self.assertEqual(len(server.tools_for('opencode')), 8)
-        self.assertEqual(len(server.tools_for('deepseek')), 8)
-        self.assertEqual(len(server.tools_for('both')), 15)
-        self.assertEqual(len(server.tools_for('claude,deepseek')), 14)
-        self.assertEqual(len(server.tools_for('all')), 33)
+        self.assertEqual(len(server.tools_for('codex')), 10)
+        self.assertEqual(len(server.tools_for('agy')), 9)
+        self.assertEqual(len(server.tools_for('claude')), 9)
+        self.assertEqual(len(server.tools_for('opencode')), 9)
+        self.assertEqual(len(server.tools_for('deepseek')), 9)
+        self.assertEqual(len(server.tools_for('both')), 17)
+        self.assertEqual(len(server.tools_for('claude,deepseek')), 16)
+        self.assertEqual(len(server.tools_for('all')), 38)
         for spec in server.TOOLS:
             p = spec['inputSchema']['properties']
             self.assertFalse(spec['inputSchema']['additionalProperties'])
@@ -364,7 +364,7 @@ class BridgeTests(unittest.TestCase):
             self.assertTrue(spec['annotations']['openWorldHint'])
             self.assertTrue(spec['annotations']['destructiveHint'])
             self.assertIn('NO SANDBOX', spec['description'])
-            self.assertEqual(len(server.tools_for('codex')), 11)
+            self.assertEqual(len(server.tools_for('codex')), 12)
 
     def test_full_access_runner_arguments_and_env_passthrough(self):
         captured = {}
@@ -1089,7 +1089,7 @@ class BridgeTests(unittest.TestCase):
         self.assertEqual(json.loads(p.stdout.readline())['id'], 1)
         request({'jsonrpc': '2.0', 'method': 'notifications/initialized'})
         request({'jsonrpc': '2.0', 'id': 2, 'method': 'tools/list'})
-        self.assertEqual(len(json.loads(p.stdout.readline())['result']['tools']), 8)
+        self.assertEqual(len(json.loads(p.stdout.readline())['result']['tools']), 9)
         p.stdin.close()
         self.assertEqual(p.wait(timeout=5), 0)
         p.stdout.close()

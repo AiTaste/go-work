@@ -31,6 +31,11 @@ TERMINAL = {'done', 'failed', 'timed_out', 'cancelled'}
 ACTIVE_OR_UNSETTLED = {'running', 'unsettled'}
 JOB_ID = re.compile(r'[a-f0-9]{32}\Z')
 SUMMARY_LIMIT = 8000
+RESUME_FIELDS = ('resumed', 'prior_digest', 'prior_content_digest', 'snapshot_ref', 'snapshot_sha')
+REVIEW_FIELDS = ('since_snapshot', 'snapshot_sha', 'delta_files_count', 'candidate_mutated',
+                 'candidate_digest_before', 'candidate_digest_after', 'content_digest_before',
+                 'content_digest_after', 'candidate_scope', 'candidate_base_sha', 'candidate_head_sha',
+                 'candidate_commit_sha')
 DEFAULT_MAX_CONCURRENT = 8
 HARD_MAX_CONCURRENT = 32
 RECENT_INDEX_LIMIT = 64
@@ -394,7 +399,9 @@ def worker_group_state(data):
 
 
 def _has_active_ownership(data):
-    target = (isinstance(data.get('worktree_path'), str) and bool(data['worktree_path'])) or (
+    review_target = (data.get('mode') == 'review' and isinstance(data.get('cwd'), str)
+                     and Path(data['cwd']).is_absolute())
+    target = review_target or (isinstance(data.get('worktree_path'), str) and bool(data['worktree_path'])) or (
         isinstance(data.get('candidates'), list) and any(
             isinstance(c, dict) and isinstance(c.get('worktree_path'), str) and c['worktree_path']
             for c in data['candidates']))
@@ -542,6 +549,172 @@ def _settle_launch_failure(job_id, proc, worker_ident=''):
                            recent_events=(current['recent_events'] + [note])[-8:],
                            updated_at=time.time())
         atomic(job_path(job_id), current)
+    if current.get('resumed') and current['status'] == 'failed' and not current.get('cli_pid'):
+        _rollback_unused_resume(current)
+
+
+def prepare_review(engine, args):
+    """Resolve scope and bind immutable candidate identity before dispatch or CLI launch."""
+    cwd = runner.cwd_path(args['cwd'])
+    if 'since_snapshot' in args and any(key in args for key in ('base', 'commit', 'uncommitted')):
+        raise runner.BridgeError('since_snapshot is mutually exclusive with base, commit and uncommitted')
+    targets = [key for key in ('base', 'commit', 'uncommitted', 'since_snapshot') if args.get(key)]
+    if len(targets) > 1:
+        raise runner.BridgeError('base, commit, uncommitted and since_snapshot are mutually exclusive')
+    model, effort = runner.selection(engine, args.get('model'),
+                                    args.get('reasoning_effort' if engine == 'codex' else 'effort'))
+    timeout = runner.timeout_value(args.get('timeout_sec', 150), 900)
+    target = targets[0] if targets else 'uncommitted'
+    value = None
+    extra = {}
+    if target == 'since_snapshot':
+        ref = worktree.validate_snapshot_ref(args[target])
+        worktree._assert_not_symbolic_ref(cwd, ref)
+        value = worktree.git(cwd, 'rev-parse', '--verify', '--end-of-options', ref + '^{commit}')
+        extra = dict(since_snapshot=ref, **worktree.delta_files(cwd, ref))
+        target = 'base'
+    elif target in ('base', 'commit'):
+        if target == 'commit' and not re.fullmatch(r'[a-fA-F0-9]{7,40}', args['commit']):
+            raise runner.BridgeError('commit must be a 7-40 character hex SHA')
+        value = worktree.git(cwd, 'rev-parse', '--verify', '--end-of-options', args[target] + '^{commit}')
+    digest_target, digest_ref = target, value
+    if extra:
+        # A valid owned candidate hashes against its original task base, not the delta base.
+        mp = worktree.manifest_path(cwd)
+        if mp.exists() and not mp.is_symlink():
+            try:
+                manifest = json.loads(mp.read_text())
+                owned = worktree.owned_manifest(manifest['repo_path'], cwd)
+                digest_ref = owned['base_sha']
+            except (runner.BridgeError, OSError, ValueError, KeyError, TypeError):
+                pass
+    before = worktree.candidate_digest(cwd, target=digest_target, ref=digest_ref)
+    if args.get('expected_digest') and before['candidate_digest'] != args['expected_digest']:
+        raise runner.BridgeError('candidate_digest mismatch before review')
+    return dict(engine=engine, cwd=cwd, target=target, value=value, digest_target=digest_target,
+                digest_ref=digest_ref, before=before, extra=extra, model=model, effort=effort,
+                timeout_sec=timeout, instructions=args.get('instructions', ''))
+
+
+def run_review(context, contract, cancel=None, progress=None, on_spawn=None, revalidate=False):
+    cwd = context['cwd']
+    extra = context['extra']
+    if extra:
+        ref = worktree.validate_snapshot_ref(extra['since_snapshot'])
+        worktree._assert_not_symbolic_ref(cwd, ref)
+        if worktree.git(cwd, 'rev-parse', '--verify', '--end-of-options', ref + '^{commit}') != extra['snapshot_sha']:
+            raise runner.BridgeError('snapshot ref changed before review')
+    before = context['before']
+    if revalidate and worktree.candidate_digest(cwd, context['digest_target'], context['digest_ref']) != before:
+        raise runner.BridgeError('candidate_digest mismatch before review launch')
+    target, value, engine = context['target'], context['value'], context['engine']
+    if engine == 'codex' and not context['instructions'] and progress is None and on_spawn is None:
+        result = runner.codex_review_exec(cwd, context['timeout_sec'], target, value=value,
+                                          model=context['model'], reasoning_effort=context['effort'], cancel=cancel)
+    else:
+        scope = ('changes introduced by commit ' + value if target == 'commit' else
+                 'changes compared with base ' + value if target == 'base' else 'uncommitted changes')
+        prompt = contract + 'Independently review ' + scope + '. Do not implement fixes.'
+        if extra:
+            prompt += '\nIncremental changed files (up to 50):\n' + '\n'.join(extra['delta_files'][:50])
+        if context['instructions']:
+            prompt += '\n' + context['instructions']
+        result = runner.run_engine(engine, prompt, cwd, context['timeout_sec'], model=context['model'],
+                                   effort=context['effort'], write=False, cancel=cancel,
+                                   **({'progress': progress} if progress is not None else {}),
+                                   **({'on_spawn': on_spawn} if on_spawn is not None else {}))
+        result['review'] = result.pop('answer', '')
+    result.update(before)
+    result.update(extra)
+    after = worktree.candidate_digest(cwd, context['digest_target'], context['digest_ref'])
+    if any(after.get(key) != before.get(key) for key in ('candidate_digest', 'content_digest')):
+        result.update(ok=False, candidate_mutated=True, candidate_digest_before=before['candidate_digest'],
+                      candidate_digest_after=after['candidate_digest'],
+                      error='candidate mutated during review; review receipt invalidated')
+        if 'content_digest' in before:
+            result.update(content_digest_before=before['content_digest'], content_digest_after=after['content_digest'])
+    return result
+
+
+def start_review(engine, args, contract):
+    runner.depth()
+    if engine == 'deepseek':
+        runner.require_deepseek_profile(write=False)
+    context = prepare_review(engine, dict(args, timeout_sec=args.get('timeout_sec', 600)))
+    job_id = uuid.uuid4().hex
+    now = time.time()
+    with dispatch_locked():
+        if running_count() >= max_concurrent_jobs():
+            raise runner.BridgeError('max concurrent jobs reached; wait or cancel active jobs first')
+        data = dict(job_id=job_id, engine=engine, mode='review', cwd=context['cwd'], worktree_path='',
+                    branch_name='review', changed_files_count=0, phase='preparing', status='running',
+                    model=context['model'], reasoning_effort=context['effort'], timeout_sec=context['timeout_sec'],
+                    started_at=datetime.datetime.now(datetime.timezone.utc).isoformat(), started_epoch=now,
+                    updated_at=now, recent_events=[], title=task_title(args.get('title'), engine, job_id))
+        _launch_worker(job_id, data, dict(mode='review', context=context, contract=contract), engine)
+    return view(data)
+
+
+def review_worker(job_id, payload, stop):
+    """Detached read-only reviewer; never owns or changes worktree lifecycle state."""
+    os.environ['AI_BRIDGE_JOB_ID'] = job_id
+    update(job_id, worker_ready=True)
+    data = load(job_id)
+    context = dict(payload['context'])
+    context['timeout_sec'] = max(.001, data['timeout_sec'] - (time.time() - data['started_epoch']))
+    events = list(data['recent_events'])
+    monitor_stop = threading.Event()
+
+    def emit(phase, label):
+        if not events or events[-1] != label:
+            events.append(label[:100])
+            del events[:-8]
+        update(job_id, phase=phase, recent_events=list(events))
+
+    def on_spawn(pid):
+        update(job_id, cli_pid=pid, cli_identity=identity(pid))
+
+    def monitor():
+        while not monitor_stop.wait(.2):
+            try:
+                if load(job_id).get('cancel_requested'):
+                    stop.set()
+            except Exception:
+                pass
+
+    thread = threading.Thread(target=monitor, daemon=True)
+    result = dict(ok=False)
+    terminal = 'failed'
+    try:
+        if data.get('cancel_requested'):
+            stop.set()
+        thread.start()
+        emit('thinking', 'starting review')
+        result = run_review(context, payload['contract'], cancel=stop, progress=Progress(emit),
+                            on_spawn=on_spawn, revalidate=True)
+        result['summary'] = result.get('review', '')
+        terminal = ('unsettled' if result.get('unsettled') else 'cancelled' if stop.is_set() else
+                    'timed_out' if result.get('timed_out') else 'done' if result.get('ok') else 'failed')
+    except Exception:
+        result.update(ok=False, error='background review failed; raw details suppressed')
+    finally:
+        monitor_stop.set()
+        if thread.ident:
+            thread.join(5)
+        try:
+            if cli_group_state(load(job_id)) != 'dead':
+                terminal = 'unsettled'
+        except Exception:
+            terminal = 'unsettled'
+        if terminal == 'unsettled':
+            result.update(ok=False, unsettled=True)
+        _finish(job_id, result, terminal, stop)
+
+
+def _rollback_unused_resume(record):
+    """Only call after confirming no CLI was spawned and all worker groups settled."""
+    worktree.end_run(record['worktree_path'])
+    worktree.rollback_resume_snapshot(record['repo_path'], record['worktree_path'], record['snapshot_ref'])
 
 
 def start(engine, arguments, contract):
@@ -554,13 +727,22 @@ def start(engine, arguments, contract):
         raise runner.BridgeError('opencode write tasks require AI_BRIDGE_ALLOW_UNSANDBOXED_WRITE=1')
     if engine == 'deepseek':
         runner.require_deepseek_profile(write=True)
+    worktree.validate_resume_args(arguments)
     job_id = uuid.uuid4().hex
-    with dispatch_locked():
+    with dispatch_locked(), contextlib.ExitStack() as leases:
         if running_count() >= max_concurrent_jobs():
             raise runner.BridgeError('max concurrent jobs reached; wait or cancel active jobs first')
-        record = worktree.create(arguments['repo_path'], arguments.get('base_ref', 'HEAD'),
-                                 arguments.get('branch_name'), arguments.get('worktree_root'),
-                                 checkout=False, allowed_paths=arguments.get('allowed_paths'))
+        if 'resume_worktree' in arguments:
+            path = arguments['resume_worktree']
+            if active_job_for_worktree(path):
+                raise runner.BridgeError('worktree has active or unsettled job')
+            leases.enter_context(worktree.hold_lease(path, exclusive=True))
+            record = worktree.prepare_resume(arguments['repo_path'], path, arguments['expected_digest'],
+                                             allowed_paths=arguments.get('allowed_paths'))
+        else:
+            record = worktree.create(arguments['repo_path'], arguments.get('base_ref', 'HEAD'),
+                                     arguments.get('branch_name'), arguments.get('worktree_root'),
+                                     checkout=False, allowed_paths=arguments.get('allowed_paths'))
         now = time.time()
         data = dict(job_id=job_id, engine=engine, status='running', phase='preparing',
                     model=model, reasoning_effort=effort, started_at=datetime.datetime.now(
@@ -575,11 +757,21 @@ def start(engine, arguments, contract):
         payload = dict(record=record, prompt=contract + '\n' + arguments['prompt'] +
                        '\nOnly edit this isolated worktree: ' + record['worktree_path'] + scope_note,
                        keep_worktree=arguments.get('keep_worktree', True))
-        _launch_worker(job_id, data, payload, engine)
+        data.update({key: record[key] for key in RESUME_FIELDS if key in record})
+        try:
+            _launch_worker(job_id, data, payload, engine)
+        except Exception:
+            if record.get('resumed'):
+                current = load(job_id) if job_path(job_id).exists() else {}
+                if not current or (current.get('status') in TERMINAL and not current.get('cli_pid')):
+                    if record['snapshot_ref'] in json.loads(worktree.manifest_path(record['worktree_path']).read_text()).get('snapshot_refs', []):
+                        _rollback_unused_resume(record)
+            raise
     ret = dict(ok=True, **{key: data[key] for key in ('job_id', 'status', 'worktree_path',
                'branch_name', 'base_sha', 'model', 'reasoning_effort', 'started_at')})
     if data.get('allowed_paths'):
         ret['allowed_paths'] = data['allowed_paths']
+    ret.update({key: data[key] for key in RESUME_FIELDS if key in data})
     return ret
 
 
@@ -591,7 +783,8 @@ def _launch_worker(job_id, data, payload, engine):
         pfd = _payload_fd(payload)
         with locked(job_id):
             atomic(job_path(job_id), data)
-            proc = subprocess.Popen([sys.executable, str(Path(__file__).resolve()), '--worker', job_id, str(runner.STATE)],
+            proc = subprocess.Popen([sys.executable, str(Path(__file__).resolve()),
+                '--review-worker' if data.get('mode') == 'review' else '--worker', job_id, str(runner.STATE)],
                 stdin=pfd, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL,
                 cwd=str(Path(__file__).parent), start_new_session=True, close_fds=True,
                 env=worker_env(engine, job_id=job_id))
@@ -881,14 +1074,16 @@ def changed_count(record):
 
 def compact_result(result):
     limits = {'summary': SUMMARY_LIMIT, 'diff_stat': 4000, 'status_short': 4000}
+    if 'review' in result:
+        limits['review'] = 65536
     output = {key: result[key] for key in ('head_sha', 'log_path', 'cleaned', 'cleanup_error',
               'error', 'error_kind', 'exit_code', 'timed_out', 'unsettled', 'unsettled_pgid',
               'candidate_digest', 'content_digest', 'changed_files_count', 'ignored_new_count',
-              'out_of_scope_count', 'scope_ok') if key in result}
+              'out_of_scope_count', 'scope_ok', 'ok') + RESUME_FIELDS + REVIEW_FIELDS if key in result}
     for key, limit in limits.items():
         output[key] = result.get(key, '')[:limit]
     output['commits'] = [line[:200] for line in result.get('commits', [])[:20]]
-    for list_key in ('changed_files', 'allowed_paths', 'out_of_scope_files'):
+    for list_key in ('changed_files', 'allowed_paths', 'out_of_scope_files', 'delta_files'):
         if list_key in result and isinstance(result[list_key], list):
             output[list_key] = [str(item)[:300] for item in result[list_key][:worktree.MAX_REPORTED_FILES]]
     if isinstance(result.get('ignored_new_entries'), list):
@@ -898,6 +1093,8 @@ def compact_result(result):
 
 
 def worker(job_id, payload, stop):
+    if payload.get('mode') == 'review':
+        return review_worker(job_id, payload, stop)
     if payload.get('mode') == 'land':
         return land_worker(job_id, payload, stop)
     os.environ['AI_BRIDGE_JOB_ID'] = job_id
@@ -919,6 +1116,8 @@ def worker(job_id, payload, stop):
             update(job_id, phase=phase, recent_events=list(events))
 
     def record_cli_pid(pid):
+        nonlocal spawned
+        spawned = True
         worktree.record_run_pgid(record['worktree_path'], pid)
         update(job_id, cli_pid=pid, cli_identity=identity(pid))
 
@@ -933,6 +1132,7 @@ def worker(job_id, payload, stop):
 
     thread = threading.Thread(target=monitor, daemon=True)
     began = False
+    spawned = False
     try:
         with worktree.hold_lease(record['worktree_path']):
             worktree.begin_run(record['worktree_path'])
@@ -941,8 +1141,11 @@ def worker(job_id, payload, stop):
                 stop.set()
             remaining = max(.001, deadline - time.monotonic())
             prep_env = dict(worktree.safe_git_env(), AI_BRIDGE_JOB_ID=job_id)
-            prep, _ = runner._execute(['git', *worktree.git_config_args(record['worktree_path']), 'reset', '--hard', 'HEAD'],
-                record['worktree_path'], remaining, prep_env, cancel=stop, on_spawn=record_cli_pid)
+            if record.get('resumed'):
+                prep = {'ok': True}
+            else:
+                prep, _ = runner._execute(['git', *worktree.git_config_args(record['worktree_path']), 'reset', '--hard', 'HEAD'],
+                    record['worktree_path'], remaining, prep_env, cancel=stop, on_spawn=record_cli_pid)
             if not prep['ok']:
                 result.update(prep)
             else:
@@ -978,9 +1181,18 @@ def worker(job_id, payload, stop):
                 terminal = 'unsettled'
                 result['ok'] = False
                 result['unsettled'] = True
+        if record.get('resumed') and not spawned and terminal != 'unsettled':
+            try:
+                _rollback_unused_resume(record)
+            except Exception:
+                result.update(ok=False, error='snapshot rollback failed; owned worktree retained')
+                terminal = 'failed'
+        result.update({key: record[key] for key in RESUME_FIELDS if key in record})
         update(job_id, phase='finishing')
         try:
             result.update(worktree.stats(record))
+            if record.get('resumed') and spawned:
+                result.update(worktree.delta_files(record['worktree_path'], record['snapshot_ref']))
             update(job_id, changed_files_count=changed_count(record))
         except Exception:
             if not result.get('unsettled'):
@@ -990,7 +1202,7 @@ def worker(job_id, payload, stop):
         if terminal == 'unsettled':
             result.update(ok=False, unsettled=True, cleaned=False,
                           cleanup_error='subprocess group unsettled; owned worktree retained')
-        elif not payload['keep_worktree']:
+        elif not record.get('resumed') and not payload['keep_worktree']:
             try:
                 worktree.cleanup(record['repo_path'], record['worktree_path'], record['branch_name'],
                                  allow_active_job=True)
@@ -1012,6 +1224,8 @@ def _finish(job_id, result, terminal, stop):
             terminal = 'cancelled'
         if terminal == 'unsettled' and result.get('unsettled_pgid') and not current.get('cli_pid'):
             current['cli_pid'] = result['unsettled_pgid']
+        if terminal != 'done':
+            result['ok'] = False
         atomic(job_path(job_id).with_suffix('.result.json'), compact_result(result))
         patch = dict(status=terminal, phase=terminal, updated_at=time.time())
         if terminal != 'unsettled':
@@ -1128,6 +1342,8 @@ def reconcile(job_id, engine=None):
                         updated_at=time.time())
             if new_status == 'failed':
                 data['finished_epoch'] = time.time()
+            if data.get('mode') == 'review':
+                data.update(ok=False, error=note)
             atomic(job_path(job_id), data)
         elif (data['status'] == 'unsettled' and worker_state(data) == 'dead'
               and worker_group_state(data) == 'dead' and cli_group_state(data) == 'dead'):
@@ -1141,12 +1357,17 @@ def view(data):
         ('job_id', 'status', 'phase', 'changed_files_count', 'worktree_path', 'branch_name')})
     result['elapsed_sec'] = round(max(0, data.get('finished_epoch', time.time()) - data['started_epoch']), 1)
     result['recent_events'] = data['recent_events'][-5:]
+    result.update({key: data[key] for key in RESUME_FIELDS if key in data})
+    if data.get('mode') == 'review':
+        result.update(mode='review', cwd=data['cwd'])
     if data.get('mode') == 'land':
         result.update(mode='land', full_access=True)
     if data['status'] in TERMINAL:
         path = job_path(data['job_id']).with_suffix('.result.json')
         if path.exists() and not path.is_symlink():
             result.update(json.loads(path.read_text()))
+        else:
+            result.update({key: data[key] for key in ('ok', 'error') if key in data})
     return result
 
 
@@ -1251,7 +1472,7 @@ if __name__ == '__main__':
     stop = threading.Event()
     signal.signal(signal.SIGTERM, lambda *_: stop.set())
     signal.signal(signal.SIGINT, lambda *_: stop.set())
-    if len(sys.argv) != 4 or sys.argv[1] != '--worker':
+    if len(sys.argv) != 4 or sys.argv[1] not in ('--worker', '--review-worker'):
         raise SystemExit('internal worker entry point')
     runner.STATE = Path(sys.argv[3])
     worktree.STATE = runner.STATE
