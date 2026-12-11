@@ -15,6 +15,8 @@ import uuid
 from runner import BridgeError, STATE, _pgroup_live_members, _sanitize_path, cwd_path, depth, private_dir
 
 SAFE_BRANCH = re.compile(r'ai-bridge(?:/|-)[A-Za-z0-9][A-Za-z0-9._/-]{0,150}\Z')
+SNAPSHOT_REF_PREFIX = 'refs/ai-bridge-snap/'
+SNAPSHOT_REF_RE = re.compile(r'^refs/ai-bridge-snap/[A-Za-z0-9._-]+/[0-9]{1,6}$')
 DIGEST_PATTERN = re.compile(r'sha256:[a-f0-9]{64}\Z')
 MAX_DIGEST_BYTES = 128 * 1024 * 1024
 MAX_REPORTED_FILES = 200
@@ -117,14 +119,17 @@ def lease_path(path):
 
 
 @contextlib.contextmanager
-def hold_lease(worktree_path):
+def hold_lease(worktree_path, exclusive=False):
     """Hold an advisory flock lease while a synchronous or async task owns this worktree."""
     path = Path(worktree_path).resolve()
     lp = lease_path(path)
     fd = os.open(str(lp), os.O_RDWR | os.O_CREAT | os.O_NOFOLLOW, 0o600)
     stream = os.fdopen(fd, 'a')
     try:
-        fcntl.flock(stream, fcntl.LOCK_SH)
+        try:
+            fcntl.flock(stream, (fcntl.LOCK_EX | fcntl.LOCK_NB) if exclusive else fcntl.LOCK_SH)
+        except BlockingIOError:
+            raise BridgeError('worktree is currently leased by an active task; wait or cancel first')
         yield
     finally:
         try:
@@ -686,6 +691,171 @@ def candidate_digest(cwd, target='base', ref=None):
     }
 
 
+def validate_snapshot_ref(value):
+    if (not isinstance(value, str) or not SNAPSHOT_REF_RE.fullmatch(value)
+            or '..' in value or value[len(SNAPSHOT_REF_PREFIX):].startswith('-')):
+        raise BridgeError('invalid snapshot ref')
+    return value
+
+
+def _assert_not_symbolic_ref(repo_root, ref):
+    # symbolic-ref also detects dangling symrefs omitted by for-each-ref.
+    proc = subprocess.run(['git', *git_config_args(repo_root), '-C', str(repo_root),
+                           'symbolic-ref', '--quiet', ref], env=safe_git_env(),
+                          stdout=subprocess.PIPE, stderr=subprocess.PIPE, timeout=30)
+    if proc.returncode == 0:
+        raise BridgeError('symbolic snapshot ref is forbidden')
+    if proc.returncode != 1:
+        raise BridgeError('unable to verify snapshot ref type')
+
+
+def remove_snapshot_ref(repo_root, ref):
+    validate_snapshot_ref(ref)
+    _assert_not_symbolic_ref(repo_root, ref)
+    # --no-deref also protects against a symbolic-ref swap after the check.
+    git(repo_root, 'update-ref', '--no-deref', '-d', ref)
+
+
+@contextlib.contextmanager
+def _snapshot_tree(path):
+    """Snapshot working bytes with a disposable index; never modify HEAD or the real index."""
+    path = Path(git(path, 'rev-parse', '--show-toplevel'))
+    _assert_clean_index_flags(path)
+    _assert_no_unsupported_gitlinks(path, 'HEAD')
+    for root, dirs, files in os.walk(str(path), followlinks=False):
+        if Path(root) == Path(path):
+            dirs[:] = [d for d in dirs if d != '.git']
+        elif '.git' in dirs or '.git' in files:
+            raise BridgeError('nested .git directory/file is unsupported')
+    tracked = _git_bytes(path, ['ls-files', '-z']).split(b'\x00')
+    with tempfile.TemporaryDirectory(prefix='ai-bridge-index-') as tmp:
+        env = dict(safe_git_env(), GIT_INDEX_FILE=str(Path(tmp) / 'index'), GIT_LITERAL_PATHSPECS='1')
+
+        def index_git(*args):
+            proc = subprocess.run(['git', *git_config_args(path), '-C', str(path), *args],
+                                  env=env, stdout=subprocess.PIPE, stderr=subprocess.PIPE, timeout=30)
+            if proc.returncode:
+                raise BridgeError('snapshot git operation failed')
+            return proc.stdout.decode('ascii').strip()
+
+        index_git('read-tree', 'HEAD')
+        index_git('-c', 'core.fileMode=true', 'add', '-A', '--', '.')
+        # Include staged additions that are ignored by the ordinary add -A above.
+        # Bound argv size while preserving arbitrary filesystem path bytes.
+        for offset in range(0, len(tracked), 100):
+            paths = [os.fsdecode(p) for p in tracked[offset:offset + 100]
+                     if p and os.path.lexists(os.path.join(str(path), os.fsdecode(p)))]
+            if paths:
+                index_git('-c', 'core.fileMode=true', 'add', '-f', '--', *paths)
+        yield index_git('write-tree')
+
+
+def capture_snapshot(repo_root, worktree_path, snap_key, seq):
+    ref = validate_snapshot_ref(SNAPSHOT_REF_PREFIX + str(snap_key) + '/' + str(seq))
+    _assert_not_symbolic_ref(repo_root, ref)
+    with _snapshot_tree(worktree_path) as tree:
+        env = dict(safe_git_env(), GIT_AUTHOR_NAME='AI Bridge', GIT_AUTHOR_EMAIL='bridge@localhost',
+                   GIT_COMMITTER_NAME='AI Bridge', GIT_COMMITTER_EMAIL='bridge@localhost',
+                   GIT_AUTHOR_DATE='2000-01-01T00:00:00 +0000', GIT_COMMITTER_DATE='2000-01-01T00:00:00 +0000')
+        proc = subprocess.run(['git', *git_config_args(worktree_path), '-C', str(worktree_path),
+                               '-c', 'commit.gpgsign=false', 'commit-tree', tree, '-m', 'AI Bridge snapshot'],
+                              env=env, stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True, timeout=30)
+        if proc.returncode:
+            raise BridgeError('snapshot commit failed')
+        oid = proc.stdout.strip()
+    _assert_not_symbolic_ref(repo_root, ref)
+    git(repo_root, 'update-ref', '--no-deref', ref, oid, '0' * 40)
+    return {'snapshot_ref': ref, 'snapshot_sha': oid}
+
+
+def owned_manifest(repo, raw_path):
+    if not isinstance(raw_path, str) or not Path(raw_path).is_absolute():
+        raise BridgeError('worktree_path must be absolute')
+    _reject_symlink_components(raw_path)
+    path = cwd_path(raw_path)
+    mp = manifest_path(path)
+    if not mp.exists() or mp.is_symlink():
+        raise BridgeError('candidate is not an owned bridge worktree')
+    try:
+        record = json.loads(mp.read_text())
+    except (OSError, ValueError):
+        raise BridgeError('invalid ownership manifest')
+    if (not isinstance(record, dict) or record.get('repo_path') != repo
+            or record.get('worktree_path') != path):
+        raise BridgeError('candidate ownership manifest mismatch')
+    if record.get('state') != 'active' or record.get('status', 'idle') != 'idle':
+        raise BridgeError('candidate worktree is not idle')
+    verify_registered_branch(repo, path, branch(record.get('branch_name')))
+    return record
+
+
+def validate_resume_args(arguments):
+    resume = 'resume_worktree' in arguments
+    if resume != ('expected_digest' in arguments):
+        raise BridgeError('resume_worktree and expected_digest must be supplied together')
+    if resume:
+        if any(key in arguments for key in ('base_ref', 'branch_name', 'worktree_root')):
+            raise BridgeError('resume_worktree forbids base_ref, branch_name and worktree_root')
+        if arguments.get('keep_worktree', True) is not True:
+            raise BridgeError('resumed worktrees must be kept')
+
+
+def prepare_resume(repo_path, worktree_path, expected_digest, allowed_paths=None):
+    repo = repository(repo_path)
+    record = owned_manifest(repo, worktree_path)
+    path = record['worktree_path']
+    before = candidate_digest(path, target='base', ref=record['base_sha'])
+    if (not isinstance(expected_digest, str) or not DIGEST_PATTERN.fullmatch(expected_digest)
+            or before['candidate_digest'] != expected_digest):
+        raise BridgeError('candidate_digest mismatch before resume')
+    allowed = normalize_allowed_paths(allowed_paths)
+    prior_allowed = normalize_allowed_paths(record.get('allowed_paths'))
+    if prior_allowed:
+        if allowed is None:
+            allowed = prior_allowed
+        elif any(not path_in_allowed(p, prior_allowed) for p in allowed):
+            raise BridgeError('allowed_paths cannot widen on resume')
+    seq = record.get('resume_count', 0) + 1
+    key = re.sub(r'[^A-Za-z0-9._-]', '_', record.get('snapshot_key') or record.get('run_id', ''))
+    key = key.replace('..', '_').lstrip('-') or hashlib.sha256(path.encode()).hexdigest()[:16]
+    snap = capture_snapshot(repo, path, key, seq)
+    record.update(snapshot_key=key, snapshot_refs=record.get('snapshot_refs', []) + [snap['snapshot_ref']],
+                  latest_snapshot_ref=snap['snapshot_ref'], resume_count=seq, status='idle')
+    if allowed is not None:
+        record['allowed_paths'] = allowed
+    try:
+        after = candidate_digest(path, target='base', ref=record['base_sha'])
+        if after != before:
+            raise BridgeError('candidate mutated while preparing resume')
+        _write_manifest(manifest_path(path), record)
+    except Exception:
+        remove_snapshot_ref(repo, snap['snapshot_ref'])
+        raise
+    return dict(record, resumed=True, prior_digest=before['candidate_digest'],
+                prior_content_digest=before['content_digest'], **snap)
+
+
+def rollback_resume_snapshot(repo_root, worktree_path, snapshot_ref):
+    record = owned_manifest(repository(repo_root), worktree_path)
+    validate_snapshot_ref(snapshot_ref)
+    if snapshot_ref not in record.get('snapshot_refs', []):
+        raise BridgeError('snapshot not owned by this worktree')
+    remove_snapshot_ref(repo_root, snapshot_ref)
+    record['snapshot_refs'] = [r for r in record['snapshot_refs'] if r != snapshot_ref]
+    record['latest_snapshot_ref'] = record['snapshot_refs'][-1] if record['snapshot_refs'] else None
+    _write_manifest(manifest_path(record['worktree_path']), record)
+
+
+def delta_files(worktree_path, snapshot_ref, limit=200):
+    validate_snapshot_ref(snapshot_ref)
+    _assert_not_symbolic_ref(worktree_path, snapshot_ref)
+    sha = git(worktree_path, 'rev-parse', '--verify', '--end-of-options', snapshot_ref + '^{commit}')
+    with _snapshot_tree(worktree_path) as tree:
+        raw = _git_bytes(worktree_path, ['diff-tree', '-r', '--name-only', '--no-commit-id', '-z', sha, tree, '--'])
+    files = sorted({p.decode('utf-8', errors='replace') for p in raw.split(b'\x00') if p})
+    return dict(delta_files=files[:limit], delta_files_count=len(files), snapshot_sha=sha)
+
+
 def create(repo_path, base_ref='HEAD', branch_name=None, worktree_root=None, checkout=True, allowed_paths=None):
     depth()
     repo = repository(repo_path)
@@ -722,7 +892,7 @@ def create(repo_path, base_ref='HEAD', branch_name=None, worktree_root=None, che
         raise BridgeError('worktree already exists')
     private_dir(root)
     record = {'repo_path': repo, 'worktree_path': str(path), 'branch_name': name,
-              'base_sha': base_sha, 'run_id': run_id, 'state': 'creating'}
+              'base_sha': base_sha, 'run_id': run_id, 'state': 'creating', 'status': 'idle'}
     if allowed is not None:
         record['allowed_paths'] = allowed
     mp = manifest_path(path)
@@ -804,6 +974,7 @@ def begin_run(worktree_path):
         raise BridgeError('no ownership manifest; refusing to start subprocess')
     record = json.loads(mp.read_text())
     record['state'] = 'in_use'
+    record['status'] = 'running'
     record.pop('unsettled_pgid', None)
     _write_manifest(mp, record)
 
@@ -834,10 +1005,12 @@ def end_run(worktree_path, unsettled=False, pgid=None):
     record = json.loads(mp.read_text())
     if unsettled:
         record['state'] = 'unsettled'
+        record['status'] = 'unsettled'
         if isinstance(pgid, int) and pgid > 1:
             record['unsettled_pgid'] = pgid
     else:
         record['state'] = 'active'
+        record['status'] = 'idle'
         record.pop('unsettled_pgid', None)
     _write_manifest(mp, record)
 
@@ -880,6 +1053,7 @@ def cleanup(repo_path, worktree_path, branch_name, allow_active_job=False):
             if _pgroup_live_members(pgid) != []:
                 raise BridgeError('worktree has unsettled subprocess group (pgid ' + str(pgid) + '); confirm exit before cleanup')
             record['state'] = 'active'
+            record['status'] = 'idle'
             record.pop('unsettled_pgid', None)
             _write_manifest(mp, record)
         elif record.get('state') not in ('active', 'removing'):
@@ -901,7 +1075,13 @@ def cleanup(repo_path, worktree_path, branch_name, allow_active_job=False):
             raise BridgeError('worktree identity mismatch')
         if not entry and path.exists():
             raise BridgeError('unregistered worktree directory remains; manual reconciliation required')
+        for ref in record.get('snapshot_refs', []):
+            validate_snapshot_ref(ref)
+            _assert_not_symbolic_ref(repo, ref)
+        for ref in record.get('snapshot_refs', []):
+            remove_snapshot_ref(repo, ref)
         record['state'] = 'removing'
+        record['status'] = 'removing'
         _write_manifest(mp, record)
         if entry:
             git(repo, 'worktree', 'remove', '--force', str(path))

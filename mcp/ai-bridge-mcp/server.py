@@ -5,6 +5,7 @@ Supports: codex, agy, claude (Claude Code), opencode, deepseek (DeepSeek Harness
 Zero third-party dependencies (Python 3.9+ standard library only).
 """
 import argparse
+import contextlib
 import json
 import math
 import os
@@ -52,6 +53,8 @@ COMMON = {'prompt': prop('string', minLength=1, maxLength=131072),
           'reasoning_effort': prop('string', enum=list(runner.EFFORTS))}
 PATH_PROP = prop('string', minLength=1, description='Existing absolute directory path')
 TASK = dict(COMMON, repo_path=PATH_PROP, base_ref=prop('string', default='HEAD'),
+            resume_worktree=PATH_PROP,
+            expected_digest=prop('string', pattern=r'^sha256:[a-f0-9]{64}$', minLength=71, maxLength=71),
             branch_name=prop('string', description='Owned ai-bridge/ or ai-bridge- branch'),
             worktree_root=PATH_PROP, keep_worktree=prop('boolean', default=True),
             allowed_paths=prop('array', minItems=1, maxItems=64,
@@ -105,7 +108,8 @@ for _engine in runner.ENGINES:
                                    description='Optional short dashboard task title; defaults to neutral <engine>-task-<id> when omitted'),
                         timeout_sec=prop('number', exclusiveMinimum=0, maximum=1800, default=900))
     _review_props = {'cwd': PATH_PROP, 'base': prop('string'), 'commit': prop('string'),
-                     'uncommitted': prop('boolean'), 'model': COMMON['model'], _ek: COMMON[_ek],
+                     'uncommitted': prop('boolean'), 'since_snapshot': prop('string', minLength=1, maxLength=256),
+                     'model': COMMON['model'], _ek: COMMON[_ek],
                      'instructions': prop('string', maxLength=131072),
                      'expected_digest': prop('string', minLength=71, maxLength=71,
                                              pattern=r'^sha256:[a-f0-9]{64}$',
@@ -114,8 +118,11 @@ for _engine in runner.ENGINES:
     TOOLS.extend([
         tool(_engine + '_ask', f'Ask {_engine} in a read-only sandbox. Recursive bridge calls are refused.',
              _ask_props, ['prompt', 'cwd'], True),
-        tool(_engine + '_review', f'Independent read-only review via {_engine}. Choose at most one of base/commit/uncommitted.',
+        tool(_engine + '_review', f'Independent read-only review via {_engine}. Choose at most one of base/commit/uncommitted/since_snapshot.',
              _review_props, ['cwd'], True),
+        tool(_engine + '_review_start', f'Start detached read-only {_engine} review; poll task_status for the receipt.',
+             dict(_review_props, title=prop('string', minLength=1, maxLength=200),
+                  timeout_sec=prop('number', exclusiveMinimum=0, maximum=900, default=600)), ['cwd'], True),
         tool(_engine + '_task', f'Run {_engine} synchronously in an owned isolated Git worktree. Never push or edit main workspace.',
              _task_props, ['prompt', 'repo_path']),
         tool(_engine + '_task_start', f'Start detached {_engine} task; returns immediately. Poll status; use cancel to stop.',
@@ -246,47 +253,7 @@ def validate(spec, values):
 
 
 def review(engine, a, cancel):
-    cwd = runner.cwd_path(a['cwd'])
-    targets = [key for key in ('base', 'commit', 'uncommitted') if a.get(key)]
-    if len(targets) > 1:
-        raise runner.BridgeError('base, commit and uncommitted are mutually exclusive')
-    timeout = a.get('timeout_sec', 150)
-    ek = effort_key(engine)
-    model, effort = runner.selection(engine, a.get('model'), a.get(ek))
-    target = targets[0] if targets else 'uncommitted'
-    value = None
-    if target in ('base', 'commit'):
-        if target == 'commit' and not re.fullmatch(r'[a-fA-F0-9]{7,40}', a['commit']):
-            raise runner.BridgeError('commit must be a 7-40 character hex SHA')
-        value = worktree.git(cwd, 'rev-parse', '--verify', '--end-of-options', a[target] + '^{commit}')
-    before = worktree.candidate_digest(cwd, target=target, ref=value)
-    if a.get('expected_digest') and before['candidate_digest'] != a['expected_digest']:
-        raise runner.BridgeError('candidate_digest mismatch before review')
-    if engine == 'codex' and not a.get('instructions'):
-        result = runner.codex_review_exec(cwd, timeout, target, value=value,
-                                          model=model, reasoning_effort=effort, cancel=cancel)
-    else:
-        scope = ('changes introduced by commit ' + value if target == 'commit' else
-                 'changes compared with base ' + value if target == 'base' else 'uncommitted changes')
-        extra = ('\n' + a['instructions']) if a.get('instructions') else ''
-        prompt = CONTRACT + 'Independently review ' + scope + '. Do not implement fixes.' + extra
-        result = runner.run_engine(engine, prompt, cwd, timeout, model=model, effort=effort, write=False, cancel=cancel)
-        result['review'] = result.pop('answer', '')
-    after = worktree.candidate_digest(cwd, target=target, ref=value)
-    if any(after.get(key) != before.get(key) for key in ('candidate_digest', 'content_digest')):
-        result.update(
-            ok=False,
-            candidate_mutated=True,
-            candidate_digest_before=before['candidate_digest'],
-            candidate_digest_after=after['candidate_digest'],
-            error='candidate mutated during review; review receipt invalidated',
-        )
-        if 'content_digest' in before:
-            result.update(content_digest_before=before['content_digest'],
-                          content_digest_after=after['content_digest'])
-    else:
-        result.update(before)
-    return result
+    return jobs.run_review(jobs.prepare_review(engine, a), CONTRACT, cancel=cancel)
 
 
 def execute(name, a, cancel=None):
@@ -304,6 +271,8 @@ def execute(name, a, cancel=None):
         # Defense in depth: refuse even if a caller bypasses tools/list filtering.
         runner.require_full_access(engine)
         return jobs.start_land(engine, a, LAND_CONTRACT)
+    if action == 'review_start':
+        return jobs.start_review(engine, a, CONTRACT)
     if action == 'review':
         return review(engine, a, cancel)
     if action == 'task_start':
@@ -323,24 +292,32 @@ def execute(name, a, cancel=None):
         raise runner.BridgeError('opencode write tasks require AI_BRIDGE_ALLOW_UNSANDBOXED_WRITE=1')
     if engine == 'deepseek':
         runner.require_deepseek_profile(write=True)
-    record = worktree.create(a['repo_path'], a.get('base_ref', 'HEAD'), a.get('branch_name'),
-                             a.get('worktree_root'), allowed_paths=a.get('allowed_paths'))
-    result = dict(ok=False, exit_code=None, timed_out=False, duration_ms=0,
-                  worktree_path=record['worktree_path'], branch_name=record['branch_name'], base_sha=record['base_sha'])
-    if record.get('allowed_paths'):
-        result['allowed_paths'] = record['allowed_paths']
-    scope_note = ('\nAllowed write paths: ' + ', '.join(record['allowed_paths'])
-                  if record.get('allowed_paths') else '')
-    try:
-        with worktree.hold_lease(record['worktree_path']):
-            try:
-                worktree.begin_run(record['worktree_path'])
-            except Exception:
-                result.update(ok=False, error='failed to persist conservative worktree state before launch')
-                return result
-            spawned = {'pid': None}
-            run_unsettled = True
-            unsettled_pgid = None
+    worktree.validate_resume_args(a)
+    with contextlib.ExitStack() as leases:
+        if 'resume_worktree' in a:
+            path = a['resume_worktree']
+            leases.enter_context(worktree.hold_lease(path, exclusive=True))
+            if jobs.active_job_for_worktree(path):
+                raise runner.BridgeError('worktree has active or unsettled job')
+            record = worktree.prepare_resume(a['repo_path'], path, a['expected_digest'],
+                                             allowed_paths=a.get('allowed_paths'))
+        else:
+            record = worktree.create(a['repo_path'], a.get('base_ref', 'HEAD'), a.get('branch_name'),
+                                     a.get('worktree_root'), allowed_paths=a.get('allowed_paths'))
+            leases.enter_context(worktree.hold_lease(record['worktree_path']))
+        result = dict(ok=False, exit_code=None, timed_out=False, duration_ms=0,
+                      worktree_path=record['worktree_path'], branch_name=record['branch_name'], base_sha=record['base_sha'])
+        result.update({key: record[key] for key in jobs.RESUME_FIELDS if key in record})
+        if record.get('allowed_paths'):
+            result['allowed_paths'] = record['allowed_paths']
+        scope_note = ('\nAllowed write paths: ' + ', '.join(record['allowed_paths'])
+                      if record.get('allowed_paths') else '')
+        spawned = {'pid': None}
+        run_unsettled = False
+        began = False
+        try:
+            worktree.begin_run(record['worktree_path'])
+            began = True
 
             def _on_spawn(pid):
                 spawned['pid'] = pid
@@ -353,41 +330,40 @@ def execute(name, a, cancel=None):
                     model=model, effort=effort, write=True, cancel=cancel, on_spawn=_on_spawn))
                 result['summary'] = result.pop('answer', '')
                 run_unsettled = bool(result.get('unsettled'))
-                unsettled_pgid = result.get('unsettled_pgid') or spawned['pid']
             except Exception:
                 run_unsettled = spawned['pid'] is not None
-                unsettled_pgid = spawned['pid']
                 result.update(ok=False, error='task runner failed; worktree identity retained for recovery')
                 if run_unsettled:
-                    result['unsettled'] = True
-                    result['unsettled_pgid'] = unsettled_pgid
-            finally:
-                try:
-                    worktree.end_run(record['worktree_path'], unsettled=run_unsettled, pgid=unsettled_pgid)
-                except Exception:
-                    run_unsettled = True
-                    result['ok'] = False
-                    result['unsettled'] = True
-                    if unsettled_pgid:
-                        result['unsettled_pgid'] = unsettled_pgid
-                    if 'error' not in result:
-                        result['error'] = 'failed to persist worktree state; owned worktree retained'
+                    result.update(unsettled=True, unsettled_pgid=spawned['pid'])
+        except Exception:
+            result.update(ok=False, error='failed to persist conservative worktree state before launch')
+        finally:
+            try:
+                if began:
+                    worktree.end_run(record['worktree_path'], unsettled=run_unsettled,
+                                     pgid=result.get('unsettled_pgid') or spawned['pid'])
+                if record.get('resumed') and spawned['pid'] is None and not run_unsettled:
+                    jobs._rollback_unused_resume(record)
+            except Exception:
+                result.update(ok=False, unsettled=True, error='failed to persist worktree state; owned worktree retained')
+                if spawned['pid'] is not None:
+                    result['unsettled_pgid'] = result.get('unsettled_pgid') or spawned['pid']
             try:
                 result.update(worktree.stats(record))
+                if record.get('resumed') and spawned['pid'] is not None:
+                    result.update(worktree.delta_files(record['worktree_path'], record['snapshot_ref']))
             except Exception:
                 result['ok'] = False
                 if not result.get('unsettled'):
                     result['error'] = 'worktree statistics failed; worktree identity retained for recovery'
-    finally:
         if result.get('unsettled'):
-            result.update(ok=False, cleaned=False,
-                          cleanup_error='subprocess group unsettled; owned worktree retained')
-        elif not a.get('keep_worktree', True):
-            try:
-                worktree.cleanup(record['repo_path'], record['worktree_path'], record['branch_name'])
-                result['cleaned'] = True
-            except Exception:
-                result.update(ok=False, cleaned=False, cleanup_error='cleanup failed; owned worktree retained for recovery')
+            result.update(ok=False, cleaned=False, cleanup_error='subprocess group unsettled; owned worktree retained')
+    if not result.get('unsettled') and not record.get('resumed') and not a.get('keep_worktree', True):
+        try:
+            worktree.cleanup(record['repo_path'], record['worktree_path'], record['branch_name'])
+            result['cleaned'] = True
+        except Exception:
+            result.update(ok=False, cleaned=False, cleanup_error='cleanup failed; owned worktree retained for recovery')
     return result
 
 
