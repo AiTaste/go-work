@@ -109,8 +109,14 @@ def job_path(job_id):
     return directory() / (job_id + '.json')
 
 
+def progress_dir(job_id):
+    if not isinstance(job_id, str) or not JOB_ID.fullmatch(job_id):
+        raise runner.BridgeError('invalid job_id')
+    return runner.private_dir(runner.private_dir(runner.STATE / 'progress') / job_id)
+
+
 def progress_path(job_id):
-    return job_path(job_id).with_suffix('.progress.json')
+    return progress_dir(job_id) / 'progress.json'
 
 
 def pause_path(job_id):
@@ -118,29 +124,7 @@ def pause_path(job_id):
 
 
 def read_progress_file(job_id):
-    """Read a bounded regular receipt without following links or blocking on FIFOs."""
-    try:
-        fd = os.open(str(progress_path(job_id)), os.O_RDONLY | os.O_NOFOLLOW |
-                     os.O_NONBLOCK | os.O_CLOEXEC)
-        with os.fdopen(fd, 'rb') as stream:
-            if not stat.S_ISREG(os.fstat(stream.fileno()).st_mode):
-                return {}
-            raw = stream.read(PROGRESS_FILE_MAX_BYTES + 1)
-        if len(raw) > PROGRESS_FILE_MAX_BYTES:
-            return {}
-        data = json.loads(raw)
-        if not isinstance(data, dict) or not isinstance(data.get('stage'), str):
-            return {}
-        if not STAGE_RE.fullmatch(data['stage']):
-            return {}
-        if 'progress' in data and (type(data['progress']) is not int or not 0 <= data['progress'] <= 100):
-            return {}
-        result = {'stage': data['stage']}
-        if 'progress' in data:
-            result['stage_progress'] = data['progress']
-        return result
-    except (OSError, ValueError, UnicodeError, RecursionError, runner.BridgeError):
-        return {}
+    return runner.read_progress_file(job_id)
 
 
 def sync_stage(job_id):
@@ -148,12 +132,49 @@ def sync_stage(job_id):
     update(job_id, stage=progress.get('stage'), stage_progress=progress.get('stage_progress'))
 
 
-def _clear_signals(job_id):
-    for path in (progress_path(job_id), pause_path(job_id)):
+def _empty_progress_dir(dfd, depth=0):
+    if depth > 32:
+        raise runner.BridgeError('progress cleanup depth limit exceeded')
+    for name in os.listdir(dfd):
         try:
-            path.unlink()
+            st = os.lstat(name, dir_fd=dfd)
+            if stat.S_ISDIR(st.st_mode):
+                child = os.open(name, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW | os.O_CLOEXEC,
+                                dir_fd=dfd)
+                try:
+                    _empty_progress_dir(child, depth + 1)
+                finally:
+                    os.close(child)
+                os.rmdir(name, dir_fd=dfd)
+            else:
+                os.unlink(name, dir_fd=dfd)
         except FileNotFoundError:
             pass
+
+
+def _clear_signals(job_id):
+    # Cleanup is best effort: hostile leftovers must never brick global dispatch.
+    try:
+        parent = runner._open_progress_dir()
+        try:
+            dfd = runner._open_progress_dir(job_id)
+            try:
+                _empty_progress_dir(dfd)
+                # Refuse a replacement directory if a cooperative writer raced cleanup.
+                st = os.stat(job_id, dir_fd=parent, follow_symlinks=False)
+                pinned = os.fstat(dfd)
+                if (st.st_dev, st.st_ino) == (pinned.st_dev, pinned.st_ino):
+                    os.rmdir(job_id, dir_fd=parent)
+            finally:
+                os.close(dfd)
+        finally:
+            os.close(parent)
+    except (OSError, runner.BridgeError):
+        pass
+    try:
+        pause_path(job_id).unlink()
+    except OSError:
+        pass
 
 
 def classify_command_category(command_text):
@@ -501,22 +522,26 @@ def _reconcile_for_dispatch(job_id):
                                  '); manual reconciliation required before cleanup or dispatch') from exc
 
 
-def active_job_for_worktree(worktree_path):
+def active_job_for_worktree(worktree_path, exclude_job_id=None):
     """Return job_id if any job targeting worktree_path is still running or unsettled."""
     jobs_dir = runner.STATE / 'jobs'
     if not jobs_dir.is_dir():
         return None
     target = str(Path(worktree_path).resolve())
     for path in jobs_dir.glob('*.json'):
-        if not JOB_ID.fullmatch(path.stem):
+        if not JOB_ID.fullmatch(path.stem) or path.stem == exclude_job_id:
             continue
         data = _reconcile_for_dispatch(path.stem)
         wt = data.get('worktree_path')
         candidates = data.get('candidates')
-        paths = [wt] + [c.get('worktree_path') for c in
+        paths = [wt, data.get('owned_worktree')] + [c.get('worktree_path') for c in
                         (candidates if isinstance(candidates, list) else []) if isinstance(c, dict)]
         if data.get('mode') == 'review':
-            paths.append(data.get('cwd'))
+            cwd = data.get('cwd')
+            if isinstance(cwd, str) and cwd:
+                resolved = Path(cwd).resolve()
+                if Path(target) == resolved or Path(target) in resolved.parents:
+                    paths.append(target)
         if data.get('mode') in ('land', 'verify'):
             paths.append(data.get('repo_path'))
         if data.get('status') in ACTIVE_OR_UNSETTLED and any(
@@ -733,23 +758,44 @@ def start_review(engine, args, contract):
     runner.depth()
     if engine == 'deepseek':
         runner.require_deepseek_profile(write=False)
-    context = prepare_review(engine, dict(args, timeout_sec=args.get('timeout_sec', 600)))
     job_id = uuid.uuid4().hex
     now = time.time()
-    with dispatch_locked():
+    with dispatch_locked(), contextlib.ExitStack() as leases:
         if running_count() >= max_concurrent_jobs():
             raise runner.BridgeError('max concurrent jobs reached; wait or cancel active jobs first')
+        owned = worktree.owned_worktree_path(args['cwd'])
+        if owned is not None:
+            leases.enter_context(worktree.hold_lease(owned, exclusive=False, nonblocking=True))
+            if worktree.owned_worktree_path(owned) != owned:
+                raise runner.BridgeError('worktree ownership changed before review')
+        context = prepare_review(engine, dict(args, timeout_sec=args.get('timeout_sec', 600)))
         data = dict(job_id=job_id, engine=engine, mode='review', cwd=context['cwd'], worktree_path='',
                     branch_name='review', changed_files_count=0, phase='preparing', status='running',
                     model=context['model'], reasoning_effort=context['effort'], timeout_sec=context['timeout_sec'],
                     started_at=datetime.datetime.now(datetime.timezone.utc).isoformat(), started_epoch=now,
                     updated_at=now, recent_events=[], title=task_title(args.get('title'), engine, job_id))
+        if owned is not None:
+            data['owned_worktree'] = str(owned)
         _launch_worker(job_id, data, dict(mode='review', context=context, contract=contract), engine)
     return view(data)
 
 
 def review_worker(job_id, payload, stop):
     """Detached read-only reviewer; never owns or changes worktree lifecycle state."""
+    data = load(job_id)
+    owned = worktree.owned_worktree_path(data['cwd'])
+    # A saved owned identity must not silently become an unowned review after cleanup.
+    if data.get('owned_worktree') and str(owned) != data['owned_worktree']:
+        return _finish(job_id, dict(ok=False, error='review worktree ownership changed'), 'failed', stop)
+    with contextlib.ExitStack() as leases:
+        if owned is not None:
+            leases.enter_context(worktree.hold_lease(owned, exclusive=False))
+            if worktree.owned_worktree_path(owned) != owned:
+                return _finish(job_id, dict(ok=False, error='review worktree ownership changed'), 'failed', stop)
+        return _review_worker_leased(job_id, payload, stop)
+
+
+def _review_worker_leased(job_id, payload, stop):
     os.environ['AI_BRIDGE_JOB_ID'] = job_id
     update(job_id, worker_ready=True)
     data = load(job_id)
@@ -942,8 +988,8 @@ def _candidate_snapshot(path, record):
     before = worktree.candidate_digest(path, target='base', ref=record['base_sha'])
     if record.get('allowed_paths') is not None:
         allowed = worktree.normalize_allowed_paths(record['allowed_paths'])
-        outside = [f for f in worktree.changed_files(path, record['base_sha'])
-                   if not worktree.path_in_allowed(f, allowed)]
+        outside = [worktree.encode_path_json(f) for f in worktree._changed_files_bytes(path, record['base_sha'])
+                   if not worktree.path_in_allowed_bytes(f, allowed)]
         if outside:
             raise runner.BridgeError('candidate has out-of-scope edits: ' + ', '.join(outside))
     after = worktree.candidate_digest(path, target='base', ref=record['base_sha'])
@@ -1071,28 +1117,147 @@ def tracked_tree_snapshot(repo_root):
         raise runner.BridgeError('unable to snapshot tracked tree safely') from exc
 
 
-def _tracked_tree_snapshot(repo_root):
+def _tracked_tree_snapshot(repo_root, depth=0, seen=None, budget=None):
+    if depth > 4:
+        raise runner.BridgeError('tracked snapshot submodule depth limit exceeded')
+    seen = set() if seen is None else seen
+    budget = [0] if budget is None else budget
+    rootfd = os.open(str(repo_root), os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW | os.O_CLOEXEC)
+    try:
+        st = os.fstat(rootfd)
+        identity = (st.st_dev, st.st_ino)
+        if identity in seen:
+            raise runner.BridgeError('tracked snapshot submodule cycle')
+        seen.add(identity)
+        try:
+            return _tracked_tree_snapshot_open(repo_root, depth, seen, budget)
+        finally:
+            seen.remove(identity)
+    finally:
+        os.close(rootfd)
+
+
+def _tracked_tree_snapshot_open(repo_root, depth, seen, budget):
     worktree._assert_clean_index_flags(repo_root)
     head = worktree.git(repo_root, 'rev-parse', '--verify', 'HEAD')
     branch = worktree.git(repo_root, 'rev-parse', '--abbrev-ref', 'HEAD')
     stage = worktree._git_bytes(repo_root, ['ls-files', '--stage', '-z'])
     flags = worktree._git_bytes(repo_root, ['ls-files', '-v', '-z'])
+    entries = []
     for row in stage.split(b'\0'):
         if row:
-            meta = row.split(b'\t', 1)[0].split()
-            if len(meta) != 3 or meta[2] != b'0' or meta[0] not in (b'100644', b'100755', b'120000', b'160000'):
+            meta, sep, path = row.partition(b'\t')
+            meta = meta.split()
+            if (not sep or not path or len(meta) != 3 or meta[2] != b'0'
+                    or meta[0] not in (b'100644', b'100755', b'120000', b'160000')):
                 raise runner.BridgeError('cannot verify special or unmerged index entries')
+            entries.append((path, meta[0]))
     if any(row and row[:2] != b'H ' for row in flags.split(b'\0')):
         raise runner.BridgeError('cannot verify special index flags')
-    parts = [head.encode(), branch.encode(), stage, flags]
-    for args in (['--cached', '--raw', '-z'], ['--cached', '--binary'], ['--raw', '-z'], ['--binary']):
-        parts.append(worktree._git_bytes(repo_root, ['-c', 'core.fileMode=true', 'diff',
-            '--ignore-submodules=none', '--no-ext-diff', '--no-textconv', *args, '--']))
     digest = hashlib.sha256()
-    for part in parts:
+    def bind(part):
+        budget[0] += len(part)
+        if budget[0] > worktree.MAX_DIGEST_BYTES:
+            raise runner.BridgeError('tracked snapshot exceeds maximum digest size limit')
         digest.update(struct.pack('!Q', len(part)))
         digest.update(part)
+    for part in (head.encode(), branch.encode(), stage, flags):
+        bind(part)
+    # Validate and bind filesystem entries before asking Git to diff them: Git's
+    # stat cache, filters and line-ending normalization cannot replace these bytes.
+    for path, mode in sorted(entries):
+        _hash_tracked_entry(repo_root, path, mode, digest, budget, depth, seen)
+    for args in (['--cached', '--raw', '-z'], ['--cached', '--binary'], ['--raw', '-z'], ['--binary']):
+        bind(worktree._git_bytes(repo_root, ['-c', 'core.fileMode=true', 'diff',
+            '--ignore-submodules=untracked', '--no-ext-diff', '--no-textconv', *args, '--']))
     return {'head_sha': head, 'branch': branch, 'tracked_tree_digest': digest.hexdigest()}
+
+
+def _hash_tracked_entry(root, path, mode, digest, budget, depth, seen):
+    parts = path.split(b'/')
+    if any(p in (b'', b'.', b'..') for p in parts) or b'\0' in path:
+        raise runner.BridgeError('unsafe tracked snapshot path')
+    record = lambda tag, payload: worktree._hash_record(digest, tag, payload)
+    record(b'path', path)
+    dfd = worktree._open_untracked_parent_dir(root, parts[:-1], allow_missing=True)
+    missing = b'missing' if mode == b'160000' else b'deleted'
+    if dfd is None:
+        record(b'kind', missing)
+        return
+    try:
+        leaf = parts[-1]
+        try:
+            st = os.lstat(leaf, dir_fd=dfd)
+        except FileNotFoundError:
+            record(b'kind', missing)
+            return
+        if stat.S_ISLNK(st.st_mode):
+            target = os.readlink(leaf, dir_fd=dfd)
+            budget[0] += len(target)
+            record(b'kind', b'lnk')
+            record(b'target', target)
+        elif stat.S_ISREG(st.st_mode):
+            fd = os.open(leaf, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK | os.O_CLOEXEC, dir_fd=dfd)
+            try:
+                fst = os.fstat(fd)
+                if not stat.S_ISREG(fst.st_mode):
+                    raise runner.BridgeError('special file unsupported for tracked snapshot')
+                if fst.st_size > worktree.MAX_DIGEST_BYTES - budget[0]:
+                    raise runner.BridgeError('tracked snapshot exceeds maximum digest size limit')
+                record(b'kind', b'reg')
+                record(b'executable', b'1' if fst.st_mode & 0o111 else b'0')
+                record(b'size', str(fst.st_size).encode('ascii'))
+                written = 0
+                while True:
+                    chunk = os.read(fd, 65536)
+                    if not chunk:
+                        break
+                    written += len(chunk)
+                    budget[0] += len(chunk)
+                    if budget[0] > worktree.MAX_DIGEST_BYTES:
+                        raise runner.BridgeError('tracked snapshot exceeds maximum digest size limit')
+                    digest.update(chunk)
+                record(b'length', str(written).encode('ascii'))
+                if written != fst.st_size:
+                    raise runner.BridgeError('tracked file changed during snapshot')
+            finally:
+                os.close(fd)
+        elif stat.S_ISDIR(st.st_mode):
+            if mode != b'160000':
+                record(b'kind', b'dir')
+                return
+            subfd = os.open(leaf, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW | os.O_CLOEXEC, dir_fd=dfd)
+            try:
+                names = os.listdir(subfd)
+                if not names:
+                    record(b'kind', b'gitlink-empty')
+                elif '.git' not in names:
+                    raise runner.BridgeError('nonempty uninitialized gitlink unsupported')
+                else:
+                    marker = os.lstat('.git', dir_fd=subfd)
+                    if not (stat.S_ISDIR(marker.st_mode) or stat.S_ISREG(marker.st_mode)):
+                        raise runner.BridgeError('unsafe submodule git marker')
+                    subpath = Path(root) / os.fsdecode(path)
+                    pinned = os.fstat(subfd)
+                    actual = os.stat(str(subpath), follow_symlinks=False)
+                    if (pinned.st_dev, pinned.st_ino) != (actual.st_dev, actual.st_ino):
+                        raise runner.BridgeError('submodule changed during snapshot')
+                    if worktree.git(subpath, 'rev-parse', '--show-toplevel') != str(subpath):
+                        raise runner.BridgeError('uninitialized submodule unsupported')
+                    sub = _tracked_tree_snapshot(subpath, depth + 1, seen, budget)
+                    record(b'kind', b'gitlink')
+                    record(b'submodule', sub['tracked_tree_digest'].encode('ascii'))
+                    actual = os.stat(str(subpath), follow_symlinks=False)
+                    if (pinned.st_dev, pinned.st_ino) != (actual.st_dev, actual.st_ino):
+                        raise runner.BridgeError('submodule changed during snapshot')
+            finally:
+                os.close(subfd)
+        else:
+            raise runner.BridgeError('special file unsupported for tracked snapshot')
+        if budget[0] > worktree.MAX_DIGEST_BYTES:
+            raise runner.BridgeError('tracked snapshot exceeds maximum digest size limit')
+    finally:
+        os.close(dfd)
 
 
 def start_land(engine, arguments, contract):
@@ -1234,7 +1399,7 @@ def compact_result(result):
     output = {key: result[key] for key in ('head_sha', 'log_path', 'cleaned', 'cleanup_error',
               'error', 'error_kind', 'exit_code', 'timed_out', 'unsettled', 'unsettled_pgid',
               'candidate_digest', 'content_digest', 'changed_files_count', 'ignored_new_count',
-              'out_of_scope_count', 'scope_ok', 'ok') + RESUME_FIELDS + REVIEW_FIELDS + VERIFY_FIELDS
+              'out_of_scope_count', 'scope_ok', 'ok', 'terminal_status') + RESUME_FIELDS + REVIEW_FIELDS + VERIFY_FIELDS
               + GRACEFUL_FIELDS if key in result}
     for key, limit in limits.items():
         output[key] = result.get(key, '')[:limit]
@@ -1363,7 +1528,7 @@ def worker(job_id, payload, stop):
         elif not record.get('resumed') and not payload['keep_worktree']:
             try:
                 worktree.cleanup(record['repo_path'], record['worktree_path'], record['branch_name'],
-                                 allow_active_job=True)
+                                 allow_active_job=True, exclude_job_id=job_id)
                 result['cleaned'] = True
             except Exception:
                 result.update(cleaned=False, cleanup_error='cleanup failed; owned worktree retained')
@@ -1389,6 +1554,7 @@ def _finish(job_id, result, terminal, stop):
             current['graceful_drained'] = (terminal in ('done', 'failed') and
                                            not current.get('cancel_requested') and not stop.is_set())
             result.update({key: current[key] for key in GRACEFUL_FIELDS})
+        result['terminal_status'] = terminal
         atomic(job_path(job_id).with_suffix('.result.json'), compact_result(result))
         patch = dict(status=terminal, phase=terminal, updated_at=time.time(),
                      command_category=None, command_started_epoch=None)
@@ -1572,12 +1738,20 @@ def view(data):
         result.update(mode='review', cwd=data['cwd'])
     if data.get('mode') in ('land', 'verify'):
         result.update(mode=data['mode'], run_kind=data.get('run_kind', 'landing'), full_access=True)
-    if data['status'] in TERMINAL:
-        path = job_path(data['job_id']).with_suffix('.result.json')
-        if path.exists() and not path.is_symlink():
-            result.update(json.loads(path.read_text()))
-        else:
-            result.update({key: data[key] for key in ('ok', 'error') if key in data})
+    path = job_path(data['job_id']).with_suffix('.result.json')
+    has_receipt = path.exists() and not path.is_symlink()
+    receipt = json.loads(path.read_text()) if has_receipt else {}
+    if has_receipt and data['status'] != 'running':
+        result.update(receipt)
+        result.update(status=data['status'], phase=data['phase'])
+    elif data['status'] in TERMINAL:
+        result.update({key: data[key] for key in ('ok', 'error') if key in data})
+    if data['status'] != 'done' and (has_receipt or data['status'] != 'running'):
+        if has_receipt and (receipt.get('ok') is True or receipt.get('terminal_status') == 'done'):
+            result['result_unverified'] = True
+        result['ok'] = False
+        if data.get('error'):
+            result['error'] = data['error']
     return result
 
 

@@ -114,12 +114,33 @@ def manifest_path(path):
     return root / (hashlib.sha256(str(path).encode()).hexdigest() + '.json')
 
 
+def owned_worktree_path(cwd):
+    """Find an owned worktree from any directory inside it, including subdirectories."""
+    try:
+        root = Path(git(cwd, 'rev-parse', '--show-toplevel')).resolve()
+    except (BridgeError, OSError, subprocess.TimeoutExpired):
+        return None
+    mp = manifest_path(root)
+    if not mp.exists() or mp.is_symlink():
+        return None
+    try:
+        record = json.loads(mp.read_text())
+        if (not isinstance(record, dict) or record.get('worktree_path') != str(root)
+                or record.get('state') not in ('active', 'in_use', 'unsettled')
+                or not isinstance(record.get('repo_path'), str)):
+            raise BridgeError('invalid worktree ownership manifest')
+        verify_registered_branch(record['repo_path'], root, branch(record.get('branch_name')))
+    except (OSError, ValueError, TypeError, KeyError) as exc:
+        raise BridgeError('invalid worktree ownership manifest') from exc
+    return root
+
+
 def lease_path(path):
     return manifest_path(path).with_suffix('.lease.lock')
 
 
 @contextlib.contextmanager
-def hold_lease(worktree_path, exclusive=False):
+def hold_lease(worktree_path, exclusive=False, nonblocking=False):
     """Hold an advisory flock lease while a synchronous or async task owns this worktree."""
     path = Path(worktree_path).resolve()
     lp = lease_path(path)
@@ -127,7 +148,8 @@ def hold_lease(worktree_path, exclusive=False):
     stream = os.fdopen(fd, 'a')
     try:
         try:
-            fcntl.flock(stream, (fcntl.LOCK_EX | fcntl.LOCK_NB) if exclusive else fcntl.LOCK_SH)
+            fcntl.flock(stream, (fcntl.LOCK_EX if exclusive else fcntl.LOCK_SH) |
+                        (fcntl.LOCK_NB if exclusive or nonblocking else 0))
         except BlockingIOError:
             raise BridgeError('worktree is currently leased by an active task; wait or cancel first')
         yield
@@ -242,6 +264,25 @@ def normalize_allowed_paths(values):
         clean_parts = [p for p in raw_parts if p != '.']
         normalized.add('/'.join(clean_parts) if clean_parts else '.')
     return sorted(normalized)
+
+
+PATH_JSON_PREFIX = 'non-utf8:hex:'
+
+
+def encode_path_json(raw):
+    """Injectively encode filesystem path bytes into surrogate-free JSON strings."""
+    try:
+        decoded = raw.decode('utf-8')
+    except UnicodeDecodeError:
+        return PATH_JSON_PREFIX + raw.hex()
+    return PATH_JSON_PREFIX + raw.hex() if decoded.startswith(PATH_JSON_PREFIX) else decoded
+
+
+def path_in_allowed_bytes(raw_path, allowed_paths):
+    try:
+        return path_in_allowed(raw_path.decode('utf-8'), allowed_paths)
+    except UnicodeDecodeError:
+        return False
 
 
 def _normalize_rel_path(rel_path):
@@ -443,25 +484,29 @@ def _changed_files_at_root(root, base_sha, timeout=15):
         for entry in out.split(b'\x00'):
             if entry:
                 raw_diff_names.add(entry)
-                names.add(entry.decode('utf-8', errors='replace'))
+                names.add(entry)
     _assert_no_unsupported_gitlinks(root, base_sha, changed_names=raw_diff_names, timeout=timeout)
     out = _git_bytes(root, ['ls-files', '--others', '--exclude-standard', '-z'], timeout=timeout)
     for entry in out.split(b'\x00'):
         if entry:
-            names.add(entry.decode('utf-8', errors='replace'))
+            names.add(entry)
     return sorted(names)
 
 
-def changed_files(cwd, base_sha, timeout=15):
+def _changed_files_bytes(cwd, base_sha, timeout=15):
     root = git(cwd, 'rev-parse', '--show-toplevel')
     return _changed_files_at_root(root, base_sha, timeout=timeout)
+
+
+def changed_files(cwd, base_sha, timeout=15):
+    return [encode_path_json(p) for p in _changed_files_bytes(cwd, base_sha, timeout)]
 
 
 def ignored_new_entries(cwd, timeout=15):
     """Return all ignored new entries, collapsing ignored directories."""
     raw = _git_bytes(cwd, ['ls-files', '--others', '--ignored', '--exclude-standard',
                            '--directory', '-z'], timeout=timeout)
-    return sorted({os.fsdecode(entry) for entry in raw.split(b'\x00') if entry})
+    return [encode_path_json(entry) for entry in sorted({p for p in raw.split(b'\x00') if p})]
 
 
 def _open_untracked_parent_dir(root_path, dir_parts, allow_missing=False):
@@ -852,7 +897,7 @@ def delta_files(worktree_path, snapshot_ref, limit=200):
     sha = git(worktree_path, 'rev-parse', '--verify', '--end-of-options', snapshot_ref + '^{commit}')
     with _snapshot_tree(worktree_path) as tree:
         raw = _git_bytes(worktree_path, ['diff-tree', '-r', '--name-only', '--no-commit-id', '-z', sha, tree, '--'])
-    files = sorted({p.decode('utf-8', errors='replace') for p in raw.split(b'\x00') if p})
+    files = [encode_path_json(p) for p in sorted({p for p in raw.split(b'\x00') if p})]
     return dict(delta_files=files[:limit], delta_files_count=len(files), snapshot_sha=sha)
 
 
@@ -920,7 +965,8 @@ def stats(record):
     before = candidate_digest(path, target='base', ref=base)
     head = git(path, 'rev-parse', 'HEAD')
     commits = git(path, 'log', '--format=%H %s', base + '..' + head).splitlines()
-    files = changed_files(path, base)
+    raw_files = _changed_files_bytes(path, base)
+    files = [encode_path_json(p) for p in raw_files]
     ignored = ignored_new_entries(path)
     diff_stat = git(path, '-c', 'core.fileMode=true', 'diff', '--ignore-submodules=none', '--no-ext-diff', '--no-textconv', '--stat', base, '--')
     status_short = git(path, 'status', '--short')
@@ -941,7 +987,7 @@ def stats(record):
     }
     allowed = record.get('allowed_paths')
     if allowed:
-        oos = [f for f in files if not path_in_allowed(f, allowed)]
+        oos = [encode_path_json(f) for f in raw_files if not path_in_allowed_bytes(f, allowed)]
         result.update(
             allowed_paths=list(allowed),
             out_of_scope_files=oos[:MAX_REPORTED_FILES],
@@ -1020,7 +1066,7 @@ def mark_unsettled(worktree_path, pgid=None):
     end_run(worktree_path, unsettled=True, pgid=pgid)
 
 
-def cleanup(repo_path, worktree_path, branch_name, allow_active_job=False):
+def cleanup(repo_path, worktree_path, branch_name, allow_active_job=False, exclude_job_id=None):
     depth()
     repo = repository(repo_path)
     name = branch(branch_name)
@@ -1041,9 +1087,7 @@ def cleanup(repo_path, worktree_path, branch_name, allow_active_job=False):
         return {'ok': True, 'cleaned': True, 'already_clean': True}
     if record.get('state') not in ('active', 'unsettled', 'in_use', 'removing'):
         raise BridgeError('worktree not active; manual reconciliation required')
-    lease_stream = None
-    if not allow_active_job:
-        lease_stream = _try_exclusive_lease(path)
+    lease_stream = _try_exclusive_lease(path)
     try:
         record = json.loads(mp.read_text())
         if record.get('state') in ('unsettled', 'in_use'):
@@ -1058,11 +1102,10 @@ def cleanup(repo_path, worktree_path, branch_name, allow_active_job=False):
             _write_manifest(mp, record)
         elif record.get('state') not in ('active', 'removing'):
             raise BridgeError('worktree not active; manual reconciliation required')
-        if not allow_active_job:
-            import jobs as jobs_mod
-            active = jobs_mod.active_job_for_worktree(str(path))
-            if active:
-                raise BridgeError('worktree has active or unsettled job ' + active + '; cancel and settle first')
+        import jobs as jobs_mod
+        active = jobs_mod.active_job_for_worktree(str(path), exclude_job_id=exclude_job_id)
+        if active:
+            raise BridgeError('worktree has active or unsettled job ' + active + '; cancel and settle first')
         inventory = git(repo, 'worktree', 'list', '--porcelain').split('\n\n')
         entry = next((x for x in inventory if x.splitlines()[0] == 'worktree ' + str(path)), None)
         if not entry and record['state'] != 'removing':

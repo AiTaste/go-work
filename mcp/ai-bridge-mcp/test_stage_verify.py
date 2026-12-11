@@ -72,6 +72,197 @@ class _Fixture(unittest.TestCase):
 
 
 class StageVerifyTests(_Fixture):
+    def test_progress_add_dir_gating_for_both_sandboxed_engines(self):
+        progress = jobs.progress_path(self.jid)
+        for engine in ('codex', 'claude'):
+            invoke = getattr(runner, engine + '_exec')
+            for write, full, supplied in ((True, False, True), (False, False, True),
+                                           (True, True, True), (True, False, False)):
+                with self.subTest(engine=engine, write=write, full=full, supplied=supplied), \
+                        mock.patch.dict(os.environ, {'AI_BRIDGE_PROGRESS_FILE': str(progress) if supplied else ''}), \
+                        mock.patch.object(runner, 'run_cli', return_value=(
+                            {'ok': True}, {'stdout': '{"result":"GO"}', 'stderr': ''})) as run:
+                    invoke('fixture', str(self.root), 10, write=write, full_access=full)
+                    args = run.call_args.args[1]
+                    self.assertEqual('--add-dir' in args, write and not full and supplied)
+                    if '--add-dir' in args:
+                        self.assertEqual(args[args.index('--add-dir') + 1], str(progress.parent))
+                        self.assertNotIn(str(runner.STATE / 'jobs'), args)
+
+    def test_progress_directory_validation_refuses_redirects_and_permissions(self):
+        good = jobs.progress_path(self.jid)
+        for raw in (str(jobs.job_path(self.jid)), str(self.root / 'progress.json'),
+                    str(good.parent / '..' / self.jid / 'progress.json'),
+                    str(good).replace(self.jid, 'Z' * 32)):
+            with mock.patch.dict(os.environ, {'AI_BRIDGE_PROGRESS_FILE': raw}):
+                self.assertIsNone(runner._validated_progress_dir())
+        target = self.root / 'outside'
+        target.mkdir(mode=0o700)
+        redirected = runner.STATE / 'progress' / ('b' * 32)
+        redirected.symlink_to(target, target_is_directory=True)
+        with mock.patch.dict(os.environ, {'AI_BRIDGE_PROGRESS_FILE': str(redirected / 'progress.json')}):
+            self.assertIsNone(runner._validated_progress_dir())
+        good.parent.chmod(0o755)
+        with mock.patch.dict(os.environ, {'AI_BRIDGE_PROGRESS_FILE': str(good)}):
+            self.assertIsNone(runner._validated_progress_dir())
+        good.parent.chmod(0o700)
+        good.symlink_to(target / 'secret')
+        with mock.patch.dict(os.environ, {'AI_BRIDGE_PROGRESS_FILE': str(good)}):
+            self.assertIsNone(runner._validated_progress_dir())
+        for engine in ('codex', 'claude'):
+            with mock.patch.dict(os.environ, {'AI_BRIDGE_PROGRESS_FILE': str(redirected / 'progress.json')}), \
+                    mock.patch.object(runner, 'run_cli', return_value=(
+                        {'ok': True}, {'stdout': '{"result":"GO"}', 'stderr': ''})) as run:
+                getattr(runner, engine + '_exec')('fixture', str(self.root), 10, write=True)
+                self.assertNotIn('--add-dir', run.call_args.args[1])
+
+    def test_progress_cleanup_all_leftovers_without_symlink_traversal_or_dispatch_dos(self):
+        self.receipt()
+        directory = jobs.progress_dir(self.jid)
+        (directory / 'progress.json.tmp').write_text('temporary')
+        nested = directory / 'nested' / 'deep'
+        nested.mkdir(parents=True)
+        (nested / 'file').write_text('leftover')
+        os.mkfifo(str(directory / 'fifo'))
+        target = self.root / 'keep'
+        target.mkdir()
+        (target / 'data').write_text('untouched')
+        (directory / 'link').symlink_to(target, target_is_directory=True)
+        jobs._finish(self.jid, dict(ok=True, summary='done'), 'done', threading.Event())
+        self.assertFalse(directory.exists())
+        self.assertEqual((target / 'data').read_text(), 'untouched')
+        self.assertEqual(jobs.running_count(), 0)
+        repo, _ = self.repo()
+        with mock.patch.object(jobs, '_launch_worker') as launch:
+            row = jobs.start_review('codex', {'cwd': str(repo)}, '')
+        self.assertEqual(row['status'], 'running')
+        launch.assert_called_once()
+
+    def test_progress_cleanup_error_cannot_brick_finish_reconcile_or_dispatch(self):
+        self.receipt()
+        directory = jobs.progress_dir(self.jid)
+        (directory / 'temp').write_text('leftover')
+        with mock.patch.object(jobs, '_empty_progress_dir', side_effect=OSError('fixture permission error')):
+            jobs._finish(self.jid, dict(ok=True), 'done', threading.Event())
+            self.assertEqual(jobs.reconcile(self.jid)['status'], 'done')
+            self.assertEqual(jobs.running_count(), 0)
+        jobs._clear_signals(self.jid)
+        self.assertFalse(directory.exists())
+
+    def test_snapshot_hashes_raw_crlf_even_when_git_normalizes_it(self):
+        repo, git = self.repo()
+        (repo / '.gitattributes').write_text('tracked.txt text\n')
+        git('add', '.')
+        git('commit', '-m', 'attributes')
+        git('config', 'core.autocrlf', 'true')
+        before = jobs.tracked_tree_snapshot(repo)
+        (repo / 'tracked.txt').write_bytes(b'base\r\n')
+        self.assertEqual(git('diff'), '')
+        self.assertNotEqual(before, jobs.tracked_tree_snapshot(repo))
+
+    def test_snapshot_special_file_symlink_parent_and_byte_budget_fail_closed(self):
+        repo, git = self.repo()
+        (repo / 'dir').mkdir()
+        (repo / 'dir' / 'file').write_text('tracked')
+        git('add', '.')
+        git('commit', '-m', 'directory')
+        (repo / 'tracked.txt').unlink()
+        os.mkfifo(str(repo / 'tracked.txt'))
+        with self.assertRaisesRegex(runner.BridgeError, 'special file'):
+            jobs.tracked_tree_snapshot(repo)
+        (repo / 'tracked.txt').unlink()
+        (repo / 'tracked.txt').write_text('base\n')
+        (repo / 'dir').rename(repo / 'saved')
+        (repo / 'dir').symlink_to(repo / 'saved', target_is_directory=True)
+        with self.assertRaisesRegex(runner.BridgeError, 'symlink|unsafe parent'):
+            jobs.tracked_tree_snapshot(repo)
+        (repo / 'dir').unlink()
+        (repo / 'saved').rename(repo / 'dir')
+        with mock.patch.object(worktree, 'MAX_DIGEST_BYTES', 1):
+            with self.assertRaisesRegex(runner.BridgeError, 'size limit'):
+                jobs.tracked_tree_snapshot(repo)
+
+    def test_snapshot_initialized_submodule_dirty_bytes_and_recursion_limits(self):
+        repo, git = self.repo()
+        sub = repo / 'sub'
+        sub.mkdir()
+        def subgit(path, *args):
+            return subprocess.check_output(['git', '-C', str(path), *args],
+                env=worktree.safe_git_env(), stderr=subprocess.PIPE).decode().strip()
+        def initialize(path):
+            subgit(path, 'init')
+            subgit(path, 'config', 'user.email', 'fixture@localhost')
+            subgit(path, 'config', 'user.name', 'Fixture')
+            (path / 'file').write_text('base\n')
+            subgit(path, 'add', '.')
+            subgit(path, 'commit', '-m', 'base')
+            return subgit(path, 'rev-parse', 'HEAD')
+        sha = initialize(sub)
+        git('update-index', '--add', '--cacheinfo', '160000,' + sha + ',sub')
+        git('commit', '-m', 'gitlink')
+        clean = jobs.tracked_tree_snapshot(repo)
+        (sub / 'untracked.log').write_text('local artifact')
+        self.assertEqual(clean, jobs.tracked_tree_snapshot(repo))
+        (sub / 'file').write_text('dirty one\n')
+        before = jobs.tracked_tree_snapshot(repo)
+        (sub / 'file').write_text('dirty two\n')
+        self.assertNotEqual(before, jobs.tracked_tree_snapshot(repo))
+        current = sub
+        for _ in range(4):
+            child = current / 'child'
+            child.mkdir()
+            sha = initialize(child)
+            subgit(current, 'update-index', '--add', '--cacheinfo', '160000,' + sha + ',child')
+            current = child
+        with self.assertRaisesRegex(runner.BridgeError, 'depth limit'):
+            jobs.tracked_tree_snapshot(repo)
+        st = repo.stat()
+        with self.assertRaisesRegex(runner.BridgeError, 'cycle'):
+            jobs._tracked_tree_snapshot(repo, seen={(st.st_dev, st.st_ino)})
+
+    def test_snapshot_gitlink_empty_missing_nonempty_and_tracked_type_changes(self):
+        repo, git = self.repo()
+        sha = git('rev-parse', 'HEAD')
+        git('update-index', '--add', '--cacheinfo', '160000,' + sha + ',sub')
+        before = jobs.tracked_tree_snapshot(repo)
+        (repo / 'sub').mkdir()
+        empty = jobs.tracked_tree_snapshot(repo)
+        self.assertNotEqual(before, empty)
+        (repo / 'sub' / 'uninitialized').write_text('not a submodule')
+        with self.assertRaisesRegex(runner.BridgeError, 'nonempty uninitialized'):
+            jobs.tracked_tree_snapshot(repo)
+        git('update-index', '--force-remove', 'sub')
+        original = jobs.tracked_tree_snapshot(repo)
+        (repo / 'tracked.txt').unlink()
+        deleted = jobs.tracked_tree_snapshot(repo)
+        self.assertNotEqual(original, deleted)
+        (repo / 'tracked.txt').mkdir()
+        directory = jobs.tracked_tree_snapshot(repo)
+        self.assertNotEqual(deleted, directory)
+        (repo / 'tracked.txt').rmdir()
+        (repo / 'tracked.txt').symlink_to('first')
+        first = jobs.tracked_tree_snapshot(repo)
+        (repo / 'tracked.txt').unlink()
+        (repo / 'tracked.txt').symlink_to('other')
+        self.assertNotEqual(first, jobs.tracked_tree_snapshot(repo))
+
+    def test_snapshot_binds_raw_bytes_despite_clean_git_stat_cache(self):
+        repo, git = self.repo()
+        path = repo / 'tracked.txt'
+        path.write_bytes(b'original\n')
+        old = time.time_ns() - 10_000_000_000
+        os.utime(str(path), ns=(old, old))
+        git('add', '.')
+        git('commit', '-m', 'original')
+        git('config', 'core.trustctime', 'false')
+        git('update-index', '--refresh')
+        before = jobs.tracked_tree_snapshot(repo)
+        st = path.stat()
+        path.write_bytes(b'tampered\n')
+        os.utime(str(path), ns=(st.st_atime_ns, st.st_mtime_ns))
+        self.assertEqual(git('diff'), '')
+        self.assertNotEqual(before, jobs.tracked_tree_snapshot(repo))
+
     def setUp(self):
         super().setUp()
         # Catch accidental ps dependencies in this entire sandbox-safe class.
@@ -80,7 +271,7 @@ class StageVerifyTests(_Fixture):
         self.addCleanup(patch.stop)
 
     def test_progress_paths_and_valid_fields(self):
-        self.assertEqual(jobs.progress_path(self.jid).name, self.jid + '.progress.json')
+        self.assertEqual(jobs.progress_path(self.jid), runner.STATE / 'progress' / self.jid / 'progress.json')
         self.assertEqual(jobs.pause_path(self.jid).name, self.jid + '.pause')
         path = jobs.progress_path(self.jid)
         for progress in (0, 50, 100):
@@ -134,7 +325,7 @@ class StageVerifyTests(_Fixture):
         real_open = os.open
         with mock.patch.object(jobs.os, 'open', wraps=real_open) as opened:
             self.assertEqual(jobs.read_progress_file(self.jid), {'stage': 'test'})
-        flags = next(call.args[1] for call in opened.call_args_list if call.args[0] == str(path))
+        flags = next(call.args[1] for call in opened.call_args_list if call.args[0] == 'progress.json')
         self.assertEqual(flags, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK | os.O_CLOEXEC)
 
     def test_command_categories_all_allowlisted_basenames(self):
@@ -420,7 +611,7 @@ class StageVerifyTests(_Fixture):
         diffs = [args for args in calls if 'diff' in args]
         self.assertEqual(len(diffs), 4)
         for args in diffs:
-            for option in ('core.fileMode=true', '--ignore-submodules=none', '--no-ext-diff', '--no-textconv'):
+            for option in ('core.fileMode=true', '--ignore-submodules=untracked', '--no-ext-diff', '--no-textconv'):
                 self.assertIn(option, args)
         def altered(root, args, **kw):
             data = real(root, args, **kw)
@@ -566,6 +757,40 @@ class StageVerifyTests(_Fixture):
 
 class AsyncStageVerifyTests(_Fixture):
     """Always discovered on Host; no opt-in environment variable or ps-based skip."""
+    def test_detached_sandboxed_codex_task_gets_only_its_progress_directory(self):
+        repo, _ = self.repo()
+        fixture = self.root / 'sandboxed-fixture-cli'
+        fixture.write_text('#!' + sys.executable + '\n' + '''
+import json, os, sys, time
+from pathlib import Path
+args = sys.argv[1:]
+progress = Path(os.environ['AI_BRIDGE_PROGRESS_FILE'])
+assert args[args.index('-s') + 1] == 'workspace-write'
+assert args[args.index('--add-dir') + 1] == str(progress.parent)
+assert progress.parent.name == os.environ['AI_BRIDGE_JOB_ID']
+assert progress.parent.parent.name == 'progress'
+progress.with_suffix('.json.tmp').write_text(json.dumps({'stage': 'native_tests', 'progress': 100}))
+progress.with_suffix('.json.tmp').replace(progress)
+time.sleep(.5)
+Path(args[args.index('-o') + 1]).write_text('sandboxed fixture completed')
+''')
+        fixture.chmod(0o700)
+        os.environ['AI_BRIDGE_CODEX_BIN'] = str(fixture)
+        with mock.patch.object(worktree, 'uid_tmp_root', return_value=self.root), \
+                mock.patch.object(worktree, 'default_worktree_root', return_value=self.root / 'trees'):
+            row = server.execute('codex_task_start', dict(prompt='owned fixture only', repo_path=str(repo),
+                                                        timeout_sec=30))
+        self.jid = row['job_id']
+        self.addCleanup(self.settle)
+        deadline = time.monotonic() + 15
+        while row['status'] == 'running' and time.monotonic() < deadline:
+            row = jobs.status(self.jid, wait_sec=1)
+        self.assertEqual(row['status'], 'done')
+        self.assertTrue(row['ok'])
+        self.assertEqual(row['stage'], 'native_tests')
+        self.assertEqual(row['stage_progress'], 100)
+        self.assertFalse((runner.STATE / 'progress' / self.jid).exists())
+
     def launch(self, behavior='pause'):
         repo, _ = self.repo()
         fixture = self.root / 'fixture-cli'
