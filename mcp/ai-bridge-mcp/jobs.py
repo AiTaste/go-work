@@ -528,7 +528,7 @@ def active_job_for_worktree(worktree_path, exclude_job_id=None):
     jobs_dir = runner.STATE / 'jobs'
     if not jobs_dir.is_dir():
         return None
-    target = str(Path(worktree_path).resolve())
+    target = Path(worktree_path).resolve()
     for path in jobs_dir.glob('*.json'):
         if not JOB_ID.fullmatch(path.stem) or path.stem == exclude_job_id:
             continue
@@ -536,18 +536,21 @@ def active_job_for_worktree(worktree_path, exclude_job_id=None):
         wt = data.get('worktree_path')
         candidates = data.get('candidates')
         owned_list = data.get('owned_worktrees') if isinstance(data.get('owned_worktrees'), list) else []
-        paths = [wt, data.get('owned_worktree')] + owned_list + [c.get('worktree_path') for c in
+        paths = [data.get('owned_worktree')] + owned_list + [c.get('worktree_path') for c in
                         (candidates if isinstance(candidates, list) else []) if isinstance(c, dict)]
         if data.get('mode') == 'review':
-            cwd = data.get('cwd')
-            if isinstance(cwd, str) and cwd:
-                resolved = Path(cwd).resolve()
-                if Path(target) == resolved or Path(target) in resolved.parents:
-                    paths.append(target)
+            paths.append(data.get('cwd'))
+        repo_target = None
         if data.get('mode') in ('land', 'verify'):
-            paths.append(data.get('repo_path'))
-        if data.get('status') in ACTIVE_OR_UNSETTLED and any(
-                isinstance(p, str) and p and str(Path(p).resolve()) == target for p in paths):
+            repo = data.get('repo_path')
+            repo_target = Path(repo).resolve() if isinstance(repo, str) and repo else None
+        # Landing receipts also store the repository as worktree_path. Only that
+        # placeholder is exact-only; explicit owned ancestors still cover descendants.
+        if isinstance(wt, str) and wt and Path(wt).resolve() != repo_target:
+            paths.append(wt)
+        resolved = [Path(p).resolve() for p in paths if isinstance(p, str) and p]
+        if data.get('status') in ACTIVE_OR_UNSETTLED and (target == repo_target or any(
+                target == p or target in p.parents or p in target.parents for p in resolved)):
             return data['job_id']
     return None
 
@@ -673,7 +676,27 @@ def _settle_launch_failure(job_id, proc, worker_ident=''):
         _rollback_unused_resume(current)
 
 
-def prepare_review(engine, args):
+def _snapshot_review_candidate(cwd, ref, exclude_job_id=None):
+    wt_root = worktree.owned_worktree_path(cwd)
+    if wt_root is None:
+        raise runner.BridgeError('since_snapshot requires an owned candidate worktree')
+    try:
+        manifest = json.loads(worktree.manifest_path(wt_root).read_text())
+        repo = worktree.repository(manifest['repo_path'])
+        record = worktree.owned_manifest(repo, str(wt_root))
+    except (OSError, ValueError, KeyError, TypeError) as exc:
+        raise runner.BridgeError('invalid ownership manifest for snapshot review') from exc
+    if (not isinstance(record.get('base_sha'), str) or not record['base_sha']
+            or not isinstance(record.get('snapshot_refs', []), list)):
+        raise runner.BridgeError('invalid snapshot scope in ownership manifest')
+    if ref not in record.get('snapshot_refs', []):
+        raise runner.BridgeError('snapshot not owned by this worktree')
+    if active_job_for_worktree(str(wt_root), exclude_job_id=exclude_job_id):
+        raise runner.BridgeError('candidate worktree has an active or unsettled job')
+    return record
+
+
+def prepare_review(engine, args, exclude_job_id=None):
     """Resolve scope and bind immutable candidate identity before dispatch or CLI launch."""
     cwd = runner.cwd_path(args['cwd'])
     if 'since_snapshot' in args and any(key in args for key in ('base', 'commit', 'uncommitted')):
@@ -689,6 +712,7 @@ def prepare_review(engine, args):
     extra = {}
     if target == 'since_snapshot':
         ref = worktree.validate_snapshot_ref(args[target])
+        record = _snapshot_review_candidate(cwd, ref, exclude_job_id)
         worktree._assert_not_symbolic_ref(cwd, ref)
         value = worktree.git(cwd, 'rev-parse', '--verify', '--end-of-options', ref + '^{commit}')
         extra = dict(since_snapshot=ref, **worktree.delta_files(cwd, ref))
@@ -699,15 +723,7 @@ def prepare_review(engine, args):
         value = worktree.git(cwd, 'rev-parse', '--verify', '--end-of-options', args[target] + '^{commit}')
     digest_target, digest_ref = target, value
     if extra:
-        # A valid owned candidate hashes against its original task base, not the delta base.
-        mp = worktree.manifest_path(cwd)
-        if mp.exists() and not mp.is_symlink():
-            try:
-                manifest = json.loads(mp.read_text())
-                owned = worktree.owned_manifest(manifest['repo_path'], cwd)
-                digest_ref = owned['base_sha']
-            except (runner.BridgeError, OSError, ValueError, KeyError, TypeError):
-                pass
+        digest_ref = record['base_sha']
     before = worktree.candidate_digest(cwd, target=digest_target, ref=digest_ref)
     if args.get('expected_digest') and before['candidate_digest'] != args['expected_digest']:
         raise runner.BridgeError('candidate_digest mismatch before review')
@@ -716,7 +732,7 @@ def prepare_review(engine, args):
                 timeout_sec=timeout, instructions=args.get('instructions', ''))
 
 
-def run_review(context, contract, cancel=None, progress=None, on_spawn=None, revalidate=False):
+def run_review(context, contract, cancel=None, progress=None, on_spawn=None, revalidate=False, exclude_job_id=None):
     cwd = context['cwd']
     extra = context['extra']
     if extra:
@@ -724,6 +740,10 @@ def run_review(context, contract, cancel=None, progress=None, on_spawn=None, rev
         worktree._assert_not_symbolic_ref(cwd, ref)
         if worktree.git(cwd, 'rev-parse', '--verify', '--end-of-options', ref + '^{commit}') != extra['snapshot_sha']:
             raise runner.BridgeError('snapshot ref changed before review')
+        if revalidate:
+            record = _snapshot_review_candidate(cwd, ref, exclude_job_id)
+            if record['base_sha'] != context['digest_ref']:
+                raise runner.BridgeError('candidate base changed before review')
     before = context['before']
     if revalidate and worktree.candidate_digest(cwd, context['digest_target'], context['digest_ref']) != before:
         raise runner.BridgeError('candidate_digest mismatch before review launch')
@@ -780,7 +800,9 @@ def start_review(engine, args, contract):
             data['owned_worktree'] = str(owned[-1])
             data['owned_worktrees'] = [str(w) for w in owned]
         _launch_worker(job_id, data, dict(mode='review', context=context, contract=contract), engine)
-    return view(data)
+    return dict(ok=True, mode='review', **{key: data[key] for key in (
+        'job_id', 'status', 'phase', 'cwd', 'worktree_path', 'branch_name', 'changed_files_count',
+        'model', 'reasoning_effort', 'started_at')})
 
 
 def review_worker(job_id, payload, stop):
@@ -836,7 +858,7 @@ def _review_worker_leased(job_id, payload, stop):
         emit('thinking', 'starting review')
         result = run_review(context, payload['contract'], cancel=stop,
                             progress=Progress(emit, lambda **fields: update(job_id, **fields)),
-                            on_spawn=on_spawn, revalidate=True)
+                            on_spawn=on_spawn, revalidate=True, exclude_job_id=job_id)
         result['summary'] = result.get('review', '')
         terminal = ('unsettled' if result.get('unsettled') else 'cancelled' if stop.is_set() else
                     'timed_out' if result.get('timed_out') else 'done' if result.get('ok') else 'failed')
@@ -854,6 +876,14 @@ def _review_worker_leased(job_id, payload, stop):
         if terminal == 'unsettled':
             result.update(ok=False, unsettled=True)
         _finish(job_id, result, terminal, stop)
+
+
+def add_resume_delta(result, record):
+    delta = worktree.delta_files(record['worktree_path'], record['snapshot_ref'],
+                                allowed_paths=record.get('resume_allowed_paths'))
+    result.update(delta)
+    if 'delta_out_of_scope_count' in delta:
+        result['scope_ok'] = result.get('scope_ok', True) and delta['delta_out_of_scope_count'] == 0
 
 
 def _rollback_unused_resume(record):
@@ -881,7 +911,9 @@ def start(engine, arguments, contract):
             path = arguments['resume_worktree']
             if active_job_for_worktree(path):
                 raise runner.BridgeError('worktree has active or unsettled job')
-            leases.enter_context(worktree.hold_lease(path, exclusive=True))
+            leases.enter_context(worktree.hold_ancestor_leases(path))
+            if active_job_for_worktree(path):
+                raise runner.BridgeError('worktree has active or unsettled job')
             record = worktree.prepare_resume(arguments['repo_path'], path, arguments['expected_digest'],
                                              allowed_paths=arguments.get('allowed_paths'))
         else:
@@ -895,10 +927,13 @@ def start(engine, arguments, contract):
                     recent_events=[], changed_files_count=0, timeout_sec=timeout,
                     title=task_title(arguments.get('title'), engine=engine, job_id=job_id),
                     **{key: record[key] for key in ('repo_path', 'worktree_path', 'branch_name', 'base_sha')})
+        owned = worktree.owned_worktree_paths(record['worktree_path'])
+        if owned:
+            data['owned_worktrees'] = [str(w) for w in owned]
         if record.get('allowed_paths'):
             data['allowed_paths'] = record['allowed_paths']
-        scope_note = ('\nAllowed write paths: ' + ', '.join(record['allowed_paths'])
-                      if record.get('allowed_paths') else '')
+        allowed = record.get('resume_allowed_paths', record.get('allowed_paths'))
+        scope_note = ('\nAllowed write paths: ' + ', '.join(allowed) if allowed else '')
         payload = dict(record=record, prompt=contract + '\n' + arguments['prompt'] +
                        '\nOnly edit this isolated worktree: ' + record['worktree_path'] + scope_note,
                        keep_worktree=arguments.get('keep_worktree', True))
@@ -958,16 +993,8 @@ def _approval_path(worktree_path):
 
 def _load_owned_candidate(repo, raw_path):
     """Return (path, manifest record) for an owned, idle candidate on its registered branch."""
-    path = runner.cwd_path(raw_path)
-    mp = worktree.manifest_path(Path(path))
-    if not mp.exists() or mp.is_symlink():
-        raise runner.BridgeError('candidate is not an owned bridge worktree')
-    record = json.loads(mp.read_text())
-    if record.get('repo_path') != repo or record.get('worktree_path') != path:
-        raise runner.BridgeError('candidate ownership manifest mismatch')
-    if record.get('state') != 'active':
-        raise runner.BridgeError('candidate worktree is not idle (state ' + str(record.get('state')) + ')')
-    worktree.verify_registered_branch(repo, path, record['branch_name'])
+    record = worktree.owned_manifest(repo, raw_path)
+    path = record['worktree_path']
     if active_job_for_worktree(path):
         raise runner.BridgeError('candidate worktree has an active or unsettled job')
     return path, record
@@ -978,8 +1005,9 @@ def inspect_candidate(arguments):
     runner.depth()
     repo = worktree.repository(arguments['repo_path'])
     worktree._reject_symlink_components(arguments['worktree_path'])
-    path, record = _load_owned_candidate(repo, arguments['worktree_path'])
-    snapshot = worktree.stats(record)
+    with worktree.hold_ancestor_leases(arguments['worktree_path'], exclusive=False):
+        path, record = _load_owned_candidate(repo, arguments['worktree_path'])
+        snapshot = worktree.stats(record)
     fields = ('head_sha', 'candidate_digest', 'content_digest', 'changed_files',
               'changed_files_count', 'ignored_new_entries', 'ignored_new_count',
               'allowed_paths', 'out_of_scope_files', 'out_of_scope_count', 'scope_ok')
@@ -1013,20 +1041,16 @@ def approve_candidate(arguments):
     repo = worktree.repository(arguments['repo_path'])
     worktree._reject_symlink_components(arguments['worktree_path'])
     path = runner.cwd_path(arguments['worktree_path'])
-    with dispatch_locked():
-        lease = worktree._try_exclusive_lease(Path(path))
-        try:
-            path, record = _load_owned_candidate(repo, path)
-            digest = _candidate_snapshot(path, record)
-            if digest['candidate_digest'] != arguments['expected_digest']:
-                raise runner.BridgeError('candidate_digest mismatch; approve only the snapshot that was reviewed')
-            receipt = dict(repo_path=repo, worktree_path=path, branch_name=record['branch_name'],
-                           base_sha=record['base_sha'], head_sha=digest['candidate_head_sha'],
-                           candidate_digest=digest['candidate_digest'], note=note,
-                           approved_epoch=time.time(), consumed_by=None)
-            atomic(_approval_path(path), receipt)
-        finally:
-            worktree.release_lease(lease)
+    with dispatch_locked(), worktree.hold_ancestor_leases(path):
+        path, record = _load_owned_candidate(repo, path)
+        digest = _candidate_snapshot(path, record)
+        if digest['candidate_digest'] != arguments['expected_digest']:
+            raise runner.BridgeError('candidate_digest mismatch; approve only the snapshot that was reviewed')
+        receipt = dict(repo_path=repo, worktree_path=path, branch_name=record['branch_name'],
+                       base_sha=record['base_sha'], head_sha=digest['candidate_head_sha'],
+                       candidate_digest=digest['candidate_digest'], note=note,
+                       approved_epoch=time.time(), consumed_by=None)
+        atomic(_approval_path(path), receipt)
     runner.metadata('candidate-approval', {k: receipt[k] for k in (
         'repo_path', 'worktree_path', 'branch_name', 'base_sha', 'head_sha', 'candidate_digest')})
     return dict(ok=True, approved=True, expires_in_sec=APPROVAL_TTL,
@@ -1093,15 +1117,7 @@ def _lease_candidates(repo, worktrees):
         if not mp.exists() or mp.is_symlink():
             raise runner.BridgeError('candidate is not an owned bridge worktree')
         paths.append(path)
-    leases = []
-    try:
-        for path in sorted(paths):
-            leases.append(worktree._try_exclusive_lease(Path(path)))
-    except Exception:
-        for stream in leases:
-            worktree.release_lease(stream)
-        raise
-    return leases
+    return worktree.acquire_ancestor_leases(paths)
 
 
 def _land_prompt(contract, user_prompt, candidates, actions, repo, branch):
@@ -1308,6 +1324,11 @@ def start_land(engine, arguments, contract):
                         title=task_title(arguments.get('title'), engine=engine + '-land', job_id=job_id),
                         repo_path=repo, worktree_path=repo, branch_name=branch, base_sha=head,
                         candidates=candidates, authorized_actions=actions)
+            owned = set(worktree.owned_worktree_paths(repo))
+            for candidate in candidates:
+                owned.update(worktree.owned_worktree_paths(candidate['worktree_path']))
+            if owned:
+                data['owned_worktrees'] = [str(w) for w in sorted(owned)]
             if verify:
                 data['pre_verify_snapshot'] = before
             payload = dict(mode=mode, repo_path=repo,
@@ -1405,12 +1426,12 @@ def compact_result(result):
     output = {key: result[key] for key in ('head_sha', 'log_path', 'cleaned', 'cleanup_error',
               'error', 'error_kind', 'exit_code', 'timed_out', 'unsettled', 'unsettled_pgid',
               'candidate_digest', 'content_digest', 'changed_files_count', 'ignored_new_count',
-              'out_of_scope_count', 'scope_ok', 'ok', 'terminal_status') + RESUME_FIELDS + REVIEW_FIELDS + VERIFY_FIELDS
+              'out_of_scope_count', 'delta_out_of_scope_count', 'scope_ok', 'ok', 'terminal_status') + RESUME_FIELDS + REVIEW_FIELDS + VERIFY_FIELDS
               + GRACEFUL_FIELDS if key in result}
     for key, limit in limits.items():
         output[key] = result.get(key, '')[:limit]
     output['commits'] = [line[:200] for line in result.get('commits', [])[:20]]
-    for list_key in ('changed_files', 'allowed_paths', 'out_of_scope_files', 'delta_files'):
+    for list_key in ('changed_files', 'allowed_paths', 'out_of_scope_files', 'delta_files', 'delta_out_of_scope_files'):
         if list_key in result and isinstance(result[list_key], list):
             output[list_key] = [str(item)[:300] for item in result[list_key][:worktree.MAX_REPORTED_FILES]]
     if isinstance(result.get('ignored_new_entries'), list):
@@ -1521,7 +1542,7 @@ def worker(job_id, payload, stop):
         try:
             result.update(worktree.stats(record))
             if record.get('resumed') and spawned:
-                result.update(worktree.delta_files(record['worktree_path'], record['snapshot_ref']))
+                add_resume_delta(result, record)
             update(job_id, changed_files_count=changed_count(record))
         except Exception:
             if not result.get('unsettled'):
@@ -1683,43 +1704,49 @@ def land_worker(job_id, payload, stop):
         _finish(job_id, result, terminal, stop)
 
 
-def reconcile(job_id, engine=None):
+def reconcile(job_id, engine=None, _locked=False):
+    if _locked:
+        return _reconcile_locked(job_id, engine)
     with locked(job_id):
-        data = load(job_id, engine)
-        if data['status'] in ACTIVE_OR_UNSETTLED and not _has_active_ownership(data):
-            raise runner.BridgeError('incomplete or corrupt active job receipt (' + job_id +
-                                     '); manual reconciliation required')
-        if data['status'] == 'running':
-            wstate = worker_state(data)
-            if wstate in ('alive', 'unknown'):
-                return data
-            # Supervisor leader confirmed dead: check BOTH supervisor group descendants and CLI group.
-            wgstate = worker_group_state(data)
-            cstate = cli_group_state(data)
-            if wgstate == 'dead' and cstate == 'dead':
-                new_status = 'failed'
-                note = 'supervisor exited without final receipt'
-            elif wgstate == 'owned' or cstate == 'owned':
-                new_status = 'unsettled'
-                note = 'supervisor lost while child process group still active; cancel to settle'
-            else:
-                new_status = 'unsettled'
-                note = 'supervisor lost and child group ownership unverified; manual settlement required'
-            data.update(status=new_status, phase=new_status,
-                        recent_events=(data['recent_events'] + [note])[-8:],
-                        updated_at=time.time())
-            if new_status == 'failed':
-                data['finished_epoch'] = time.time()
-            if data.get('mode') == 'review':
-                data.update(ok=False, error=note)
-            atomic(job_path(job_id), data)
-        elif (data['status'] == 'unsettled' and worker_state(data) == 'dead'
-              and worker_group_state(data) == 'dead' and cli_group_state(data) == 'dead'):
-            data.update(status='failed', phase='failed', finished_epoch=time.time(), updated_at=time.time())
-            atomic(job_path(job_id), data)
-        if data['status'] in TERMINAL:
-            _clear_signals(job_id)
-        return data
+        return _reconcile_locked(job_id, engine)
+
+
+def _reconcile_locked(job_id, engine=None):
+    data = load(job_id, engine)
+    if data['status'] in ACTIVE_OR_UNSETTLED and not _has_active_ownership(data):
+        raise runner.BridgeError('incomplete or corrupt active job receipt (' + job_id +
+                                 '); manual reconciliation required')
+    if data['status'] == 'running':
+        wstate = worker_state(data)
+        if wstate in ('alive', 'unknown'):
+            return data
+        # Supervisor leader confirmed dead: check BOTH supervisor group descendants and CLI group.
+        wgstate = worker_group_state(data)
+        cstate = cli_group_state(data)
+        if wgstate == 'dead' and cstate == 'dead':
+            new_status = 'failed'
+            note = 'supervisor exited without final receipt'
+        elif wgstate == 'owned' or cstate == 'owned':
+            new_status = 'unsettled'
+            note = 'supervisor lost while child process group still active; cancel to settle'
+        else:
+            new_status = 'unsettled'
+            note = 'supervisor lost and child group ownership unverified; manual settlement required'
+        data.update(status=new_status, phase=new_status,
+                    recent_events=(data['recent_events'] + [note])[-8:],
+                    updated_at=time.time())
+        if new_status == 'failed':
+            data['finished_epoch'] = time.time()
+        if data.get('mode') == 'review':
+            data.update(ok=False, error=note)
+        atomic(job_path(job_id), data)
+    elif (data['status'] == 'unsettled' and worker_state(data) == 'dead'
+          and worker_group_state(data) == 'dead' and cli_group_state(data) == 'dead'):
+        data.update(status='failed', phase='failed', finished_epoch=time.time(), updated_at=time.time())
+        atomic(job_path(job_id), data)
+    if data['status'] in TERMINAL:
+        _clear_signals(job_id)
+    return data
 
 
 def view(data):
@@ -1766,9 +1793,10 @@ def status(job_id, wait_sec=0, engine=None, request_cancel=None):
         raise runner.BridgeError('wait_sec outside allowed range')
     deadline = time.monotonic() + wait_sec
     while True:
-        data = reconcile(job_id, engine)
-        if data['status'] != 'running' or time.monotonic() >= deadline or (request_cancel and request_cancel.is_set()):
-            return view(data)
+        with locked(job_id):
+            data = reconcile(job_id, engine, _locked=True)
+            if data['status'] != 'running' or time.monotonic() >= deadline or (request_cancel and request_cancel.is_set()):
+                return view(data)
         time.sleep(min(.2, max(0, deadline - time.monotonic())))
 
 

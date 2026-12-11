@@ -74,7 +74,9 @@ class ResumeTests(Fixture):
         with self.assertRaises(runner.BridgeError):
             self.resumed(rec, allowed_paths=['src', 'other'])
         self.assertEqual(self.resumed(rec)['allowed_paths'], ['src'])
-        self.assertEqual(self.resumed(rec, allowed_paths=['src/a'])['allowed_paths'], ['src/a'])
+        narrowed = self.resumed(rec, allowed_paths=['src/a'])
+        self.assertEqual(narrowed['allowed_paths'], ['src'])
+        self.assertEqual(narrowed['resume_allowed_paths'], ['src/a'])
 
     def test_resume_rejects_busy_detached_symlink_and_exclusive_lease(self):
         repo, _, rec, path = self.candidate()
@@ -524,7 +526,7 @@ class ReviewTests(Fixture):
             with self.assertRaises(runner.BridgeError):
                 server.execute('claude_review', dict(args, **{key: value}))
 
-    def test_delta_review_fallback_and_mutation_guard(self):
+    def test_delta_review_unowned_refusal_and_mutation_guard(self):
         repo, _, rec, path = self.candidate()
         snap = self.resumed(rec)
         with mock.patch.object(runner, 'run_engine', side_effect=lambda *a, **k: (
@@ -532,9 +534,8 @@ class ReviewTests(Fixture):
             result = server.execute('claude_review', dict(cwd=str(path), since_snapshot=snap['snapshot_ref']))
         self.assertFalse(result['ok'])
         self.assertTrue(result['candidate_mutated'])
-        expected = worktree.candidate_digest(str(repo), 'base', snap['snapshot_sha'])['candidate_digest']
-        context = jobs.prepare_review('claude', dict(cwd=str(repo), since_snapshot=snap['snapshot_ref'], expected_digest=expected))
-        self.assertEqual(context['before']['candidate_digest'], expected)
+        with self.assertRaises(runner.BridgeError):
+            jobs.prepare_review('claude', dict(cwd=str(repo), since_snapshot=snap['snapshot_ref']))
 
     def test_schema_all_engines(self):
         for engine in runner.ENGINES:
@@ -688,6 +689,8 @@ class ReviewTests(Fixture):
         nested = path / 'nested-repo'
         nested.mkdir()
         subprocess.check_call(['git', '-C', str(nested), 'init'], stdout=subprocess.PIPE, stderr=subprocess.PIPE)
+        subprocess.check_call(['git', '-C', str(nested), 'checkout', '-b', 'main'],
+                              stdout=subprocess.PIPE, stderr=subprocess.PIPE)
         subprocess.check_call(['git', '-C', str(nested), 'config', 'user.email', 't@local'])
         subprocess.check_call(['git', '-C', str(nested), 'config', 'user.name', 'T'])
         (nested / 'file.txt').write_text('hello\n')
@@ -841,6 +844,511 @@ class ReviewTests(Fixture):
             with self.assertRaises(runner.BridgeError):
                 jobs.run_review(context, '', revalidate=True)
         run.assert_not_called()
+
+
+class MergedCleanupTests(Fixture):
+    def retry_interrupted_merged_cleanup(self, failed_command):
+        repo, git, rec, path = self.candidate()
+        snap = self.resumed(rec)
+        (path / 'original.txt').write_text('merged candidate')
+        worktree.git(path, 'add', '.')
+        worktree.git(path, 'commit', '-m', 'candidate')
+        git('merge', '--ff-only', rec['branch_name'])
+        real_git = worktree.git
+
+        def interrupt(root, *args):
+            if args[:2] == failed_command:
+                raise runner.BridgeError('interrupted cleanup fixture')
+            return real_git(root, *args)
+
+        with mock.patch.object(worktree, 'git', side_effect=interrupt):
+            with self.assertRaisesRegex(runner.BridgeError, 'interrupted cleanup fixture'):
+                worktree.cleanup(str(repo), str(path), rec['branch_name'], merged_only=True)
+        self.assertEqual(path.exists(), failed_command == ('worktree', 'remove'))
+        mp = worktree.manifest_path(path)
+        self.assertEqual(json.loads(mp.read_text())['state'], 'removing')
+        self.assertTrue(git('branch', '--list', '--', rec['branch_name']))
+        # Leave a manifest-owned snapshot for the retry to remove, alongside an unrelated ref.
+        git('update-ref', snap['snapshot_ref'], snap['snapshot_sha'])
+        unrelated = 'refs/ai-bridge-snap/unrelated/1'
+        git('update-ref', unrelated, snap['snapshot_sha'])
+        with mock.patch.object(worktree, 'git', wraps=real_git) as commands:
+            result = worktree.cleanup(str(repo), str(path), rec['branch_name'], merged_only=True)
+        self.assertTrue(result['cleaned'])
+        self.assertEqual(result['removed_snapshot_refs'], [snap['snapshot_ref']])
+        self.assertFalse(path.exists())
+        self.assertEqual(git('branch', '--list', '--', rec['branch_name']), '')
+        self.assertEqual(git('for-each-ref', '--format=%(refname)', 'refs/ai-bridge-snap/'), unrelated)
+        self.assertEqual(json.loads(mp.read_text())['state'], 'removed')
+        args = [call.args[1:] for call in commands.call_args_list]
+        self.assertIn(('branch', '-d', '--', rec['branch_name']), args)
+        self.assertEqual(('worktree', 'remove', str(path)) in args, failed_command == ('worktree', 'remove'))
+        self.assertTrue(all('--force' not in cmd and '-D' not in cmd for cmd in args))
+
+    def test_merged_cleanup_retries_with_registered_worktree(self):
+        self.retry_interrupted_merged_cleanup(('worktree', 'remove'))
+
+    def test_merged_cleanup_retries_after_worktree_removal(self):
+        self.retry_interrupted_merged_cleanup(('branch', '-d'))
+
+    def test_merged_cleanup_retry_refuses_dirty_unmerged_and_current_head(self):
+        repo, git, rec, path = self.candidate()
+        snap = self.resumed(rec)
+        mp = worktree.manifest_path(path)
+        record = json.loads(mp.read_text())
+        record.update(state='removing', status='removing')
+        worktree._write_manifest(mp, record)
+        original = mp.read_bytes()
+        (path / 'original.txt').write_text('dirty')
+        with self.assertRaisesRegex(runner.BridgeError, 'clean working tree'):
+            worktree.cleanup(str(repo), str(path), rec['branch_name'], merged_only=True)
+        worktree.git(path, 'add', '.')
+        worktree.git(path, 'commit', '-m', 'unmerged')
+        with self.assertRaisesRegex(runner.BridgeError, 'not merged'):
+            worktree.cleanup(str(repo), str(path), rec['branch_name'], merged_only=True)
+        self.assertTrue(path.exists())
+        worktree.git(repo, 'worktree', 'remove', str(path))
+        with self.assertRaisesRegex(runner.BridgeError, 'not merged'):
+            worktree.cleanup(str(repo), str(path), rec['branch_name'], merged_only=True)
+        git('symbolic-ref', 'HEAD', 'refs/heads/' + rec['branch_name'])
+        with self.assertRaisesRegex(runner.BridgeError, 'currently used by repo HEAD'):
+            worktree.cleanup(str(repo), str(path), rec['branch_name'], merged_only=True)
+        self.assertEqual(mp.read_bytes(), original)
+        self.assertTrue(git('branch', '--list', '--', rec['branch_name']))
+        self.assertEqual(git('rev-parse', snap['snapshot_ref']), snap['snapshot_sha'])
+
+    def test_merged_cleanup_clean_removes_branch_and_only_owned_snapshots(self):
+        repo, git, rec, path = self.candidate()
+        first = self.resumed(rec)
+        second = self.resumed(rec)
+        unrelated = worktree.capture_snapshot(str(repo), str(path), 'other-candidate', 1)
+        (path / 'original.txt').write_text('candidate change')
+        worktree.git(path, 'add', '.')
+        worktree.git(path, 'commit', '-m', 'candidate')
+        git('merge', '--ff-only', rec['branch_name'])
+        real = worktree.git
+        with mock.patch.object(worktree, 'git', wraps=real) as commands:
+            result = server.execute('worktree_cleanup', dict(repo_path=str(repo), worktree_path=str(path),
+                branch_name=rec['branch_name'], merged_only=True))
+        self.assertEqual(result, dict(ok=True, cleaned=True, merged_only=True, worktree_path=str(path),
+            branch_name=rec['branch_name'], removed_snapshot_refs=[first['snapshot_ref'], second['snapshot_ref']]))
+        self.assertFalse(path.exists())
+        self.assertEqual(git('branch', '--list', '--', rec['branch_name']), '')
+        self.assertEqual(git('for-each-ref', '--format=%(refname)', 'refs/ai-bridge-snap/'), unrelated['snapshot_ref'])
+        self.assertEqual(json.loads(worktree.manifest_path(path).read_text())['state'], 'removed')
+        args = [call.args[1:] for call in commands.call_args_list]
+        self.assertIn(('worktree', 'remove', str(path)), args)
+        self.assertIn(('branch', '-d', '--', rec['branch_name']), args)
+        self.assertTrue(all('--force' not in cmd and '-D' not in cmd for cmd in args))
+        self.assertIn('merged_only=True', server.LAND_CONTRACT)
+        for name in ('worktree_cleanup', 'codex_worktree_cleanup'):
+            spec = next(t for t in server.TOOLS if t['name'] == name)
+            self.assertEqual(spec['inputSchema']['properties']['merged_only']['type'], 'boolean')
+
+    def test_merged_cleanup_dirty_unmerged_and_current_head_refused_without_mutation(self):
+        repo, git, rec, path = self.candidate()
+        snap = self.resumed(rec)
+        mp = worktree.manifest_path(path)
+        original = mp.read_bytes()
+        (path / 'original.txt').write_text('dirty')
+        with self.assertRaisesRegex(runner.BridgeError, 'clean|dirty'):
+            worktree.cleanup(str(repo), str(path), rec['branch_name'], merged_only=True)
+        worktree.git(path, 'add', '.')
+        worktree.git(path, 'commit', '-m', 'unmerged')
+        with self.assertRaisesRegex(runner.BridgeError, 'merged'):
+            worktree.cleanup(str(repo), str(path), rec['branch_name'], merged_only=True)
+        # Force the repository's symbolic HEAD identity to the candidate for this owned fixture only.
+        git('symbolic-ref', 'HEAD', 'refs/heads/' + rec['branch_name'])
+        with self.assertRaisesRegex(runner.BridgeError, 'HEAD|current'):
+            worktree.cleanup(str(repo), str(path), rec['branch_name'], merged_only=True)
+        self.assertTrue(path.exists())
+        self.assertEqual(mp.read_bytes(), original)
+        self.assertEqual(git('rev-parse', snap['snapshot_ref']), snap['snapshot_sha'])
+
+    def test_merged_cleanup_ownership_busy_nested_and_symbolic_snapshot_guards(self):
+        repo, git, rec, path = self.candidate()
+        snap = self.resumed(rec)
+        with worktree.hold_lease(path), self.assertRaisesRegex(runner.BridgeError, 'leased'):
+            worktree.cleanup(str(repo), str(path), rec['branch_name'], merged_only=True)
+        with mock.patch.object(jobs, 'active_job_for_worktree', return_value='busy'), \
+                self.assertRaisesRegex(runner.BridgeError, 'active or unsettled'):
+            worktree.cleanup(str(repo), str(path), rec['branch_name'], merged_only=True)
+        with mock.patch.object(worktree, '_nested_owned_worktree', return_value=str(path / 'inner')), \
+                self.assertRaisesRegex(runner.BridgeError, 'nested owned'):
+            worktree.cleanup(str(repo), str(path), rec['branch_name'], merged_only=True)
+        git('symbolic-ref', snap['snapshot_ref'], 'refs/heads/main')
+        with self.assertRaisesRegex(runner.BridgeError, 'symbolic snapshot'):
+            worktree.cleanup(str(repo), str(path), rec['branch_name'], merged_only=True)
+        worktree.git(path, 'checkout', '--detach')
+        with self.assertRaisesRegex(runner.BridgeError, 'branch|detached|ownership'):
+            worktree.cleanup(str(repo), str(path), rec['branch_name'], merged_only=True)
+        self.assertTrue(path.exists())
+
+
+class ResumeScopeTests(Fixture):
+    def exercise_resume_scope(self, asynchronous):
+        repo, _, rec, path = self.candidate(['a.py', 'b.py'])
+        (path / 'a.py').write_text('initial round')
+        for outside in (False, True):
+            args = dict(repo_path=str(repo), resume_worktree=str(path), expected_digest=self.digest(rec),
+                        allowed_paths=['b.py'], prompt='rework')
+            def run(*a, **kw):
+                self.assertEqual(a[1].split('Allowed write paths: ')[1].splitlines()[0], 'b.py')
+                kw['on_spawn'](999999)
+                (path / ('a.py' if outside else 'b.py')).write_text('rework')
+                return dict(ok=True, answer='done')
+            with mock.patch.object(runner, 'run_engine', side_effect=run), \
+                    mock.patch.object(jobs, 'identity', return_value='fixture'), \
+                    mock.patch.object(jobs, 'cli_group_state', return_value='dead'):
+                if asynchronous:
+                    captured = {}
+                    def launch(jid, data, payload, engine):
+                        jobs.atomic(jobs.job_path(jid), data)
+                        captured.update(jid=jid, payload=payload)
+                    with mock.patch.object(jobs, '_launch_worker', side_effect=launch):
+                        jobs.start('codex', args, '')
+                    jobs.worker(captured['jid'], captured['payload'], threading.Event())
+                    result = jobs.view(jobs.load(captured['jid']))
+                else:
+                    result = server.execute('codex_task', args)
+            self.assertEqual(result['allowed_paths'], ['a.py', 'b.py'])
+            self.assertEqual(result['delta_out_of_scope_count'], int(outside))
+            self.assertEqual(result['delta_out_of_scope_files'], ['a.py'] if outside else [])
+            self.assertEqual(result['scope_ok'], not outside)
+            manifest = json.loads(worktree.manifest_path(path).read_text())
+            self.assertEqual(manifest['allowed_paths'], ['a.py', 'b.py'])
+            self.assertEqual(manifest['resume_allowed_paths'], ['b.py'])
+            # Candidate review and approval retain the full task scope, including a.py.
+            self.assertTrue(jobs.inspect_candidate(dict(repo_path=str(repo), worktree_path=str(path)))['scope_ok'])
+            with mock.patch.dict(os.environ, {'AI_BRIDGE_ALLOW_FULL_ACCESS': '1'}):
+                self.assertTrue(jobs.approve_candidate(dict(repo_path=str(repo), worktree_path=str(path),
+                    expected_digest=self.digest(rec), note='GO'))['approved'])
+        self.resumed(rec)
+        manifest = json.loads(worktree.manifest_path(path).read_text())
+        self.assertEqual(manifest['allowed_paths'], ['a.py', 'b.py'])
+        self.assertNotIn('resume_allowed_paths', manifest)
+        with self.assertRaisesRegex(runner.BridgeError, 'cannot widen'):
+            self.resumed(rec, allowed_paths=['c.py'])
+
+    def test_sync_narrow_resume_keeps_candidate_scope_and_checks_delta(self):
+        self.exercise_resume_scope(False)
+
+    def test_async_narrow_resume_keeps_candidate_scope_and_checks_delta(self):
+        self.exercise_resume_scope(True)
+
+    def test_delta_scope_checks_raw_bytes_before_report_limit(self):
+        _, _, rec, path = self.candidate()
+        snap = self.resumed(rec)
+        real = worktree._git_bytes
+        def names(root, args, **kw):
+            if 'diff-tree' in args:
+                return b'b.py\0bad-\xff\0'
+            return real(root, args, **kw)
+        with mock.patch.object(worktree, '_git_bytes', side_effect=names):
+            delta = worktree.delta_files(path, snap['snapshot_ref'], limit=1, allowed_paths=['b.py'])
+        self.assertEqual(delta['delta_files_count'], 2)
+        self.assertEqual(delta['delta_out_of_scope_count'], 1)
+        self.assertEqual(delta['delta_out_of_scope_files'], [worktree.encode_path_json(b'bad-\xff')])
+
+
+class ReceiptAndManifestTests(Fixture):
+    def test_status_and_finish_read_receipt_pair_under_one_lock(self):
+        repo, _ = self.repo()
+        jid = 'f' * 32
+        jobs.atomic(jobs.job_path(jid), dict(job_id=jid, engine='claude', mode='review', cwd=str(repo),
+            worktree_path='', branch_name='review', changed_files_count=0, phase='thinking', status='running',
+            timeout_sec=60, started_epoch=time.time(), recent_events=[], worker_pid=999999))
+        attempted, finished = threading.Event(), threading.Event()
+        errors = []
+        def finish():
+            attempted.set()
+            try:
+                jobs._finish(jid, dict(ok=True, review='GO'), 'done', threading.Event())
+            except BaseException as exc:
+                errors.append(exc)
+            finally:
+                finished.set()
+        thread = threading.Thread(target=finish)
+        view = jobs.view
+        def racing_view(data):
+            thread.start()
+            self.assertTrue(attempted.wait(2))
+            self.assertFalse(finished.wait(.05), 'finish must wait while status reads the receipt pair')
+            return view(data)
+        try:
+            with mock.patch.object(jobs, 'worker_state', return_value='alive'), \
+                    mock.patch.object(jobs, 'view', side_effect=racing_view):
+                row = jobs.status(jid)
+            self.assertTrue(row['ok'])
+            self.assertEqual(row['status'], 'running')
+            self.assertNotIn('result_unverified', row)
+        finally:
+            if thread.ident:
+                thread.join(5)
+        self.assertFalse(thread.is_alive())
+        self.assertEqual(errors, [])
+        row = jobs.status(jid)
+        self.assertTrue(row['ok'])
+        self.assertEqual(row['status'], 'done')
+        self.assertEqual(row['review'], 'GO')
+
+    def test_review_start_builds_running_response_without_disk_view(self):
+        repo, _ = self.repo()
+        def launch(jid, data, payload, engine):
+            # A quick worker may already have published success at dispatch return.
+            jobs.atomic(jobs.job_path(jid).with_suffix('.result.json'), dict(ok=True, terminal_status='done'))
+        with mock.patch.object(jobs, '_launch_worker', side_effect=launch), \
+                mock.patch.object(jobs, 'view', side_effect=AssertionError('unlocked result read')):
+            row = jobs.start_review('claude', dict(cwd=str(repo)), '')
+        self.assertTrue(row['ok'])
+        self.assertEqual(row['status'], 'running')
+        self.assertEqual(row['mode'], 'review')
+        self.assertEqual(row['cwd'], str(repo))
+
+    def test_create_refuses_valid_non_dict_ancestor_manifests(self):
+        repo, _ = self.repo()
+        root = self.root / 'trees'
+        for value in ([], None, 7, 'manifest'):
+            worktree.manifest_path(root).write_text(json.dumps(value))
+            with self.subTest(value=value), mock.patch.object(worktree, 'uid_tmp_root', return_value=self.root):
+                with self.assertRaisesRegex(runner.BridgeError, 'corrupt ancestor ownership manifest'):
+                    worktree.create(str(repo), worktree_root=str(root))
+        self.assertFalse(root.exists())
+
+
+class OwnedSnapshotReviewTests(Fixture):
+    def test_snapshot_review_requires_own_ref_and_original_base_from_subdir(self):
+        repo, _, rec, path = self.candidate()
+        (path / 'original.txt').write_text('initial edits')
+        snap = self.resumed(rec)
+        (path / 'new').write_text('delta')
+        sub = path / 'sub'
+        sub.mkdir()
+        for cwd in (path, sub):
+            context = jobs.prepare_review('claude', dict(cwd=str(cwd), since_snapshot=snap['snapshot_ref'],
+                                                        expected_digest=self.digest(rec)))
+            self.assertEqual(context['digest_ref'], rec['base_sha'])
+            self.assertEqual(context['extra']['delta_files'], ['new'])
+        with mock.patch.object(worktree, 'uid_tmp_root', return_value=self.root):
+            other = worktree.create(str(repo), worktree_root=str(self.root / 'other'))
+        for cwd in (repo, Path(other['worktree_path'])):
+            with self.subTest(cwd=cwd), self.assertRaises(runner.BridgeError):
+                jobs.prepare_review('claude', dict(cwd=str(cwd), since_snapshot=snap['snapshot_ref']))
+
+    def test_snapshot_review_fails_closed_on_manifest_and_busy_errors(self):
+        repo, _, rec, path = self.candidate()
+        snap = self.resumed(rec)
+        mp = worktree.manifest_path(path)
+        original = mp.read_text()
+        for bad in ('{', '[]', 'null', json.dumps(dict(rec, status='running')),
+                    json.dumps(dict(rec, state='removed')), json.dumps(dict(rec, branch_name='ai-bridge/other')),
+                    json.dumps(dict(rec, snapshot_refs=[])), json.dumps(dict(rec, repo_path=str(self.root)))):
+            mp.write_text(bad)
+            with self.subTest(manifest=bad), self.assertRaises(runner.BridgeError):
+                jobs.prepare_review('claude', dict(cwd=str(path), since_snapshot=snap['snapshot_ref']))
+        mp.write_text(original)
+        with mock.patch.object(jobs, 'active_job_for_worktree', return_value='busy'), \
+                mock.patch.object(jobs, '_launch_worker') as launch, \
+                mock.patch.object(runner, 'run_engine') as run:
+            for tool in ('claude_review', 'claude_review_start'):
+                with self.assertRaisesRegex(runner.BridgeError, 'active|busy'):
+                    server.execute(tool, dict(cwd=str(path), since_snapshot=snap['snapshot_ref']))
+            launch.assert_not_called()
+            run.assert_not_called()
+
+    def test_snapshot_review_invalid_scope_metadata_is_bridge_error(self):
+        _, _, rec, path = self.candidate()
+        snap = self.resumed(rec)
+        manifest = json.loads(worktree.manifest_path(path).read_text())
+        for invalid in (dict(manifest, snapshot_refs=None), dict(manifest, base_sha=None),
+                        {key: value for key, value in manifest.items() if key != 'base_sha'}):
+            worktree._write_manifest(worktree.manifest_path(path), invalid)
+            with self.subTest(manifest=invalid), self.assertRaises(runner.BridgeError):
+                jobs.prepare_review('claude', dict(cwd=str(path), since_snapshot=snap['snapshot_ref']))
+
+    def test_snapshot_worker_revalidates_ownership_and_excludes_itself(self):
+        _, _, rec, path = self.candidate()
+        snap = self.resumed(rec)
+        captured = {}
+        def launch(jid, data, payload, engine):
+            data['worker_pid'] = 999999
+            jobs.atomic(jobs.job_path(jid), data)
+            captured.update(jid=jid, payload=payload)
+        with mock.patch.object(jobs, '_launch_worker', side_effect=launch):
+            jobs.start_review('claude', dict(cwd=str(path), since_snapshot=snap['snapshot_ref']), '')
+        with mock.patch.object(jobs, '_reconcile_for_dispatch', side_effect=lambda jid: jobs.load(jid)), \
+                mock.patch.object(jobs, 'cli_group_state', return_value='dead'), \
+                mock.patch.object(runner, 'run_engine', return_value=dict(ok=True, answer='GO')) as run:
+            jobs.review_worker(captured['jid'], captured['payload'], threading.Event())
+            self.assertEqual(jobs.load(captured['jid'])['status'], 'done')
+            run.assert_called_once()
+        # A queued review cannot retain a snapshot after the manifest disowns it.
+        with mock.patch.object(jobs, '_launch_worker', side_effect=launch):
+            jobs.start_review('claude', dict(cwd=str(path), since_snapshot=snap['snapshot_ref']), '')
+        record = json.loads(worktree.manifest_path(path).read_text())
+        record['snapshot_refs'] = []
+        worktree._write_manifest(worktree.manifest_path(path), record)
+        with mock.patch.object(jobs, 'cli_group_state', return_value='dead'), \
+                mock.patch.object(runner, 'run_engine') as run:
+            jobs.review_worker(captured['jid'], captured['payload'], threading.Event())
+            run.assert_not_called()
+        self.assertEqual(jobs.load(captured['jid'])['status'], 'failed')
+
+
+class CoreLeaseTests(Fixture):
+    def nested_candidate(self):
+        repo, git, outer_rec, outer = self.candidate()
+        inner = outer / 'local' / 'ai-bridge-inner'
+        inner.parent.mkdir(parents=True)
+        worktree.git(repo, 'worktree', 'add', '-b', 'ai-bridge/inner', str(inner), outer_rec['base_sha'])
+        rec = dict(outer_rec, worktree_path=str(inner), branch_name='ai-bridge/inner', run_id='inner')
+        worktree._write_manifest(worktree.manifest_path(inner), rec)
+        return repo, git, outer, rec, inner
+
+    def test_inspect_holds_shared_ancestor_leases_without_mutation(self):
+        repo, git, outer, rec, inner = self.nested_candidate()
+        idx = Path(worktree.git(inner, 'rev-parse', '--git-path', 'index'))
+        mp = worktree.manifest_path(inner)
+        before = (idx.read_bytes(), git('show-ref'), mp.read_bytes())
+        stats = worktree.stats
+        def inspect(record):
+            for path in (outer, inner):
+                with self.assertRaisesRegex(runner.BridgeError, 'leased'):
+                    with worktree.hold_lease(path, exclusive=True):
+                        pass
+                with worktree.hold_lease(path, nonblocking=True):
+                    pass
+            return stats(record)
+        with mock.patch.object(worktree, 'stats', side_effect=inspect):
+            self.assertTrue(jobs.inspect_candidate(dict(repo_path=str(repo), worktree_path=str(inner)))['ok'])
+        self.assertEqual((idx.read_bytes(), git('show-ref'), mp.read_bytes()), before)
+        for path in (outer, inner):
+            with worktree.hold_lease(path, exclusive=True), mock.patch.object(worktree, 'stats') as read:
+                with self.assertRaisesRegex(runner.BridgeError, 'leased'):
+                    jobs.inspect_candidate(dict(repo_path=str(repo), worktree_path=str(inner)))
+                read.assert_not_called()
+
+    def test_all_candidate_readers_require_idle_status(self):
+        repo, _, rec, path = self.candidate()
+        rec['status'] = 'running'
+        worktree._write_manifest(worktree.manifest_path(path), rec)
+        with mock.patch.dict(os.environ, {'AI_BRIDGE_ALLOW_FULL_ACCESS': '1'}):
+            for invoke in (
+                lambda: jobs.inspect_candidate(dict(repo_path=str(repo), worktree_path=str(path))),
+                lambda: jobs.approve_candidate(dict(repo_path=str(repo), worktree_path=str(path),
+                    expected_digest=self.digest(rec), note='GO')),
+                lambda: jobs._verify_land_candidates(str(repo), [str(path)], [self.digest(rec)]),
+                lambda: self.resumed(rec)):
+                with self.subTest(invoke=invoke), self.assertRaisesRegex(runner.BridgeError, 'idle'):
+                    invoke()
+        rec.pop('status')
+        worktree._write_manifest(worktree.manifest_path(path), rec)
+        self.assertTrue(jobs.inspect_candidate(dict(repo_path=str(repo), worktree_path=str(path)))['ok'])
+
+
+    def test_outer_exclusive_blocks_all_inner_mutations(self):
+        repo, _, outer, rec, inner = self.nested_candidate()
+        digest = self.digest(rec)
+        args = dict(repo_path=str(repo), resume_worktree=str(inner), expected_digest=digest, prompt='rework')
+        def lease_candidates():
+            streams = jobs._lease_candidates(str(repo), [str(inner)])
+            for stream in streams:
+                worktree.release_lease(stream)
+        with mock.patch.dict(os.environ, {'AI_BRIDGE_ALLOW_FULL_ACCESS': '1'}), \
+                mock.patch.object(jobs, 'running_count', return_value=0), \
+                mock.patch.object(jobs, 'active_job_for_worktree', return_value=None), \
+                mock.patch.object(jobs, '_launch_worker') as launch, \
+                mock.patch.object(runner, 'run_engine') as run, worktree.hold_lease(outer, exclusive=True):
+            for operation in (
+                lambda: jobs.start('codex', args, ''),
+                lambda: server.execute('codex_task', args),
+                lambda: jobs.approve_candidate(dict(repo_path=str(repo), worktree_path=str(inner),
+                    expected_digest=digest, note='GO')),
+                lease_candidates,
+                lambda: worktree.cleanup(str(repo), str(inner), rec['branch_name'])):
+                with self.subTest(operation=operation), self.assertRaisesRegex(runner.BridgeError, 'leased'):
+                    operation()
+            launch.assert_not_called()
+            run.assert_not_called()
+        self.assertTrue(inner.exists())
+        self.assertFalse(json.loads(worktree.manifest_path(inner).read_text()).get('snapshot_refs'))
+
+    def test_land_union_leases_order_dedup_and_ownership_revalidation(self):
+        repo, _, outer, rec, inner = self.nested_candidate()
+        real = worktree._try_exclusive_lease
+        acquired = []
+        def acquire(path):
+            acquired.append(Path(path))
+            return real(path)
+        with mock.patch.object(worktree, '_try_exclusive_lease', side_effect=acquire):
+            streams = jobs._lease_candidates(str(repo), [str(inner), str(outer)])
+        try:
+            self.assertEqual(acquired, [outer, inner])
+            for path in (outer, inner):
+                with self.assertRaisesRegex(runner.BridgeError, 'leased'):
+                    real(path)
+        finally:
+            for stream in streams:
+                worktree.release_lease(stream)
+        with mock.patch.object(worktree, 'owned_worktree_paths', side_effect=[[outer, inner], [inner]]):
+            with self.assertRaisesRegex(runner.BridgeError, 'ownership changed'):
+                with worktree.hold_ancestor_leases(inner):
+                    pass
+        for path in (outer, inner):
+            with worktree.hold_lease(path, exclusive=True):
+                pass
+
+    def test_task_and_land_publish_owned_ancestor_paths(self):
+        repo, _, outer, rec, inner = self.nested_candidate()
+        captured = []
+        def launch(jid, data, payload, engine):
+            captured.append(data)
+            for path in (outer, inner):
+                with self.assertRaisesRegex(runner.BridgeError, 'leased'):
+                    with worktree.hold_lease(path, exclusive=True):
+                        pass
+        with mock.patch.object(jobs, '_launch_worker', side_effect=launch):
+            jobs.start('codex', dict(repo_path=str(repo), resume_worktree=str(inner),
+                expected_digest=self.digest(rec), prompt='rework'), '')
+        self.assertEqual(captured[0]['owned_worktrees'], [str(outer), str(inner)])
+        with mock.patch.dict(os.environ, {'AI_BRIDGE_ALLOW_FULL_ACCESS': '1'}):
+            digest = self.digest(rec)
+            jobs.approve_candidate(dict(repo_path=str(repo), worktree_path=str(inner), expected_digest=digest, note='GO'))
+            with mock.patch.object(jobs, '_launch_worker', side_effect=launch):
+                jobs.start_land('codex', dict(repo_path=str(repo), candidate_worktrees=[str(inner)],
+                    expected_digests=[digest], prompt='land'), '')
+        self.assertEqual(captured[1]['owned_worktrees'], [str(outer), str(inner)])
+
+    def test_active_jobs_match_components_and_both_ancestry_directions(self):
+        target = self.root / 'wt'
+        inner = target / 'inner'
+        sibling = self.root / 'wt2'
+        jid = 'd' * 32
+        jobs.atomic(jobs.job_path(jid), {})
+        sources = [dict(worktree_path=str(inner)), dict(owned_worktree=str(inner)),
+                   dict(owned_worktrees=[str(inner)]), dict(candidates=[dict(worktree_path=str(inner))]),
+                   dict(mode='review', cwd=str(inner))]
+        for status in ('running', 'unsettled', 'done'):
+            for source in sources:
+                data = dict(job_id=jid, status=status, **source)
+                with self.subTest(status=status, source=source), \
+                        mock.patch.object(jobs, '_reconcile_for_dispatch', return_value=data):
+                    expected = jid if status != 'done' else None
+                    self.assertEqual(jobs.active_job_for_worktree(str(target)), expected)
+                    self.assertEqual(jobs.active_job_for_worktree(str(inner / 'sub')), expected)
+                    self.assertIsNone(jobs.active_job_for_worktree(str(sibling)))
+                    self.assertIsNone(jobs.active_job_for_worktree(str(target), exclude_job_id=jid))
+        for mode in ('land', 'verify'):
+            repo = self.root / 'repo'
+            candidate = repo / 'local' / 'worktrees.noindex' / 'candidate'
+            data = dict(job_id=jid, status='running', mode=mode, repo_path=str(repo), worktree_path=str(repo),
+                        candidates=[dict(worktree_path=str(candidate))])
+            with mock.patch.object(jobs, '_reconcile_for_dispatch', return_value=data):
+                self.assertEqual(jobs.active_job_for_worktree(str(repo)), jid)
+                self.assertEqual(jobs.active_job_for_worktree(str(candidate / 'sub')), jid)
+                self.assertIsNone(jobs.active_job_for_worktree(str(candidate.with_name('sibling'))))
+                data['owned_worktrees'] = [str(repo)]
+                self.assertEqual(jobs.active_job_for_worktree(str(candidate.with_name('sibling'))), jid)
 
 
 class AsyncReviewTests(Fixture):

@@ -1,6 +1,7 @@
 """Owned Git worktrees: private manifests, UID-owned roots, no push or main-tree writes."""
 import contextlib
 import fcntl
+import functools
 import hashlib
 import json
 import os
@@ -130,10 +131,12 @@ def owned_worktree_paths(cwd):
         try:
             record = json.loads(mp.read_text())
             if (not isinstance(record, dict) or record.get('worktree_path') != str(root)
-                    or record.get('state') not in ('active', 'in_use', 'unsettled')
+                    or record.get('state') not in ('active', 'in_use', 'unsettled', 'removing')
                     or not isinstance(record.get('repo_path'), str)):
                 raise BridgeError('invalid worktree ownership manifest')
             verify_registered_branch(record['repo_path'], root, branch(record.get('branch_name')))
+        except BridgeError:
+            raise
         except (OSError, ValueError, TypeError, KeyError) as exc:
             raise BridgeError('invalid worktree ownership manifest') from exc
         found.append(root)
@@ -219,6 +222,45 @@ def release_lease(stream):
         stream.close()
 
 
+def acquire_ancestor_leases(paths):
+    """Acquire exclusive nonblocking leases on the union, outer to inner."""
+    owned = {Path(p).resolve(): owned_worktree_paths(p) for p in paths}
+    targets = set(owned)
+    for ancestors in owned.values():
+        targets.update(ancestors)
+    streams = []
+    try:
+        for target in sorted(targets):
+            streams.append(_try_exclusive_lease(target))
+        if any(owned_worktree_paths(p) != ancestors for p, ancestors in owned.items()):
+            raise BridgeError('worktree ownership changed while acquiring leases')
+        return streams
+    except BaseException:
+        for stream in reversed(streams):
+            release_lease(stream)
+        raise
+
+
+@contextlib.contextmanager
+def hold_ancestor_leases(path, exclusive=True, nonblocking=True):
+    """Lease a target and every owned ancestor, and revalidate the ancestry."""
+    if exclusive and nonblocking:
+        streams = acquire_ancestor_leases([path])
+        try:
+            yield
+        finally:
+            for stream in reversed(streams):
+                release_lease(stream)
+        return
+    owned = owned_worktree_paths(path)
+    with contextlib.ExitStack() as leases:
+        for target in sorted(set(owned + [Path(path).resolve()])):
+            leases.enter_context(hold_lease(target, exclusive=exclusive, nonblocking=nonblocking))
+        if owned_worktree_paths(path) != owned:
+            raise BridgeError('worktree ownership changed while acquiring leases')
+        yield
+
+
 def verify_registered_branch(repo, path, name):
     """Refuse unless git registers path as a worktree checked out on refs/heads/<name> (not detached)."""
     inventory = git(repo, 'worktree', 'list', '--porcelain').split('\n\n')
@@ -226,7 +268,7 @@ def verify_registered_branch(repo, path, name):
     if not entry:
         raise BridgeError('candidate worktree is not registered in git')
     if 'branch refs/heads/' + name not in entry.splitlines():
-        raise BridgeError('candidate worktree branch changed or detached; re-review required')
+        raise BridgeError('candidate worktree branch identity mismatch (detached HEAD or switched branch); re-review required')
     if git(path, 'rev-parse', '--show-toplevel') != str(path):
         raise BridgeError('candidate worktree identity mismatch')
     try:
@@ -896,9 +938,7 @@ def prepare_resume(repo_path, worktree_path, expected_digest, allowed_paths=None
     allowed = normalize_allowed_paths(allowed_paths)
     prior_allowed = normalize_allowed_paths(record.get('allowed_paths'))
     if prior_allowed:
-        if allowed is None:
-            allowed = prior_allowed
-        elif any(not path_in_allowed(p, prior_allowed) for p in allowed):
+        if allowed is not None and any(not path_in_allowed(p, prior_allowed) for p in allowed):
             raise BridgeError('allowed_paths cannot widen on resume')
     seq = record.get('resume_count', 0) + 1
     key = re.sub(r'[^A-Za-z0-9._-]', '_', record.get('snapshot_key') or record.get('run_id', ''))
@@ -907,7 +947,9 @@ def prepare_resume(repo_path, worktree_path, expected_digest, allowed_paths=None
     record.update(snapshot_key=key, snapshot_refs=record.get('snapshot_refs', []) + [snap['snapshot_ref']],
                   latest_snapshot_ref=snap['snapshot_ref'], resume_count=seq, status='idle')
     if allowed is not None:
-        record['allowed_paths'] = allowed
+        record['resume_allowed_paths'] = allowed
+    else:
+        record.pop('resume_allowed_paths', None)
     try:
         after = candidate_digest(path, target='base', ref=record['base_sha'])
         if after != before:
@@ -931,18 +973,38 @@ def rollback_resume_snapshot(repo_root, worktree_path, snapshot_ref):
     _write_manifest(manifest_path(record['worktree_path']), record)
 
 
-def delta_files(worktree_path, snapshot_ref, limit=200):
+def delta_files(worktree_path, snapshot_ref, limit=200, allowed_paths=None):
     validate_snapshot_ref(snapshot_ref)
     _assert_not_symbolic_ref(worktree_path, snapshot_ref)
     sha = git(worktree_path, 'rev-parse', '--verify', '--end-of-options', snapshot_ref + '^{commit}')
     with _snapshot_tree(worktree_path) as tree:
         raw = _git_bytes(worktree_path, ['diff-tree', '-r', '--name-only', '--no-commit-id', '-z', sha, tree, '--'])
-    files = [encode_path_json(p) for p in sorted({p for p in raw.split(b'\x00') if p})]
-    return dict(delta_files=files[:limit], delta_files_count=len(files), snapshot_sha=sha)
+    names = sorted({p for p in raw.split(b'\x00') if p})
+    files = [encode_path_json(p) for p in names]
+    result = dict(delta_files=files[:limit], delta_files_count=len(files), snapshot_sha=sha)
+    if allowed_paths is not None:
+        outside = [encode_path_json(p) for p in names if not path_in_allowed_bytes(p, allowed_paths)]
+        result.update(delta_out_of_scope_files=outside[:limit], delta_out_of_scope_count=len(outside))
+    return result
+
+
+@functools.lru_cache(maxsize=1)
+def _ensure_min_git_version():
+    """Read-only prerequisite probe; cache_clear() resets it for tests or a Git upgrade."""
+    try:
+        proc = subprocess.run(['git', '--version'], text=True, stdout=subprocess.PIPE,
+                              stderr=subprocess.PIPE, env=safe_git_env(), timeout=10)
+    except (OSError, subprocess.TimeoutExpired) as exc:
+        raise BridgeError('git >= 2.20 is required; unable to run git --version') from exc
+    found = proc.stdout.strip()
+    match = re.match(r'^git version (\d+)\.(\d+)(?:[.\s]|$)', found)
+    if proc.returncode or not match or tuple(map(int, match.groups())) < (2, 20):
+        raise BridgeError('git >= 2.20 is required; found ' + (found or 'unknown version') + '; upgrade Git')
 
 
 def create(repo_path, base_ref='HEAD', branch_name=None, worktree_root=None, checkout=True, allowed_paths=None):
     depth()
+    _ensure_min_git_version()
     repo = repository(repo_path)
     allowed = normalize_allowed_paths(allowed_paths)
     run_id = uuid.uuid4().hex[:16]
@@ -982,7 +1044,9 @@ def create(repo_path, base_ref='HEAD', branch_name=None, worktree_root=None, che
                 arec = json.loads(amp.read_text())
             except (OSError, ValueError) as exc:
                 raise BridgeError('corrupt ancestor ownership manifest; nested worktree refused') from exc
-            if isinstance(arec, dict) and arec.get('state') not in ('removed', 'cleaned', 'create_failed'):
+            if not isinstance(arec, dict):
+                raise BridgeError('corrupt ancestor ownership manifest; nested worktree refused')
+            if arec.get('state') not in ('removed', 'cleaned', 'create_failed'):
                 raise BridgeError('nested owned worktree layout is forbidden')
     if _nested_owned_worktree(path):
         raise BridgeError('nested owned worktree layout is forbidden')
@@ -1117,8 +1181,10 @@ def mark_unsettled(worktree_path, pgid=None):
     end_run(worktree_path, unsettled=True, pgid=pgid)
 
 
-def cleanup(repo_path, worktree_path, branch_name, allow_active_job=False, exclude_job_id=None):
+def cleanup(repo_path, worktree_path, branch_name, allow_active_job=False, exclude_job_id=None, merged_only=False):
     depth()
+    if type(merged_only) is not bool:
+        raise BridgeError('merged_only must be a boolean')
     repo = repository(repo_path)
     name = branch(branch_name)
     if not isinstance(worktree_path, str) or not Path(worktree_path).is_absolute():
@@ -1138,8 +1204,7 @@ def cleanup(repo_path, worktree_path, branch_name, allow_active_job=False, exclu
         return {'ok': True, 'cleaned': True, 'already_clean': True}
     if record.get('state') not in ('active', 'unsettled', 'in_use', 'removing'):
         raise BridgeError('worktree not active; manual reconciliation required')
-    lease_stream = _try_exclusive_lease(path)
-    try:
+    with hold_ancestor_leases(path):
         record = json.loads(mp.read_text())
         if record.get('state') in ('unsettled', 'in_use'):
             pgid = record.get('unsettled_pgid')
@@ -1172,25 +1237,43 @@ def cleanup(repo_path, worktree_path, branch_name, allow_active_job=False, exclu
             raise BridgeError('worktree identity mismatch')
         if not entry and path.exists():
             raise BridgeError('unregistered worktree directory remains; manual reconciliation required')
-        for ref in record.get('snapshot_refs', []):
+        if merged_only:
+            if record.get('state') == 'active':
+                owned_manifest(repo, str(path))
+            elif entry or path.exists():
+                # An interrupted removal is no longer idle, but its identity must still match.
+                verify_registered_branch(repo, str(path), name)
+            if entry or path.exists():
+                if git(path, 'status', '--porcelain'):
+                    raise BridgeError('merged_only cleanup requires a clean working tree')
+            if record.get('state') == 'active' or git(repo, 'branch', '--list', '--', name):
+                try:
+                    current = git(repo, 'symbolic-ref', '-q', 'HEAD')
+                except BridgeError:
+                    current = None  # A detached repository HEAD can still contain the branch.
+                if current == 'refs/heads/' + name:
+                    raise BridgeError('cannot clean the branch currently used by repo HEAD')
+                try:
+                    git(repo, 'merge-base', '--is-ancestor', 'refs/heads/' + name, 'HEAD')
+                except BridgeError as exc:
+                    raise BridgeError('candidate branch is not merged into repo HEAD') from exc
+        removed_refs = list(record.get('snapshot_refs', []))
+        for ref in removed_refs:
             validate_snapshot_ref(ref)
             _assert_not_symbolic_ref(repo, ref)
-        for ref in record.get('snapshot_refs', []):
+        for ref in removed_refs:
             remove_snapshot_ref(repo, ref)
         record['state'] = 'removing'
         record['status'] = 'removing'
         _write_manifest(mp, record)
         if entry:
-            git(repo, 'worktree', 'remove', '--force', str(path))
+            git(repo, 'worktree', 'remove', *([] if merged_only else ['--force']), str(path))
         # A retry may follow a completed branch deletion but failed final manifest write.
         if git(repo, 'branch', '--list', '--', name):
-            git(repo, 'branch', '-D', '--', name)
+            git(repo, 'branch', '-d' if merged_only else '-D', '--', name)
         record['state'] = 'removed'
         _write_manifest(mp, record)
-        return {'ok': True, 'cleaned': True, 'worktree_path': str(path), 'branch_name': name}
-    finally:
-        if lease_stream is not None:
-            try:
-                fcntl.flock(lease_stream, fcntl.LOCK_UN)
-            finally:
-                lease_stream.close()
+        result = {'ok': True, 'cleaned': True, 'worktree_path': str(path), 'branch_name': name}
+        if merged_only:
+            result.update(merged_only=True, removed_snapshot_refs=removed_refs)
+        return result
