@@ -403,8 +403,12 @@ class SkillConsistencyTests(unittest.TestCase):
                       if '**Auto-Gear (Entry Small-Task Triage)**' in line)
         self.assertEqual(re.findall(r'\(([12])\)', triage), ['1', '2'])
         for phrase in ('**before `call_cap`, Tables 1–5, or worktrees**',
+                       'NEVER inside a candidate worktree',
+                       'zero unmerged/pending candidates',
+                       'no Host mutex',
+                       'landing lock',
                        'Direct lightweight edit', 'Full go-work isolated pipeline',
-                       'Untrusted repos', 'AFK', 'explicit full-pipeline requests'):
+                       'Untrusted repos', 'candidate checkouts', 'AFK', 'explicit full-pipeline requests'):
             self.assertIn(phrase, triage)
 
     def test_direct_edit_fast_lane_requires_all_four_guards(self):
@@ -413,17 +417,20 @@ class SkillConsistencyTests(unittest.TestCase):
         guards = re.findall(r'\(([1-4])\)(.*?)(?=\([1-4]\)|Any failed guard|$)', lane)
         self.assertEqual([number for number, _ in guards], ['1', '2', '3', '4'])
         required = (
-            ('trusted repo + local write permissions',),
-            ('zero running Workers AND zero unmerged/pending candidate worktrees',
+            ('trusted repo + local write permissions + target-checkout ownership',),
+            ('zero running/unsettled Workers, reviews, or Host (`landing`/`verify`) jobs AND zero unmerged/pending candidate worktrees',
+             'holding the landing lock',
              'Leader must NEVER edit candidate worktrees directly'),
             ('low-risk', '1–2', '~<= 50', 'excluding security/auth/sandbox/lease boundaries'),
-            ('immediately run targeted affected checks', 'Table 4/5 and Block 1'),
+            ('full-surface diff', 'targeted checks', 'Table 4/5 and Block 1',
+             'completes delivery without Step 4.5 candidate landing', 'mcp-full'),
         )
         for (number, guard), phrases in zip(guards, required):
             with self.subTest(guard=number):
                 for phrase in phrases:
                     self.assertIn(phrase, guard)
         self.assertIn('Any failed guard → isolated Worker worktree', lane)
+        self.assertIn('Direct-Edit Fast Lane micro-edits', self.skill)
 
     def test_host_landing_tiers_and_docs_only_fast_path(self):
         kinds = _section(self.host, 2)
@@ -489,10 +496,17 @@ class SkillConsistencyTests(unittest.TestCase):
         for phrase in ('AI_BRIDGE_OPENCODE_OMIT_STANDALONE', 'ai-bridge-watch --read-only',
                        'strictly zero-write', 'opencode mcp add --global ai-codex --',
                        "external_directory: 'deny'", 'fail closed', 'merged_only=True',
+                       'assume-unchanged', 'skip-worktree',
+                       'depth-0 Leader reacquires the landing lock',
+                       'idle, already-merged non-bridge worktrees',
                        'resume_allowed_paths', 'incremental `delta_files`',
-                       'immutable candidate-level `allowed_paths`'):
+                       'immutable candidate-level `allowed_paths`',
+                       'all six suites', 'test_skill_consistency'):
             with self.subTest(clause=phrase):
                 self.assertIn(phrase, readme)
+        root_readme = self.readmes['README.md']
+        self.assertIn('parallel work retains full isolation and high-risk work receives independent second review', root_readme)
+        self.assertIn('并行任务保留完整隔离，高风险任务执行独立二审', root_readme)
 
 
 if __name__ == '__main__':

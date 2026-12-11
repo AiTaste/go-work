@@ -287,6 +287,7 @@ def review(engine, a, cancel):
                 leases.enter_context(worktree.hold_lease(wt, exclusive=False, nonblocking=True))
             if worktree.owned_worktree_paths(a['cwd']) != owned:
                 raise runner.BridgeError('worktree ownership changed before review')
+            worktree._assert_owned_manifests_idle(owned)
             return jobs.run_review(jobs.prepare_review(engine, a), CONTRACT, cancel=cancel)
     return jobs.run_review(jobs.prepare_review(engine, a), CONTRACT, cancel=cancel)
 

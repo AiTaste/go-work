@@ -2404,6 +2404,7 @@ class BridgeTests(unittest.TestCase):
         lease = object()
         with mock.patch.object(runner, 'cwd_path', side_effect=lambda p: p), \
              mock.patch.object(worktree, 'manifest_path', return_value=mp), \
+             mock.patch.object(worktree, 'owned_worktree_paths', side_effect=lambda p: [Path(p)]), \
              mock.patch.object(worktree, '_try_exclusive_lease', side_effect=[lease, runner.BridgeError('busy')]) as acquire, \
              mock.patch.object(worktree, 'release_lease') as release:
             with self.assertRaisesRegex(runner.BridgeError, 'busy'):
@@ -3787,6 +3788,37 @@ server.Server('codex',server.Transport(sys.stdin.buffer,sys.stdout.buffer)).serv
         receipt = json.loads(jobs._approval_path(Path(rec['worktree_path']).resolve()).read_text())
         self.assertEqual(receipt['consumed_by'], started['job_id'])
         worktree.cleanup(str(repo), rec['worktree_path'], rec['branch_name'])
+
+    def test_opencode_omit_standalone_forwarded_to_async_task_and_review_workers(self):
+        repo, _ = self.repo()
+        argv_log = self.root / 'opencode-argv.jsonl'
+        fake = self.root / 'fake-opencode'
+        fake.write_text('#!/usr/bin/env python3\nimport json, sys\n'
+                        'with open(%r, "a") as f: f.write(json.dumps(sys.argv[1:]) + "\\n")\n'
+                        'print(json.dumps({"type": "text", "text": "ok"}))\n' % str(argv_log))
+        fake.chmod(0o755)
+        env = {'AI_BRIDGE_OPENCODE_BIN': str(fake),
+               'AI_BRIDGE_OPENCODE_OMIT_STANDALONE': '1',
+               'AI_BRIDGE_ALLOW_UNSANDBOXED_WRITE': '1',
+               'AI_BRIDGE_ALLOW_OPENCODE_APP_POLICY': '1'}
+        with mock.patch.dict(os.environ, env):
+            self.assertEqual(jobs.worker_env('opencode').get('AI_BRIDGE_OPENCODE_OMIT_STANDALONE'), '1')
+            task = jobs.start('opencode', {'prompt': 'hello', 'repo_path': str(repo)}, '')
+            task_done = jobs.status(task['job_id'], wait_sec=15)
+            self.assertEqual(task_done['status'], 'done')
+            self.assertTrue(task_done['ok'])
+            rev = jobs.start_review('opencode', {'cwd': str(repo), 'uncommitted': True}, '')
+            rev_done = jobs.status(rev['job_id'], wait_sec=15)
+            self.assertEqual(rev_done['status'], 'done')
+            self.assertTrue(rev_done['ok'])
+            worktree.cleanup(str(repo), task['worktree_path'], task['branch_name'])
+        recorded = [json.loads(line) for line in argv_log.read_text().splitlines() if line.strip()]
+        self.assertEqual(len(recorded), 2)
+        for args in recorded:
+            self.assertEqual(args[0], 'run')
+            self.assertNotIn('--standalone', args)
+        self.assertIn('--auto', recorded[0])
+        self.assertIn('--agent', recorded[1])
 
 
 class DashboardTests(unittest.TestCase):

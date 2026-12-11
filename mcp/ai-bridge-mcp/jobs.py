@@ -578,6 +578,7 @@ def worker_env(engine=None, job_id=None):
     for key in ('AI_BRIDGE_REQUIRED_PROCESS', 'AI_BRIDGE_WORKTREE_ROOT', 'AI_BRIDGE_PATH',
                 'AI_BRIDGE_STATE_DIR', 'AI_BRIDGE_CODEX_WRITE_NETWORK',
                 'AI_BRIDGE_ALLOW_UNSANDBOXED_WRITE', 'AI_BRIDGE_ALLOW_OPENCODE_APP_POLICY',
+                'AI_BRIDGE_OPENCODE_OMIT_STANDALONE',
                 'AI_BRIDGE_DEEPSEEK_READONLY_PROFILE', 'AI_BRIDGE_DEEPSEEK_WRITE_PROFILE',
                 'AI_BRIDGE_MAX_CONCURRENT_JOBS'):
         if key in os.environ:
@@ -680,6 +681,8 @@ def _snapshot_review_candidate(cwd, ref, exclude_job_id=None):
     wt_root = worktree.owned_worktree_path(cwd)
     if wt_root is None:
         raise runner.BridgeError('since_snapshot requires an owned candidate worktree')
+    if Path(cwd).resolve() != wt_root:
+        raise runner.BridgeError('since_snapshot requires the owned candidate worktree root as cwd')
     try:
         manifest = json.loads(worktree.manifest_path(wt_root).read_text())
         repo = worktree.repository(manifest['repo_path'])
@@ -790,6 +793,8 @@ def start_review(engine, args, contract):
             leases.enter_context(worktree.hold_lease(wt, exclusive=False, nonblocking=True))
         if owned and worktree.owned_worktree_paths(args['cwd']) != owned:
             raise runner.BridgeError('worktree ownership changed before review')
+        if owned:
+            worktree._assert_owned_manifests_idle(owned)
         context = prepare_review(engine, dict(args, timeout_sec=args.get('timeout_sec', 600)))
         data = dict(job_id=job_id, engine=engine, mode='review', cwd=context['cwd'], worktree_path='',
                     branch_name='review', changed_files_count=0, phase='preparing', status='running',
@@ -818,6 +823,11 @@ def review_worker(job_id, payload, stop):
             leases.enter_context(worktree.hold_lease(wt, exclusive=False))
         if owned and worktree.owned_worktree_paths(data['cwd']) != owned:
             return _finish(job_id, dict(ok=False, error='review worktree ownership changed'), 'failed', stop)
+        if owned:
+            try:
+                worktree._assert_owned_manifests_idle(owned)
+            except runner.BridgeError as exc:
+                return _finish(job_id, dict(ok=False, error=str(exc)), 'failed', stop)
         return _review_worker_leased(job_id, payload, stop)
 
 

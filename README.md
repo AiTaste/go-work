@@ -23,7 +23,7 @@
 ## v1.5.1 Highlights
 
 - v1.5.1 aligns shared lock slugs, incremental rework scope, snapshot-aware merged cleanup, wrapper boundaries, and a strictly read-only dashboard.
-- **Auto-Gear**: two entry choices for small tasks and a low-risk Leader direct-edit lane requiring zero running Workers and zero unmerged/pending candidates; parallel/high-risk work keeps full isolation and dual review.
+- **Auto-Gear**: two entry choices for small tasks and a low-risk Leader direct-edit lane requiring zero running/unsettled Workers, reviews, or Host jobs and zero unmerged/pending candidates; parallel work retains full isolation and high-risk work receives independent second review.
 
 - Zero-token `ai-bridge-wait` wakes the background shell without model polling; reconcile once with `*_task_status` afterward. `ai-bridge-watch` defaults to brief 20 jobs, `-d/--detail` to 6 jobs; live `top`-style keys: `b`/`d`/`Tab`/`Space`/`a`/`n<digits><Enter>`/`q`.
 - Micro-rework reuses an owned idle candidate with `resume_worktree` + `expected_digest`, then reviews the delta with `since_snapshot`. `*_review_start` provides detached read-only reviews without creating a worktree or lowering effort to fit a sync RPC.
@@ -91,7 +91,7 @@ Invoke `/go-work` in any Git or SVN repository. On the very first run, `go-work`
 
 - **v1.5.1 亮点**：统一共享锁哈希、增量返工范围与快照感知合并清理，明确包装器边界及严格只读看板。
 
-**v1.5.1 更新**：`ai-bridge-wait` 零 token 等待后用 `*_task_status` 对账；看板默认简洁 20 条，`-d` 详情 6 条，支持 `top` 式实时键盘操作。`resume_worktree` + `expected_digest` 复用空闲工作区，`since_snapshot` 增量复审；`*_review_start` 异步只读审查无需新工作区。结构化阶段心跳与优雅取消提供进度和清理窗口；`mcp-full` 原生只验证模式无需候选和审批，并检测 HEAD/已跟踪树变更。落地轮次默认 `"auto"`，按启动确认预算初始化 `max(1, call_cap // 3)`，可显式配置整数 `1..33` 覆盖。 **Auto-Gear** 为小任务提供入口二选一；低风险总控直改须满足零运行 Worker、零未合入/待处理候选工作区，并行或高风险任务保留完整隔离与双审。
+**v1.5.1 更新**：`ai-bridge-wait` 零 token 等待后用 `*_task_status` 对账；看板默认简洁 20 条，`-d` 详情 6 条，支持 `top` 式实时键盘操作。`resume_worktree` + `expected_digest` 复用空闲工作区，`since_snapshot` 增量复审；`*_review_start` 异步只读审查无需新工作区。结构化阶段心跳与优雅取消提供进度和清理窗口；`mcp-full` 原生只验证模式无需候选和审批，并检测 HEAD/已跟踪树变更。落地轮次默认 `"auto"`，按启动确认预算初始化 `max(1, call_cap // 3)`，可显式配置整数 `1..33` 覆盖。 **Auto-Gear** 为小任务提供入口二选一；低风险总控直改须满足零运行/未收尾 Worker、审查与宿主任务及零未合入/待处理候选工作区，并行任务保留完整隔离，高风险任务执行独立二审。
 
 ## License
 

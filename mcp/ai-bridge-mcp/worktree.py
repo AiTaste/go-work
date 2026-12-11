@@ -121,8 +121,6 @@ def owned_worktree_paths(cwd):
         cur = Path(cwd).resolve()
     except OSError:
         return []
-    if not cur.is_dir():
-        return []
     found = []
     for root in (cur, *cur.parents):
         mp = manifest_path(root)
@@ -134,7 +132,8 @@ def owned_worktree_paths(cwd):
                     or record.get('state') not in ('active', 'in_use', 'unsettled', 'removing')
                     or not isinstance(record.get('repo_path'), str)):
                 raise BridgeError('invalid worktree ownership manifest')
-            verify_registered_branch(record['repo_path'], root, branch(record.get('branch_name')))
+            if root.is_dir() or record.get('state') != 'removing':
+                verify_registered_branch(record['repo_path'], root, branch(record.get('branch_name')))
         except BridgeError:
             raise
         except (OSError, ValueError, TypeError, KeyError) as exc:
@@ -142,6 +141,29 @@ def owned_worktree_paths(cwd):
         found.append(root)
     found.reverse()  # Outermost first: deterministic lock ordering.
     return found
+
+
+def _assert_owned_manifests_idle(paths, exclude=()):
+    """Fail closed if any owned worktree manifest in paths (excluding exclude) is not active and idle."""
+    excluded = {Path(p).resolve() for p in exclude}
+    for wt in paths:
+        resolved = Path(wt).resolve()
+        if resolved in excluded:
+            continue
+        mp = manifest_path(resolved)
+        if not mp.exists() or mp.is_symlink():
+            raise BridgeError('invalid worktree ownership manifest')
+        try:
+            rec = json.loads(mp.read_text())
+        except (OSError, ValueError) as exc:
+            raise BridgeError('invalid worktree ownership manifest') from exc
+        if not isinstance(rec, dict) or rec.get('worktree_path') != str(resolved):
+            raise BridgeError('invalid worktree ownership manifest')
+        state = rec.get('state')
+        status = rec.get('status', 'idle')
+        if state != 'active' or status != 'idle':
+            label = 'ancestor worktree ' if excluded else 'worktree '
+            raise BridgeError(label + str(resolved) + ' is not idle (state=' + str(state) + '); settle it first')
 
 
 def owned_worktree_path(cwd):
@@ -232,8 +254,10 @@ def acquire_ancestor_leases(paths):
     try:
         for target in sorted(targets):
             streams.append(_try_exclusive_lease(target))
-        if any(owned_worktree_paths(p) != ancestors for p, ancestors in owned.items()):
-            raise BridgeError('worktree ownership changed while acquiring leases')
+        for p, ancestors in owned.items():
+            if owned_worktree_paths(p) != ancestors:
+                raise BridgeError('worktree ownership changed while acquiring leases')
+            _assert_owned_manifests_idle(ancestors, exclude=[p])
         return streams
     except BaseException:
         for stream in reversed(streams):
@@ -252,12 +276,14 @@ def hold_ancestor_leases(path, exclusive=True, nonblocking=True):
             for stream in reversed(streams):
                 release_lease(stream)
         return
+    resolved = Path(path).resolve()
     owned = owned_worktree_paths(path)
     with contextlib.ExitStack() as leases:
-        for target in sorted(set(owned + [Path(path).resolve()])):
+        for target in sorted(set(owned + [resolved])):
             leases.enter_context(hold_lease(target, exclusive=exclusive, nonblocking=nonblocking))
         if owned_worktree_paths(path) != owned:
             raise BridgeError('worktree ownership changed while acquiring leases')
+        _assert_owned_manifests_idle(owned, exclude=[resolved])
         yield
 
 
@@ -877,15 +903,46 @@ def _snapshot_tree(path):
         yield index_git('write-tree')
 
 
+def _index_tree(worktree_path):
+    """Return the Git tree OID of the current index without mutating the real index file."""
+    path = Path(worktree_path).resolve()
+    real_idx = Path(git(path, 'rev-parse', '--git-path', 'index'))
+    if not real_idx.is_absolute():
+        real_idx = (path / real_idx).resolve()
+    with tempfile.TemporaryDirectory(prefix='ai-bridge-idx-') as td:
+        tmp_idx = Path(td) / 'index'
+        env = dict(safe_git_env(), GIT_INDEX_FILE=str(tmp_idx))
+        if real_idx.exists():
+            tmp_idx.write_bytes(real_idx.read_bytes())
+        else:
+            proc = subprocess.run(['git', *git_config_args(path), '-C', str(path), 'read-tree', 'HEAD'],
+                                  env=env, stdout=subprocess.PIPE, stderr=subprocess.PIPE, timeout=30)
+            if proc.returncode:
+                raise BridgeError('snapshot index read-tree failed')
+        proc = subprocess.run(['git', *git_config_args(path), '-C', str(path), 'write-tree'],
+                              env=env, stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True, timeout=30)
+        if proc.returncode:
+            raise BridgeError('snapshot index write-tree failed')
+        return proc.stdout.strip()
+
+
 def capture_snapshot(repo_root, worktree_path, snap_key, seq):
     ref = validate_snapshot_ref(SNAPSHOT_REF_PREFIX + str(snap_key) + '/' + str(seq))
     _assert_not_symbolic_ref(repo_root, ref)
+    env = dict(safe_git_env(), GIT_AUTHOR_NAME='AI Bridge', GIT_AUTHOR_EMAIL='bridge@localhost',
+               GIT_COMMITTER_NAME='AI Bridge', GIT_COMMITTER_EMAIL='bridge@localhost',
+               GIT_AUTHOR_DATE='2000-01-01T00:00:00 +0000', GIT_COMMITTER_DATE='2000-01-01T00:00:00 +0000')
+    idx_tree = _index_tree(worktree_path)
+    idx_proc = subprocess.run(['git', *git_config_args(worktree_path), '-C', str(worktree_path),
+                               '-c', 'commit.gpgsign=false', 'commit-tree', idx_tree, '-m', 'AI Bridge index snapshot'],
+                              env=env, stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True, timeout=30)
+    if idx_proc.returncode:
+        raise BridgeError('snapshot index commit failed')
+    idx_oid = idx_proc.stdout.strip()
     with _snapshot_tree(worktree_path) as tree:
-        env = dict(safe_git_env(), GIT_AUTHOR_NAME='AI Bridge', GIT_AUTHOR_EMAIL='bridge@localhost',
-                   GIT_COMMITTER_NAME='AI Bridge', GIT_COMMITTER_EMAIL='bridge@localhost',
-                   GIT_AUTHOR_DATE='2000-01-01T00:00:00 +0000', GIT_COMMITTER_DATE='2000-01-01T00:00:00 +0000')
         proc = subprocess.run(['git', *git_config_args(worktree_path), '-C', str(worktree_path),
-                               '-c', 'commit.gpgsign=false', 'commit-tree', tree, '-m', 'AI Bridge snapshot'],
+                               '-c', 'commit.gpgsign=false', 'commit-tree', tree, '-p', idx_oid,
+                               '-m', 'AI Bridge snapshot'],
                               env=env, stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True, timeout=30)
         if proc.returncode:
             raise BridgeError('snapshot commit failed')
@@ -976,10 +1033,18 @@ def rollback_resume_snapshot(repo_root, worktree_path, snapshot_ref):
 def delta_files(worktree_path, snapshot_ref, limit=200, allowed_paths=None):
     validate_snapshot_ref(snapshot_ref)
     _assert_not_symbolic_ref(worktree_path, snapshot_ref)
+    _assert_clean_index_flags(worktree_path)
     sha = git(worktree_path, 'rev-parse', '--verify', '--end-of-options', snapshot_ref + '^{commit}')
     with _snapshot_tree(worktree_path) as tree:
-        raw = _git_bytes(worktree_path, ['diff-tree', '-r', '--name-only', '--no-commit-id', '-z', sha, tree, '--'])
-    names = sorted({p for p in raw.split(b'\x00') if p})
+        work_raw = _git_bytes(worktree_path, ['diff-tree', '-r', '--name-only', '--no-commit-id', '-z', sha, tree, '--'])
+    idx_raw = b''
+    try:
+        idx_parent = git(worktree_path, 'rev-parse', '--verify', '--end-of-options', sha + '^1^{commit}')
+    except BridgeError:
+        idx_parent = None
+    if idx_parent:
+        idx_raw = _git_bytes(worktree_path, ['diff-index', '--cached', '--name-only', '-z', idx_parent, '--'])
+    names = sorted({p for p in (work_raw + b'\x00' + idx_raw).split(b'\x00') if p})
     files = [encode_path_json(p) for p in names]
     result = dict(delta_files=files[:limit], delta_files_count=len(files), snapshot_sha=sha)
     if allowed_paths is not None:
@@ -1244,6 +1309,7 @@ def cleanup(repo_path, worktree_path, branch_name, allow_active_job=False, exclu
                 # An interrupted removal is no longer idle, but its identity must still match.
                 verify_registered_branch(repo, str(path), name)
             if entry or path.exists():
+                _assert_clean_index_flags(path)
                 if git(path, 'status', '--porcelain'):
                     raise BridgeError('merged_only cleanup requires a clean working tree')
             if record.get('state') == 'active' or git(repo, 'branch', '--list', '--', name):
