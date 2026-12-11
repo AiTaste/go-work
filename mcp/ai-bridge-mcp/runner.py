@@ -241,6 +241,89 @@ def private_dir(path):
     return cur
 
 
+def _open_progress_dir(job_id=None):
+    """Pin the private STATE/progress[/job] directory without following links."""
+    if job_id is not None and (not isinstance(job_id, str) or not re.fullmatch(r'[a-f0-9]{32}', job_id)):
+        raise BridgeError('invalid job_id')
+    flags = os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW | os.O_CLOEXEC
+    state = Path(STATE)
+    if not state.is_absolute():
+        raise BridgeError('state directory must be absolute')
+    fd = os.open('/', flags)
+    components = (*state.parts[1:], 'progress', *((job_id,) if job_id is not None else ()))
+    try:
+        for index, part in enumerate(components):
+            nxt = os.open(part, flags, dir_fd=fd)
+            os.close(fd)
+            fd = nxt
+            if index >= len(state.parts) - 2:
+                st = os.fstat(fd)
+                if st.st_uid != os.getuid() or stat.S_IMODE(st.st_mode) != 0o700:
+                    raise BridgeError('progress directory must be UID-owned and mode 0700')
+        return fd
+    except BaseException:
+        os.close(fd)
+        raise
+
+
+def read_progress_file(job_id):
+    """Read only the bounded regular progress.json in a pinned private job directory."""
+    try:
+        dfd = _open_progress_dir(job_id)
+        try:
+            fd = os.open('progress.json', os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK | os.O_CLOEXEC,
+                         dir_fd=dfd)
+        finally:
+            os.close(dfd)
+        with os.fdopen(fd, 'rb') as stream:
+            st = os.fstat(stream.fileno())
+            if not stat.S_ISREG(st.st_mode) or st.st_uid != os.getuid():
+                return {}
+            raw = stream.read(4097)
+        if len(raw) > 4096:
+            return {}
+        data = json.loads(raw)
+        if not isinstance(data, dict) or not isinstance(data.get('stage'), str):
+            return {}
+        if not re.fullmatch(r'[a-z0-9_:-]{1,40}', data['stage']):
+            return {}
+        if 'progress' in data and (type(data['progress']) is not int or not 0 <= data['progress'] <= 100):
+            return {}
+        result = {'stage': data['stage']}
+        if 'progress' in data:
+            result['stage_progress'] = data['progress']
+        return result
+    except (OSError, ValueError, UnicodeError, RecursionError, BridgeError):
+        return {}
+
+
+def _validated_progress_dir():
+    raw = os.environ.get('AI_BRIDGE_PROGRESS_FILE')
+    if not raw:
+        return None
+    path = Path(raw)
+    expected = Path(STATE) / 'progress'
+    if (not path.is_absolute() or path.name != 'progress.json' or path.parent.parent != expected
+            or str(path) != raw or not re.fullmatch(r'[a-f0-9]{32}', path.parent.name)):
+        return None
+    try:
+        fd = _open_progress_dir(path.parent.name)
+        try:
+            # Refuse even a symlink at the leaf; a missing receipt is normal at launch.
+            try:
+                st = os.lstat('progress.json', dir_fd=fd)
+            except FileNotFoundError:
+                pass
+            else:
+                if not stat.S_ISREG(st.st_mode):
+                    return None
+        finally:
+            os.close(fd)
+        return path.parent
+    except (OSError, BridgeError):
+        return None
+
+
 def metadata(kind, data):
     directory = private_dir(STATE / 'logs')
     path = directory / (time.strftime('%Y%m%dT%H%M%S') + '-' + kind + '-' + uuid.uuid4().hex + '.json')
@@ -556,26 +639,59 @@ class _SandboxObserver:
         self.progress = progress
         self.buffer = bytearray()
         self.skipping = False
+        self.oversized_line = False
+        self.header = bytearray()
         self.detected = False
 
+    def _inspect_tail(self, raw):
+        # Keep the actual line start separate from the rolling tail, so a prose
+        # suffix can never become an anchored sandbox banner after truncation.
+        header = self.header.decode('utf-8', errors='replace')
+        self.detected |= _sandbox_banner(header)
+        kind = re.search(r'"type"\s*:\s*"([^"\\]*)"', header)
+        if (header.startswith('{') and kind and not kind[1].startswith('item.')
+                and kind[1] != 'agent_message'):
+            self.detected |= bool(re.search(
+                r'"sandbox(?:_mode|_policy)?"\s*:\s*"danger-full-access"',
+                raw.decode('utf-8', errors='replace'), re.I))
+
     def __call__(self, data):
-        # Inspect bytes without accumulating an unbounded line or retaining CLI output.
         for part in data.splitlines(keepends=True):
+            if len(self.header) < 256:
+                # Collapse whitespace across chunks, retaining the true line start
+                # even when banner indentation or separator whitespace is oversized.
+                self.header[:] = re.sub(rb'\s+', b' ', bytes(self.header) + part).lstrip()[:256]
             ended = part.endswith((b'\n', b'\r'))
+            offset = 0
             if not self.skipping:
-                if len(self.buffer) + len(part) > self.LIMIT:
-                    self.buffer.clear()
+                take = min(len(part), self.LIMIT - len(self.buffer))
+                self.buffer.extend(part[:take])
+                offset = take
+                if take < len(part):
+                    self.detected |= _sandbox_config_line(self.buffer.decode('utf-8', errors='replace'))
+                    self._inspect_tail(self.buffer)
+                    self.buffer[:] = self.buffer[-256:]
                     self.skipping = True
-                else:
-                    self.buffer.extend(part)
+                    self.oversized_line = True
+            if self.skipping:
+                while offset < len(part):
+                    chunk = part[offset:offset + 32768]
+                    self.buffer.extend(chunk)
+                    self._inspect_tail(self.buffer)
+                    self.buffer[:] = self.buffer[-256:]
+                    offset += len(chunk)
             if ended:
                 self.finish_line()
         self.progress(data)
 
     def finish_line(self):
-        if not self.skipping and self.buffer:
-            self.detected |= _sandbox_config_line(self.buffer.decode('utf-8', errors='replace'))
+        if self.buffer:
+            if self.skipping:
+                self._inspect_tail(self.buffer)
+            else:
+                self.detected |= _sandbox_config_line(self.buffer.decode('utf-8', errors='replace'))
         self.buffer.clear()
+        self.header.clear()
         self.skipping = False
 
 
@@ -603,6 +719,9 @@ def codex_exec(prompt, cwd, timeout, model=None, reasoning_effort=None, write=Fa
         args = ['exec', '-s', sandbox, '-C', cwd,
                 '--ephemeral', '--skip-git-repo-check', '-o', output_path]
         if write and not full_access:
+            pdir = _validated_progress_dir()
+            if pdir is not None:
+                args += ['--add-dir', str(pdir)]
             if os.environ.get('AI_BRIDGE_CODEX_WRITE_NETWORK') == '1':
                 args += ['-c', 'sandbox_workspace_write.network_access=true']
         args += ['-c', 'approval_policy="never"']
@@ -729,6 +848,10 @@ def claude_exec(prompt, cwd, timeout, model=None, effort=None, write=False, canc
                                 'autoAllowBashIfSandboxed': True}}
         args += ['--setting-sources', '', '--settings', json.dumps(settings),
                  '--tools', 'Read,Edit,Write,Glob,Grep,Bash', '--permission-mode', 'acceptEdits']
+    if write and not full_access:
+        pdir = _validated_progress_dir()
+        if pdir is not None:
+            args += ['--add-dir', str(pdir)]
     kw = {'on_spawn': on_spawn} if on_spawn else {}
     if full_access:
         kw['extra_env'] = full_access_env_extra()
@@ -738,8 +861,11 @@ def claude_exec(prompt, cwd, timeout, model=None, effort=None, write=False, canc
         value = json.loads(output['stdout'])
         answer = value.get('result', value.get('response', value.get('answer', '')))
         result['answer'] = answer if isinstance(answer, str) else json.dumps(answer, ensure_ascii=False)
-        if value.get('is_error') or value.get('error'):
-            result.update(ok=False, error='Claude Code reported an error')
+        if value.get('is_error') or value.get('error') or not result['ok']:
+            diag_output = dict(output, stdout=json.dumps(value, ensure_ascii=True))
+            result.update(ok=False)
+            _classify_failure('claude', result, diag_output)
+            result['answer'] = ''
         if result['ok'] and not result['answer']:
             result.update(ok=False, error='Claude Code JSON contained no result')
     except (ValueError, AttributeError):

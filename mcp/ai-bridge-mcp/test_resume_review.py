@@ -386,6 +386,128 @@ class SnapshotSecurityTests(Fixture):
 
 
 class ReviewTests(Fixture):
+    def test_review_dispatch_holds_parent_lease_through_publication(self):
+        repo, _, rec, path = self.candidate()
+        sub = path / 'sub' / 'dir'
+        sub.mkdir(parents=True)
+        self.assertEqual(worktree.owned_worktree_path(sub), path)
+        self.assertIsNone(worktree.owned_worktree_path(self.root))
+        def launch(jid, data, payload, engine):
+            self.assertEqual(data['owned_worktree'], str(path))
+            for override in (False, True):
+                with self.assertRaisesRegex(runner.BridgeError, 'leased'):
+                    worktree.cleanup(str(repo), str(path), rec['branch_name'], allow_active_job=override)
+            data.update(worker_pid=999999, worker_identity='fixture')
+            jobs.atomic(jobs.job_path(jid), data)
+        with mock.patch.object(jobs, '_launch_worker', side_effect=launch):
+            row = jobs.start_review('claude', {'cwd': str(sub)}, '')
+        # Publication keeps cleanup blocked after the dispatcher releases its lease,
+        # including legacy receipts containing only a subdirectory cwd.
+        with mock.patch.object(jobs, 'worker_state', return_value='alive'):
+            self.assertEqual(jobs.active_job_for_worktree(str(path)), row['job_id'])
+            data = jobs.load(row['job_id'])
+            data.pop('owned_worktree')
+            jobs.atomic(jobs.job_path(row['job_id']), data)
+            self.assertEqual(jobs.active_job_for_worktree(str(path)), row['job_id'])
+            with self.assertRaisesRegex(runner.BridgeError, 'active or unsettled'):
+                worktree.cleanup(str(repo), str(path), rec['branch_name'], allow_active_job=True)
+            self.assertIsNone(jobs.active_job_for_worktree(str(path), exclude_job_id=row['job_id']))
+
+    def test_cleanup_exclusive_lease_refuses_new_async_and_sync_review(self):
+        repo, _, rec, path = self.candidate()
+        sub = path / 'sub' / 'dir'
+        sub.mkdir(parents=True)
+        acquire = worktree._try_exclusive_lease
+        def acquired(target):
+            stream = acquire(target)
+            try:
+                with mock.patch.object(jobs, '_launch_worker') as launch, \
+                        mock.patch.object(jobs, 'prepare_review') as prepare:
+                    for cwd in (path, sub):
+                        for tool in ('codex_review', 'codex_review_start'):
+                            with self.assertRaisesRegex(runner.BridgeError, 'leased'):
+                                server.execute(tool, {'cwd': str(cwd)})
+                    launch.assert_not_called()
+                    prepare.assert_not_called()
+            except BaseException:
+                worktree.release_lease(stream)
+                raise
+            return stream
+        with mock.patch.object(worktree, '_try_exclusive_lease', side_effect=acquired):
+            self.assertTrue(worktree.cleanup(str(repo), str(path), rec['branch_name'])['ok'])
+
+    def test_review_worker_holds_parent_lease_until_terminal_publication(self):
+        repo, _, rec, path = self.candidate()
+        sub = path / 'sub' / 'dir'
+        sub.mkdir(parents=True)
+        captured = {}
+        def launch(jid, data, payload, engine):
+            data.update(worker_pid=999999, worker_identity='fixture')
+            jobs.atomic(jobs.job_path(jid), data)
+            captured.update(jid=jid, payload=payload)
+        with mock.patch.object(jobs, '_launch_worker', side_effect=launch):
+            jobs.start_review('claude', {'cwd': str(sub)}, '')
+        finish = jobs._finish
+        def assert_leased():
+            with self.assertRaisesRegex(runner.BridgeError, 'leased'):
+                worktree.cleanup(str(repo), str(path), rec['branch_name'])
+        def run(*a, **kw):
+            assert_leased()
+            return dict(ok=True, answer='GO')
+        def terminal(*a, **kw):
+            assert_leased()
+            return finish(*a, **kw)
+        with mock.patch.object(runner, 'run_engine', side_effect=run), \
+                mock.patch.object(jobs, 'cli_group_state', return_value='dead'), \
+                mock.patch.object(jobs, '_finish', side_effect=terminal):
+            jobs.review_worker(captured['jid'], captured['payload'], threading.Event())
+        self.assertEqual(jobs.load(captured['jid'])['status'], 'done')
+        self.assertTrue(worktree.cleanup(str(repo), str(path), rec['branch_name'])['ok'])
+
+    def test_finish_crash_between_result_and_status_cannot_report_success(self):
+        _, jid, _ = self.review_job()
+        atomic = jobs.atomic
+        def crash(path, value):
+            if path == jobs.job_path(jid):
+                raise OSError('fixture crash after result write')
+            return atomic(path, value)
+        with mock.patch.object(jobs, 'atomic', side_effect=crash):
+            with self.assertRaises(OSError):
+                jobs._finish(jid, dict(ok=True, review='GO'), 'done', threading.Event())
+        result = json.loads(jobs.job_path(jid).with_suffix('.result.json').read_text())
+        self.assertEqual(result['terminal_status'], 'done')
+        self.assertFalse(jobs.view(jobs.load(jid))['ok'])
+        with mock.patch.object(jobs, 'worker_state', return_value='dead'), \
+                mock.patch.object(jobs, 'worker_group_state', return_value='dead'), \
+                mock.patch.object(jobs, 'cli_group_state', return_value='dead'):
+            row = jobs.view(jobs.reconcile(jid))
+        self.assertEqual(row['status'], 'failed')
+        self.assertFalse(row['ok'])
+        self.assertTrue(row['result_unverified'])
+        self.assertIn('supervisor exited', row['error'])
+
+    def test_sync_review_parent_lease_blocks_cleanup(self):
+        repo, _, rec, path = self.candidate()
+        sub = path / 'sub' / 'dir'
+        sub.mkdir(parents=True)
+        def review(*args, **kwargs):
+            errors = []
+            def cleanup():
+                try:
+                    worktree.cleanup(str(repo), str(path), rec['branch_name'])
+                except runner.BridgeError as exc:
+                    errors.append(str(exc))
+            thread = threading.Thread(target=cleanup)
+            thread.start()
+            thread.join(5)
+            self.assertFalse(thread.is_alive())
+            self.assertEqual(len(errors), 1)
+            self.assertIn('leased', errors[0])
+            return dict(ok=True, review='GO')
+        with mock.patch.object(runner, 'codex_review_exec', side_effect=review):
+            for cwd in (path, sub):
+                self.assertTrue(server.execute('codex_review', {'cwd': str(cwd)})['ok'])
+
     def test_delta_review_digest_and_prompt_scope(self):
         _, _, rec, path = self.candidate()
         (path / 'original.txt').write_text('previous')
@@ -556,7 +678,9 @@ class ReviewTests(Fixture):
         data.update(status='failed', ok=False, error='supervisor exited')
         self.assertEqual(jobs.view(data)['error'], 'supervisor exited')
         jobs.atomic(jobs.job_path(job_id).with_suffix('.result.json'), dict(ok=True, review='receipt', summary='receipt'))
-        self.assertTrue(jobs.view(data)['ok'])
+        self.assertFalse(jobs.view(data)['ok'])
+        self.assertTrue(jobs.view(data)['result_unverified'])
+        self.assertEqual(jobs.view(data)['error'], 'supervisor exited')
         self.assertEqual(jobs.view(data)['review'], 'receipt')
 
     def test_async_review_delta_receipt_and_native_sync_codex_scope(self):
@@ -587,6 +711,7 @@ class ReviewTests(Fixture):
         proc.wait.return_value = 0
         context = jobs.prepare_review('claude', dict(cwd=str(repo), timeout_sec=600))
         with mock.patch.object(jobs, 'prepare_review', return_value=context), \
+                mock.patch.object(worktree, 'owned_worktree_path', return_value=None), \
                 mock.patch.object(jobs, 'running_count', return_value=0), \
                 mock.patch.object(jobs, 'identity', return_value='fixture'), \
                 mock.patch.object(jobs.subprocess, 'Popen', return_value=proc) as launch:

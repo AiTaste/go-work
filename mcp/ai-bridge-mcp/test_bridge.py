@@ -21,6 +21,92 @@ import worktree
 
 
 class BridgeTests(unittest.TestCase):
+    def test_raw_path_scope_is_lossless_and_json_is_strict_utf8(self):
+        repo, git = self.repo()
+        base = git('rev-parse', 'HEAD')
+        names = (b'bad-\xff', b'bad-\xfe', 'bad-\ufffd'.encode(), b'non-utf8:hex:6261642dff')
+        encoded = [worktree.encode_path_json(p) for p in sorted(names)]
+        self.assertEqual(len(set(encoded)), len(names))
+        self.assertFalse(worktree.path_in_allowed_bytes(b'bad-\xff', ['bad-\ufffd']))
+        self.assertTrue(worktree.path_in_allowed_bytes('bad-\ufffd'.encode(), ['bad-\ufffd']))
+        # APFS rejects non-UTF-8 filenames. Model Git's exact NUL-delimited byte
+        # output at the I/O boundary so these regressions also run on macOS.
+        read = worktree._git_bytes
+        def raw_paths(root, args, **kwargs):
+            if 'diff' in args and '--name-only' in args:
+                return b'\0'.join((*names, names[0])) + b'\0'
+            if '--others' in args:
+                return b'ignored-\xff\0ignored-\xfe\0' if '--ignored' in args else b''
+            if 'diff-tree' in args:
+                return b'delta-\xff\0delta-\xff\0'
+            return read(root, args, **kwargs)
+        record = dict(worktree_path=str(repo), base_sha=base, allowed_paths=['bad-\ufffd'])
+        digest = worktree.candidate_digest(repo, 'base', base)
+        snap = worktree.capture_snapshot(str(repo), str(repo), 'encoding', 1)
+        with mock.patch.object(worktree, '_git_bytes', side_effect=raw_paths), \
+                mock.patch.object(worktree, 'candidate_digest', return_value=digest):
+            self.assertEqual(worktree.changed_files(repo, base), encoded)
+            snapshot = worktree.stats(record)
+            self.assertEqual(snapshot['changed_files_count'], 4)
+            self.assertEqual(snapshot['out_of_scope_count'], 3)
+            self.assertEqual(snapshot['ignored_new_count'], 2)
+            with self.assertRaisesRegex(runner.BridgeError, 'out-of-scope'):
+                jobs._candidate_snapshot(str(repo), record)
+            delta = worktree.delta_files(repo, snap['snapshot_ref'])
+        self.assertEqual(delta['delta_files'], [worktree.encode_path_json(b'delta-\xff')])
+        for framing in ('ndjson', 'content-length'):
+            sink = io.BytesIO()
+            transport = server.Transport(io.BytesIO(), sink)
+            transport.framing = framing
+            instance = server.Server('both', transport)
+            instance.reply(1, snapshot)
+            self.assertTrue(sink.getvalue())
+            sink.getvalue().decode('utf-8', errors='strict')
+        self.assertIn(b'non-utf8:hex:', json.dumps(snapshot, ensure_ascii=False).encode('utf-8'))
+        json.dumps(delta, ensure_ascii=False).encode('utf-8')
+
+    def test_sandbox_observer_65536_and_65537_byte_boundaries(self):
+        banner = b'sandbox: danger-full-access'
+        for size in (65536, 65537):
+            for late in (False, True):
+                with self.subTest(size=size, late=late):
+                    raw = (b' ' * size + banner if late else banner + b' ' * (size - len(banner))) + b'\n'
+                    chunks = []
+                    observer = runner._SandboxObserver(chunks.append)
+                    for offset in range(0, len(raw), 17):
+                        observer(raw[offset:offset + 17])
+                        self.assertLessEqual(len(observer.buffer), 65536)
+                    observer.finish_line()
+                    self.assertTrue(observer.detected)
+                    self.assertTrue(observer.oversized_line)
+                    self.assertEqual(b''.join(chunks), raw)
+        for raw in (b'sandbox:' + b' ' * 65537 + b'danger-full-access\n',
+                    b'{"type":"config","padding":"' + b'x' * 65537 + b'","sandbox":"danger-full-access"}\n'):
+            observer = runner._SandboxObserver(lambda data: None)
+            for offset in range(0, len(raw), 113):
+                observer(raw[offset:offset + 113])
+            self.assertTrue(observer.detected)
+        observer = runner._SandboxObserver(lambda data: None)
+        observer(banner + b' ' * (65536 - len(banner)))
+        self.assertFalse(observer.oversized_line)
+        observer.finish_line()
+        self.assertTrue(observer.detected)
+
+    def test_structured_claude_errors_clear_answer_and_classify(self):
+        for payload, ok, stderr, kind in (
+                ({'is_error': True, 'result': 'authentication failed api_key=secret'}, True, '', 'auth'),
+                ({'is_error': True, 'result': 'bwrap sandbox unavailable'}, True, '', 'sandbox-unavailable'),
+                ({'error': 'generic failure', 'result': 'private error'}, True, '', 'cli-error'),
+                ({'result': 'private answer'}, False, 'authentication failed token=secret', 'auth')):
+            with self.subTest(kind=kind), mock.patch.object(runner, 'run_cli', return_value=(
+                    {'ok': ok}, {'stdout': json.dumps(payload), 'stderr': stderr})):
+                result = runner.claude_exec('fixture', str(self.root), 10)
+                self.assertFalse(result['ok'])
+                self.assertEqual(result['answer'], '')
+                self.assertEqual(result['error_kind'], kind)
+                self.assertNotIn('secret', json.dumps(result))
+                self.assertNotIn('private', json.dumps(result))
+
     def test_wave22_cancel_incomplete_active_receipt_is_unchanged(self):
         jid = 'b' * 32
         path = jobs.job_path(jid)
@@ -1722,13 +1808,13 @@ class BridgeTests(unittest.TestCase):
         wt = Path(record['worktree_path'])
         try:
             (wt / 'pkg' / 'a.py').write_text('v = 2\n')
-            real_changed = worktree.changed_files
+            real_changed = worktree._changed_files_bytes
             def race_inject_oos(cwd, base_sha, timeout=15):
                 files = real_changed(cwd, base_sha, timeout=timeout)
                 # Inject out-of-scope file right after changed_files enumerated clean list.
                 (wt / 'sneaky_out_of_scope.txt').write_text('injected\n')
                 return files
-            with mock.patch.object(worktree, 'changed_files', side_effect=race_inject_oos):
+            with mock.patch.object(worktree, '_changed_files_bytes', side_effect=race_inject_oos):
                 with self.assertRaises(runner.BridgeError) as ctx:
                     worktree.stats(record)
             self.assertIn('mutated while computing stats', str(ctx.exception))
@@ -2127,13 +2213,13 @@ class BridgeTests(unittest.TestCase):
     def test_f05_snapshot_detects_mutation_during_scope_check(self):
         repo, _ = self.repo()
         base = worktree.git(str(repo), 'rev-parse', 'HEAD')
-        real_changed = worktree.changed_files
+        real_changed = worktree._changed_files_bytes
 
         def mutate(*args):
             (repo / 'original.txt').write_text('changed while checking scope')
             return real_changed(*args)
 
-        with mock.patch.object(worktree, 'changed_files', side_effect=mutate):
+        with mock.patch.object(worktree, '_changed_files_bytes', side_effect=mutate):
             with self.assertRaisesRegex(runner.BridgeError, 'changed during snapshot'):
                 jobs._candidate_snapshot(str(repo), dict(base_sha=base, allowed_paths=['original.txt']))
 
