@@ -95,15 +95,15 @@ class BridgeTests(unittest.TestCase):
 
     def test_schema_modes_and_defaults(self):
         # Each engine exposes 6 tools (ask, review, task, task_start, task_status, task_cancel)
-        # plus worktree_cleanup (+ codex_worktree_cleanup alias when codex is enabled).
-        self.assertEqual(len(server.tools_for('codex')), 8)
-        self.assertEqual(len(server.tools_for('agy')), 7)
-        self.assertEqual(len(server.tools_for('claude')), 7)
-        self.assertEqual(len(server.tools_for('opencode')), 7)
-        self.assertEqual(len(server.tools_for('deepseek')), 7)
-        self.assertEqual(len(server.tools_for('both')), 14)
-        self.assertEqual(len(server.tools_for('claude,deepseek')), 13)
-        self.assertEqual(len(server.tools_for('all')), 32)
+        # plus candidate_inspect and worktree_cleanup (+ codex compatibility alias).
+        self.assertEqual(len(server.tools_for('codex')), 9)
+        self.assertEqual(len(server.tools_for('agy')), 8)
+        self.assertEqual(len(server.tools_for('claude')), 8)
+        self.assertEqual(len(server.tools_for('opencode')), 8)
+        self.assertEqual(len(server.tools_for('deepseek')), 8)
+        self.assertEqual(len(server.tools_for('both')), 15)
+        self.assertEqual(len(server.tools_for('claude,deepseek')), 14)
+        self.assertEqual(len(server.tools_for('all')), 33)
         for spec in server.TOOLS:
             p = spec['inputSchema']['properties']
             self.assertFalse(spec['inputSchema']['additionalProperties'])
@@ -149,7 +149,7 @@ class BridgeTests(unittest.TestCase):
             self.assertTrue(spec['annotations']['openWorldHint'])
             self.assertTrue(spec['annotations']['destructiveHint'])
             self.assertIn('NO SANDBOX', spec['description'])
-            self.assertEqual(len(server.tools_for('codex')), 10)
+            self.assertEqual(len(server.tools_for('codex')), 11)
 
     def test_full_access_runner_arguments_and_env_passthrough(self):
         captured = {}
@@ -874,7 +874,7 @@ class BridgeTests(unittest.TestCase):
         self.assertEqual(json.loads(p.stdout.readline())['id'], 1)
         request({'jsonrpc': '2.0', 'method': 'notifications/initialized'})
         request({'jsonrpc': '2.0', 'id': 2, 'method': 'tools/list'})
-        self.assertEqual(len(json.loads(p.stdout.readline())['result']['tools']), 7)
+        self.assertEqual(len(json.loads(p.stdout.readline())['result']['tools']), 8)
         p.stdin.close()
         self.assertEqual(p.wait(timeout=5), 0)
         p.stdout.close()
@@ -1074,6 +1074,269 @@ class BridgeTests(unittest.TestCase):
         finally:
             worktree.cleanup(str(repo), record['worktree_path'], record['branch_name'])
 
+    def test_content_digest_invariant_across_staging_and_commit(self):
+        repo, git = self.repo()
+        for name in ('executable', 'deleted', 'file_to_dir'):
+            (repo / name).write_bytes(b'base\x00bytes')
+        (repo / 'dir_to_file').mkdir()
+        (repo / 'dir_to_file' / 'old.txt').write_text('old')
+        git('add', '.')
+        git('commit', '-m', 'digest fixtures')
+        base = git('rev-parse', 'HEAD')
+        clean = worktree.content_digest(str(repo), base)
+        (repo / 'original.txt').write_bytes(b'modified\x00bytes')
+        (repo / 'new.txt').write_bytes(b'new\xffbytes')
+        (repo / 'executable').chmod(0o755)
+        (repo / 'symlink').symlink_to('new.txt')
+        (repo / 'deleted').unlink()
+        (repo / 'file_to_dir').unlink()
+        (repo / 'file_to_dir').mkdir()
+        (repo / 'file_to_dir' / 'child.txt').write_text('child')
+        (repo / 'dir_to_file' / 'old.txt').unlink()
+        (repo / 'dir_to_file').rmdir()
+        (repo / 'dir_to_file').write_text('replacement')
+        expected = worktree.content_digest(str(repo), base)
+        self.assertNotEqual(expected, clean)
+        first = worktree.candidate_digest(str(repo), ref=base)
+        self.assertEqual(first['content_digest'], expected)
+        self.assertEqual(worktree.candidate_digest(str(repo), target='uncommitted')['content_digest'], expected)
+        # Every final path (including both sides of file/directory replacements) affects the digest.
+        for name in ('original.txt', 'new.txt', 'executable', 'dir_to_file', 'file_to_dir/child.txt'):
+            with self.subTest(path=name):
+                path = repo / name
+                original = path.read_bytes()
+                path.write_bytes(original + b'changed')
+                self.assertNotEqual(worktree.content_digest(str(repo), base), expected)
+                path.write_bytes(original)
+        (repo / 'symlink').unlink()
+        (repo / 'symlink').symlink_to('original.txt')
+        self.assertNotEqual(worktree.content_digest(str(repo), base), expected)
+        (repo / 'symlink').unlink()
+        (repo / 'symlink').symlink_to('new.txt')
+        (repo / 'deleted').write_bytes(b'base\x00bytes')
+        self.assertNotEqual(worktree.content_digest(str(repo), base), expected)
+        (repo / 'deleted').unlink()
+        git('add', '-A')
+        staged = worktree.candidate_digest(str(repo), ref=base)
+        self.assertEqual(staged['content_digest'], expected)
+        self.assertNotEqual(staged['candidate_digest'], first['candidate_digest'])
+        git('commit', '-m', 'all final content changes')
+        committed = worktree.candidate_digest(str(repo), ref=base)
+        self.assertEqual(committed['content_digest'], expected)
+        self.assertNotEqual(committed['candidate_digest'], staged['candidate_digest'])
+        commit_only = worktree.candidate_digest(str(repo), target='commit', ref='HEAD')
+        self.assertEqual(set(commit_only), {'candidate_digest', 'candidate_scope', 'candidate_commit_sha'})
+
+    def test_core_filemode_false_cannot_hide_tracked_executable_change(self):
+        repo, git = self.repo()
+        git('config', 'core.fileMode', 'false')
+        path = repo / 'original.txt'
+        path.chmod(0o644)
+        base = git('rev-parse', 'HEAD')
+        before = worktree.candidate_digest(str(repo), ref=base)
+        path.chmod(0o755)
+        for target in ('base', 'uncommitted'):
+            with self.subTest(target=target):
+                after = worktree.candidate_digest(str(repo), target=target, ref=base)
+                self.assertNotEqual(after['candidate_digest'], before['candidate_digest'])
+                self.assertNotEqual(after['content_digest'], before['content_digest'])
+        snapshot = worktree.stats(dict(worktree_path=str(repo), base_sha=base, allowed_paths=['other']))
+        self.assertEqual(snapshot['changed_files'], ['original.txt'])
+        self.assertFalse(snapshot['scope_ok'])
+        # The cached diff must use the same forced setting, even with the working file reverted.
+        git('-c', 'core.fileMode=true', 'add', 'original.txt')
+        path.chmod(0o644)
+        cached = worktree.candidate_digest(str(repo), ref=base)
+        self.assertNotEqual(cached['candidate_digest'], before['candidate_digest'])
+        self.assertEqual(cached['content_digest'], before['content_digest'])
+
+    def test_content_digest_rejects_symlink_parent_and_nested_git_replacement(self):
+        repo, git = self.repo()
+        (repo / 'parent').mkdir()
+        (repo / 'parent' / 'tracked').write_text('tracked')
+        git('add', '.')
+        git('commit', '-m', 'parent fixture')
+        base = git('rev-parse', 'HEAD')
+        outside = self.root / 'outside'
+        outside.mkdir()
+        (outside / 'tracked').write_text('outside')
+        (repo / 'parent' / 'tracked').unlink()
+        (repo / 'parent').rmdir()
+        (repo / 'parent').symlink_to(outside)
+        with self.assertRaisesRegex(runner.BridgeError, 'symlink'):
+            worktree.content_digest(str(repo), base)
+        (repo / 'parent').unlink()
+        # A missing parent is a deletion; an absent new path must fail closed.
+        self.assertRegex(worktree.content_digest(str(repo), base), worktree.DIGEST_PATTERN)
+        original_read = worktree._git_bytes
+        with mock.patch.object(worktree, '_git_bytes') as read_git:
+            def vanished(root, args, timeout=30):
+                if args[:2] == ['ls-files', '--others']:
+                    return b'absent/new\x00'
+                return original_read(root, args, timeout=timeout)
+            read_git.side_effect = vanished
+            with self.assertRaises(runner.BridgeError):
+                worktree.content_digest(str(repo), base)
+        (repo / 'original.txt').unlink()
+        (repo / 'original.txt').mkdir()
+        (repo / 'original.txt' / '.git').write_text('gitdir: elsewhere')
+        with self.assertRaisesRegex(runner.BridgeError, 'nested git repository unsupported'):
+            worktree.content_digest(str(repo), base)
+
+    def test_content_digest_rejects_special_files_and_enforces_byte_budget(self):
+        repo, git = self.repo()
+        base = git('rev-parse', 'HEAD')
+        # Git omits untracked FIFOs from ls-files; replace a tracked path so it is enumerated.
+        fifo = repo / 'original.txt'
+        fifo.unlink()
+        os.mkfifo(str(fifo))
+        for digest in (lambda: worktree.content_digest(str(repo), base),
+                       lambda: worktree.candidate_digest(str(repo), ref=base)):
+            with self.assertRaises(runner.BridgeError):
+                digest()
+        fifo.unlink()
+        (repo / 'new').write_bytes(b'12345')
+        with mock.patch.object(worktree, 'MAX_DIGEST_BYTES', 4):
+            with self.assertRaisesRegex(runner.BridgeError, 'maximum digest size'):
+                worktree.content_digest(str(repo), base)
+        (repo / 'new').unlink()
+        (repo / 'link').symlink_to('12345')
+        with mock.patch.object(worktree, 'MAX_DIGEST_BYTES', 4):
+            with self.assertRaisesRegex(runner.BridgeError, 'maximum digest size'):
+                worktree.content_digest(str(repo), base)
+
+    def test_candidate_inspect_identity_scope_commit_and_readonly_exposure(self):
+        repo, _ = self.repo()
+        record = worktree.create(str(repo), allowed_paths=['original.txt'])
+        self.addCleanup(worktree.cleanup, str(repo), record['worktree_path'], record['branch_name'])
+        wt = Path(record['worktree_path'])
+        (wt / 'original.txt').write_text('candidate')
+        args = dict(repo_path=str(repo), worktree_path=str(wt))
+        manifest = worktree.manifest_path(wt).read_bytes()
+        with mock.patch.object(runner, 'run_engine') as run:
+            first = server.execute('candidate_inspect', args)
+            run.assert_not_called()
+        self.assertEqual(manifest, worktree.manifest_path(wt).read_bytes())
+        for key in ('repo_path', 'worktree_path', 'branch_name', 'base_sha'):
+            self.assertEqual(first[key], record[key])
+        self.assertTrue(first['ok'])
+        self.assertTrue(first['scope_ok'])
+        self.assertEqual(first['candidate_scope'], 'base')
+        self.assertEqual(first['changed_files'], ['original.txt'])
+        self.assertEqual(first['changed_files_count'], 1)
+        self.assertEqual(first['allowed_paths'], ['original.txt'])
+        self.assertEqual(first['out_of_scope_files'], [])
+        self.assertEqual(first['out_of_scope_count'], 0)
+        self.assertEqual(first['ignored_new_entries'], [])
+        self.assertEqual(first['ignored_new_count'], 0)
+        worktree.git(wt, 'add', '-A')
+        worktree.git(wt, 'commit', '-m', 'candidate')
+        second = jobs.inspect_candidate(args)
+        self.assertNotEqual(first['candidate_digest'], second['candidate_digest'])
+        self.assertEqual(first['content_digest'], second['content_digest'])
+        self.assertNotEqual(first['head_sha'], second['head_sha'])
+        (wt / 'outside.txt').write_text('out of scope')
+        third = jobs.inspect_candidate(args)
+        self.assertFalse(third['scope_ok'])
+        self.assertEqual(third['out_of_scope_files'], ['outside.txt'])
+        for mode in (*runner.ENGINES, 'both', 'all', 'claude,deepseek'):
+            spec = next(s for s in server.tools_for(mode) if s['name'] == 'candidate_inspect')
+            self.assertTrue(spec['annotations']['readOnlyHint'])
+            self.assertFalse(spec['annotations']['destructiveHint'])
+
+    def test_candidate_inspect_rejects_unowned_wrong_repo_symlink_busy_and_recursion(self):
+        repo, _ = self.repo()
+        record = worktree.create(str(repo))
+        self.addCleanup(worktree.cleanup, str(repo), record['worktree_path'], record['branch_name'])
+        wt = Path(record['worktree_path'])
+        args = dict(repo_path=str(repo), worktree_path=str(wt))
+        with self.assertRaisesRegex(runner.BridgeError, 'not an owned'):
+            jobs.inspect_candidate(dict(args, worktree_path=str(repo)))
+        with mock.patch.object(worktree, 'repository', return_value=str(self.root / 'wrong')):
+            with self.assertRaisesRegex(runner.BridgeError, 'manifest mismatch'):
+                jobs.inspect_candidate(args)
+        link = self.root / 'candidate-link'
+        link.symlink_to(wt)
+        with self.assertRaisesRegex(runner.BridgeError, 'symlink'):
+            jobs.inspect_candidate(dict(args, worktree_path=str(link)))
+        with mock.patch.object(jobs, 'active_job_for_worktree', return_value='a' * 32):
+            with self.assertRaisesRegex(runner.BridgeError, 'active or unsettled job'):
+                jobs.inspect_candidate(args)
+        with mock.patch.object(worktree, 'verify_registered_branch', side_effect=runner.BridgeError('branch changed')):
+            with self.assertRaisesRegex(runner.BridgeError, 'branch changed'):
+                jobs.inspect_candidate(args)
+        with mock.patch.dict(os.environ, {'AI_BRIDGE_DEPTH': '1'}), \
+             mock.patch.object(worktree, 'repository') as repository:
+            with self.assertRaises(runner.BridgeError):
+                jobs.inspect_candidate(args)
+            repository.assert_not_called()
+        mp = worktree.manifest_path(wt)
+        for state in ('in_use', 'unsettled'):
+            mp.write_text(json.dumps(dict(record, state=state)))
+            with self.assertRaisesRegex(runner.BridgeError, 'not idle'):
+                jobs.inspect_candidate(args)
+        mp.write_text(json.dumps(record))
+
+    def test_ignored_new_entries_collapse_cap_and_compact_result(self):
+        repo, git = self.repo()
+        (repo / '.gitignore').write_text('ignored/\nignored-*/\n*.cache\n')
+        git('add', '.')
+        git('commit', '-m', 'ignore fixtures')
+        record = worktree.create(str(repo))
+        self.addCleanup(worktree.cleanup, str(repo), record['worktree_path'], record['branch_name'])
+        wt = Path(record['worktree_path'])
+        for i in range(25):
+            directory = wt / ('ignored-%02d' % i)
+            directory.mkdir()
+            (directory / 'a').write_text('a')
+            (directory / 'b').write_text('b')
+        (wt / 'single.cache').write_text('ignored')
+        entries = worktree.ignored_new_entries(str(wt))
+        self.assertEqual(entries, ['ignored-%02d/' % i for i in range(25)] + ['single.cache'])
+        result = jobs.inspect_candidate(dict(repo_path=str(repo), worktree_path=str(wt)))
+        self.assertEqual(result['ignored_new_count'], 26)
+        self.assertEqual(result['ignored_new_entries'], entries[:20])
+        self.assertEqual(result['changed_files_count'], 0)
+        compact = jobs.compact_result(result)
+        for key in ('ignored_new_count', 'ignored_new_entries', 'content_digest'):
+            self.assertEqual(compact[key], result[key])
+        self.assertEqual(len(jobs.compact_result(dict(result, ignored_new_entries=entries))['ignored_new_entries']), 20)
+        with mock.patch.object(worktree, '_git_bytes', return_value=b'z/\x00a/\x00z/\x00'):
+            self.assertEqual(worktree.ignored_new_entries(str(wt)), ['a/', 'z/'])
+
+    def test_wait_sec_120_contract_in_schema_validation_and_status(self):
+        for engine in runner.ENGINES:
+            spec = next(s for s in server.TOOLS if s['name'] == engine + '_task_status')
+            self.assertEqual(spec['inputSchema']['properties']['wait_sec']['maximum'], 120)
+            for wait in (0, 120, 120.0):
+                server.validate(spec, dict(job_id='a' * 32, wait_sec=wait))
+                with mock.patch.object(jobs, 'reconcile', return_value={'status': 'done'}), \
+                     mock.patch.object(jobs, 'view', return_value={'ok': True}):
+                    self.assertTrue(jobs.status('a' * 32, wait)['ok'])
+            for wait in (121, -1, True, float('nan'), float('inf')):
+                with self.subTest(engine=engine, wait=wait):
+                    with self.assertRaises(runner.BridgeError):
+                        server.validate(spec, dict(job_id='a' * 32, wait_sec=wait))
+                    with self.assertRaises(runner.BridgeError):
+                        jobs.status('a' * 32, wait)
+
+    def test_stats_and_review_invalidate_on_content_only_digest_mutation(self):
+        repo, git = self.repo()
+        base = git('rev-parse', 'HEAD')
+        record = dict(worktree_path=str(repo), base_sha=base)
+        before, after = 'sha256:' + '1' * 64, 'sha256:' + '2' * 64
+        with mock.patch.object(worktree, 'content_digest', side_effect=[before, after]):
+            with self.assertRaisesRegex(runner.BridgeError, 'content_digest_before=.*content_digest_after='):
+                worktree.stats(record)
+        with mock.patch.object(worktree, 'content_digest', side_effect=[before, after]), \
+             mock.patch.object(runner, 'run_engine', return_value={'ok': True, 'answer': 'GO'}):
+            result = server.execute('claude_review', dict(cwd=str(repo), base=base))
+        self.assertFalse(result['ok'])
+        self.assertTrue(result['candidate_mutated'])
+        self.assertEqual(result['candidate_digest_before'], result['candidate_digest_after'])
+        self.assertEqual(result['content_digest_before'], before)
+        self.assertEqual(result['content_digest_after'], after)
+
     def test_candidate_digest_determinism_sensitivity_and_safety(self):
         repo, _ = self.repo()
         record = worktree.create(str(repo))
@@ -1112,13 +1375,15 @@ class BridgeTests(unittest.TestCase):
             outside.write_text('secret-v1')
             link = wt / 'ext_link'
             link.symlink_to(outside)
-            fifo = wt / 'named_pipe'
-            os.mkfifo(str(fifo))
             d_sym1 = worktree.candidate_digest(str(wt), target='base', ref=record['base_sha'])['candidate_digest']
             # Mutating outside target content must NOT change digest (symlink target is hashed, never followed).
             outside.write_text('secret-v2-different-length')
             d_sym2 = worktree.candidate_digest(str(wt), target='base', ref=record['base_sha'])['candidate_digest']
             self.assertEqual(d_sym1, d_sym2)
+            (wt / 'original.txt').unlink()
+            os.mkfifo(str(wt / 'original.txt'))
+            with self.assertRaises(runner.BridgeError):
+                worktree.candidate_digest(str(wt), target='base', ref=record['base_sha'])
 
             # Exceeding MAX_DIGEST_BYTES fails closed.
             with mock.patch.object(worktree, 'MAX_DIGEST_BYTES', 4):
@@ -1151,6 +1416,7 @@ class BridgeTests(unittest.TestCase):
             self.assertTrue(res['ok'])
             self.assertEqual(res['candidate_digest'], digest)
             self.assertEqual(res['candidate_scope'], 'base')
+            self.assertEqual(res['content_digest'], worktree.content_digest(str(wt), record['base_sha']))
 
             # 3. Mid-review file mutation invalidates the review receipt automatically.
             def mutating_reviewer(*args, **kwargs):
@@ -1162,6 +1428,7 @@ class BridgeTests(unittest.TestCase):
             self.assertTrue(bad['candidate_mutated'])
             self.assertEqual(bad['candidate_digest_before'], digest)
             self.assertNotEqual(bad['candidate_digest_after'], digest)
+            self.assertNotEqual(bad['content_digest_before'], bad['content_digest_after'])
         finally:
             worktree.cleanup(str(repo), record['worktree_path'], record['branch_name'])
 
@@ -1262,7 +1529,11 @@ class BridgeTests(unittest.TestCase):
             sub = wt / 'sub'
             sub.mkdir()
             (sub / 'f.txt').write_text('IN_REPO_DATA')
-            expected_in_repo = worktree.candidate_digest(str(wt), target='base', ref=record['base_sha'])['candidate_digest']
+            def anchored_digest():
+                h = worktree.hashlib.sha256()
+                worktree._hash_untracked_entry(wt, b'sub/f.txt', h, [0])
+                return h.hexdigest()
+            expected_in_repo = anchored_digest()
 
             # Simulate TOCTOU swap right after parent dir FD is opened and before leaf lstat/open.
             backup = self.root / 'moved-sub'
@@ -1275,7 +1546,7 @@ class BridgeTests(unittest.TestCase):
                     sub.symlink_to(outside)
                 return real_lstat(path, *args, **kwargs)
             with mock.patch.object(worktree.os, 'lstat', side_effect=swap_parent_on_leaf_lstat):
-                during_swap = worktree.candidate_digest(str(wt), target='base', ref=record['base_sha'])['candidate_digest']
+                during_swap = anchored_digest()
             self.assertTrue(swapped['done'])
             # Because parent dir was anchored by dir_fd, it read the original in-repo inode, NEVER OUTSIDE_SECRET_DATA.
             self.assertEqual(during_swap, expected_in_repo)
@@ -1724,7 +1995,7 @@ jobs.worker(sys.argv[3],payload,stop)
         for jid in ('../secret', '', 'abc'):
             with self.assertRaises(runner.BridgeError):
                 server.execute('codex_task_status', {'job_id': jid})
-        for wait in (-1, 31, True, float('nan'), float('inf')):
+        for wait in (-1, 121, True, float('nan'), float('inf')):
             with self.assertRaises(runner.BridgeError):
                 server.execute('codex_task_status', {'job_id': 'a' * 32, 'wait_sec': wait})
         with self.assertRaises(runner.BridgeError):

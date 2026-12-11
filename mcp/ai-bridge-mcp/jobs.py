@@ -617,6 +617,21 @@ def _load_owned_candidate(repo, raw_path):
     return path, record
 
 
+def inspect_candidate(arguments):
+    """Read a verified owned candidate's current content and scope without running an engine."""
+    runner.depth()
+    repo = worktree.repository(arguments['repo_path'])
+    worktree._reject_symlink_components(arguments['worktree_path'])
+    path, record = _load_owned_candidate(repo, arguments['worktree_path'])
+    snapshot = worktree.stats(record)
+    fields = ('head_sha', 'candidate_digest', 'content_digest', 'changed_files',
+              'changed_files_count', 'ignored_new_entries', 'ignored_new_count',
+              'allowed_paths', 'out_of_scope_files', 'out_of_scope_count', 'scope_ok')
+    return dict(ok=True, repo_path=repo, worktree_path=path,
+                branch_name=record['branch_name'], base_sha=record['base_sha'],
+                candidate_scope='base', **{key: snapshot[key] for key in fields if key in snapshot})
+
+
 def approve_candidate(arguments):
     """Record the Leader's explicit Step 4 GO for one exact candidate snapshot (full-access mode only)."""
     runner.depth()
@@ -827,7 +842,7 @@ def compact_result(result):
     limits = {'summary': SUMMARY_LIMIT, 'diff_stat': 4000, 'status_short': 4000}
     output = {key: result[key] for key in ('head_sha', 'log_path', 'cleaned', 'cleanup_error',
               'error', 'exit_code', 'timed_out', 'unsettled', 'unsettled_pgid',
-              'candidate_digest', 'changed_files_count',
+              'candidate_digest', 'content_digest', 'changed_files_count', 'ignored_new_count',
               'out_of_scope_count', 'scope_ok') if key in result}
     for key, limit in limits.items():
         output[key] = result.get(key, '')[:limit]
@@ -835,6 +850,9 @@ def compact_result(result):
     for list_key in ('changed_files', 'allowed_paths', 'out_of_scope_files'):
         if list_key in result and isinstance(result[list_key], list):
             output[list_key] = [str(item)[:300] for item in result[list_key][:worktree.MAX_REPORTED_FILES]]
+    if isinstance(result.get('ignored_new_entries'), list):
+        output['ignored_new_entries'] = [str(item)[:300] for item in
+                                         result['ignored_new_entries'][:worktree.MAX_IGNORED_REPORTED]]
     return output
 
 
@@ -1089,7 +1107,7 @@ def view(data):
 
 
 def status(job_id, wait_sec=0, engine=None, request_cancel=None):
-    if isinstance(wait_sec, bool) or not isinstance(wait_sec, (int, float)) or not 0 <= wait_sec <= 30:
+    if isinstance(wait_sec, bool) or not isinstance(wait_sec, (int, float)) or not 0 <= wait_sec <= 120:
         raise runner.BridgeError('wait_sec outside allowed range')
     deadline = time.monotonic() + wait_sec
     while True:

@@ -31,7 +31,7 @@ Zero-dependency (Python 3.9+ standard library only; **POSIX / macOS / Linux** â€
 
 ```bash
 # 1. Clone a pinned release once (if you only ran `npx skills add AiTaste/go-work`):
-git clone --branch v1.4.0 --depth 1 https://github.com/AiTaste/go-work.git "$HOME/.local/share/go-work"
+git clone --branch v1.4.1 --depth 1 https://github.com/AiTaste/go-work.git "$HOME/.local/share/go-work"
 
 # 2. Expose Tier 1 sealed OS-sandboxed engines:
 python3 "$HOME/.local/share/go-work/mcp/ai-bridge-mcp/server.py" --mode codex,claude
@@ -53,12 +53,17 @@ claude mcp add ai-codex -- python3 "$HOME/.local/share/go-work/mcp/ai-bridge-mcp
 
 ### Exposed Tools (Per Enabled Engine `<e>`)
 
-- **Async detached tasks (preferred)**: `<e>_task_start` (supports optional `allowed_paths` for automatic out-of-scope edit detection), `<e>_task_status` (`wait_sec=0..30`, returns `candidate_digest`, `changed_files`, and `scope_ok`/`out_of_scope_files`), `<e>_task_cancel`
+- **Async detached tasks (preferred)**: `<e>_task_start` (supports optional `allowed_paths` for automatic out-of-scope edit detection), `<e>_task_status` (`wait_sec=0..120`, returns `candidate_digest`, `changed_files`, and `scope_ok`/`out_of_scope_files`), `<e>_task_cancel`
 - **Independent read-only review**: `<e>_review` (`uncommitted`, `base`, or `commit` + optional `instructions` and optional `expected_digest`; binds review receipts to `candidate_digest` and invalidates on mid-review mutation)
 - **Read-only Q&A**: `<e>_ask`
 - **Synchronous worktree task**: `<e>_task` (supports optional `allowed_paths` and returns `candidate_digest` + scope verification)
+- **Read-only candidate inspection**: `candidate_inspect(repo_path, worktree_path)` is available in every mode without `AI_BRIDGE_ALLOW_FULL_ACCESS=1`. It verifies ownership, repository, branch, idle state, and recursion depth, then returns identity, base/HEAD, both digests, changed files/count, ignored new entries/count, and manifest scope fields when present. It runs no engine.
 - **Owned cleanup**: `worktree_cleanup` (plus `codex_worktree_cleanup` compatibility alias when `codex` is enabled)
 - **Full-access host landing (DANGEROUS, off by default; `codex` / `claude` only)**: `candidate_approve` + `<e>_land_full_access` â€” exposed **only** when the MCP server is registered with `AI_BRIDGE_ALLOW_FULL_ACCESS=1`. See [Optional Full-Access Host Landing](#optional-full-access-host-landing-dangerous-off-by-default).
+
+`candidate_digest` identifies an exact snapshot, including HEAD and index state. For `base` and `uncommitted` scopes, `content_digest` hashes final changed files relative to the resolved base SHA: paths, deletion markers, file bytes and executable bit, and symlink targets (never their referents). With the same base, it stays identical when unchanged content moves from uncommitted to staged to committed; use `base` inspection after a commit to preserve that base. Commit-only review keeps its existing digest fields. Stats and review verify both digests before/after and invalidate on mutation; review reports `content_digest_before` / `content_digest_after` for content changes.
+
+Stats, task receipts, and inspection also return `ignored_new_entries` (sorted, deduplicated, collapsed ignored directories, capped at 20) and `ignored_new_count` (the full entry count). These are visibility hints: ignored files are outside the content digest. Both digests force Git executable-bit detection even with `core.fileMode=false`. Content inspection rejects symlink parents, nested Git repositories, FIFOs and other special files; replacing a tracked file with a directory records the original as deleted and hashes each new child separately.
 
 ### Optional Environment Variables
 

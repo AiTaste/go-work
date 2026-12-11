@@ -75,6 +75,9 @@ def effort_key(engine):
 
 
 TOOLS = [
+    tool('candidate_inspect', 'Inspect an owned, idle candidate without launching an engine.',
+         {'repo_path': PATH_PROP, 'worktree_path': PATH_PROP},
+         ['repo_path', 'worktree_path'], readonly=True),
     tool('worktree_cleanup', 'Remove only a worktree and branch verified by a bridge ownership manifest.',
          {'repo_path': PATH_PROP, 'worktree_path': PATH_PROP, 'branch_name': prop('string')},
          ['repo_path', 'worktree_path', 'branch_name']),
@@ -119,7 +122,7 @@ for _engine in runner.ENGINES:
              _start_props, ['prompt', 'repo_path']),
         tool(_engine + '_task_status', 'Compact progress and final summary only; no intermediate logs.',
              {'job_id': prop('string', minLength=1, maxLength=64),
-              'wait_sec': prop('number', minimum=0, maximum=30, default=0)}, ['job_id'], True),
+              'wait_sec': prop('number', minimum=0, maximum=120, default=0)}, ['job_id'], True),
         tool(_engine + '_task_cancel', f'Cancel owned detached {_engine} task and settle its process group.',
              {'job_id': prop('string', minLength=1, maxLength=64)}, ['job_id']),
     ])
@@ -169,7 +172,7 @@ def tools_for(mode):
             if runner.full_access_enabled() and any(e in enabled for e in runner.FULL_ACCESS_ENGINES):
                 selected.append(spec)
             continue
-        if name == 'worktree_cleanup':
+        if name in ('worktree_cleanup', 'candidate_inspect'):
             selected.append(spec)
         elif name == 'codex_worktree_cleanup':
             if 'codex' in enabled:
@@ -229,7 +232,7 @@ def validate(spec, values):
             raise runner.BridgeError('invalid value for ' + key)
         if kind == 'number':
             if key == 'wait_sec':
-                if not math.isfinite(value) or not 0 <= value <= 30:
+                if not math.isfinite(value) or not 0 <= value <= 120:
                     raise runner.BridgeError('wait_sec outside allowed range')
             else:
                 runner.timeout_value(value, rule['maximum'])
@@ -263,7 +266,7 @@ def review(engine, a, cancel):
         result = runner.run_engine(engine, prompt, cwd, timeout, model=model, effort=effort, write=False, cancel=cancel)
         result['review'] = result.pop('answer', '')
     after = worktree.candidate_digest(cwd, target=target, ref=value)
-    if after['candidate_digest'] != before['candidate_digest']:
+    if any(after.get(key) != before.get(key) for key in ('candidate_digest', 'content_digest')):
         result.update(
             ok=False,
             candidate_mutated=True,
@@ -271,6 +274,9 @@ def review(engine, a, cancel):
             candidate_digest_after=after['candidate_digest'],
             error='candidate mutated during review; review receipt invalidated',
         )
+        if 'content_digest' in before:
+            result.update(content_digest_before=before['content_digest'],
+                          content_digest_after=after['content_digest'])
     else:
         result.update(before)
     return result
@@ -284,6 +290,8 @@ def execute(name, a, cancel=None):
         return worktree.cleanup(**a)
     if name == 'candidate_approve':
         return jobs.approve_candidate(a)
+    if name == 'candidate_inspect':
+        return jobs.inspect_candidate(a)
     engine, action = name.split('_', 1)
     if action == 'land_full_access':
         # Defense in depth: refuse even if a caller bypasses tools/list filtering.
