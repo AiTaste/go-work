@@ -51,17 +51,20 @@
 `npx skills add` installs only the `skills/go-work/` orchestration skill (sufficient for single-tool native mode; by design, the skill never downloads external code or modifies your host MCP config). To enable optional cross-model pairing (e.g., Antigravity planning + Codex coding/reviewing), run these commands in your own terminal once, verify the `v1.5.0` release commit SHA, and restart your AI session:
 
 ```bash
-git clone --branch v1.5.0 --depth 1 https://github.com/AiTaste/go-work.git "$HOME/.local/share/go-work"
-# Verify immutable v1.5.0 release commit SHA before registering:
-test "$(git -C "$HOME/.local/share/go-work" rev-parse HEAD)" = "97ce5a5ce3a15c203d09534e093143275f267e9d"
+( set -euo pipefail
+  git clone --no-checkout --branch v1.5.0 --depth 1 https://github.com/AiTaste/go-work.git "$HOME/.local/share/go-work"
+  # Verify immutable v1.5.0 commit SHA before checking out, registering, or linking:
+  test "$(git -C "$HOME/.local/share/go-work" rev-parse 'v1.5.0^{commit}')" = "97ce5a5ce3a15c203d09534e093143275f267e9d"
+  git -C "$HOME/.local/share/go-work" checkout --detach 97ce5a5ce3a15c203d09534e093143275f267e9d
 
-agy mcp add ai-codex -- python3 "$HOME/.local/share/go-work/mcp/ai-bridge-mcp/server.py" --mode codex
+  agy mcp add ai-codex -- python3 "$HOME/.local/share/go-work/mcp/ai-bridge-mcp/server.py" --mode codex
 
-# Install the dashboard and zero-token wait commands (put ~/.local/bin on PATH)
-mkdir -p "$HOME/.local/bin"
-ln -sf "$HOME/.local/share/go-work/mcp/ai-bridge-mcp/watch.py" "$HOME/.local/bin/ai-bridge-watch"
-ln -sf "$HOME/.local/share/go-work/mcp/ai-bridge-mcp/wait.py" "$HOME/.local/bin/ai-bridge-wait"
-chmod +x "$HOME/.local/share/go-work/mcp/ai-bridge-mcp/watch.py" "$HOME/.local/share/go-work/mcp/ai-bridge-mcp/wait.py"
+  # Install the dashboard and zero-token wait commands (put ~/.local/bin on PATH)
+  mkdir -p "$HOME/.local/bin"
+  chmod +x "$HOME/.local/share/go-work/mcp/ai-bridge-mcp/watch.py" "$HOME/.local/share/go-work/mcp/ai-bridge-mcp/wait.py"
+  ln -sf "$HOME/.local/share/go-work/mcp/ai-bridge-mcp/watch.py" "$HOME/.local/bin/ai-bridge-watch"
+  ln -sf "$HOME/.local/share/go-work/mcp/ai-bridge-mcp/wait.py" "$HOME/.local/bin/ai-bridge-wait"
+)
 ```
 
 See [`mcp/ai-bridge-mcp/README.md`](mcp/ai-bridge-mcp/README.md) for all 5 engines, `AI_BRIDGE_CODEX_WRITE_NETWORK=1` (for loopback socket tests), and security boundaries.

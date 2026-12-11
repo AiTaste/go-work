@@ -30,26 +30,39 @@ Zero-dependency (Python 3.9+ standard library only; **POSIX / macOS / Linux** �
 
 ### Register as an MCP Server
 
+Step 1 — Clone (or upgrade) `v1.5.0`, verify its immutable commit SHA, and link the watch/wait CLIs (stops immediately on any SHA mismatch or dirty tree without exiting your shell):
+
 ```bash
-# 1. Clone a pinned release once and verify its immutable commit SHA:
-git clone --branch v1.5.0 --depth 1 https://github.com/AiTaste/go-work.git "$HOME/.local/share/go-work"
-test "$(git -C "$HOME/.local/share/go-work" rev-parse HEAD)" = "97ce5a5ce3a15c203d09534e093143275f267e9d"
+# Fresh install:
+( set -euo pipefail
+  git clone --no-checkout --branch v1.5.0 --depth 1 https://github.com/AiTaste/go-work.git "$HOME/.local/share/go-work"
+  test "$(git -C "$HOME/.local/share/go-work" rev-parse 'v1.5.0^{commit}')" = "97ce5a5ce3a15c203d09534e093143275f267e9d"
+  git -C "$HOME/.local/share/go-work" checkout --detach 97ce5a5ce3a15c203d09534e093143275f267e9d
+  mkdir -p "$HOME/.local/bin"
+  chmod +x "$HOME/.local/share/go-work/mcp/ai-bridge-mcp/watch.py" "$HOME/.local/share/go-work/mcp/ai-bridge-mcp/wait.py"
+  ln -sf "$HOME/.local/share/go-work/mcp/ai-bridge-mcp/watch.py" "$HOME/.local/bin/ai-bridge-watch"
+  ln -sf "$HOME/.local/share/go-work/mcp/ai-bridge-mcp/wait.py" "$HOME/.local/bin/ai-bridge-wait"
+)
+```
 
-# (Upgrading an existing clean checkout from v1.3.x / v1.4.x to v1.5.0:)
-# git -C "$HOME/.local/share/go-work" status --short   # confirm clean first
-# git -C "$HOME/.local/share/go-work" fetch --tags --depth 1 origin tag v1.5.0 && git -C "$HOME/.local/share/go-work" checkout --detach v1.5.0
-# test "$(git -C "$HOME/.local/share/go-work" rev-parse HEAD)" = "97ce5a5ce3a15c203d09534e093143275f267e9d"
+```bash
+# Or upgrade an existing clean checkout from v1.3.x / v1.4.x to v1.5.0:
+( set -euo pipefail
+  test -z "$(git -C "$HOME/.local/share/go-work" status --short)"
+  git -C "$HOME/.local/share/go-work" fetch --tags --depth 1 origin tag v1.5.0
+  test "$(git -C "$HOME/.local/share/go-work" rev-parse 'v1.5.0^{commit}')" = "97ce5a5ce3a15c203d09534e093143275f267e9d"
+  git -C "$HOME/.local/share/go-work" checkout --detach 97ce5a5ce3a15c203d09534e093143275f267e9d
+  mkdir -p "$HOME/.local/bin"
+  chmod +x "$HOME/.local/share/go-work/mcp/ai-bridge-mcp/watch.py" "$HOME/.local/share/go-work/mcp/ai-bridge-mcp/wait.py"
+  ln -sf "$HOME/.local/share/go-work/mcp/ai-bridge-mcp/watch.py" "$HOME/.local/bin/ai-bridge-watch"
+  ln -sf "$HOME/.local/share/go-work/mcp/ai-bridge-mcp/wait.py" "$HOME/.local/bin/ai-bridge-wait"
+)
+```
 
-# 2. Expose Tier 1 sealed OS-sandboxed engines:
-python3 "$HOME/.local/share/go-work/mcp/ai-bridge-mcp/server.py" --mode codex,claude
+Step 2 — **Only after Step 1 exits 0**, pick the command for your host CLI to register or run the bridge (pass `AI_BRIDGE_PATH` if the CLI or `node` live outside `/usr/bin:/bin`; put `~/.local/bin` on `PATH` for `ai-bridge-watch`/`ai-bridge-wait`):
 
-# Expose Tier 1 + Tier 1.5 (includes agy for trusted repos):
-python3 "$HOME/.local/share/go-work/mcp/ai-bridge-mcp/server.py" --mode codex,claude,agy
-
-# Expose all 5 engines (Tier 2 write/profile guards stay fail-closed unless opted in):
-python3 "$HOME/.local/share/go-work/mcp/ai-bridge-mcp/server.py" --mode all
-
-# Or register specific bridges (native --env / -e flags; pass AI_BRIDGE_PATH if CLI/node live outside /usr/bin:/bin):
+```bash
+# Register specific bridges (native --env / -e flags):
 agy mcp add ai-codex -- python3 "$HOME/.local/share/go-work/mcp/ai-bridge-mcp/server.py" --mode codex
 # If your project's Worker tests need loopback sockets (e.g. Go net.Listen 127.0.0.1, Playwright),
 # opt in explicitly (note: Codex's sandbox flag also permits outbound network):
@@ -59,11 +72,13 @@ claude mcp add --scope user ai-codex -- python3 "$HOME/.local/share/go-work/mcp/
 # OpenCode 2.5.1 (interactive global registration):
 # opencode mcp add --global
 
-# 3. Install the dashboard and zero-token wait CLI symlinks (put ~/.local/bin on PATH):
-mkdir -p "$HOME/.local/bin"
-chmod +x "$HOME/.local/share/go-work/mcp/ai-bridge-mcp/watch.py" "$HOME/.local/share/go-work/mcp/ai-bridge-mcp/wait.py"
-ln -sf "$HOME/.local/share/go-work/mcp/ai-bridge-mcp/watch.py" "$HOME/.local/bin/ai-bridge-watch"
-ln -sf "$HOME/.local/share/go-work/mcp/ai-bridge-mcp/wait.py" "$HOME/.local/bin/ai-bridge-wait"
+# Or invoke the stdio server directly in custom MCP configs:
+# Tier 1 sealed OS-sandboxed engines:
+python3 "$HOME/.local/share/go-work/mcp/ai-bridge-mcp/server.py" --mode codex,claude
+# Tier 1 + Tier 1.5 (includes agy for trusted repos):
+python3 "$HOME/.local/share/go-work/mcp/ai-bridge-mcp/server.py" --mode codex,claude,agy
+# All 5 engines (Tier 2 write/profile guards stay fail-closed unless opted in):
+python3 "$HOME/.local/share/go-work/mcp/ai-bridge-mcp/server.py" --mode all
 ```
 
 ### Exposed Tools (Per Enabled Engine `<e>`)
