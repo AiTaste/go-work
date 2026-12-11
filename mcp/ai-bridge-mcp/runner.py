@@ -600,6 +600,11 @@ def _failure_kind(engine, result, output):
     if engine == 'opencode' and 'variant' in text and any(word in text for word in (
             'unavailable', 'not available', 'not found', 'unsupported', 'not supported', 'invalid', 'unknown')):
         return 'variant-unavailable'
+    if (any(phrase in text for phrase in (
+            'model_not_found', 'unknown model', 'invalid model', 'unsupported model', 'no access to model'))
+            or re.search(r'\bmodel\b(?:\s+["\'`]?[a-z0-9._:/-]{1,80}["\'`]?)?\s+(?:is\s+)?'
+                         r'(?:not found|unavailable|not available|does not exist|unsupported|not supported)\b', text)):
+        return 'model-unavailable'
     if any(word in text for word in ('authentication', 'unauthorized', 'api key', 'api_key',
             'authorization', 'oauth', 'credentials', 'access token', 'bearer token',
             'invalid token', 'token expired', 'auth failed', 'not authenticated',
@@ -839,6 +844,9 @@ def agy_exec(prompt, cwd, timeout, model=None, effort=None, write=False, cancel=
             result.update(ok=False, error='AGY JSON contained no answer')
     except (ValueError, AttributeError):
         result.update(ok=False, answer='', error='AGY returned no valid JSON result')
+    if not result['ok']:
+        _classify_failure('agy', result, output)
+        result['answer'] = ''
     return result
 
 
@@ -965,7 +973,7 @@ def opencode_exec(prompt, cwd, timeout, model=None, effort=None, write=False, ca
             'agent': {'plan': {'permission': ro_perms}, 'build': {'permission': ro_perms}},
             'mcp': {},
         }
-        args = ['run', '--standalone', '--agent', 'plan', '--format', 'json', '--model', effective_model, prompt]
+        args = ['--agent', 'plan', '--format', 'json', '--model', effective_model, prompt]
     else:
         config = {
             'permission': {
@@ -975,22 +983,22 @@ def opencode_exec(prompt, cwd, timeout, model=None, effort=None, write=False, ca
             },
             'mcp': {},
         }
-        args = ['run', '--standalone', '--format', 'json', '--auto', '--model', effective_model, prompt]
+        args = ['--format', 'json', '--auto', '--model', effective_model, prompt]
+    standalone = [] if os.environ.get('AI_BRIDGE_OPENCODE_OMIT_STANDALONE') == '1' else ['--standalone']
+    args = ['run'] + standalone + args
     kw = {'on_spawn': on_spawn} if on_spawn else {}
     result, output = run_cli('opencode', args, cwd, timeout, cancel=cancel,
                              extra_env={'OPENCODE_CONFIG_CONTENT': json.dumps(config)}, **kw)
     result.update(model=effective_model, effort=effort)
     text, parse_err = _parse_opencode_output(output['stdout'])
     result['answer'] = text
-    if parse_err:
-        if not result['ok']:
-            _classify_failure('opencode', result, output)
-        else:
-            result.update(ok=False, error=parse_err)
-    elif not result['ok'] and 'error' not in result:
-        result['error'] = 'OpenCode failed; raw stderr intentionally not persisted (credential safety)'
+    if parse_err and result['ok']:
+        result.update(ok=False, error=parse_err)
     elif result['ok'] and not result['answer']:
         result.update(ok=False, error='OpenCode returned no final text output')
+    if not result['ok']:
+        _classify_failure('opencode', result, output)
+        result['answer'] = ''
     return result
 
 
@@ -1025,17 +1033,17 @@ def deepseek_exec(prompt, cwd, timeout, model=None, effort=None, write=False, ca
         if isinstance(value, dict):
             if value.get('error') or value.get('is_error') or value.get('status') in ('error', 'failed'):
                 result.update(ok=False, answer='', error='DeepSeek Harness reported an error')
-                return result
             answer = value.get('result', value.get('response', value.get('answer', '')))
             result['answer'] = answer if isinstance(answer, str) else json.dumps(answer, ensure_ascii=False)
         else:
             result['answer'] = raw
     except ValueError:
         result['answer'] = raw
-    if not result['ok'] and 'error' not in result:
-        result['error'] = 'DeepSeek Harness failed; raw stderr intentionally not persisted (credential safety)'
-    elif result['ok'] and not result['answer']:
+    if result['ok'] and not result['answer']:
         result.update(ok=False, error='DeepSeek Harness returned no output')
+    if not result['ok']:
+        _classify_failure('deepseek', result, output)
+        result['answer'] = ''
     return result
 
 

@@ -21,6 +21,108 @@ import worktree
 
 
 class BridgeTests(unittest.TestCase):
+    def test_model_unavailable_precedes_auth_without_masking_pure_auth(self):
+        diagnostics = ('model not found', 'model unavailable', 'model not available',
+                       'model does not exist', 'unknown model', 'invalid model',
+                       'model unsupported', 'model not supported', 'no access to model',
+                       'model_not_found')
+        for engine in runner.ENGINES:
+            for diagnostic in diagnostics:
+                for stream in ('stderr', 'stdout'):
+                    with self.subTest(engine=engine, diagnostic=diagnostic, stream=stream):
+                        output = {'stdout': '', 'stderr': ''}
+                        output[stream] = '403 unauthorized: ' + diagnostic.upper()
+                        self.assertEqual(runner._failure_kind(engine, {'ok': False}, output),
+                                         'model-unavailable')
+            for diagnostic in ('401 unauthorized invalid api key', '403 forbidden',
+                               'model request: 401 unauthorized invalid api key'):
+                with self.subTest(engine=engine, diagnostic=diagnostic):
+                    self.assertEqual(runner._failure_kind(engine, {'ok': False}, {'stderr': diagnostic}), 'auth')
+
+    def test_failure_kind_logged_model_auth_and_quoted_missing_model(self):
+        cases = [('401 unauthorized: API key not found (model=gpt-6.1-sol)', 'auth'),
+                 ('model=gpt-6.1-sol: 401 unauthorized: API key not found', 'auth'),
+                 ('403: The model "gpt-missing" does not exist', 'model-unavailable')]
+        for engine in runner.ENGINES:
+            for diagnostic, expected in cases:
+                for stream in ('stdout', 'stderr'):
+                    with self.subTest(engine=engine, diagnostic=diagnostic, stream=stream):
+                        self.assertEqual(runner._failure_kind(engine, {'ok': False},
+                                                             {stream: diagnostic}), expected)
+
+    def test_opencode_standalone_requires_exact_omit_opt_in(self):
+        gates = {'AI_BRIDGE_ALLOW_OPENCODE_APP_POLICY': '1', 'AI_BRIDGE_ALLOW_UNSANDBOXED_WRITE': '1'}
+        for write in (False, True):
+            for value in (None, '', '0', 'true', '01', '1'):
+                with self.subTest(write=write, value=value), mock.patch.dict(os.environ, gates), \
+                     mock.patch.object(runner, 'run_cli', return_value=(
+                         {'ok': True}, {'stdout': '{"type":"text","text":"ok"}'})) as run:
+                    os.environ.pop('AI_BRIDGE_OPENCODE_OMIT_STANDALONE', None)
+                    if value is not None:
+                        os.environ['AI_BRIDGE_OPENCODE_OMIT_STANDALONE'] = value
+                    self.assertTrue(runner.opencode_exec('q', str(self.root), 10, write=write)['ok'])
+                    args = run.call_args.args[1]
+                    self.assertEqual(args.count('--standalone'), 0 if value == '1' else 1)
+                    self.assertEqual(args[0], 'run')
+                    self.assertEqual('--auto' in args, write)
+                    self.assertEqual('--agent' in args, not write)
+
+    def test_opencode_failure_with_valid_partial_ndjson_is_classified_and_cleared(self):
+        cases = [('403 unauthorized model not found', 'model-unavailable'),
+                 ('401 unauthorized', 'auth'), ('unknown failure', 'cli-error'), ('', 'cli-error')]
+        with mock.patch.dict(os.environ, {'AI_BRIDGE_ALLOW_OPENCODE_APP_POLICY': '1'}), \
+             mock.patch.object(runner, 'resolve_binary', return_value='/fixture/opencode'):
+            for diagnostic, kind in cases:
+                for existing_error in (False, True):
+                    with self.subTest(kind=kind, existing_error=existing_error), self._wave22_execute(
+                            'opencode', stdout='{"type":"text","text":"FIXTURE_SECRET partial"}\n',
+                            stderr=diagnostic + ' FIXTURE_SECRET'):
+                        classify = runner._classify_failure
+                        with mock.patch.object(runner, '_classify_failure', wraps=classify) as classified:
+                            if existing_error:
+                                # A transport-level error must not bypass classification either.
+                                execute = runner._execute.return_value[0]
+                                execute['error'] = 'transport failed'
+                            result = runner.opencode_exec('q', str(self.root), 10)
+                        classified.assert_called_once()
+                        self.assertEqual(result['answer'], '')
+                        self._wave22_assert_safe_failure(result, kind)
+                        self._assert_failed_receipt_has_no_answer(result, kind)
+
+    def test_agy_and_deepseek_failures_clear_answers_and_classify(self):
+        for engine in ('agy', 'deepseek'):
+            cases = [(False, json.dumps({'result': 'FIXTURE_SECRET partial'}), '401 unauthorized', 'auth'),
+                     (False, 'FIXTURE_SECRET diagnostic', 'model not found', 'model-unavailable'),
+                     (False, '[]', 'unexpected failure', 'cli-error'),
+                     (True, json.dumps({'is_error': True, 'result': 'FIXTURE_SECRET unauthorized'}), '', 'auth'),
+                     (True, json.dumps({'error': {'message': 'model not found'}, 'result': 'FIXTURE_SECRET'}),
+                      '', 'model-unavailable'),
+                     (True, json.dumps({'status': 'failed', 'response': 'FIXTURE_SECRET'}), '', 'cli-error')]
+            env = {'AI_BRIDGE_DEEPSEEK_READONLY_PROFILE': 'ro-strict',
+                   'AI_BRIDGE_DEEPSEEK_WRITE_PROFILE': 'write-strict'}
+            with mock.patch.dict(os.environ, env), \
+                 mock.patch.object(runner, 'resolve_binary', return_value='/fixture/' + engine):
+                for write in (False, True):
+                    for ok, stdout, stderr, kind in cases:
+                        with self.subTest(engine=engine, write=write, ok=ok, stdout=stdout), self._wave22_execute(
+                                engine, stdout=stdout, stderr=stderr, exit_code=0 if ok else 1):
+                            result = getattr(runner, engine + '_exec')('q', str(self.root), 10, write=write)
+                            self.assertEqual(result['answer'], '')
+                            self._wave22_assert_safe_failure(result, kind)
+                            self._assert_failed_receipt_has_no_answer(result, kind)
+
+    def _assert_failed_receipt_has_no_answer(self, result, kind):
+        jid = 'f' * 32
+        jobs.atomic(jobs.job_path(jid), dict(job_id=jid, status='running', recent_events=[]))
+        worker_result = dict(result)
+        worker_result['summary'] = worker_result.pop('answer')
+        jobs._finish(jid, worker_result, 'failed', threading.Event())
+        raw = jobs.job_path(jid).with_suffix('.result.json').read_text()
+        receipt = json.loads(raw)
+        self.assertEqual(receipt['summary'], '')
+        self.assertEqual(receipt['error_kind'], kind)
+        self.assertNotIn('FIXTURE_SECRET', raw)
+
     def test_raw_path_scope_is_lossless_and_json_is_strict_utf8(self):
         repo, git = self.repo()
         base = git('rev-parse', 'HEAD')
@@ -334,6 +436,7 @@ class BridgeTests(unittest.TestCase):
                     'AI_BRIDGE_OPENCODE_BIN', 'AI_BRIDGE_DEEPSEEK_BIN',
                     'AI_BRIDGE_CODEX_WRITE_NETWORK',
                     'AI_BRIDGE_ALLOW_UNSANDBOXED_WRITE', 'AI_BRIDGE_ALLOW_OPENCODE_APP_POLICY',
+                    'AI_BRIDGE_OPENCODE_OMIT_STANDALONE',
                     'AI_BRIDGE_MAX_CONCURRENT_JOBS', 'AI_BRIDGE_JOB_ID',
                     'AI_BRIDGE_DEEPSEEK_READONLY_PROFILE', 'AI_BRIDGE_DEEPSEEK_WRITE_PROFILE',
                     'AI_BRIDGE_ALLOW_FULL_ACCESS', 'AI_BRIDGE_FULL_ACCESS_PASS_ENV',
@@ -468,7 +571,7 @@ class BridgeTests(unittest.TestCase):
         env = {'AI_BRIDGE_ALLOW_FULL_ACCESS': '1', 'SSH_AUTH_SOCK': '/tmp/agent.sock',
                'DEPLOY_TOKEN_X': 'v1', 'GITHUB_TOKEN': 'not-forwarded',
                'AI_BRIDGE_FULL_ACCESS_PASS_ENV': 'DEPLOY_TOKEN_X'}
-        with mock.patch.dict(os.environ, env), mock.patch.object(runner, 'run_cli', side_effect=fake):
+        with mock.patch.dict(os.environ, env, clear=True), mock.patch.object(runner, 'run_cli', side_effect=fake):
             runner.run_engine('codex', 'p', str(self.root), 10, write=True, full_access=True)
             args = captured['args']
             self.assertEqual(args[args.index('-s') + 1], 'danger-full-access')
@@ -493,6 +596,17 @@ class BridgeTests(unittest.TestCase):
             with mock.patch.dict(os.environ, dict(env, AI_BRIDGE_FULL_ACCESS_PASS_ENV=bad)):
                 with self.assertRaises(runner.BridgeError):
                     runner.full_access_env_extra()
+
+    def test_progress_and_pause_markers_are_forwarded_in_both_environments(self):
+        markers = {'AI_BRIDGE_PROGRESS_FILE': '/tmp/fixture.progress',
+                   'AI_BRIDGE_PAUSE_FILE': '/tmp/fixture.pause'}
+        with mock.patch.dict(os.environ, markers, clear=True):
+            self.assertEqual(runner.full_access_env_extra(), markers)
+            for engine in runner.ENGINES:
+                with self.subTest(engine=engine):
+                    env = runner.minimal_env(1, engine=engine)
+                    for name, value in markers.items():
+                        self.assertEqual(env[name], value)
 
     def _approve(self, repo, rec, digest, note='GO: full review, no P0/P1'):
         return server.execute('candidate_approve', {'repo_path': str(repo), 'worktree_path': rec['worktree_path'],
@@ -2283,7 +2397,7 @@ class BridgeTests(unittest.TestCase):
         worktree.cleanup(str(repo), str(path), rec['branch_name'])
 
     def test_f06_candidate_leases_are_sorted_and_released_on_failure(self):
-        paths = [str(self.root / 'z'), str(self.root / 'a')]
+        paths = [str(Path(self.root).resolve() / 'z'), str(Path(self.root).resolve() / 'a')]
         mp = mock.Mock()
         mp.exists.return_value = True
         mp.is_symlink.return_value = False
@@ -3184,55 +3298,95 @@ server.Server('codex',server.Transport(sys.stdin.buffer,sys.stdout.buffer)).serv
     def test_async_launch_failure_settles_sigterm_ignoring_cli_and_preserves_unsettled(self):
         repo, _ = self.repo()
         pidfile = self.root / 'stubborn-cli.pid'
+        readyfile = self.root / 'stubborn-cli.ready'
         stubborn = self.root / 'fake-codex-stubborn'
-        stubborn.write_text(f'#!/bin/sh\ntrap "" TERM\necho $$ > "{pidfile}"\nsleep 60\n')
+        stubborn.write_text(
+            f'#!{sys.executable}\n'
+            'import os, signal\nfrom pathlib import Path\n'
+            'signal.signal(signal.SIGTERM, signal.SIG_IGN)\n'
+            f'Path({str(pidfile)!r}).write_text(str(os.getpid()))\n'
+            f'Path({str(readyfile)!r}).touch()\n'
+            # No natural exit or pipe output: only explicit cancellation/kill can end this CLI.
+            'while True:\n    signal.pause()\n')
         stubborn.chmod(0o755)
 
         def fail_after_cli_spawn(captured):
             def hook(job_id):
                 captured['job_id'] = job_id
-                deadline = time.monotonic() + 10
+                deadline = time.monotonic() + 30
                 while time.monotonic() < deadline:
-                    if pidfile.exists() and jobs.load(job_id).get('cli_pid'):
-                        break
+                    data = jobs.load(job_id)
+                    if data.get('cli_pid') and data.get('cli_identity'):
+                        # Retain ownership for cleanup even if the ready barrier times out.
+                        captured.update(cli_pid=data['cli_pid'], cli_identity=data['cli_identity'])
+                    if (readyfile.exists() and data.get('cli_identity')
+                            and data.get('cli_pid') == int(pidfile.read_text().strip())):
+                        self.assertEqual(jobs.cli_group_state(data), 'owned')
+                        captured['barrier_reached'] = True
+                        raise RuntimeError('injected post-spawn failure')
                     time.sleep(0.05)
-                self.assertTrue(pidfile.exists(), 'CLI did not start before injected failure')
-                raise RuntimeError('injected post-spawn failure')
+                self.fail('CLI ready barrier and persisted identity not reached before injected failure')
             return hook
 
-        real_stop = runner.stop_group
+        def kill_supervisor(proc, grace=3):
+            # Sending TERM first lets the worker race to cancel its CLI, even with grace=0.
+            # Kill directly so only launch settlement controls the independent CLI group.
+            os.killpg(proc.pid, jobs.signal.SIGKILL)
+            proc.wait(timeout=10)
+
+        def cleanup_cli(captured):
+            pid = captured.get('cli_pid')
+            if pid and jobs.identity(pid) == captured['cli_identity']:
+                try:
+                    os.killpg(pid, jobs.signal.SIGKILL)
+                except ProcessLookupError:
+                    pass
+
         with mock.patch.dict(os.environ, {'AI_BRIDGE_CODEX_BIN': str(stubborn)}):
-            # Case A: supervisor is abruptly SIGKILLed (grace=0) before it can settle stubborn CLI ->
+            # Case A: supervisor is abruptly SIGKILLed before it can settle stubborn CLI ->
             # _settle_launch_failure must independently settle the CLI group completely.
             cap_a = {}
+            self.addCleanup(cleanup_cli, cap_a)
             with mock.patch.object(jobs, 'record_recent', side_effect=fail_after_cli_spawn(cap_a)), \
-                 mock.patch.object(runner, 'stop_group', side_effect=lambda p, grace=3: real_stop(p, grace=0)):
+                 mock.patch.object(runner, 'stop_group', side_effect=kill_supervisor):
                 with self.assertRaises(runner.BridgeError):
                     jobs.start('codex', {'prompt': 'fail-after-spawn', 'repo_path': str(repo),
-                                         'keep_worktree': True, 'timeout_sec': 30}, 'CONTRACT')
-            cli_pid_a = int(pidfile.read_text().strip())
+                                         'keep_worktree': True, 'timeout_sec': 1800}, 'CONTRACT')
+                self.assertTrue(cap_a.get('barrier_reached'))
+            cli_pid_a = cap_a['cli_pid']
             self.assert_stopped(cli_pid_a)
             data_a = jobs.load(cap_a['job_id'])
+            self.assertEqual((data_a['cli_pid'], data_a['cli_identity']),
+                             (cli_pid_a, cap_a['cli_identity']))
             self.assertEqual(data_a['status'], 'failed')
             self.assertEqual(jobs.cli_group_state(data_a), 'dead')
             worktree.cleanup(str(repo), data_a['worktree_path'], data_a['branch_name'])
             pidfile.unlink()
+            readyfile.unlink()
 
             # Case B: supervisor is abruptly SIGKILLed AND CLI settlement fails -> MUST stay unsettled
             # and block cleanup until explicit cancel settles the CLI group.
             cap_b = {}
+            self.addCleanup(cleanup_cli, cap_b)
             with mock.patch.object(jobs, 'record_recent', side_effect=fail_after_cli_spawn(cap_b)), \
-                 mock.patch.object(runner, 'stop_group', side_effect=lambda p, grace=3: real_stop(p, grace=0)), \
-                 mock.patch.object(jobs, '_settle_cli_group', return_value=False):
+                 mock.patch.object(runner, 'stop_group', side_effect=kill_supervisor), \
+                 mock.patch.object(jobs, '_settle_cli_group', return_value=False) as settle:
                 with self.assertRaises(runner.BridgeError):
                     jobs.start('codex', {'prompt': 'fail-unsettled', 'repo_path': str(repo),
-                                         'keep_worktree': True, 'timeout_sec': 30}, 'CONTRACT')
-            cli_pid_b = int(pidfile.read_text().strip())
+                                         'keep_worktree': True, 'timeout_sec': 1800}, 'CONTRACT')
+                self.assertTrue(cap_b.get('barrier_reached'))
+                settle.assert_called_once()
+            cli_pid_b = cap_b['cli_pid']
             data_b = jobs.load(cap_b['job_id'])
+            self.assertEqual((data_b['cli_pid'], data_b['cli_identity']),
+                             (cli_pid_b, cap_b['cli_identity']))
             self.assertEqual(data_b['status'], 'unsettled')
+            self.assertEqual(jobs.cli_group_state(data_b), 'owned')
+            self.assertIsNone(os.kill(cli_pid_b, 0))
             self.assertEqual(jobs.active_job_for_worktree(data_b['worktree_path']), cap_b['job_id'])
             with self.assertRaises(runner.BridgeError):
                 worktree.cleanup(str(repo), data_b['worktree_path'], data_b['branch_name'])
+            self.assertEqual(jobs.cli_group_state(jobs.load(cap_b['job_id'])), 'owned')
             # Now explicit cancel settles the surviving CLI group and unblocks cleanup.
             cancelled = jobs.cancel(cap_b['job_id'], engine='codex')
             self.assertEqual(cancelled['status'], 'cancelled')

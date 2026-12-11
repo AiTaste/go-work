@@ -3,13 +3,18 @@
 
 Examples: ai-bridge-watch (latest 20, brief) | -d (latest 6, detail) | --all --once
 """
+import sys
+
+sys.dont_write_bytecode = True
+
 import argparse
 import datetime
+import json
 import math
 import os
 import select
 import signal
-import sys
+import stat
 import time
 from dataclasses import dataclass
 from typing import Optional
@@ -21,7 +26,10 @@ except ImportError:
     termios = tty = None
 
 import jobs
+import runner
 from runner import BridgeError
+
+MAX_RECEIPT_BYTES = 1024 * 1024
 
 PHASES = {'running': 'RUNNING', 'preparing': 'PREPARING', 'thinking': 'THINKING', 'files': 'EDITING',
           'command': 'COMMAND', 'finishing': 'FINISHING', 'done': 'DONE', 'failed': 'FAILED',
@@ -143,7 +151,7 @@ class DashboardState:
 def heartbeat(row):
     """Optional C6 fields never affect row validity or add detail block lines."""
     tags = []
-    if row.get('pause_requested') is True:
+    if row.get('status') == 'running' and row.get('pause_requested') is True:
         tags.append('[pausing]')
     stage = row.get('stage')
     stage = safe(stage).strip() if isinstance(stage, str) else ''
@@ -152,8 +160,7 @@ def heartbeat(row):
         suffix = ' %d%%' % progress if type(progress) is int and 0 <= progress <= 100 else ''
         tags.append('[' + stage + suffix + ']')
     category = row.get('command_category')
-    category = safe(category).strip() if isinstance(category, str) else ''
-    if category:
+    if isinstance(category, str) and category in set(jobs.COMMAND_CATEGORIES.values()) | {'other'}:
         tags.append('[cmd:' + category + ']')
     return '  ' + ' '.join(tags) if tags else ''
 
@@ -202,22 +209,60 @@ def _valid_row(row, job_id):
             and type(row.get('changed_files_count')) is int and row['changed_files_count'] >= 0)
 
 
-def render(color=False, limit=DEFAULT_LIMIT, brief=False, once=False,
-           interactive=False, prompt_text=None):
-    """Render the newest `limit` jobs (None = full history from every job file on disk)."""
-    recent_ids = jobs.load_recent_ids() if limit is not None and limit <= jobs.RECENT_INDEX_LIMIT else None
-    if recent_ids is not None:
-        job_ids = recent_ids
-    else:
-        job_ids = scan_job_ids(None)
+def _snapshot_rows():
+    """Read existing regular receipts without storage helpers, locks, or reconciliation."""
     rows = []
-    for job_id in job_ids:
-        try:
-            row = jobs.load(job_id)
-            if _valid_row(row, job_id):
-                rows.append(row)
-        except (BridgeError, ValueError, OSError):
-            continue
+    try:
+        directory_fd = os.open(runner.STATE / 'jobs',
+                               os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW | os.O_CLOEXEC)
+    except OSError:
+        return rows
+    try:
+        for name in os.listdir(directory_fd):
+            if not name.endswith('.json') or not jobs.JOB_ID.fullmatch(name[:-5]):
+                continue
+            try:
+                fd = os.open(name, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK | os.O_CLOEXEC,
+                             dir_fd=directory_fd)
+                try:
+                    st = os.fstat(fd)
+                    if not stat.S_ISREG(st.st_mode) or st.st_size > MAX_RECEIPT_BYTES:
+                        continue
+                    with os.fdopen(fd, 'rb', closefd=False) as stream:
+                        raw = stream.read(MAX_RECEIPT_BYTES + 1)
+                    if len(raw) > MAX_RECEIPT_BYTES:
+                        continue
+                    row = json.loads(raw)
+                finally:
+                    os.close(fd)
+                if _valid_row(row, name[:-5]):
+                    rows.append(row)
+            except (OSError, ValueError, RecursionError):
+                continue
+    except OSError:
+        pass
+    finally:
+        os.close(directory_fd)
+    return rows
+
+
+def render(color=False, limit=DEFAULT_LIMIT, brief=False, once=False,
+           interactive=False, prompt_text=None, read_only=False):
+    """Render the newest `limit` jobs (None = full history from every job file on disk)."""
+    if read_only:
+        once = True
+        rows = _snapshot_rows()
+    else:
+        recent_ids = jobs.load_recent_ids() if limit is not None and limit <= jobs.RECENT_INDEX_LIMIT else None
+        job_ids = recent_ids if recent_ids is not None else scan_job_ids(None)
+        rows = []
+        for job_id in job_ids:
+            try:
+                row = jobs.load(job_id)
+                if _valid_row(row, job_id):
+                    rows.append(row)
+            except (BridgeError, ValueError, OSError):
+                continue
     ordered = sorted(rows, key=lambda r: (r.get('started_epoch', 0), r['job_id']), reverse=True)
     recent = ordered if limit is None else ordered[:limit]
 
@@ -236,10 +281,11 @@ def render(color=False, limit=DEFAULT_LIMIT, brief=False, once=False,
     lines.append('')
     for row in recent:
         job_id = row['job_id']
-        try:
-            row = jobs.reconcile(job_id)
-        except (BridgeError, ValueError, OSError):
-            continue
+        if not read_only:
+            try:
+                row = jobs.reconcile(job_id)
+            except (BridgeError, ValueError, OSError):
+                continue
         if not _valid_row(row, job_id):
             continue
         elapsed = max(0, row.get('finished_epoch', time.time()) - row['started_epoch'])
@@ -379,6 +425,7 @@ def _interactive_loop(state, color):
 def main(argv=None):
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument('--once', action='store_true', help='Print once and exit')
+    parser.add_argument('--read-only', action='store_true', help='Print an existing snapshot without writing state')
     parser.add_argument('--color', choices=('auto', 'always', 'never'), default='auto', help='ANSI color mode')
     parser.add_argument('-n', '--limit', type=positive_int,
                         help='Show the newest N jobs (default: 20 brief, 6 detail)')
@@ -388,6 +435,8 @@ def main(argv=None):
     modes.add_argument('-d', '--detail', dest='brief', action='store_false', help='Four lines per job')
     parser.set_defaults(brief=True)
     args = parser.parse_args(argv)
+    if args.read_only:
+        args.once = True
     limit = args.limit if args.limit is not None else (DEFAULT_BRIEF_LIMIT if args.brief else DEFAULT_DETAIL_LIMIT)
     if args.all:
         limit = None
@@ -401,7 +450,8 @@ def main(argv=None):
         while True:
             if not args.once and sys.stdout.isatty():
                 print('\033[2J\033[H', end='')
-            print(render(color=color, limit=limit, brief=args.brief, once=args.once), flush=True)
+            snapshot_kw = {'read_only': True} if args.read_only else {}
+            print(render(color=color, limit=limit, brief=args.brief, once=args.once, **snapshot_kw), flush=True)
             if args.once:
                 break
             time.sleep(1)
