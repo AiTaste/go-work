@@ -32,7 +32,7 @@ Zero-dependency (Python 3.9+ standard library only; **POSIX / macOS / Linux** �
 
 ```bash
 # 1. Clone a pinned release once (if you only ran `npx skills add AiTaste/go-work`):
-git clone --branch v1.4.2 --depth 1 https://github.com/AiTaste/go-work.git "$HOME/.local/share/go-work"
+git clone --branch v1.5.0 --depth 1 https://github.com/AiTaste/go-work.git "$HOME/.local/share/go-work"
 
 # 2. Expose Tier 1 sealed OS-sandboxed engines:
 python3 "$HOME/.local/share/go-work/mcp/ai-bridge-mcp/server.py" --mode codex,claude
@@ -55,16 +55,48 @@ claude mcp add ai-codex -- python3 "$HOME/.local/share/go-work/mcp/ai-bridge-mcp
 ### Exposed Tools (Per Enabled Engine `<e>`)
 
 - **Async detached tasks (preferred)**: `<e>_task_start` (supports optional `allowed_paths` for automatic out-of-scope edit detection), `<e>_task_status` (`wait_sec=0..120`, returns `candidate_digest`, `changed_files`, and `scope_ok`/`out_of_scope_files`), `<e>_task_cancel`
-- **Independent read-only review**: `<e>_review` (`uncommitted`, `base`, or `commit` + optional `instructions` and optional `expected_digest`; binds review receipts to `candidate_digest` and invalidates on mid-review mutation)
+- **Independent read-only review**: `<e>_review` and detached `<e>_review_start` (`uncommitted`, `base`, `commit`, or `since_snapshot` + optional `instructions` and optional `expected_digest`; binds review receipts to `candidate_digest` and invalidates on mid-review mutation)
 - **Read-only Q&A**: `<e>_ask`
 - **Synchronous worktree task**: `<e>_task` (supports optional `allowed_paths` and returns `candidate_digest` + scope verification)
 - **Read-only candidate inspection**: `candidate_inspect(repo_path, worktree_path)` is available in every mode without `AI_BRIDGE_ALLOW_FULL_ACCESS=1`. It verifies ownership, repository, branch, idle state, and recursion depth, then returns identity, base/HEAD, both digests, changed files/count, ignored new entries/count, and manifest scope fields when present. It runs no engine.
 - **Owned cleanup**: `worktree_cleanup` (plus `codex_worktree_cleanup` compatibility alias when `codex` is enabled)
-- **Full-access host landing (DANGEROUS, off by default; `codex` / `claude` only)**: `candidate_approve` + `<e>_land_full_access` — exposed **only** when the MCP server is registered with `AI_BRIDGE_ALLOW_FULL_ACCESS=1`. See [Optional Full-Access Host Landing](#optional-full-access-host-landing-dangerous-off-by-default).
+- **Full-access host landing/verification (DANGEROUS, off by default; `codex` / `claude` only)**: `candidate_approve` (landing only) + `<e>_land_full_access` — exposed **only** when the MCP server is registered with `AI_BRIDGE_ALLOW_FULL_ACCESS=1`. See [Optional Full-Access Host Landing](#optional-full-access-host-landing-dangerous-off-by-default).
 
 `candidate_digest` identifies an exact snapshot, including HEAD and index state. For `base` and `uncommitted` scopes, `content_digest` hashes final changed files relative to the resolved base SHA: paths, deletion markers, file bytes and executable bit, and symlink targets (never their referents). With the same base, it stays identical when unchanged content moves from uncommitted to staged to committed; use `base` inspection after a commit to preserve that base. Commit-only review keeps its existing digest fields. Stats and review verify both digests before/after and invalidate on mutation; review reports `content_digest_before` / `content_digest_after` for content changes.
 
 Stats, task receipts, and inspection also return `ignored_new_entries` (sorted, deduplicated, collapsed ignored directories, capped at 20) and `ignored_new_count` (the full entry count). These are visibility hints: ignored files are outside the content digest. Both digests force Git executable-bit detection even with `core.fileMode=false`. Content inspection rejects symlink parents, nested Git repositories, FIFOs and other special files; replacing a tracked file with a directory records the original as deleted and hashes each new child separately.
+
+### Tool Parameters & v1.5.0 Micro-Rework
+
+All tools reject unknown arguments. Paths are existing absolute directories. Engine calls accept `model` and `reasoning_effort` (Codex) or `effort` (other engines), using the configured engine defaults above; effort values are `low`/`medium`/`high`/`xhigh`. Timeout values below are positive seconds.
+
+| Tool | Required parameters | Optional parameters and defaults |
+|---|---|---|
+| `<e>_ask` | `prompt`, `cwd` | `model`, effort key; `timeout_sec=150` (max 900) |
+| `<e>_task` / `<e>_task_start` | `prompt`, `repo_path` | `model`, effort key; `base_ref="HEAD"`, `branch_name`, `worktree_root`, `keep_worktree=true`, `allowed_paths` (1..64 repo-relative prefixes), `resume_worktree`, `expected_digest`; `timeout_sec=600` sync / `900` async (max 1800); async also accepts `title` |
+| `<e>_review` / `<e>_review_start` | `cwd` | `model`, effort key; one of `base`, `commit` (7..40 hex SHA), `uncommitted`, `since_snapshot` (default scope: uncommitted); `instructions`, `expected_digest`; `timeout_sec=150` sync / `600` async (max 900); async also accepts `title` |
+| `<e>_task_status` | `job_id` | `wait_sec=0` (0..120) |
+| `<e>_task_cancel` | `job_id` | `graceful=false`, `drain_sec=30` (0..120) |
+| `candidate_inspect` | `repo_path`, `worktree_path` | None |
+| `worktree_cleanup` / `codex_worktree_cleanup` | `repo_path`, `worktree_path`, `branch_name` | Alias exposed only with Codex enabled |
+| `candidate_approve` | `repo_path`, `worktree_path`, `expected_digest`, `note` | Full-access opt-in only; note 1..1000 characters |
+| `<e>_land_full_access` | `prompt`, `repo_path` | `model`, effort key; `run_kind="landing"`, `candidate_worktrees`, `expected_digests`, `authorized_actions=[]`, `title`, `timeout_sec=3600` (max 7200); Codex/Claude + full-access opt-in only |
+
+`prompt` is 1..131072 characters; review `instructions` at most 131072; `title` is 1..200. `expected_digest` is `sha256:` plus 64 lowercase hex digits. `job_id` is a 32-character lowercase hex identifier. The workflow explicitly passes its configured Worker timeout (default 1680s); this differs from the bridge API defaults above.
+
+**P0/P1 micro-rework**: pass `resume_worktree` and `expected_digest` together to either task tool. Resume requires an owned, idle candidate on its registered branch, an exact current digest, and no active/unsettled job; it takes an exclusive lease. Omit `base_ref`, `branch_name`, and `worktree_root`; `keep_worktree` must remain true. Omitted `allowed_paths` inherits the manifest; explicit scope cannot widen an existing restriction. Resume preserves HEAD and the real index, capturing pre-resume working bytes via a disposable index into `refs/ai-bridge-snap/<key>/<sequence>`. Snapshot creation rejects symbolic refs (including dangling ones), uses `update-ref --no-deref` and a zero-OID expected-old guard to refuse overwrites; removal also checks symbolic refs and uses `--no-deref`.
+
+Save returned `resumed`, `prior_digest`, `prior_content_digest`, `snapshot_ref`, and `snapshot_sha`. Final task results add sorted `delta_files` (first 200) and full `delta_files_count`. Review only the correction via `<e>_review(cwd=..., since_snapshot=<snapshot_ref>, expected_digest=<new candidate_digest>)` or `<e>_review_start(...)`. `since_snapshot` cannot be combined with `base`, `commit`, or even `uncommitted=false`; snapshot format/type/SHA are revalidated before review. Owned incremental reviews bind the candidate digest to its original task base, while reviewing the snapshot delta. Mutations invalidate the review receipt. `worktree_cleanup` automatically removes manifest-owned snapshot refs; an unused resume snapshot is rolled back when no CLI launched and groups are settled.
+
+`<e>_review_start` runs a detached read-only review in `cwd`, creates **zero new worktrees**, returns `mode="review"`, and retains the requested model/effort. It escapes the 150s synchronous RPC budget; use `ai-bridge-wait` then `<e>_task_status`, and `<e>_task_cancel` to stop it. The detached job concurrency cap applies to reviews too.
+
+### Structured Heartbeat & Graceful Cancel
+
+Detached CLI children receive `AI_BRIDGE_PROGRESS_FILE` and `AI_BRIDGE_PAUSE_FILE`. Cooperative scripts write JSON such as `{"stage":"native_tests","progress":50}` to the progress file. Reads accept only a regular file of at most 4096 bytes (4KB), opened with `O_NOFOLLOW`/`O_NONBLOCK`/`O_CLOEXEC`. `STAGE_RE` is `^[a-z0-9_:-]{1,40}$`; optional `progress` must be an integer `0..100` (booleans rejected). Invalid data is ignored. Status exposes `stage` and `stage_progress`.
+
+`command_category` classifies the first executable into `test`, `build`, `lint`, `git`, `python`, `node`, `go`, `rust`, `shell`, or `other`; only this allowlisted category and `command_elapsed_sec` are exposed, with zero argument/path/command-text leakage from command telemetry. This does not redact arbitrary user-authored final summaries or stage names.
+
+`<e>_task_cancel(job_id=..., graceful=True, drain_sec=N)` creates a no-follow regular `0600` pause flag and sets `pause_requested`, allowing cooperative scripts/cleanup traps to drain for `N=0..120` seconds (default 30) before the existing ownership-checked SIGTERM → 3s → SIGKILL path. `graceful` defaults to false. Inspect `graceful_cancel` and `graceful_drained`; graceful draining is cooperative and does not guarantee successful work or remote cleanup. Identity uncertainty still refuses automatic signaling; wait for confirmed terminal settlement before touching workspaces.
 
 ### Optional Environment Variables
 
@@ -109,22 +141,44 @@ The bridge also generates per-run settings: OpenCode receives `OPENCODE_CONFIG_C
 
 CLI failure diagnostics are classified in memory into fixed `error_kind` values; raw stderr/stdout are never copied into diagnostic logs or job receipts.
 
-## Live Dashboard
+## Zero-Token Waiting & Live Dashboard
 
 ```bash
-# Install `ai-bridge-watch` command once (ensure ~/.local/bin is in PATH):
+# Install both commands once; ensure ~/.local/bin is on PATH:
 mkdir -p "$HOME/.local/bin"
+chmod +x "$HOME/.local/share/go-work/mcp/ai-bridge-mcp/watch.py" "$HOME/.local/share/go-work/mcp/ai-bridge-mcp/wait.py"
 ln -sf "$HOME/.local/share/go-work/mcp/ai-bridge-mcp/watch.py" "$HOME/.local/bin/ai-bridge-watch"
-chmod +x "$HOME/.local/share/go-work/mcp/ai-bridge-mcp/watch.py"
+ln -sf "$HOME/.local/share/go-work/mcp/ai-bridge-mcp/wait.py" "$HOME/.local/bin/ai-bridge-wait"
 
-# Run live dashboard (or snapshot once):
-ai-bridge-watch
-ai-bridge-watch --once
-
-# History: newest N jobs, or every job on disk as one line each
-ai-bridge-watch -n 20
-ai-bridge-watch --all --brief --once
+ai-bridge-wait --help
+ai-bridge-watch --once --color never
+ai-bridge-watch                  # brief: latest 20 jobs, one line each
+ai-bridge-watch -d               # detail: latest 6 jobs, four lines each
+ai-bridge-watch -n 30
+ai-bridge-watch -a -b --once      # full history, brief snapshot
 ```
+
+**Primary wait (Step 3 Workers, async reviews, and Step 4.5 Host-Integrators)**: run `ai-bridge-wait --job-id <id...> --mode any|all --timeout-sec ...` as a background shell command (choose `any` or `all`); the shell wakes without model/token calls, with <1s polling latency under normal conditions. Then call `<e>_task_status(job_id, wait_sec=0)` once per completed ID to reconcile and read compact results. Fallback when the command is unavailable: `<e>_task_status(job_id, wait_sec=90..120)`. NEVER read/cat/grep raw undocumented state files under `~/.local/state/ai-bridge-mcp/` directly.
+
+`wait.py` CLI flags (no abbreviated options):
+
+| Flag | Contract / default |
+|---|---|
+| `--job-id` | Required; one or more IDs per occurrence; repeatable, deduplicated; 1..64 distinct 32-character lowercase hex IDs |
+| `--mode` | `any` (default) or `all` |
+| `--timeout-sec` | Finite `0 < seconds <= 7200`, default `1800` |
+| `--poll-interval` | Finite `0.05..0.5` seconds, default `0.25` |
+| `-h`, `--help` | Show usage and exit |
+
+Output is compact single-line JSON: `ok`, `timed_out`, `mode`, `completed_job_ids`, `running_job_ids`, `statuses`, `elapsed_sec`. Every status other than `running` satisfies completion for that ID: `done`, `failed`, `timed_out`, `cancelled`, `unsettled`, `corrupt`, or `needs_reconcile`. **Exit 0 means the wait condition was met, not job success**; exit `124` is timeout; exit `2` reports allowlisted invalid-input/missing-or-unreadable-receipt errors as JSON on stderr. Signals exit `128 + signum` (SIGINT 130, SIGTERM 143). In particular, `needs_reconcile` requires the status call above; never clean up an unsettled or unknown job.
+
+`wait.py` is strictly read-only: it neither initializes state nor reconciles receipts, creates locks, or sends signals. It pins the jobs directory inode by walking components with `O_NOFOLLOW` and `dir_fd` (resolving only the OS top-level alias, e.g. `/tmp` on macOS), then opens bounded regular receipts relative to that pinned directory with `O_RDONLY | O_NOFOLLOW | O_NONBLOCK | O_CLOEXEC` (1MiB maximum). Directory swaps cannot redirect subsequent receipt reads; symlink components/receipts are refused. All descriptors close on completion/interruption.
+
+`watch.py` flags: `-b/--brief` (default, latest 20 jobs), `-d/--detail` (latest 6 jobs), `-n/--limit N` (positive job count), `-a/--all` (all history; overrides limit), `--once` (snapshot), and `--color auto|always|never` (default auto; auto honors `NO_COLOR`, TTY, and `TERM=dumb`). Brief/detail flags are mutually exclusive. Counts are jobs, not physical terminal lines.
+
+Live `top`-style controls: `b` brief, `d` detail, `Tab`/`Space` toggle, `a` toggle all history, `n<digits><Enter>` set count, `Backspace` edit count, `Esc` cancel count entry, `q` quit (`Ctrl+C` also quits during entry). Mode changes reset the count to 20/6 and exit all-history mode. Interactive operation requires both stdin/stdout TTYs and `termios`/`tty`; it uses cbreak + `select`, refreshing every second, and restores terminal settings in `finally` on exit, errors, SIGINT, or SIGTERM. Non-TTY/unsupported-terminal mode falls back to one-second snapshots without keyboard handling; `--once` prints once.
+
+Badges distinguish `[REVIEW]`, `[VERIFY]`, and `[FULL-ACCESS]` landing jobs. C6 heartbeat indicators show `[<stage> <progress>%]`, `[cmd:<category>]`, and `[pausing]`. Unlike the strict read-only waiter, the dashboard reconciles job state through the supported lifecycle code.
 
 ## Optional Full-Access Host Landing (Dangerous, Off by Default)
 
@@ -138,12 +192,14 @@ agy mcp add --env AI_BRIDGE_ALLOW_FULL_ACCESS=1 ai-codex -- python3 "$HOME/.loca
 
 **What the bridge enforces in code**
 - Hidden from `tools/list` and refused by `execute` unless `AI_BRIDGE_ALLOW_FULL_ACCESS=1`; repository files, `config.json`, and tool arguments cannot enable it. The server prints a warning on startup.
-- **Explicit GO receipt per candidate**: after Step 4 review, the Leader calls `candidate_approve` (repo, worktree, `expected_digest`, short GO note). The bridge re-verifies ownership, registered branch, and digest, then stores a `0600` receipt bound to repo, worktree, branch, base, `HEAD`, and `candidate_digest`. Landing refuses candidates without a matching receipt; receipts expire after 24 h and are consumed by one landing (retries need re-approval).
+- **Landing (`run_kind="landing"`, default)** accepts 1..16 `candidate_worktrees` and the same number of `expected_digests`, in matching order. **Explicit GO receipt per candidate**: after Step 4 review, the Leader calls `candidate_approve(repo_path, worktree_path, expected_digest, note)`. The bridge re-verifies ownership, registered branch, and digest, then stores a `0600` receipt bound to repo, worktree, branch, base, `HEAD`, and `candidate_digest`. Landing refuses candidates without a matching receipt; receipts expire after 24 h and are consumed by one landing (retries need re-approval).
 - Lands only owned, idle `ai-bridge-*` candidate worktrees that are still checked out on their registered branch (detached `HEAD` or a switched branch is refused) and whose current `candidate_digest` matches both `expected_digests` and the receipt; any byte change, unowned path, busy worktree, or second landing on the same repository is refused before launch.
 - Exclusive candidate leases are held from verification until the landing job record is published, so `worktree_cleanup` cannot race the launch; afterwards the active job blocks MCP cleanup of those worktrees.
 - Runs as a detached job (up to 2 h) with the same lifecycle guards as `*_task_start`: process-group settlement and `unsettled` protection.
 - Forwards only the minimal environment plus `SSH_AUTH_SOCK` / `SSH_AGENT_PID` and names you list in `AI_BRIDGE_FULL_ACCESS_PASS_ENV`.
 - Writes an audit receipt to the state `logs/` directory (job, engine, model, candidates and digests, authorized actions, start/end `HEAD`, exit status, duration) without the prompt or command output. `ai-bridge-watch` marks these jobs `[FULL-ACCESS]`.
+
+- **Verify-only (`run_kind="verify"`)** uses 0 candidates and 0 `candidate_approve` calls: omit `candidate_worktrees`/`expected_digests` or pass `[]` for both. Nonempty arrays are rejected. Runs detached in the repository root with `mode="verify"`; repository-root concurrency protection and full-access opt-in still apply. Automatic before/after `tracked_tree_snapshot` checks HEAD, branch, index identity/flags, and tracked staged/working changes with executable-bit detection, external diff/textconv disabled, and submodules included. Untracked artifacts (including `local/`) are excluded. `assume-unchanged`/`skip-worktree`, unmerged/special index entries, or an unsafe snapshot fail closed; a post-run mutation sets `ok=False`, `verify_mutation_detected=True` (including snapshot failure), with `head_mutated`, `tracked_tree_mutated`, `pre_verify_head`, `post_verify_head`. The verify contract forbids merge/commit/branch/index/tracked edits and worktree cleanup. Detection does not prevent mutation or roll it back, and before/after checks cannot prove no transient mutation occurred. Read status via the wait ladder above, including stage/cancel fields.
 
 **What it does not enforce**
 - The GO receipt proves the Leader explicitly approved this exact snapshot; it cannot judge whether the Leader's review was thorough.
@@ -167,7 +223,7 @@ Running tests or builds is running the repository's code. For third-party PRs, u
 - **Scope & digest boundaries**: `candidate_digest` (SHA-256 over binary worktree/index diffs + `dir_fd`/`O_NOFOLLOW`-anchored untracked files) and `allowed_paths` verification intentionally fail closed on `--assume-unchanged` / `--skip-worktree` (including sparse-checkout `S` flags), untracked nested Git repositories, and modified or populated `160000` gitlink/submodule directories (clean, uninitialized empty submodule directories in fresh worktrees pass normally).
 - **Lifecycle semantics (Sync vs Detached)**:
   - **Synchronous calls (`ask`, `review`, `task`)** settle their subprocess group (`SIGTERM` → 3s → `SIGKILL`) on timeout, cancellation, MCP EOF, or SIGTERM; synchronous worktree tasks (`*_task`) also hold a shared worktree `flock` lease during execution (blocking concurrent `worktree_cleanup`).
-  - **Detached async jobs (`*_task_start`)** hand off prompts to the detached worker via an immediately unlinked anonymous `0600` file descriptor inherited as `stdin` (zero named-file residue even on `SIGKILL`, and no pipe-buffer deadlock under the global dispatch lock), settle BOTH supervisor and any already-spawned independent CLI process group on launch failure (keeping the job `unsettled` and blocking cleanup unless all processes are confirmed dead), intentionally survive MCP client EOF, reserve concurrency slots atomically via a dispatch lock, and are settled by their timeout or explicit `*_task_cancel`. If a background supervisor dies unexpectedly, `cli_group_state()` classifies the CLI process group into three states: **`dead`** (no live members or leader PID reused with mismatched birth identity — never signaled), **`owned`** (exact leader identity match or live UID-owned descendant carrying this job's `AI_BRIDGE_JOB_ID` in its real kernel environment via `/proc/<pid>/environ` on Linux or `sysctl KERN_PROCARGS2` `envp` on macOS, never `argv` — marked `unsettled`, blocking cleanup until `*_task_cancel` settles the group via `SIGTERM` → `SIGKILL`), or **`unknown`** (missing birth identity on a live group, unverifiable members, or `ps` failure — stays `unsettled`, blocking BOTH automatic signals and cleanup).
+  - **Detached async jobs (`*_task_start`, `*_review_start`, full-access landing/verify)** hand off prompts to the detached worker via an immediately unlinked anonymous `0600` file descriptor inherited as `stdin` (zero named-file residue even on `SIGKILL`, and no pipe-buffer deadlock under the global dispatch lock), settle BOTH supervisor and any already-spawned independent CLI process group on launch failure (keeping the job `unsettled` and blocking cleanup unless all processes are confirmed dead), intentionally survive MCP client EOF, reserve concurrency slots atomically via a dispatch lock, and are settled by their timeout or explicit `*_task_cancel`. If a background supervisor dies unexpectedly, `cli_group_state()` classifies the CLI process group into three states: **`dead`** (no live members or leader PID reused with mismatched birth identity — never signaled), **`owned`** (exact leader identity match or live UID-owned descendant carrying this job's `AI_BRIDGE_JOB_ID` in its real kernel environment via `/proc/<pid>/environ` on Linux or `sysctl KERN_PROCARGS2` `envp` on macOS, never `argv` — marked `unsettled`, blocking cleanup until `*_task_cancel` settles the group via `SIGTERM` → `SIGKILL`), or **`unknown`** (missing birth identity on a live group, unverifiable members, or `ps` failure — stays `unsettled`, blocking BOTH automatic signals and cleanup).
 - **Metadata & CLI-storage boundary**:
   - Bridge logs (`~/.local/state/ai-bridge-mcp/logs/`, `0700`/`0600`) store safe metadata only. Default job titles are neutral (`<engine>-task-<id>`), and process identity records store only UID, PGID, and birth timestamp (`ps -o stat=,uid=,pgid=,lstart=`, never argv/prompts). Detached job final summaries (bounded to 8,000 chars) are persisted separately in `0600` `<job_id>.result.json` receipts. `jobs.start()` maintains a bounded `recent.json` index (latest 64 job IDs) so `watch.py` reads the index directly without scanning the jobs directory (falling back to directory scan and parsing at most 64 JSON receipts only for unindexed legacy state directories). `-n N` above 64 or `--all` deliberately scans the full jobs directory for history.
   - `codex` and `claude` pass prompts over `stdin` and disable session persistence (`--ephemeral` / `--no-session-persistence`). Upstream CLIs that take prompt via argv (`agy`, `opencode`, `dsh`) or persist their own local session history follow their respective CLI storage behavior; `HOME` is still passed so CLIs can read their own auth stores.
@@ -175,5 +231,11 @@ Running tests or builds is running the repository's code. For third-party PRs, u
 ## Run Unit Tests
 
 ```bash
-PYTHONDONTWRITEBYTECODE=1 python3 -m unittest discover -s mcp/ai-bridge-mcp -p 'test_*.py' -v
+python3 -m unittest discover -s mcp/ai-bridge-mcp -p 'test_*.py'
+```
+
+Discovery covers all five suites: `test_bridge.py`, `test_wait.py`, `test_resume_review.py`, `test_stage_verify.py`, and `test_watch.py`. To run them explicitly from the repository root:
+
+```bash
+(cd mcp/ai-bridge-mcp && python3 -m unittest test_bridge test_wait test_resume_review test_stage_verify test_watch)
 ```
