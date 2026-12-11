@@ -1,7 +1,7 @@
 # go-work
 
 > **Leader–Worker AI Engineering Workflow + `ai-bridge-mcp`**
-> Multi-round, high-trust software engineering with 5-table cross-session handoff, `ask-matt` vertical slicing, parallel isolated execution (**Git & SVN**), Leader primary + risk-triggered second review, and perpetual 3-block closeout.
+> Multi-round, high-trust software engineering with 5-table cross-session handoff, built-in vertical slicing, parallel isolated execution (**Git & SVN**), Leader primary + risk-triggered second review, and perpetual 3-block closeout.
 
 [English](#quick-start) · [中文说明](#中文简介)
 
@@ -14,7 +14,7 @@
    - **Ask-once local config (`~/.config/go-work/config.json`)**: saves your preferred Leader/Worker models, timeout, default call cap, MCP bridge, and SVN strategy once—never asks again on future rounds (with optional per-project `local/go-work.json` override).
    - **5-Table Handoff + Immutable Milestone Criteria**: 3 VCS-tracked tables (`AGENTS.md`, `docs/CURRENT-STATUS.md`, `docs/TODO.md`) + 2 VCS-ignored local tables (`local/master-handoff-YYYYMMDD.md`, phase-rotatable `local/<phase>.md` + `local/<phase>-criteria.json`).
    - **Git & Large SVN Ready**: `git worktree` for Git; **ZFS `zfs snapshot` + `zfs clone`**, Btrfs subvolume snapshots, APFS/XFS `--reflink=always`, single-WC + `svn changelist`, or sparse checkout for large SVN monorepos.
-   - **Strict Engineering Governance**: `ask-matt` task decomposition, mandatory per-round call cap prompt (cap, never a quota to burn), full-surface review (committed + staged + unstaged + untracked), Leader primary + risk-triggered ~40% second review (P0/P1 gate, max 1 rework loop), milestone sign-off authority kept with the human, periodic `/retro` reminder, and perpetual 3-block closeout.
+   - **Strict Engineering Governance**: built-in task decomposition, mandatory per-round call cap prompt (cap, never a quota to burn), full-surface review (committed + staged + unstaged + untracked), Leader primary + risk-triggered ~40% second review (P0/P1 gate, max 1 rework loop), milestone sign-off authority kept with the human, periodic `/go-work retro` reminder, and perpetual 3-block closeout.
 
 2. **[`mcp/ai-bridge-mcp/`](mcp/ai-bridge-mcp/README.md)** — Zero-dependency Python 3.9+ stdio MCP bridge supporting **5 mainstream coding agent CLIs** (**Codex**, **Antigravity (`agy`)**, **Claude Code (`claude`)**, **OpenCode (`opencode`)**, and **DeepSeek Harness (`dsh`)**) with default top-tier model presets (`gpt-6.1-sol` `high`, `gemini-4-neon-high`, `claude-opus-5-5` `high`, `deepseek-flash-max`), detached async Git worktree workers, cross-model `*_review`, process-group cleanup, ownership manifests, and a live terminal dashboard (`watch.py`).
 
@@ -35,23 +35,18 @@
 - **Manual install**:
   - Antigravity: `mkdir -p ~/.gemini/config/skills && cp -R skills/go-work ~/.gemini/config/skills/go-work`
   - Codex: `mkdir -p ~/.codex/skills && cp -R skills/go-work ~/.codex/skills/go-work`
+  - Claude Code: `mkdir -p ~/.claude/skills && cp -R skills/go-work ~/.claude/skills/go-work`
+  - OpenCode: `mkdir -p ~/.config/opencode/skills && cp -R skills/go-work ~/.config/opencode/skills/go-work`
+  - Shared agent skills: `mkdir -p ~/.agents/skills && cp -R skills/go-work ~/.agents/skills/go-work`
 
-### 2. (Optional) Companion Skills (`ask-matt`)
+### 2. (Optional) Enable Cross-Model Pairing with `ai-bridge-mcp` + Live Dashboard
 
-`go-work` works 100% standalone with built-in vertical-slice decomposition rules. If you also like using Matt Pocock's engineering skills, you can optionally install them yourself:
-
-```bash
-npx skills@latest add mattpocock/skills
-```
-
-### 3. (Optional) Enable Cross-Model Pairing with `ai-bridge-mcp` + Live Dashboard
-
-`npx skills add` installs only the `skills/go-work/` skill (sufficient for single-tool native mode). To pair two AI tools across models (e.g., Antigravity planning + Codex coding/reviewing), **you can simply run `/go-work`, choose cross-model pairing, and approve the guided setup** (clones pinned release `v1.4.1`, detects your CLI `PATH`, registers the MCP bridge, and installs `ai-bridge-watch` — then restart once).
+`npx skills add` installs only the `skills/go-work/` skill (sufficient for single-tool native mode). To pair two AI tools across models (e.g., Antigravity planning + Codex coding/reviewing), **you can simply run `/go-work`, choose cross-model pairing, and approve the guided setup** (clones pinned release `v1.4.2`, detects your CLI `PATH`, registers the MCP bridge, and installs `ai-bridge-watch` — then restart once).
 
 Or set it up manually in your terminal:
 
 ```bash
-git clone --branch v1.4.1 --depth 1 https://github.com/AiTaste/go-work.git "$HOME/.local/share/go-work"
+git clone --branch v1.4.2 --depth 1 https://github.com/AiTaste/go-work.git "$HOME/.local/share/go-work"
 agy mcp add ai-codex -- python3 "$HOME/.local/share/go-work/mcp/ai-bridge-mcp/server.py" --mode codex
 
 # Optional: install the `ai-bridge-watch` terminal dashboard command
@@ -62,7 +57,7 @@ chmod +x "$HOME/.local/share/go-work/mcp/ai-bridge-mcp/watch.py"
 
 See [`mcp/ai-bridge-mcp/README.md`](mcp/ai-bridge-mcp/README.md) for all 5 engines, `AI_BRIDGE_CODEX_WRITE_NETWORK=1` (for loopback socket tests), and security boundaries.
 
-### 4. Start Your First Session
+### 3. Start Your First Session
 
 Invoke `/go-work` in any Git or SVN repository. On the very first run, `go-work` creates `~/.config/go-work/config.json` with your chosen models/tools so every future session boots straight into execution.
 
@@ -76,7 +71,7 @@ Invoke `/go-work` in any Git or SVN repository. On the very first run, `go-work`
 - **一次配置、自动安装、永久免重复提问**：首次运行用 2 个大白话问题把主力总控模型、施工模型、超时上限、默认调用预算和 SVN 隔离方式写入 `~/.config/go-work/config.json`（支持项目内 `local/go-work.json` 覆写）；选择跨工具协作时由 AI 自动拉取 `ai-bridge-mcp`、补全 CLI 路径、注册 MCP 并装好 `ai-bridge-watch` 看板，重启一次会话后永久零废话直接开工。
 - **五表跨会话记忆 + 防偷懒验收门禁**：3 张入库固定表（`AGENTS.md` / `docs/CURRENT-STATUS.md` / `docs/TODO.md`）+ 2 张私有表（`local/master-handoff-YYYYMMDD.md` + 随里程碑轮换的第 5 张阶段表及跨多轮必配的 `local/<phase>-criteria.json`），总控每轮巡检、人类拥有大目标最终签收权。
 - **Git 与大型 SVN 仓库通吃**：Git 用 `git worktree`；大型 SVN 仓库原生支持 **ZFS `zfs snapshot + clone`（毫秒级零盘耗）**、Btrfs 快照、APFS/XFS `--reflink=always`、单副本互斥目录 + `svn changelist` 及稀疏检出。
-- **三段式永续收口**：每轮收尾固定输出「① 简明汇报 + ② 有权限宿主 AI 合入/验证/上线 Prompt + ③ 下一任总控接力 Prompt」，并按里程碑/卡点/每 5 轮自动提醒执行 `/retro` 进化工作环境。
+- **三段式永续收口**：每轮收尾按条件输出三段式收口：① 简明汇报必需；② 有权限宿主 AI 合入/验证/上线 Prompt 仅在待宿主收尾或有人类专属步骤时输出；③ 下一任总控接力 Prompt 仅在多轮或后续任务未完时输出，并按里程碑/卡点/每 5 轮自动提醒执行 `/go-work retro` 进化工作环境。
 
 ## License
 
