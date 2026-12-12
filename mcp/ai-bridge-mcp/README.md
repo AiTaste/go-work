@@ -32,14 +32,15 @@ OpenCode read-only permissions enforce `external_directory: 'deny'` fail closed;
 
 ### Register as an MCP Server
 
-Step 1 — Clone (or upgrade) `v1.5.1`, verify its immutable commit SHA, and link the watch/wait CLIs (stops immediately on any SHA mismatch or dirty tree without exiting your shell):
+Step 1 — Export `GO_WORK_SHA` with the full 40-character `v1.6.0` commit SHA from GitHub Releases or the pinned README on `main`. Choose one block below. The subshell stops before checkout if the tag resolves to a different commit. Upgrades also require a clean tree.
 
 ```bash
 # Fresh install:
 ( set -euo pipefail
-  git clone --no-checkout --branch v1.5.1 --depth 1 https://github.com/AiTaste/go-work.git "$HOME/.local/share/go-work"
-  test "$(git -C "$HOME/.local/share/go-work" rev-parse 'v1.5.1^{commit}')" = "3102c50102d5ad74d7af6c404022d3315bb5d8e8"
-  git -C "$HOME/.local/share/go-work" checkout --detach "3102c50102d5ad74d7af6c404022d3315bb5d8e8"
+  EXPECTED_SHA="${GO_WORK_SHA:?Set GO_WORK_SHA to the v1.6.0 release commit SHA from GitHub Releases or main README}"
+  git clone --no-checkout --branch v1.6.0 --depth 1 https://github.com/AiTaste/go-work.git "$HOME/.local/share/go-work"
+  test "$(git -C "$HOME/.local/share/go-work" rev-parse 'v1.6.0^{commit}')" = "$EXPECTED_SHA"
+  git -C "$HOME/.local/share/go-work" checkout --detach "$EXPECTED_SHA"
   mkdir -p "$HOME/.local/bin"
   chmod +x "$HOME/.local/share/go-work/mcp/ai-bridge-mcp/watch.py" "$HOME/.local/share/go-work/mcp/ai-bridge-mcp/wait.py"
   ln -sf "$HOME/.local/share/go-work/mcp/ai-bridge-mcp/watch.py" "$HOME/.local/bin/ai-bridge-watch"
@@ -48,12 +49,13 @@ Step 1 — Clone (or upgrade) `v1.5.1`, verify its immutable commit SHA, and lin
 ```
 
 ```bash
-# Or upgrade an existing clean checkout from v1.3.x / v1.4.x to v1.5.1:
+# Or upgrade an existing clean checkout to v1.6.0:
 ( set -euo pipefail
+  EXPECTED_SHA="${GO_WORK_SHA:?Set GO_WORK_SHA to the v1.6.0 release commit SHA from GitHub Releases or main README}"
   test -z "$(git -C "$HOME/.local/share/go-work" status --short)"
-  git -C "$HOME/.local/share/go-work" fetch --tags --depth 1 origin tag v1.5.1
-  test "$(git -C "$HOME/.local/share/go-work" rev-parse 'v1.5.1^{commit}')" = "3102c50102d5ad74d7af6c404022d3315bb5d8e8"
-  git -C "$HOME/.local/share/go-work" checkout --detach "3102c50102d5ad74d7af6c404022d3315bb5d8e8"
+  git -C "$HOME/.local/share/go-work" fetch --tags --depth 1 origin tag v1.6.0
+  test "$(git -C "$HOME/.local/share/go-work" rev-parse 'v1.6.0^{commit}')" = "$EXPECTED_SHA"
+  git -C "$HOME/.local/share/go-work" checkout --detach "$EXPECTED_SHA"
   mkdir -p "$HOME/.local/bin"
   chmod +x "$HOME/.local/share/go-work/mcp/ai-bridge-mcp/watch.py" "$HOME/.local/share/go-work/mcp/ai-bridge-mcp/wait.py"
   ln -sf "$HOME/.local/share/go-work/mcp/ai-bridge-mcp/watch.py" "$HOME/.local/bin/ai-bridge-watch"
@@ -85,19 +87,33 @@ python3 "$HOME/.local/share/go-work/mcp/ai-bridge-mcp/server.py" --mode all
 
 ### Exposed Tools (Per Enabled Engine `<e>`)
 
+For v1.6.0 Mode A, check `serverInfo.version >= 1.6.0` in the initialization result when visible. Always confirm the nine required tools via `tools/list` (the six engine tools for ask, async tasks and review plus inspection, cleanup and workspace status). Check the `worktree_cleanup.merged_only` parameter and `workspace_status` explicitly, even if the server advertises a newer version.
+
+- **Workspace check** — `workspace_status(repo_path)` reports whether this repository is `idle`, `busy` or `unknown` without starting an engine. Only `idle` permits further direct-edit checks. Fail closed on missing or ambiguous results. Verify target ownership, absence of pending candidates, running or unsettled jobs and Host mutex separately. Recheck under the landing lock before editing.
+
 - **Async detached tasks (preferred)**: `<e>_task_start` (supports optional `allowed_paths` for automatic out-of-scope edit detection), `<e>_task_status` (`wait_sec=0..120`, returns `candidate_digest`, `changed_files`, and `scope_ok`/`out_of_scope_files`), `<e>_task_cancel`
 - **Independent read-only review**: `<e>_review` and detached `<e>_review_start` (`uncommitted`, `base`, `commit`, or `since_snapshot` + optional `instructions` and optional `expected_digest`; binds review receipts to `candidate_digest` and invalidates on mid-review mutation)
 - **Read-only Q&A**: `<e>_ask`
 - **Synchronous worktree task**: `<e>_task` (supports optional `allowed_paths` and returns `candidate_digest` + scope verification)
 - **Read-only candidate inspection**: `candidate_inspect(repo_path, worktree_path)` is available in every mode without `AI_BRIDGE_ALLOW_FULL_ACCESS=1`. It verifies ownership, repository, branch, idle state, and recursion depth, then returns identity, base/HEAD, both digests, changed files/count, ignored new entries/count, and manifest scope fields when present. It runs no engine.
-- **Owned cleanup**: `worktree_cleanup` (plus `codex_worktree_cleanup` compatibility alias when `codex` is enabled). For merged Mode A bridge worktrees, especially after `resume_worktree` creates `refs/ai-bridge-snap/*`, native subagent/human Hosts at `AI_BRIDGE_DEPTH=0` call MCP `worktree_cleanup(repo_path, worktree_path, branch_name, merged_only=True)` under the landing lock: it enforces a clean tree (rejecting `assume-unchanged`/`skip-worktree`), merged ancestry, and ownership, removes only manifest-owned `snapshot_refs`, then runs non-force `git worktree remove` + `git branch -d`. Inside `mcp-full` (`*_land_full_access`, running at `AI_BRIDGE_DEPTH=1` with no MCP access), children leave clean, already-merged bridge worktrees intact (never reading/mutating private bridge state files or calling bridge tools recursively), and after settlement the depth-0 Leader reacquires the landing lock and calls MCP `worktree_cleanup(..., merged_only=True)`. Never blindly delete the whole `refs/ai-bridge-snap/` namespace. Fall back to `git worktree remove <path> && git branch -d <branch>` only for non-bridge/Mode B worktrees or bridge worktrees with no snapshot refs when `worktree_cleanup` is unavailable.
+- **Owned cleanup** — `worktree_cleanup` (also `codex_worktree_cleanup` when Codex is enabled). See [merged worktree cleanup](#merged-worktree-cleanup).
 - **Full-access host landing/verification (DANGEROUS, off by default; `codex` / `claude` only)**: `candidate_approve` (landing only) + `<e>_land_full_access` — exposed **only** when the MCP server is registered with `AI_BRIDGE_ALLOW_FULL_ACCESS=1`. See [Optional Full-Access Host Landing](#optional-full-access-host-landing-dangerous-off-by-default).
 
 `candidate_digest` identifies an exact snapshot, including HEAD and index state. For `base` and `uncommitted` scopes, `content_digest` hashes final changed files relative to the resolved base SHA: paths, deletion markers, file bytes and executable bit, and symlink targets (never their referents). With the same base, it stays identical when unchanged content moves from uncommitted to staged to committed; use `base` inspection after a commit to preserve that base. Commit-only review keeps its existing digest fields. Stats and review verify both digests before/after and invalidate on mutation; review reports `content_digest_before` / `content_digest_after` for content changes.
 
 Stats, task receipts, and inspection also return `ignored_new_entries` (sorted, deduplicated, collapsed ignored directories, capped at 20) and `ignored_new_count` (the full entry count). These are visibility hints: ignored files are outside the content digest. Both digests force Git executable-bit detection even with `core.fileMode=false`. Content inspection rejects symlink parents, nested Git repositories, FIFOs and other special files; replacing a tracked file with a directory records the original as deleted and hashes each new child separately.
 
-### Tool Parameters & v1.5.1 Micro-Rework
+### Merged Worktree Cleanup
+
+Follow the [local Host rules](../../skills/go-work/references/host-local.md#1-local-landing-discipline) for landing and verify.
+
+- A native or human Host at `AI_BRIDGE_DEPTH=0` calls MCP `worktree_cleanup(repo_path, worktree_path, branch_name, merged_only=True)` under the landing lock.
+- `mcp-full` at `AI_BRIDGE_DEPTH=1` has no MCP access. It leaves clean, already-merged bridge worktrees intact and never touches private bridge state files or calls bridge tools recursively.
+- After settlement with `landing_status: landed`, the depth-0 Leader reacquires the landing lock and calls MCP `worktree_cleanup(..., merged_only=True)`. Record the result in Table 4.
+
+The tool checks ownership, merged ancestry and a clean tree, rejecting `assume-unchanged` and `skip-worktree`. Snapshot cleanup is limited to manifest-owned `snapshot_refs`. The `snapshot_oids` mapping binds refs to expected object IDs so a moved ref cannot be treated as the reviewed snapshot. Preserve mismatches for investigation. Never delete the entire snapshot namespace. Merged removal uses non-force Git operations.
+
+### Tool Parameters & v1.6.0 Micro-Rework
 
 All tools reject unknown arguments. Input directories `repo_path`, `cwd`, `worktree_path`, and `resume_worktree` must already exist and be absolute. `worktree_root` must be absolute but is created with mode `0700` if absent, subject to the existing ownership/placement checks. POSIX paths use lossless JSON-safe serialization (`non-utf8:hex:...` for non-UTF-8 paths); `allowed_paths` scope matching uses strict raw bytes, never lossy replacement decoding. Engine calls accept `model` and `reasoning_effort` (Codex) or `effort` (other engines), using the configured engine defaults above; effort values are `low`/`medium`/`high`/`xhigh`. Timeout values below are positive seconds.
 
@@ -108,18 +124,21 @@ All tools reject unknown arguments. Input directories `repo_path`, `cwd`, `workt
 | `<e>_review` / `<e>_review_start` | `cwd` | `model`, effort key; one of `base`, `commit` (7..40 hex SHA), `uncommitted`, `since_snapshot` (default scope: uncommitted); `instructions`, `expected_digest`; `timeout_sec=150` sync / `600` async (max 900); async also accepts `title` |
 | `<e>_task_status` | `job_id` | `wait_sec=0` (0..120) |
 | `<e>_task_cancel` | `job_id` | `graceful=false`, `drain_sec=30` (0..120) |
+| `workspace_status` | `repo_path` | None |
 | `candidate_inspect` | `repo_path`, `worktree_path` | None |
-| `worktree_cleanup` / `codex_worktree_cleanup` | `repo_path`, `worktree_path`, `branch_name` | `merged_only=false`; use `true` for merged Host cleanup; alias exposed only with Codex enabled |
+| `worktree_cleanup` / `codex_worktree_cleanup` | `repo_path`, `worktree_path`, `branch_name` | `merged_only=false`; see [merged worktree cleanup](#merged-worktree-cleanup) for `true`. Alias exposed only with Codex enabled |
 | `candidate_approve` | `repo_path`, `worktree_path`, `expected_digest`, `note` | Full-access opt-in only; note 1..1000 characters |
 | `<e>_land_full_access` | `prompt`, `repo_path` | `model`, effort key; `run_kind="landing"`, `candidate_worktrees`, `expected_digests`, `authorized_actions=[]`, `title`, `timeout_sec=3600` (max 7200); Codex/Claude + full-access opt-in only |
 
 `prompt` is 1..131072 characters; review `instructions` at most 131072; `title` is 1..200. `expected_digest` is `sha256:` plus 64 lowercase hex digits. `job_id` is a 32-character lowercase hex identifier. The workflow explicitly passes its configured Worker timeout (default 1680s); this differs from the bridge API defaults above.
 
-**P0/P1 micro-rework**: pass `resume_worktree` and `expected_digest` together to either task tool. Resume requires an owned, idle candidate on its registered branch, an exact current digest, and no active/unsettled job; it takes an exclusive lease. Omit `base_ref`, `branch_name`, and `worktree_root`; `keep_worktree` must remain true. Omitted `allowed_paths` inherits the manifest; explicit scope cannot widen an existing restriction. A narrower `allowed_paths` enforces `resume_allowed_paths` only on incremental `delta_files`, reporting `delta_out_of_scope_files` / `delta_out_of_scope_count`. The immutable candidate-level `allowed_paths` remains authoritative for full `base_sha..worktree` inspection/approval, so valid initial-round edits outside the narrowed rework slice remain in scope. Resume preserves HEAD and the real index, capturing pre-resume working bytes via a disposable index into `refs/ai-bridge-snap/<key>/<sequence>`. Snapshot creation rejects symbolic refs (including dangling ones), uses `update-ref --no-deref` and a zero-OID expected-old guard to refuse overwrites; removal also checks symbolic refs and uses `--no-deref`.
+**P0/P1 micro-rework**: pass `resume_worktree` and `expected_digest` together to either task tool. Resume requires an owned, idle candidate on its registered branch, an exact current digest, and no active/unsettled job; it takes an exclusive lease. Omit `base_ref`, `branch_name`, and `worktree_root`; `keep_worktree` must remain true. Omitted `allowed_paths` inherits the manifest; explicit scope cannot widen an existing restriction. A narrower `allowed_paths` enforces `resume_allowed_paths` only on incremental `delta_files`, reporting `delta_out_of_scope_files` / `delta_out_of_scope_count`. Check `resume_scope_ok` for the incremental rework boundary. A passing full-scope check alone cannot clear a narrowed-scope violation. The immutable candidate-level `allowed_paths` remains authoritative for full `base_sha..worktree` inspection/approval, so valid initial-round edits outside the narrowed rework slice remain in scope. Resume preserves HEAD and the real index, capturing pre-resume working bytes via a disposable index into `refs/ai-bridge-snap/<key>/<sequence>`. Snapshot creation rejects symbolic refs (including dangling ones), uses `update-ref --no-deref` and a zero-OID expected-old guard to refuse overwrites; removal also checks symbolic refs and uses `--no-deref`.
 
-Save returned `resumed`, `prior_digest`, `prior_content_digest`, `snapshot_ref`, and `snapshot_sha`. Final task results add sorted `delta_files` (first 200) and full `delta_files_count`. Review only the correction via `<e>_review(cwd=..., since_snapshot=<snapshot_ref>, expected_digest=<new candidate_digest>)` or `<e>_review_start(...)`. `since_snapshot` cannot be combined with `base`, `commit`, or even `uncommitted=false`; snapshot format/type/SHA are revalidated before review. Owned incremental reviews bind the candidate digest to its original task base, while reviewing the snapshot delta. Mutations invalidate the review receipt. `worktree_cleanup` automatically removes manifest-owned snapshot refs; an unused resume snapshot is rolled back when no CLI launched and groups are settled.
+Save returned `resumed`, `prior_digest`, `prior_content_digest`, `snapshot_ref`, and `snapshot_sha`. Final task results add sorted `delta_files` (first 200) and full `delta_files_count`. Review only the correction via `<e>_review(cwd=..., since_snapshot=<snapshot_ref>, expected_digest=<new candidate_digest>)` or `<e>_review_start(...)`. `since_snapshot` cannot be combined with `base`, `commit`, or even `uncommitted=false`; snapshot format/type/SHA are revalidated before review. Owned incremental reviews bind the candidate digest to its original task base, while reviewing the snapshot delta. Mutations invalidate the review receipt. For snapshot removal follow [merged worktree cleanup](#merged-worktree-cleanup). An unused resume snapshot is rolled back when no CLI launched and groups are settled.
 
 `<e>_review_start` runs a detached read-only review in `cwd`, creates **zero new worktrees**, returns `mode="review"`, and retains the requested model/effort. It escapes the 150s synchronous RPC budget; use `ai-bridge-wait` then `<e>_task_status`, and `<e>_task_cancel` to stop it. The detached job concurrency cap applies to reviews too.
+
+For detached review results, `review_truncated` flags omitted text and `review_full_chars` reports the original character count. A clipped report cannot establish full coverage. Recover the missing review or record a partial review and inspect the remaining scope.
 
 ### Structured Heartbeat & Graceful Cancel
 
@@ -132,6 +151,8 @@ Detached CLI children receive `AI_BRIDGE_PROGRESS_FILE` and `AI_BRIDGE_PAUSE_FIL
 `<e>_task_cancel(job_id=..., graceful=True, drain_sec=N)` creates a no-follow regular `0600` pause flag and sets `pause_requested`, allowing cooperative scripts/cleanup traps to drain for `N=0..120` seconds (default 30) before the existing ownership-checked SIGTERM → 3s → SIGKILL path. `graceful` defaults to false. Inspect `graceful_cancel` and `graceful_drained`; graceful draining is cooperative and does not guarantee successful work or remote cleanup. Identity uncertainty still refuses automatic signaling; wait for confirmed terminal settlement before touching workspaces.
 
 ### Optional Environment Variables
+
+Substitute `CODEX`, `AGY`, `CLAUDE`, `OPENCODE` or `DEEPSEEK` for `<ENGINE>` in each per-engine setting.
 
 | Variable | Purpose | Default |
 |---|---|---|
@@ -235,6 +256,8 @@ Enable it only on a machine and repositories you trust, by registering the MCP s
 agy mcp add --env AI_BRIDGE_ALLOW_FULL_ACCESS=1 ai-codex -- python3 "$HOME/.local/share/go-work/mcp/ai-bridge-mcp/server.py" --mode codex
 ```
 
+Check `receipt_valid` and `receipt_missing_fields` on landing and verify results. They report whether the summary includes the [16 Host receipt fields](../../skills/go-work/references/host-local.md#4-receipt) and identify missing fields. Require evidence for the reported outcomes even if all fields are present.
+
 **What the bridge enforces in code**
 - Hidden from `tools/list` and refused by `execute` unless `AI_BRIDGE_ALLOW_FULL_ACCESS=1`; repository files, `config.json`, and tool arguments cannot enable it. The server prints a warning on startup.
 - **Landing (`run_kind="landing"`, default)** accepts 1..16 `candidate_worktrees` and the same number of `expected_digests`, in matching order. **Explicit GO receipt per candidate**: after Step 4 review, the Leader calls `candidate_approve(repo_path, worktree_path, expected_digest, note)`. The bridge re-verifies ownership, registered branch, and digest, then stores a `0600` receipt bound to repo, worktree, branch, base, `HEAD`, and `candidate_digest`. Landing refuses candidates without a matching receipt; receipts expire after 24 h and are consumed by one landing (retries need re-approval).
@@ -244,7 +267,7 @@ agy mcp add --env AI_BRIDGE_ALLOW_FULL_ACCESS=1 ai-codex -- python3 "$HOME/.loca
 - Forwards only the minimal environment plus `SSH_AUTH_SOCK` / `SSH_AGENT_PID` and names you list in `AI_BRIDGE_FULL_ACCESS_PASS_ENV`.
 - Writes an audit receipt to the state `logs/` directory (job, engine, model, candidates and digests, authorized actions, start/end `HEAD`, exit status, duration) without the prompt or command output. `ai-bridge-watch` marks these jobs `[FULL-ACCESS]`.
 
-- **Verify / diagnose (`run_kind="verify"`)** uses 0 candidates and 0 `candidate_approve` calls: omit `candidate_worktrees`/`expected_digests` or pass `[]` for both. Nonempty arrays are rejected. Runs detached in the repository root with `mode="verify"`; repository-root concurrency protection and full-access opt-in still apply. Automatic before/after `tracked_tree_snapshot` checks HEAD, branch, index identity/flags, and tracked staged/working changes with executable-bit detection, external diff/textconv disabled, and submodules included. Untracked artifacts (including `local/`) are excluded. `assume-unchanged`/`skip-worktree`, unmerged/special index entries, or an unsafe snapshot fail closed; a post-run mutation sets `ok=False`, `verify_mutation_detected=True` (including snapshot failure), with `head_mutated`, `tracked_tree_mutated`, `pre_verify_head`, `post_verify_head`. The verify contract forbids merge/commit/branch/index/tracked edits and cleanup of unmerged, unowned, or active worktrees. Inside `mcp-full` verify (`AI_BRIDGE_DEPTH=1`), ownership-checked cleanup under the landing lock is restricted to idle, already-merged non-bridge worktrees (merged bridge-owned worktrees are left intact for the depth-0 Leader to remove via MCP `worktree_cleanup(..., merged_only=True)` under a reacquired landing lock after settlement; never touch private bridge state files), without changing target HEAD or tracked state; preserve all required evidence. Tracked docs/harness commits remain separate landing/local commits, never verify exceptions. Detection does not prevent mutation or roll it back, and before/after checks cannot prove no transient mutation occurred. Read status via the wait ladder above, including stage/cancel fields.
+- **Verify / diagnose (`run_kind="verify"`)** uses 0 candidates and 0 `candidate_approve` calls: omit `candidate_worktrees`/`expected_digests` or pass `[]` for both. Nonempty arrays are rejected. Runs detached in the repository root with `mode="verify"`; repository-root concurrency protection and full-access opt-in still apply. Automatic before/after `tracked_tree_snapshot` checks HEAD, branch, index identity/flags, and tracked staged/working changes with executable-bit detection, external diff/textconv disabled, and submodules included. Untracked artifacts (including `local/`) are excluded. `assume-unchanged`/`skip-worktree`, unmerged/special index entries, or an unsafe snapshot fail closed; a post-run mutation sets `ok=False`, `verify_mutation_detected=True` (including snapshot failure), with `head_mutated`, `tracked_tree_mutated`, `pre_verify_head`, `post_verify_head`. The verify contract forbids merge/commit/branch/index/tracked edits and cleanup of unmerged, unowned, or active worktrees. Inside `mcp-full` verify, ownership-checked cleanup under the landing lock is restricted to idle, already-merged non-bridge worktrees. For bridge worktrees follow [merged worktree cleanup](#merged-worktree-cleanup). Preserve all required evidence. Tracked docs/harness commits remain separate landing/local commits, never verify exceptions. Detection does not prevent mutation or roll it back, and before/after checks cannot prove no transient mutation occurred. Read status via the wait ladder above, including stage/cancel fields.
 
 **What it does not enforce**
 - The GO receipt proves the Leader explicitly approved this exact snapshot; it cannot judge whether the Leader's review was thorough.
@@ -279,8 +302,8 @@ Running tests or builds is running the repository's code. For third-party PRs, u
 python3 -m unittest discover -s mcp/ai-bridge-mcp -p 'test_*.py'
 ```
 
-Discovery covers all six suites: `test_bridge.py`, `test_wait.py`, `test_resume_review.py`, `test_stage_verify.py`, `test_watch.py`, and `test_skill_consistency.py`. To run them explicitly from the repository root:
+Discovery covers all seven suites: `test_bridge.py`, `test_wait.py`, `test_resume_review.py`, `test_stage_verify.py`, `test_watch.py`, `test_runner_v160.py`, and `test_skill_consistency.py`. To run them explicitly from the repository root:
 
 ```bash
-(cd mcp/ai-bridge-mcp && python3 -m unittest test_bridge test_wait test_resume_review test_stage_verify test_watch test_skill_consistency)
+(cd mcp/ai-bridge-mcp && python3 -m unittest test_bridge test_wait test_resume_review test_stage_verify test_watch test_runner_v160 test_skill_consistency)
 ```
