@@ -18,7 +18,7 @@ Record once in `AGENTS.md` so Workers and Host-Integrators inherit it: repo-loca
 
 ### Multi-Topic / Multi-AI Repositories
 
-Key local files by topic: `local/handoff-<topic>-YYYYMMDD.md`, `local/<topic>-<phase>.md`, `local/<topic>-criteria.json`, and Mode A branches `ai-bridge/<topic>/<track>` (use a session-qualified `<topic>` when concurrent sessions share a topic). In shared Tables 2–3, edit only your topic's rows and preserve other topics' rows byte-for-byte. Mode B workspace ownership and shared-file/landing locks: [vcs-and-mode-b.md](./vcs-and-mode-b.md) and [host-integrator.md](./host-integrator.md) §1.2. Single-topic repos keep plain names.
+Key local files by topic: `local/handoff-<topic>-YYYYMMDD.md`, `local/<topic>-<phase>.md`, `local/<topic>-criteria.json`, and Mode A branches `ai-bridge/<topic>/<track>` (use a session-qualified `<topic>` when concurrent sessions share a topic). In shared Tables 2–3, edit only your topic's rows and preserve other topics' rows byte-for-byte. Mode B workspace ownership and shared-file/landing locks: [vcs-and-mode-b.md](./vcs-and-mode-b.md) and [host-local.md](./host-local.md) §1. Single-topic repos keep plain names.
 
 ### Cold-Start Initializer
 
@@ -53,48 +53,66 @@ Required for any milestone spanning **>1 round** (optional for 1-round tasks), a
 - **Waivers**: record human-approved waivers as `waived` with reason—never `passing`. Never delete or weaken `criterion` text without user approval.
 - **Rotation & termination**: when all items are fresh `passing` or `waived`, submit a **Milestone Sign-Off Proposal**. Only after **human sign-off**: mark the old Table 5 & criteria archived in Table 4, then either open the next authorized Table 5 or record `No active milestone — awaiting new goal` and stop without inventing a next phase.
 
-## 2. Step 5 Structured Closeout (Conditional 3-Block Skeleton)
+## 2. Step 5 Structured Closeout
 
-Output applicable blocks in strict order. Distinguish **round handoff complete** from **final delivery complete** (requires Host merge & verification receipts—or, for verified Direct-Edit Fast Lane micro-edits, Leader full-surface diff + targeted verification receipts):
+Output applicable blocks in strict order. Always give Block 1. Silently omit inapplicable Blocks 2 and 3. Never print omission notices or internal block labels. Distinguish round handoff from final delivery. Delivery needs Host merge and verification receipts or, for verified Direct-Edit Fast Lane micro-edits, Leader full-surface diff + targeted verification receipts.
 
-- **Block 1** — always required.
-- **Block 2** — emit **only** when unmerged code/worktrees remain outside this session's write/release privileges (e.g., `host_integrator: "manual"` or aborted Host-Integrator) or human-only steps (credentials, physical devices, deploy) remain. Omit when already landed & verified (user-approved direct execution or Step 4.5) or on pure read-only audits.
-- **Block 3** — emit **only** when multi-round milestone or follow-up work remains. Omit when the goal is complete and end with: *"Task complete — no next Leader handoff required."*
+Before writing chat, put the machine audit trail in **Table 4** (`local/master-handoff-YYYYMMDD.md` or the active topic file).
 
-Keep Blocks 2–3 compact in chat: point to named sections in Table 4 (`local/master-handoff-YYYYMMDD.md`, or the active per-topic file) for full checklists, hashes, and exact command lists; retain required first lines, immediate human actions, and Block 3's verbatim perpetual closeout rule.
+- Save the baseline, commit SHAs, job IDs, `candidate_digest`, reviewed `content_digest`, per-track receipts, verification commands/results, scope and drift, outstanding checks and any Host or direct-edit receipts.
+- Record `round_metrics` (`calls_used / cap`, `elapsed`, `rework_count`, `review_p0p1_caught`, `split_conflicts`), before/after measurements, review verdicts and coverage, open P0/P1, logged P2 and proven sandbox limits. Keep unverified checks distinct from broken baselines.
+- Increment `rounds_since_retro` once per normal round. Reset to zero and record `last_retro_summary` only after completed [retro.md](./retro.md). A milestone sign-off, timeout, blocker, avoidable friction, major model upgrade or `rounds_since_retro >= 5` permits one short retro suggestion in Block 1.
 
-### Block 1 — 【Plain-Language Summary / 简明汇报】
+### Block 1 — Plain-Language Summary / 面向人类
 
-Open with exactly **3 lines — Human Action Header**:
+Write in the user's language with no forced English labels. Make it scannable in **10 seconds**.
+
+1. Explain what finished and the core outcome in **3–5 plain-language bullets**. Say what was actually verified, landed or released.
+2. State risks or open issues needing attention, or “None” in the user's language.
+3. Tell the user what to do right now in **one clear sentence**. If nothing is needed, say so.
+
+Link to Table 4 exactly once when active. Never create a table or invent a link for a chat-only audit. **Never dump machine audit trails into Block 1**. No 40-character commit SHAs, `job_id` values, `candidate_digest` strings, raw metrics, per-track receipts or wide four-column per-track tables.
+
+When all waves, verification and landing are complete and only human milestone sign-off remains, offer sign-off here in the user's language. Say “You can reply right here in this session to sign off and archive” or “直接在本会话回复确认，即可签收并归档。” Never require a new session for sign-off. Omit both prompts in this case. Archive only after explicit human confirmation.
+
+### Block 2 — Privileged Host Landing Prompt / 宿主收尾
+
+Only when unmerged code or worktrees await landing outside this session's privileges, a Host aborted with work outstanding, or human-only operational steps remain. Skip completed steps. Omit for landed and verified work with no remaining operations, and for pure read-only audits.
+
+Above the copyable prompt, give a **one-line note in the user's language** explaining why and where to paste it. For example, “The changes passed review, but this session cannot merge them. Paste the prompt below into a privileged terminal session.”
+
+Inside the prompt, start with a mutex warning to avoid parallel cleanup or reset in the Leader window. Point to named Table 4 sections for the checklist and require the [host-local.md](./host-local.md) §4 receipt. Keep chat short. Include the following in Table 4.
+
+- Applicable [host-local.md](./host-local.md) §1 rules verbatim, including merged bridge cleanup. For Tier-R only add [host-remote.md](./host-remote.md) safeguards.
+- Workspace paths, branches, disjoint directories, reviewed digests, re-approval per [host-local.md](./host-local.md) §3, ignored outputs and target-branch drift commits.
+- Exact native checks per track including former `[sandbox-boundary]` suites, mandatory post-merge joint verification, manifest updates and review of all integration edits.
+- Git commit per branch and merge, or SVN update, serialized add/remove, status, changelist diff, any clone patches and commit. Apply [vcs-and-mode-b.md](./vcs-and-mode-b.md) ownership checks. Include authorized deploy/device steps, safety redlines and tracked Tables 2–3 updates with actual receipts.
+
+### Block 3 — Next Leader Handoff Prompt / 下一任总控接力
+
+**Silently omit Block 3** if any of these conditions holds, even if a handoff would otherwise qualify.
+
+- The Active Milestone is `No active milestone — awaiting new goal`.
+- A single-round task or `/go-work retro` completed cleanly.
+- Only human milestone sign-off remains. Invite the user to reply right here in this session to sign off and archive.
+- The repo is just waiting for an external event, such as an upstream release.
+
+In these cases, save state to Table 4 and end Block 1 with a concise plain-language completion note. For example, “Task complete. I saved the current state in Table 4.” If waiting, name the event or invite sign-off here.
+
+Otherwise, **emit Block 3 only when** (a) an incomplete Active Milestone requires handoff to a fresh session due to `call_cap`, approaching context compaction, a hard blocker or a user stop, or (b) unmerged or active in-flight tracks remain for the next Leader to continue.
+
+Use only a **5–10 line delta-context pointer**. Line 1 (`/go-work`) loads `SKILL.md` automatically, so leave standard workflow instructions out. Fill in the values, use the actual Table 4 path (`local/handoff-<topic>-YYYYMMDD.md` for an active topic) and omit the tracks line if none remain. Give just one top priority for the next round.
+
+Place a one-line note in the user's language immediately above the copyable box. Use plain language a new user can follow, as in this example.
+
+The task isn't finished yet. Open a fresh session and paste the prompt below to continue.
+
 ```text
-Finished & verified: <outcome and evidence>
-Human action now: <decision/action or None>
-Next step: <next action>
+/go-work
+Repo <path> | Target branch <branch> | Current baseline SHA <sha>
+Table 4 → local/master-handoff-YYYYMMDD.md
+Unmerged or active tracks → <tracks>
+Next round's top priority → <one action>
+rounds_since_retro=<count> | last_retro_summary=<summary>
+Follow SKILL.md Step 5 closeout rules.
 ```
-
-- Baseline & `round_metrics` (`calls_used / cap`, `elapsed`, `rework_count`, `review_p0p1_caught`, `split_conflicts`).
-- Per-track summary: root cause/change, before → after numbers, scope check (`scope_ok` / `out_of_scope_files`), review verdict (Leader primary + `Full` vs `Scoped/Partial` independent review if run, bound `candidate_digest`, acceptance completeness, P0/P1 status, logged P2), and explicit unverified boundaries (verified `[sandbox-boundary]` limits tagged clearly, never as broken baselines).
-- Delivery state note (round handoff vs single-round complete vs landed with receipts).
-- Host-Integrator or direct landing receipts if landed this session.
-- Optional 1-line `/go-work retro` nudge when triggered (milestone sign-off, timeout/blocker/avoidable friction, `rounds_since_retro >= 5`, or major model upgrade; increment `rounds_since_retro` by +1 once per normal round closeout, and reset to `0` + record `last_retro_summary` only after completed [retro.md](./retro.md)).
-
-### Block 2 — 【Privileged Host Landing Prompt / 宿主收尾 Prompt】
-*(Omit steps already executed directly with user approval.)*
-
-1. **First line (mutex warning)**: *"While running Host Landing (Block 2), do not execute parallel cleanup or reset commands in the original Leader window."*
-2. **Landing discipline**: store applicable VCS items of [host-integrator.md](./host-integrator.md) §1 verbatim in Table 4; point there in chat and require the HI §4 receipt.
-3. **Track checklist**: workspace paths, branches, disjoint dirs, verified `candidate_digest` + Step 4 `content_digest` when present (re-approval: HI §3), unexpected `ignored_new_count`/`ignored_new_entries` (HI §1.4), and target-branch **base-drift commits** (`git -C <repo_root> log --oneline <base_sha>..<target_ref>` / `svn log`).
-4. **Verification**: exact per-track native commands (covering former `[sandbox-boundary]` suites) + **mandatory post-merge joint verification** (shared manifest updates, cross-module build/tests, and explicit review/verification of any integration edits beyond reviewed candidates).
-5. **Landing & cleanup**: Git (commit per branch, merge, non-force `push`, merged cleanup per the rules below) or SVN (`svn update`, serialize `svn add/rm`, verify `svn status`/`svn diff --cl <track>`, apply patches from clones if used, `svn commit`, clean extra clones/snapshots). Unmerged/discarded worktrees use Mode A `worktree_cleanup` or Mode B ownership-checked discard ([vcs-and-mode-b.md](./vcs-and-mode-b.md)).
-   For merged Mode A bridge worktrees, especially after `resume_worktree` creates `refs/ai-bridge-snap/*`, Hosts use `worktree_cleanup(repo_path, worktree_path, branch_name, merged_only=True)`: it enforces a clean tree, merged ancestry, and ownership, removes only manifest-owned `snapshot_refs`, then runs non-force `git worktree remove` + `git branch -d`. Never blindly delete the whole `refs/ai-bridge-snap/` namespace. Fall back to `git worktree remove <path> && git branch -d <branch>` only for non-bridge/Mode B worktrees or worktrees with no snapshot refs.
-6. **Deploy/device checklist**, project safety redlines, and refresh of tracked Tables 2–3 (`docs/CURRENT-STATUS.md`, `docs/TODO.md`) with actual receipts.
-
-### Block 3 — 【Next Leader Handoff Prompt / 下一任总控接力 Prompt】
-
-1. First line: `/go-work`, followed by instruction to follow `go-work` (load config, auto-select Mode A/B, discover VCS root & target branch dynamically).
-2. Next-round priorities and a Table 4 section pointer for updated baseline, VCS root/target branch, exact 5-table read list (incl. Table 5 & `criteria.json`), and VCS baseline command.
-3. Pending Host-landing tracks in Table 4 (so next Leader verifies receipts before dispatching overlapping/dependent work).
-4. Requirements: confirm unclear mission, vertical-slice decompose, ask once for cumulative session `call_cap` before dispatching (no per-wave reset; stop early → Step 4; escalate unresolved blockers), carry `rounds_since_retro` & `last_retro_summary`, and apply full-surface + risk-triggered second review (P0/P1 gate, log P2, default max 1 rework).
-5. **Handoff subtraction (no workaround inheritance)**: before emitting Block 3, actively prune obsolete, superseded, or friction-prone temporary workarounds and ad-hoc test mechanics; carry forward only still-valid goals, architectural facts, and safety boundaries so last round's patches never harden into permanent requirements.
-6. **Carry this conditional closeout rule forward verbatim**:
-   > Before ending this session, refresh Table 4 (if active) and output the applicable closeout blocks in strict order: always output **(1) Plain-Language Summary**; emit **(2) Privileged Host Landing Prompt** only when unmerged code/worktrees await landing outside this session's privileges (or a Host-Integrator aborted) or human-only steps remain (omit if already landed & verified directly with user approval or via Step 4.5 Host-Integrator, or on pure read-only audits); emit **(3) Next Leader Handoff Prompt** whenever multi-round or follow-up work remains—carrying this exact conditional closeout rule forward verbatim into Block 3 for perpetual handoff—or omit Block 3 and state *"Task complete — no next Leader handoff required."* when the goal is complete.

@@ -1,0 +1,94 @@
+# Local Host Integration (HL)
+
+Read for Step 4.5 and Block 2. Include applicable §1 rules verbatim in the Host dispatch or Table 4 landing checklist. Load [host-remote.md](./host-remote.md) only for Tier-R runs.
+
+## 1. Local Landing Discipline
+
+1. **Mutex** — During landing or verify the Leader touches neither candidates nor the target branch. No parallel cleanup or reset.
+2. **Landing lock & checkout ownership** — For Mode A and Mode B, locate the shared main root with `git worktree list --porcelain` (SVN uses the shared integration root). Check that `local/` is ignored and untracked. Use the canonical SHA-256 slug rule in [vcs-and-mode-b.md](./vcs-and-mode-b.md) §3.
+   - Acquire `<main-repo-root>/local/locks/landing-<target-branch-slug>.lock` by atomic `mkdir` across topics and sessions. Never mix `flock` and `mkdir` on the same resource. Publish an `owner` file by temp file + rename inside the lock with session, topic/track, job/PID, target checkout, timestamp and unique ownership token.
+   - Under lock, recheck HEAD, drift and checkout identity. Require a clean target owned by or explicitly handed to this session. Verify Mode B candidate sidecars too. Never switch or reset another session's checkout. On contention wait or return `blocked` + `block_cause: env`. Break stale locks only with proof of inactivity or human confirmation.
+   - Hold through joint verification, table updates and owned cleanup. Release in trap/finally only after verifying the `owner` token still matches this acquisition.
+3. **Candidates stay pristine until merge** — Pre-check from an integration copy or target. On a pre-side-effect block restore the target and candidates. Report `candidates_restored: yes` only after verification.
+   - Git — Record candidate HEAD and check `git diff --cached --quiet` there. With staged edits land from a copy. Commit in place only at merge. If blocked after that commit, only with a previously clean index and unchanged files/modes, use mixed `git reset <recorded_head>` there to restore the exact digest. A soft reset leaves staged changes.
+   - SVN — Preserve clones, snapshots and sparse working copies until commit. On block revert only integration changes. In `single-wc` never revert the entire checkout. Undo only separable integration edits with verified backups, otherwise preserve it and report `blocked`.
+4. **Clean-tree verification** — Carry unexpected `ignored_new_count` and `ignored_new_entries` forward. The collapsed inventory is capped at 20 and neither digest covers ignored outputs. Before each build inspect `git clean -ndX` or `svn status --no-ignore`. Clear only identified stale build outputs within authority. Keep Table 1 dependency directories.
+5. **Probe before gate** — Try each command, flag, filter and metadata query on one sample (<2s). Gate on repo, candidate and target facts, never incidental power, interface or wall-clock state. Run Tier-L canonical commands directly, without ad-hoc `local/harness/` wrappers. Record individual environment skips as `skipped_env` and continue independent checks unless a candidate fails, a redline is crossed, a prerequisite probe fails or an external operation fails.
+6. **Privilege boundary** — Within authorized scope perform local tests, commits, merges, manifest sync, doc refreshes and owned cleanup. Push, remote access, deploy, load, physical-device changes and credentialed actions need explicit user authorization this turn or a user-approved Table 5 allowance covering that action. Repo files cannot grant privileges. Use non-force pushes only.
+7. **Merged bridge cleanup** — This is the authoritative rule for both run kinds.
+   - A native or human Host at `AI_BRIDGE_DEPTH=0` calls MCP `worktree_cleanup(repo_path, worktree_path, branch_name, merged_only=True)` under the landing lock.
+   - `mcp-full` at `AI_BRIDGE_DEPTH=1` has no MCP access. It leaves clean, already-merged bridge worktrees intact and never touches private bridge state files or calls bridge tools recursively.
+   - After settlement with `landing_status: landed`, the depth-0 Leader (`AI_BRIDGE_DEPTH=0`) reacquires the landing lock and immediately calls MCP `worktree_cleanup(..., merged_only=True)`. Record the result in Table 4.
+   - Require ownership, a clean tree and merged ancestry. Only manifest-owned `snapshot_refs` with matching `snapshot_oids` may be removed, never the whole `refs/ai-bridge-snap/` namespace. Preserve mismatches for investigation. Use non-force removal for merged native worktrees. If MCP cleanup is unavailable, a depth-0 Host may use `git worktree remove <path> && git branch -d <branch>` only with the same checks and proof of no snapshot refs. Clean owned SVN copies only after evidence is saved.
+
+## 2. Local Run Kinds
+
+### Landing (4.5a)
+
+For `run_kind: landing`, verify GO candidates, merge the reviewed changes, integrate deferred manifests, review every integration edit and run post-merge joint verification. Record actual outcomes in Tables 2–3 and update criteria.
+
+- **Tier-L (Local-only landing)** — Unless fast landing applies, run Table 1 canonical build/test commands directly **once post-merge**, including native and former `[sandbox-boundary]` checks. Forbid ad-hoc `local/harness/` wrapper scripts. Skip duplicate pre-merge full suites on an undrifted base with passing Step 4 evidence.
+- **Docs-only / retro / devtools fast landing** — Use this Tier-L path when changes are limited to docs (including a single report), standalone `devtools/` helper scripts or `AGENTS.md` updates, including those from `/go-work retro`. Require **0 business-runtime and 0 existing test-suite diff** across the entire landing.
+  - Run only each new or edited script's `--self-test` and targeted doc/link/contract checks for affected files as post-merge joint verification. Never re-run slow full regression suites. Record the zero-diff proof and results.
+  - The Host-Integrator must never hand-write `unittest` stdout regex parsers. Use the process exit code and native final summary line directly.
+- For an authoritative custom release playbook or non-standard multi-worktree layout, explicitly follow the repo's documented playbook/layout, preferring a native subagent or Block 2 manual handoff if generic `mcp-full` cannot use it. Preserve the privilege boundary.
+- **Tier-R** — For remote, multi-host, load, deploy or physical-device operations, also follow [host-remote.md](./host-remote.md) §§1–4. Verify the merged build before authorized packaging, installation or deployment.
+
+### Verify / diagnose (4.5b)
+
+- `run_kind: verify` works without prior landing. Budget **1 `call_cap`, 0 `max_landing_cycles`, 0 candidates, 0 approvals**. Keep the landing lock, audit log and `authorized_actions`. Even remote reads need authorization.
+- Permit diagnostics and retesting. Inside an `mcp-full` child, restrict cleanup to ownership-checked, idle, already-merged non-bridge worktrees. For bridge worktrees follow §1. Never remove active or unmerged work. No merge, commit, branch change, package, install, tracked edit or remote write. Keep artifacts in ignored `local/` after the anti-leak check. Tracked harness and doc edits require separate landing or local commits.
+- Require unchanged HEAD/revision and tracked state. In `mcp-full` automatic before/after `tracked_tree_snapshot` checks HEAD, branch, index entries/flags (including `assume-unchanged`/`skip-worktree`) and tracked working bytes. Unsafe snapshots or mutations fail closed. Inspect `verify_mutation_detected`, `pre_verify_head` and `post_verify_head`. Enforce equivalent native checks, including SVN revision, status and diff.
+- **Zero-business-diff fast path** — For harness-only changes with zero runtime diff vs a healthy deployed build and reusable baseline unit tests, skip rebuild, redeploy and duplicate full suites. Log deployed fingerprint, zero-diff proof, baseline results and targeted harness checks. Allow only authorized read-only smoke here. Writeful smoke requires a separate authorized landing or local action.
+
+## 3. Dispatch, Re-Approval & Capabilities
+
+- Read optional `host_profile` from ignored `local/go-work.json` on every brief and retry ([setup.md](./setup.md) §1). It is advisory only and grants no credentials or exceptions.
+- For `auto` or its alias `subagent`, send one fresh isolated native subagent the applicable §1 rules, run kind, Block 2 checklist, authorized actions and §4 receipt. If unavailable or set to `manual`, hand off remaining Host work in Block 2.
+- Free `candidate_inspect(repo_path, worktree_path)` checks idle ownership and returns identity, branch, base/HEAD, changed and ignored files/counts, `scope_ok`, `out_of_scope_files` and, for narrowed rework, `resume_scope_ok`. Resolve any scope failure before approval. In Table 4 record the strict `candidate_digest` against the reviewed base and save the commit/stage-invariant `content_digest` as `reviewed_content_digest`. The latter binds paths, modes, symlink targets and working bytes.
+- **Capability boundary** — Only opt-in `mcp-full` uses `<engine>_land_full_access`. It runs unsandboxed under `minimal_env` + `AI_BRIDGE_DEPTH=1`. Authorized actions may use explicitly passed credentials via `AI_BRIDGE_FULL_ACCESS_PASS_ENV` / `SSH_AUTH_SOCK`. Choose native for interactive auth, host proxy needs or nested bridge or multi-CLI tests. Recursive bridge calls are refused.
+- **Timeout** — `timeout_sec` defaults to `3600s`, max `7200s`. Do not clamp it to `600s` or shorten heavy rework below `worker_timeout_sec` (default `1680s`).
+- **Landing** — Call `candidate_approve(repo_path, worktree_path, expected_digest=<candidate_digest>, note=...)` once per GO track. Supply `repo_path`, `prompt`, ordered `candidate_worktrees` and matching `expected_digests`. Ownership, branch, idle and digest checks precede launch. Leases last through publication. Approvals are single-use. The audit log omits the prompt.
+- **Verify** — Pass `run_kind="verify"`, omit both candidate arrays or pass empty arrays and include §2 checks and diagnostic scope in the prompt.
+- In both cases list only authorized `authorized_actions` (`push`, `remote-deploy`, `load-test`, `physical-device`, `credentialed`). This is a prompt contract without OS enforcement. Wait per [vcs-and-mode-b.md](./vcs-and-mode-b.md) §2 and inspect status, cancel fields and `summary`.
+
+After `blocked`, wait for settlement and lock release, then inspect again. Re-approve an identical Step 4 digest directly. For drift solely from commit/stage state with `inspect.content_digest == reviewed_content_digest` and the same base, document equality and re-approve with `expected_digest=inspect.candidate_digest` without paid review. On drift with missing or different content evidence, or any other change, inspect and re-review before approval.
+
+## 4. Receipt
+
+Return at most 20 lines without raw logs. Check the automatic `receipt_valid` flag and `receipt_missing_fields` list. Resolve incomplete receipts before claiming success. Field presence alone cannot prove acceptance.
+
+```text
+landing_status: landed | blocked | rolled_back | remote_failed
+acceptance_verdict: pass | partial | fail | n/a
+block_cause: candidate | harness | env | n/a
+remote_side_effects: none | <list>
+run_kind: landing | verify
+new_base_sha: <commit-or-revision; unchanged for verify>
+merged_tracks: <track list + cleanup confirmed | cleanup deferred to depth-0 Leader | n/a>
+candidates_restored: yes | no | n/a
+shared_manifest_sync: <updated & verified | n/a>
+checks: <id=pass|fail|skipped_env with counts, incl. former [sandbox-boundary]>
+harness_fixes: <0 | n + one line each>
+key_metrics: <before -> after throughput/latency/memory highlights>
+artifact_paths: <pprof / load-log / report paths if any>
+harness_source: <canonical path + version/hash>
+docs_updated: <landing: docs/CURRENT-STATUS.md, docs/TODO.md, criteria.json; verify: local/ only>
+blockers_or_anomalies: <none | exact blocker needing Leader or human decision>
+```
+
+`landing_status` describes integration and operational health. A pre-side-effect block requires target restoration and `remote_side_effects: none`. Healthy integration or unchanged successful verification is `landed`. Record missed acceptance targets independently as `acceptance_verdict: fail`.
+
+## 5. Accounting
+
+Initialize `max_landing_cycles` from the confirmed startup budget per [setup.md](./setup.md) §1. Each Host run costs one call.
+
+| Outcome | Landing cycles | Premerge retries | Next action |
+|---|---|---|---|
+| `landed` on landing, any verdict | +1 | — | Sign-off proposal, diagnosis, new fix cycle or human decision |
+| `blocked` + `candidate` | — | +1 per batch | Step 4 fix up to `max_premerge_retries`, then human |
+| `blocked` + `env` or `harness` | — | — | Track causes and pre-business aborts |
+| `rolled_back` or `remote_failed` | — | — | Stop immediately, ZERO retries, escalate with outstanding cleanup |
+| Verify / diagnose | — | — | Report findings, apply the same failure stops |
+
+**Same-cause equivalence key** — Normalize `fault_id + phase` to the same concrete underlying fault at the same workflow phase, independent of diagnostic wording. Omit secret values. Two consecutive matching keys → human. Reset only on human intervention or clean progress past that phase. Different faults still count toward the circuit breaker for Tier-R. See [host-remote.md](./host-remote.md) §4.

@@ -1,13 +1,17 @@
-"""Read-only Skill/code/release consistency checks (Python 3.9+ stdlib).
+"""Offline Skill/code/release checks for Python 3.9+.
 
-Paths are relative to this file, never the invocation directory. Bridge constants
-are inspected with ASTs: no bridge imports, Git commands, subprocesses, runtime
-state, network, temporary files, or environment changes are needed.
+Inspect source without importing the bridge. Only the lock test launches
+subprocesses, using an owned temporary directory and no repository state.
 """
 import ast
 import hashlib
+import json
 from pathlib import Path
 import re
+import subprocess
+import sys
+import tempfile
+import time
 import unittest
 from urllib.parse import unquote, urlsplit
 
@@ -19,26 +23,18 @@ EXPECTED_LAYOUT = {
     'SKILL.md',
     'references/setup.md',
     'references/handoff-and-tables.md',
-    'references/host-integrator.md',
+    'references/host-local.md',
+    'references/host-remote.md',
     'references/vcs-and-mode-b.md',
     'references/retro.md',
 }
-LINK_RE = re.compile(r'\[[^\]\n]+\]\(([^)\n]+)\)')
+LINK_RE = re.compile(
+    r'\[[^\]]*\]\(\s*(<[^>]+>|(?:[^()\s]|\([^()\s]*\))+)(?:\s+["\'][^"\']*["\'])?\s*\)'
+    r'|^[ \t]{0,3}\[[^\]]+\]:[ \t]*(<[^>]+>|\S+)', re.MULTILINE,
+)
 FENCE_RE = re.compile(
     r'^[ \t]*```([\w-]*)[ \t]*\n(.*?)^[ \t]*```[ \t]*$',
     re.MULTILINE | re.DOTALL,
-)
-CLOSEOUT_RULE = (
-    'Before ending this session, refresh Table 4 (if active) and output the applicable '
-    'closeout blocks in strict order: always output **(1) Plain-Language Summary**; '
-    'emit **(2) Privileged Host Landing Prompt** only when unmerged code/worktrees '
-    "await landing outside this session's privileges (or a Host-Integrator aborted) "
-    'or human-only steps remain (omit if already landed & verified directly with '
-    'user approval or via Step 4.5 Host-Integrator, or on pure read-only audits); '
-    'emit **(3) Next Leader Handoff Prompt** whenever multi-round or follow-up work '
-    'remains—carrying this exact conditional closeout rule forward verbatim into '
-    'Block 3 for perpetual handoff—or omit Block 3 and state '
-    '*"Task complete — no next Leader handoff required."* when the goal is complete.'
 )
 
 
@@ -67,20 +63,123 @@ def _constant_values(filename, names):
     return {name: value(assignments[name]) for name in names}
 
 
-def _section(text, number):
-    matches = re.findall(
-        r'^##[ \t]+' + str(number) + r'\.[^\n]*\n(.*?)(?=^##[ \t]|\Z)',
-        text, re.MULTILINE | re.DOTALL,
-    )
+def _body(text, heading, level=2):
+    """Select one heading's contents, including only its own subheadings."""
+    pattern = (r'^#{%d}[ \t]+' % level + re.escape(heading)
+               + r'(?=\s|$)[^\n]*\n(.*?)(?=^#{1,%d}[ \t]|\Z)' % level)
+    matches = re.findall(pattern, text, re.MULTILINE | re.DOTALL)
     if len(matches) != 1:
-        raise AssertionError('Expected one ## {}. section; found {}'.format(number, len(matches)))
+        raise AssertionError(f'Expected one {heading!r} section, found {len(matches)}')
     return matches[0]
 
 
-def _link_path(raw):
-    # Allow Markdown angle-bracket destinations and optional quoted link titles.
-    raw = raw.strip()
-    return raw[1:raw.index('>')] if raw.startswith('<') else raw.split()[0]
+def _section(text, number):
+    return _body(text, f'{number}.')
+
+
+def _flow(text):
+    """Treat soft wraps, list indentation and inline emphasis as presentation."""
+    return ' '.join(text.replace('`', '').replace('**', '').split())
+
+
+def _numbered(text):
+    return [(int(number), _flow(body)) for number, body in re.findall(
+        r'^[ \t]*(\d+)\.[ \t]+(.*?)(?=^[ \t]*(?:\d+\.|[-#])[ \t]+|\Z)',
+        text, re.MULTILINE | re.DOTALL)]
+
+
+def _anchors(text):
+    # GitHub-style ATX headings, including Unicode text and duplicate suffixes.
+    anchors = set()
+    for title in re.findall(r'^#{1,6}[ \t]+(.+)$', FENCE_RE.sub('', text), re.MULTILINE):
+        title = LINK_RE.sub(lambda m: m[0].split(']')[0].lstrip('['), title)
+        base = re.sub(r'[^\w -]', '', title.strip().lower()).replace(' ', '-')
+        slug, suffix = base, 0
+        while slug in anchors:
+            suffix += 1
+            slug = f'{base}-{suffix}'
+        anchors.add(slug)
+    return anchors
+
+
+def _links(text):
+    for match in LINK_RE.finditer(FENCE_RE.sub('', text)):
+        raw = (match[1] or match[2]).strip('<>')
+        target = urlsplit(raw)
+        if not target.scheme and not target.netloc:
+            yield unquote(target.path), unquote(target.fragment), match
+
+
+def _environment_names(text, engines):
+    names = set(re.findall(r'\bAI_BRIDGE_[A-Z0-9_]+\b', text))
+    for suffix in re.findall(r'AI_BRIDGE_<ENGINE>_([A-Z0-9_]+)', text):
+        names.update(f'AI_BRIDGE_{engine.upper()}_{suffix}' for engine in engines)
+    return names
+
+
+# Each child must contend on the parent's initial lock before the run starts.
+# Use the same directory and publish/verify a fresh owner token per acquisition.
+PYTHON_WORKER = r"""
+import sys
+import time
+from pathlib import Path
+
+worker, lock_name, rounds = sys.argv[1:]
+lock = Path(lock_name)
+counter = Path('counter')
+for i in range(int(rounds)):
+    token = f'{worker}-{i}'
+    while True:
+        try:
+            lock.mkdir()
+            break
+        except FileExistsError:
+            if i == 0:
+                Path(worker + '.ready').touch()
+            time.sleep(0.002)
+    temp = lock / 'temp'
+    owner = lock / 'owner'
+    temp.write_text(token)
+    temp.replace(owner)
+    try:
+        value = int(counter.read_text())
+        time.sleep(0.001)
+        temp.write_text(f'{value + 1}\n')
+        temp.replace(counter)
+    finally:
+        if owner.read_text() != token:
+            raise RuntimeError('owner changed')
+        owner.replace(worker + '.released')
+        lock.rmdir()
+"""
+
+SHELL_WORKER = r"""
+set -eu
+worker=$1 lock=$2 rounds=$3
+i=0
+release() {
+    IFS= read -r actual < "$lock/owner"
+    [ "$actual" = "$token" ] || exit 2
+    mv "$lock/owner" "$worker.released"
+    rmdir "$lock"
+}
+while [ "$i" -lt "$rounds" ]; do
+    token=$worker-$i
+    until mkdir "$lock" 2>/dev/null; do
+        if [ "$i" -eq 0 ]; then : > "$worker.ready"; fi
+        sleep 0.005
+    done
+    printf '%s\n' "$token" > "$lock/temp"
+    mv "$lock/temp" "$lock/owner"
+    trap release 0
+    IFS= read -r count < counter
+    printf '%s\n' "$((count + 1))" > "$lock/temp"
+    mv "$lock/temp" counter
+    trap - 0
+    release
+    i=$((i + 1))
+done
+"""
 
 
 class SkillConsistencyTests(unittest.TestCase):
@@ -94,31 +193,43 @@ class SkillConsistencyTests(unittest.TestCase):
         cls.skill = cls.documents['SKILL.md']
         cls.setup = cls.documents['references/setup.md']
         cls.handoff = cls.documents['references/handoff-and-tables.md']
-        cls.host = cls.documents['references/host-integrator.md']
+        cls.host = cls.documents['references/host-local.md']
+        cls.remote = cls.documents['references/host-remote.md']
         cls.vcs = cls.documents['references/vcs-and-mode-b.md']
         cls.readmes = {
             name: (ROOT / name).read_text(encoding='utf-8')
             for name in ('README.md', 'mcp/ai-bridge-mcp/README.md')
         }
+        cls.bridge = cls.readmes['mcp/ai-bridge-mcp/README.md']
+        cls.markdown = {SKILL_DIR / name: text for name, text in cls.documents.items()}
+        cls.markdown.update({ROOT / name: text for name, text in cls.readmes.items()})
         cls.server = _constant_values(
             BRIDGE_DIR / 'server.py', ('RECEIPT_FIELDS', 'LAND_CONTRACT', 'VERIFY_CONTRACT'),
         )
         cls.models = _constant_values(BRIDGE_DIR / 'runner.py', ('DEFAULT_MODELS',))['DEFAULT_MODELS']
 
-    def test_modular_six_file_layout(self):
+    def assertClauses(self, text, *clauses):
+        prose = _flow(text)
+        for clause in clauses:
+            self.assertIn(_flow(clause), prose, f'Missing clause: {clause}')
+
+    def test_modular_seven_file_layout(self):
         self.assertEqual(set(self.documents), EXPECTED_LAYOUT)
+        for obsolete in ('host-integrator.md', 'workflow-templates.md'):
+            self.assertFalse((SKILL_DIR / 'references' / obsolete).exists())
+        self.assertEqual({Path(path).name for path, _, _ in _links(self.skill)},
+                         {Path(path).name for path in EXPECTED_LAYOUT - {'SKILL.md'}})
 
-    def test_obsolete_reference_is_absent(self):
-        self.assertFalse((SKILL_DIR / 'references/workflow-templates.md').exists())
+    def test_legacy_names_and_stale_pins_are_absent(self):
+        for path, text in self.markdown.items():
+            with self.subTest(document=path):
+                self.assertNotRegex(text, r'(?i)workflow-templates|ask-matt|mattpocock|'
+                                          r'host-integrator\.md|\bv1\.(?:5\.[01]|4\.2)\b')
 
-    def test_legacy_names_are_absent(self):
-        for name, text in sorted(dict(self.documents, **self.readmes).items()):
-            for forbidden in ('workflow-templates', 'ask-matt', 'mattpocock'):
-                with self.subTest(document=name, forbidden=forbidden):
-                    self.assertNotIn(forbidden, text.casefold())
-
-    def test_skill_byte_budget(self):
-        self.assertLessEqual((SKILL_DIR / 'SKILL.md').stat().st_size, 25000)
+    def test_skill_byte_and_line_budgets(self):
+        self.assertLessEqual((SKILL_DIR / 'SKILL.md').stat().st_size, 19000)
+        for line in FENCE_RE.sub('', self.skill).splitlines():
+            self.assertLessEqual(len(line), 650, line[:70])
 
     def test_snyk_supply_chain_zero_triggers(self):
         forbidden = (
@@ -127,60 +238,51 @@ class SkillConsistencyTests(unittest.TestCase):
             'pip install', 'npm install', 'npx ',
         )
         for name, text in sorted(self.documents.items()):
+            normalized = re.sub(r'\s+', ' ', text.casefold())
             for trigger in forbidden:
                 with self.subTest(document=name, trigger=trigger):
-                    self.assertNotIn(trigger, text.casefold())
+                    self.assertNotIn(trigger, normalized)
 
-    def test_relative_markdown_links_stay_inside_repository_and_exist(self):
-        checked = 0
-        for name, text in sorted(self.documents.items()):
-            for match in LINK_RE.finditer(text):
-                target = urlsplit(_link_path(match[1]))
-                if target.scheme or target.netloc or not target.path:
-                    continue
-                with self.subTest(document=name, link=match[0]):
-                    resolved = (SKILL_DIR / name).parent.joinpath(unquote(target.path)).resolve()
-                    try:
-                        resolved.relative_to(ROOT)
-                    except ValueError:
-                        self.fail('Link escapes repository root: {}'.format(match[0]))
-                    self.assertTrue(resolved.is_file(), 'Missing file: {}'.format(resolved))
-                checked += 1
-        self.assertGreater(checked, 0, 'No relative Markdown links found')
+    def test_relative_markdown_links_and_fragments(self):
+        for path, text in self.markdown.items():
+            for destination, fragment, match in _links(text):
+                with self.subTest(document=path, link=match[0]):
+                    target = (path.parent / destination).resolve() if destination else path
+                    self.assertIn(ROOT, target.parents, 'Link escapes repository')
+                    self.assertTrue(target.is_file(), f'Missing file: {target}')
+                    if fragment:
+                        self.assertIn(fragment, _anchors(target.read_text(encoding='utf-8')))
 
-    def test_hi_section_and_landing_item_references(self):
-        headings = set(re.findall(r'^##[ \t]+(\d+)\.', self.host, re.MULTILINE))
-        items = set(re.findall(r'^(\d+)\.[ \t]', _section(self.host, 1), re.MULTILINE))
-        references = re.findall(r'\bHI\s+§(\d+)(?:\.(\d+))?', self.skill)
-        self.assertTrue(references, 'No numbered HI references found')
-        for section, item in references:
-            with self.subTest(section=section, item=item):
-                self.assertIn(section, headings)
-                if item:
-                    self.assertEqual(section, '1', 'HI list items belong to §1')
-                    self.assertIn(item, items)
+    def test_numbered_section_references_and_ranges(self):
+        for path, text in self.markdown.items():
+            for dest, _, match in _links(text):
+                ref = re.match(r'\s+§{1,2}(\d+)(?:[–-](\d+))?', match.string[match.end():])
+                if ref:
+                    linked = self.markdown[(path.parent / dest).resolve()]
+                    start, end = int(ref[1]), int(ref[2] or ref[1])
+                    self.assertGreaterEqual(end, start)
+                    for number in range(start, end + 1):
+                        _section(linked, number)
+            for short, start, end in re.findall(r'\b(HL|HR)\s+§{1,2}(\d+)(?:[–-](\d+))?', text):
+                host = self.host if short == 'HL' else self.remote
+                self.assertGreaterEqual(int(end or start), int(start))
+                for number in range(int(start), int(end or start) + 1):
+                    _section(host, number)
 
-    def test_linked_numbered_section_references_including_ranges(self):
-        targets = {'setup.md', 'handoff-and-tables.md', 'vcs-and-mode-b.md'}
-        checked = 0
-        for name, text in sorted(self.documents.items()):
-            for match in LINK_RE.finditer(text):
-                destination = _link_path(match[1])
-                if Path(destination).name not in targets:
-                    continue
-                reference = re.match(r'\s+§(\d+)(?:[–-](\d+))?', text[match.end():])
-                if not reference:
-                    continue
-                linked = (SKILL_DIR / name).parent / destination
-                first = int(reference[1])
-                last = int(reference[2] or reference[1])
-                with self.subTest(document=name, link=destination, reference=reference[0]):
-                    self.assertGreaterEqual(last, first)
-                    linked_text = linked.read_text(encoding='utf-8')
-                    for number in range(first, last + 1):
-                        _section(linked_text, number)
-                checked += 1
-        self.assertGreater(checked, 0, 'No linked section references found')
+    def test_host_reference_routing(self):
+        for doc, titles in (
+            (self.host, ['Local Landing Discipline', 'Local Run Kinds',
+                         'Dispatch, Re-Approval & Capabilities', 'Receipt', 'Accounting']),
+            (self.remote, ['Single Tested Harness Source & Anti-Patterns',
+                           'Smoke Before Scale & Real-Target Acceptance',
+                           'Remote Critical Sections, Signals & Rollback',
+                           'Anti-Thrash Circuit Breaker']),
+        ):
+            self.assertEqual(re.findall(r'^## (.+)$', doc, re.M),
+                             [f'{i}. {title}' for i, title in enumerate(titles, 1)])
+        self.assertClauses(self.skill, 'Only for Tier-R', 'host-remote.md')
+        self.assertClauses(_section(self.host, 2), 'Tier-R', 'host-remote.md')
+        self.assertClauses(_section(self.host, 5), '[host-remote.md](./host-remote.md) §4')
 
     def test_receipt_fields_match_code_in_exact_order(self):
         blocks = FENCE_RE.findall(_section(self.host, 4))
@@ -195,32 +297,38 @@ class SkillConsistencyTests(unittest.TestCase):
         self.assertEqual(len(fields), 16)
         self.assertEqual(len(set(fields)), 16)
         self.assertEqual(fields, list(self.server['RECEIPT_FIELDS']))
-        self.assertIn('cleanup deferred to depth-0 Leader', receipt)
+        self.assertIn('merged_tracks: <track list + cleanup confirmed | cleanup deferred '
+                      'to depth-0 Leader | n/a>', receipt.splitlines())
+        self.assertClauses(_section(self.host, 4), 'receipt_valid', 'receipt_missing_fields')
 
-    def test_both_host_contracts_include_every_receipt_field(self):
-        for contract in ('LAND_CONTRACT', 'VERIFY_CONTRACT'):
+    def test_host_contracts_preserve_core_boundaries(self):
+        # Release-specific server wording and version may differ before integration.
+        landing, verify = self.server['LAND_CONTRACT'], self.server['VERIFY_CONTRACT']
+        self.assertClauses(landing, 'reviewed candidate worktrees', 'post-merge joint verification',
+                           'rolled_back', 'remote_failed', 'acceptance_verdict: fail')
+        self.assertClauses(verify, 'Zero candidates and zero approvals', 'Do not merge, commit',
+                           'docs_updated: local/ only', 'Remote writes', 'strictly forbidden')
+        for contract in (landing, verify):
+            self.assertClauses(contract, 'Leader', 'worktree_cleanup(..., merged_only=True)',
+                               'AI_BRIDGE_DEPTH=0', 'AI_BRIDGE_DEPTH=1', 'private bridge state files')
             for field in self.server['RECEIPT_FIELDS']:
-                with self.subTest(contract=contract, field=field):
-                    self.assertRegex(self.server[contract], r'\b' + re.escape(field) + r'\b')
-
-    def test_host_contracts_preserve_verify_and_depth_cleanup_boundaries(self):
-        self.assertIn('docs_updated: local/ only', self.server['VERIFY_CONTRACT'])
-        for name in ('LAND_CONTRACT', 'VERIFY_CONTRACT'):
-            with self.subTest(contract=name):
-                contract = self.server[name]
-                for required in ('Leader', 'worktree_cleanup(..., merged_only=True)',
-                                 'AI_BRIDGE_DEPTH=0', 'AI_BRIDGE_DEPTH=1',
-                                 'Never read or mutate private bridge state files'):
-                    self.assertIn(required, contract)
-                self.assertRegex(contract, r'(?:already-merged bridge|merged bridge-owned) worktrees')
+                self.assertRegex(contract, r'\b' + re.escape(field) + r'\b')
 
     def test_canonical_sha256_lock_slug_vectors(self):
-        table = '\n'.join(line for line in _section(self.vcs, 3).splitlines()
-                          if line.startswith('|'))
+        rows = [line for line in _section(self.vcs, 3).splitlines() if line.startswith('|')]
+        table = '\n'.join(rows[2:])  # Skip the column titles and separator.
         # Capture all arrow pairs, including malformed hashes, so they cannot vanish
         # from the test merely by ceasing to match a 64-hex-only regex.
         vectors = re.findall(r'`([^`\n]+)`\s*→\s*`([^`\n]+)`', table)
-        self.assertGreaterEqual(len(vectors), 5)
+        self.assertGreaterEqual(len(vectors), 7)
+        self.assertTrue({'foo', 'refs/heads/foo', 'feat/a-b', 'feat-a/b', 'feat_a', 'feat-a',
+                         'local/master-handoff-20261211.md'} <= set(dict(vectors)))
+        self.assertEqual(len(vectors), table.count('→'))
+        self.assertEqual(len({digest for _, digest in vectors}), len(vectors))
+        self.assertClauses(_section(self.vcs, 3), 'hash only the exact bare branch name',
+                           'Never strip a refs/heads/ prefix from a bare branch name',
+                           'fully qualified refs/heads/<name> ref',
+                           'strip the single leading refs/heads/ namespace once before hashing')
         self.assertEqual(len({input_text for input_text, _ in vectors}), len(vectors))
         for input_text, digest in vectors:
             with self.subTest(input=input_text):
@@ -235,22 +343,61 @@ class SkillConsistencyTests(unittest.TestCase):
         commands = [body.strip() for language, body in FENCE_RE.findall(_section(self.vcs, 3))
                     if language in ('sh', 'bash')]
         self.assertIn(command, commands)
-        # HI references the canonical command instead of duplicating its algorithm.
-        landing = _section(self.host, 1)
-        self.assertIn('canonical SHA-256 slug rule', landing)
-        self.assertIn('[vcs-and-mode-b.md](./vcs-and-mode-b.md) §3', landing)
-        for required in ('UTF-8', 'lowercase 64-hex SHA-256', 'refs/heads/',
-                         'No punctuation substitution', 'trailing newline', 'hash truncation'):
-            self.assertIn(required, _section(self.vcs, 3))
+        self.assertClauses(_section(self.host, 1), 'canonical SHA-256 slug rule',
+                           '[vcs-and-mode-b.md](./vcs-and-mode-b.md) §3')
+        self.assertClauses(_section(self.vcs, 3), 'UTF-8', 'lowercase 64-hex SHA-256',
+                           'No punctuation substitution', 'trailing newline', 'hash truncation')
 
     def test_mkdir_only_lock_protocol_in_both_references(self):
-        for name, text in (('vcs-and-mode-b.md', _section(self.vcs, 3)),
-                           ('host-integrator.md', _section(self.host, 1))):
-            with self.subTest(document=name):
-                self.assertIn('`mkdir', text)
-                self.assertRegex(text, r'(?i)never mix `flock` and `mkdir` on the same resource')
-                for required in ('atomic', '`owner`', 'ownership token', 'trap/finally'):
-                    self.assertIn(required, text)
+        for text in (_section(self.vcs, 3), _section(self.host, 1)):
+            self.assertClauses(text, 'Never mix flock and mkdir on the same resource',
+                               'atomic', 'owner', 'ownership token', 'trap/finally',
+                               'landing-<target-branch-slug>.lock',
+                               'owner token still matches this acquisition')
+
+    def test_python_and_posix_sh_mkdir_lock_mutual_exclusion(self):
+        rounds = 12
+        slug = hashlib.sha256(b'refs/heads/foo').hexdigest()
+        with tempfile.TemporaryDirectory(dir='/tmp', prefix='go-work-lock-') as tmp:
+            root = Path(tmp)
+            counter = root / 'counter'
+            counter.write_text('0\n')
+            lock = root / f'landing-{slug}.lock'
+            lock.mkdir()
+            owner = lock / 'owner'
+            (lock / 'temp').write_text('parent')
+            (lock / 'temp').replace(owner)
+            children = {}
+            deadline = time.monotonic() + 15
+            try:
+                for worker in ('python1', 'sh1', 'python2', 'sh2'):
+                    cmd = ([sys.executable, '-I', '-B', '-c', PYTHON_WORKER]
+                           if worker.startswith('python') else ['/bin/sh', '-c', SHELL_WORKER, 'sh'])
+                    children[worker] = subprocess.Popen(
+                        cmd + [worker, lock.name, str(rounds)], cwd=root,
+                        env={'PATH': '/usr/bin:/bin'}, stderr=subprocess.PIPE, text=True)
+                while not all((root / f'{key}.ready').exists() for key in children):
+                    for key, child in children.items():
+                        if child.poll() is not None:
+                            self.fail(f'{key} exited before contention: {child.stderr.read()}')
+                    self.assertLess(time.monotonic(), deadline, 'Worker startup timeout')
+                    time.sleep(0.01)
+                self.assertEqual(owner.read_text(), 'parent')
+                owner.replace(root / 'parent.released')
+                lock.rmdir()
+                for key, child in children.items():
+                    _, error = child.communicate(timeout=max(0.1, deadline - time.monotonic()))
+                    self.assertEqual(child.returncode, 0, f'{key}: {error}')
+                    released = (root / f'{key}.released').read_text().strip()
+                    self.assertEqual(released, f'{key}-{rounds - 1}')
+            finally:
+                for child in children.values():
+                    if child.poll() is None:
+                        child.kill()
+                    child.wait()
+                    child.stderr.close()
+            self.assertFalse(lock.exists())
+            self.assertEqual(int(counter.read_text()), rounds * len(children), 'Lost counter updates')
 
     def test_flagship_models_match_engine_rows_and_readme(self):
         self.assertEqual(set(self.models), {'codex', 'agy', 'claude', 'opencode', 'deepseek'})
@@ -276,90 +423,91 @@ class SkillConsistencyTests(unittest.TestCase):
             with self.subTest(document='README.md', engine=engine):
                 self.assertIn('`{}`'.format(overview_model), root_readme)
 
-    def test_current_release_pin_is_documented(self):
-        documents = dict(self.readmes, SKILL=self.skill, setup=self.setup)
-        for name, text in sorted(documents.items()):
-            with self.subTest(document=name):
-                self.assertRegex(text, r'\bv1\.5\.1\b(?!\.)')
-
-    def test_skill_has_no_stale_release_pins(self):
-        for name, text in sorted(self.documents.items()):
-            with self.subTest(document=name):
-                self.assertNotRegex(text, r'(?i)\bv1\.(?:5\.0|4\.2)\b')
+    def test_release_and_mode_a_capabilities(self):
+        for text in (*self.readmes.values(), self.skill, self.setup):
+            self.assertRegex(text, r'\bv1\.6\.0\b')
+        tools = {'<engine>_' + name for name in (
+            'ask', 'task_start', 'task_status', 'task_cancel', 'review', 'review_start'
+        )} | {'candidate_inspect', 'worktree_cleanup', 'workspace_status'}
+        for section in (_body(self.skill, 'Mode A', 3), _section(self.setup, 3)):
+            self.assertRegex(_flow(section), r'\b9 (?:loaded )?tools\b')
+            self.assertEqual(set(re.findall(r'`(<engine>_\w+|candidate_inspect|worktree_cleanup|'
+                                           r'workspace_status)`', section)), tools)
+            self.assertClauses(section, 'serverInfo.version >= 1.6.0', 'worktree_cleanup.merged_only')
+        self.assertClauses(_body(self.skill, 'Step 4'), 'resume_scope_ok', 'review_truncated')
 
     def test_install_upgrade_subshells_verify_pinned_sha_before_checkout(self):
-        sha_pattern = r'(?:<v1\.5\.1-commit-sha>|[0-9a-f]{40})'
-        for name, text in sorted(self.readmes.items()):
-            blocks = []
+        repo = '"$HOME/.local/share/go-work"'
+        check = f'''test "$(git -C {repo} rev-parse 'v1.6.0^{{commit}}')" = "$EXPECTED_SHA"'''
+        checkout = f'git -C {repo} checkout --detach "$EXPECTED_SHA"'
+        pins = set()
+        for name, text in self.readmes.items():
+            actions = []
             for language, body in FENCE_RE.findall(text):
                 if language not in ('sh', 'bash', 'shell'):
                     continue
+                self.assertNotRegex(body, r'(?i)<v[^>\n]*>')
                 commands = [line.strip() for line in body.splitlines()
                             if line.strip() and not line.lstrip().startswith('#')]
-                if any(re.match(r'git\s+.*\b(?:clone|fetch|checkout)\b', line)
-                       for line in commands):
-                    blocks.append((body, commands))
-            self.assertTrue(blocks, '{}: no install/upgrade blocks found'.format(name))
-            seen_clone = seen_fetch = False
-            for index, (body, commands) in enumerate(blocks):
-                with self.subTest(document=name, block=index):
+                if not any(re.match(r'git\s+.*\b(?:clone|fetch|checkout)\b', c) for c in commands):
+                    continue
+                with self.subTest(document=name, block=commands[:2]):
                     self.assertEqual(commands[0], '( set -euo pipefail')
                     self.assertEqual(commands[-1], ')')
-                    self.assertNotRegex(body, r'(?i)\bv1\.(?:5\.0|4\.2)\b')
-                    verifications = [(i, re.fullmatch(
-                        r'test "\$\(git -C "[^"\n]+" rev-parse '
-                        r"'v1\.5\.1\^\{commit\}'\)\" = \"(" + sha_pattern + r')"', line,
-                    )) for i, line in enumerate(commands)]
-                    verifications = [(i, match[1]) for i, match in verifications if match]
-                    self.assertEqual(len(verifications), 1, 'Missing pinned commit comparison')
-                    verify_index, sha = verifications[0]
-                    checkouts = [(i, re.fullmatch(
-                        r'git -C "[^"\n]+" checkout --detach "(' + sha_pattern + r')"', line,
-                    )) for i, line in enumerate(commands) if ' checkout ' in line]
-                    self.assertEqual(len(checkouts), 1)
-                    checkout_index, checkout = checkouts[0]
-                    self.assertIsNotNone(checkout, 'Checkout must use a verified immutable SHA')
-                    self.assertEqual(checkout[1], sha)
-                    self.assertLess(verify_index, checkout_index)
+                    assignments = [c for c in commands if 'EXPECTED_SHA=' in c]
+                    self.assertEqual(len(assignments), 1)
+                    self.assertRegex(assignments[0],
+                                     r'^EXPECTED_SHA="(?:\$\{GO_WORK_SHA:\?[^}\n]+\}|[0-9a-f]{40})"$')
+                    pins.add(assignments[0])
+                    self.assertEqual(commands.count(check), 1)
+                    self.assertEqual([c for c in commands if ' checkout ' in c], [checkout])
+                    self.assertLess(commands.index(assignments[0]), commands.index(check))
+                    self.assertLess(commands.index(check), commands.index(checkout))
                     for i, line in enumerate(commands):
-                        if re.match(r'(?:agy|codex|claude|opencode) mcp add\b|(?:ln|chmod)\b', line):
-                            self.assertGreater(i, checkout_index, 'Setup must follow SHA verification')
-                        if re.match(r'git clone\b', line):
-                            seen_clone = True
-                            self.assertRegex(line, r'--no-checkout\b.*--branch v1\.5\.1\b')
-                            self.assertLess(i, verify_index)
-                        if re.match(r'git\s+.*\bfetch\b', line):
-                            seen_fetch = True
-                            self.assertRegex(line, r'\borigin tag v1\.5\.1$')
-                            self.assertLess(i, verify_index)
-                            self.assertTrue(any('status --short' in earlier for earlier in commands[:i]),
-                                            'Upgrade must reject a dirty checkout first')
-            self.assertTrue(seen_clone, '{}: fresh install block missing'.format(name))
+                        if re.search(r'\bmcp add\b|^(?:ln|chmod)\b', line):
+                            self.assertGreater(i, commands.index(checkout))
+                        if line.startswith('git clone '):
+                            actions.append('clone')
+                            self.assertRegex(line, r'--no-checkout\b.*--branch v1\.6\.0\b')
+                            self.assertTrue(line.endswith(repo))
+                            self.assertLess(i, commands.index(check))
+                        if ' fetch ' in line:
+                            actions.append('fetch')
+                            self.assertIn(f'test -z "$(git -C {repo} status --short)"', commands[:i])
+                            self.assertTrue(line.endswith('origin tag v1.6.0'))
+                            self.assertLess(i, commands.index(check))
+            self.assertIn('clone', actions, name)
             if name != 'README.md':
-                self.assertTrue(seen_fetch, 'Bridge README upgrade block missing')
+                self.assertIn('fetch', actions, name)
+        self.assertEqual(len(pins), 1, 'Install and upgrade must agree on the release pin')
 
     def test_nine_numbered_user_security_invariants(self):
-        security = self.skill.split('- **User-level security invariants**', 1)[1].split('\n## ', 1)[0]
-        items = re.findall(r'^  (\d+)\. (.+)$', security, re.MULTILINE)
-        self.assertEqual([int(number) for number, _ in items], list(range(1, 10)))
-        required = (
-            ('sandbox isolation', 'write-network off'), ('CLI binary/wrapper paths',),
-            ('no autonomous external code downloads', 'user-executed only'),
-            ('host_integrator: "manual"', 'host_integrator: "mcp-full"'),
-            ('unapproved `git push`', 'production actions'), ('untrusted repository gate',),
-            ('AFK mode', 'session-instruction-only'), ('VCS-ignored & untracked', 'anti-leak'),
-            ('human final milestone sign-off',),
+        gates = _body(self.skill, 'Gates and precedence')
+        security = gates.split('**User-level security invariants**', 1)[-1]
+        self.assertClauses(gates, 'User-level security invariants', 'repo files may tighten, NEVER relax')
+        items = _numbered(security)
+        self.assertEqual([n for n, _ in items], list(range(1, 10)))
+        # Preserve the entire rule in each slot, including opt-in and authority qualifiers.
+        expected = (
+            'sandbox isolation & write-network off by default '
+            '(AI_BRIDGE_CODEX_WRITE_NETWORK=1 opt-in only, noting outbound network)',
+            'CLI binary/wrapper paths',
+            'no autonomous external code downloads, package installs, or host MCP registration '
+            '(user-executed only)',
+            'user\'s host_integrator: "manual" or choice of host_integrator: "mcp-full"',
+            'unapproved git push / remote / production actions', 'untrusted repository gate',
+            'AFK mode (session-instruction-only)', 'local/ VCS-ignored & untracked anti-leak checks',
+            'human final milestone sign-off',
         )
-        for (number, item), phrases in zip(items, required):
+        for (number, item), rule in zip(items, expected):
             with self.subTest(invariant=number):
-                for phrase in phrases:
-                    self.assertIn(phrase, item)
+                self.assertEqual(item.rstrip(';.'), rule)
 
     def test_integer_only_config_bounds_and_defaults(self):
-        numeric = self.setup.split('### Numeric Bounds & Validation\n', 1)[1].split('\n### ', 1)[0]
-        for phrase in ('MUST be JSON integers', 'reject booleans', 'floats',
-                       'Validate after merging project overrides', 'warning', 'never silently clamp'):
-            self.assertIn(phrase, numeric)
+        numeric = _body(self.setup, 'Numeric Bounds & Validation', 3)
+        self.assertClauses(numeric, 'MUST be JSON integers', 'reject booleans', 'floats',
+                           'Validate after merging project overrides', 'warning',
+                           'never silently clamp', 'only max_landing_cycles also allows "auto"')
         for key, bounds, default in (
             ('worker_timeout_sec', '60..1800', '1680'),
             ('default_call_cap', '1..100', '15'),
@@ -372,145 +520,339 @@ class SkillConsistencyTests(unittest.TestCase):
                 cells = rows[0].split('|')
                 self.assertIn('`{}`'.format(bounds), cells[2])
                 self.assertIn('`{}`'.format(default), cells[3])
-        self.assertIn('only `max_landing_cycles` also allows `"auto"`', numeric)
 
     def test_machine_local_host_profile_is_advisory(self):
-        profile = next(paragraph for paragraph in self.setup.split('\n\n')
-                       if paragraph.startswith('Optional machine-local `host_profile`'))
-        for phrase in ('VCS-ignored `local/go-work.json`', 'advisory only',
-                       'NEVER relaxes user-level security invariants or grants credentials',
-                       'git_version', 'canonical_test_cmd', 'offline_test_flags',
-                       'non-secret `env_var_names`', 'tool_paths', 'including retries'):
-            self.assertIn(phrase, profile)
+        profile = next(p for p in self.setup.split('\n\n') if 'host_profile' in p)
+        self.assertClauses(profile, 'VCS-ignored local/go-work.json', 'advisory only',
+                           'NEVER relaxes user-level security invariants or grants credentials',
+                           'git_version', 'canonical_test_cmd', 'offline_test_flags',
+                           'non-secret env_var_names', 'tool_paths', 'including retries')
 
-    def test_block_three_perpetual_closeout_rule_is_verbatim(self):
-        block_three = self.handoff.split('### Block 3 —', 1)[1]
-        quotes = re.findall(r'^\s*> (.+)$', block_three, re.MULTILINE)
-        self.assertEqual(quotes, [CLOSEOUT_RULE])
-        self.assertIn('First line: `/go-work`', block_three)
+    def test_small_task_policy_defaults_and_fail_closed_gate(self):
+        config, = [json.loads(body) for language, body in FENCE_RE.findall(_section(self.setup, 1))
+                   if language == 'json']
+        self.assertEqual(config['small_task_policy'], 'ask')
+        setup = next(p for p in _section(self.setup, 1).split('\n\n')
+                     if 'workspace_status' in p)
+        gear = _body(self.skill, 'Auto-Gear', 3)
+        for text in (setup, gear):
+            self.assertClauses(text, 'small_task_policy', '"ask" (default)', '"auto"', '"full"',
+                               'workspace_status(repo_path) == "idle"', 'landing lock',
+                               'Fail closed to the full pipeline on busy, unknown')
+        self.assertClauses(gear, 'Before call_cap, Tables 1–5 or worktrees',
+                           'in-flight Mode A Direct-Edit Fast Lane',
+                           '(1) Direct lightweight edit', '(2) Full go-work isolated pipeline',
+                           '"auto" selects direct editing only with all guards',
+                           '"full" always uses the full pipeline')
 
-    def test_human_action_header_is_exactly_three_lines(self):
-        block_one = self.handoff.split('### Block 1 —', 1)[1].split('### Block 2 —', 1)[0]
-        self.assertIn('exactly **3 lines — Human Action Header**', block_one)
-        blocks = FENCE_RE.findall(block_one)
-        self.assertEqual(blocks, [('text',
-            'Finished & verified: <outcome and evidence>\n'
-            'Human action now: <decision/action or None>\n'
-            'Next step: <next action>\n')])
-        self.assertIn('**3-line Human Action Header**', self.skill)
-
-    def test_auto_gear_entry_has_two_choices_before_pipeline(self):
-        triage = next(line for line in self.skill.splitlines()
-                      if '**Auto-Gear (Entry Small-Task Triage)**' in line)
-        self.assertEqual(re.findall(r'\(([12])\)', triage), ['1', '2'])
-        for phrase in ('**before `call_cap`, Tables 1–5, or worktrees**',
-                       'NEVER inside a candidate worktree',
-                       'zero unmerged/pending candidates',
-                       'no Host mutex',
-                       'landing lock',
-                       'Direct lightweight edit', 'Full go-work isolated pipeline',
-                       'Untrusted repos', 'candidate checkouts', 'AFK', 'explicit full-pipeline requests'):
-            self.assertIn(phrase, triage)
-
-    def test_direct_edit_fast_lane_requires_all_four_guards(self):
-        lane = next(line for line in self.skill.splitlines() if '**Direct-Edit Fast Lane (' in line)
-        self.assertIn('**ALL 4 guards**', lane)
-        guards = re.findall(r'\(([1-4])\)(.*?)(?=\([1-4]\)|Any failed guard|$)', lane)
-        self.assertEqual([number for number, _ in guards], ['1', '2', '3', '4'])
+    def test_auto_gear_and_direct_edit_require_all_guards(self):
+        gear = _body(self.skill, 'Auto-Gear', 3)
+        guards = _numbered(gear)
+        self.assertEqual([n for n, _ in guards], [1, 2, 3, 4])
         required = (
-            ('trusted repo + local write permissions + target-checkout ownership',),
-            ('zero running/unsettled Workers, reviews, or Host (`landing`/`verify`) jobs AND zero unmerged/pending candidate worktrees',
-             'holding the landing lock',
+            ('trusted repo', 'local write permissions', 'target-checkout ownership',
+             'Verify identity via git worktree list', 'NEVER inside a candidate worktree',
              'Leader must NEVER edit candidate worktrees directly'),
-            ('low-risk', '1–2', '~<= 50', 'excluding security/auth/sandbox/lease boundaries'),
-            ('full-surface diff', 'targeted checks', 'Table 4/5 and Block 1',
-             'completes delivery without Step 4.5 candidate landing', 'mcp-full'),
+            ('Require workspace_status(repo_path) == "idle"', 'zero unmerged/pending candidates',
+             'zero running/unsettled Workers, reviews or Host (landing/verify) jobs', 'no Host mutex',
+             'Fail closed to the full pipeline on busy, unknown, missing status or error'),
+            ('only low-risk changes', '1–2 files', '50 lines or fewer',
+             'Exclude security, auth, sandbox, lease, concurrency, protocol, persistence, '
+             'cross-module and remote write risks',
+             'Untrusted repos, candidate checkouts, AFK or explicit full-pipeline requests '
+             'bypass direct editing'),
+            ('acquire the landing lock', 'recheck every guard', 'hold through edit',
+             'full-surface diff', 'targeted checks', 'user-authorized local commit',
+             'If any guard fails use the full isolated pipeline'),
         )
-        for (number, guard), phrases in zip(guards, required):
+        for (number, guard), clauses in zip(guards, required):
             with self.subTest(guard=number):
-                for phrase in phrases:
-                    self.assertIn(phrase, guard)
-        self.assertIn('Any failed guard → isolated Worker worktree', lane)
-        self.assertIn('Direct-Edit Fast Lane micro-edits', self.skill)
-        closeout = _section(self.handoff, 2)
-        self.assertIn('verified Direct-Edit Fast Lane micro-edits', closeout)
-        self.assertIn('Leader full-surface diff + targeted verification receipts', closeout)
+                self.assertClauses(guard, *clauses)
+        self.assertClauses(gear, 'edit and verification receipts in active Tables 4–5',
+                           'summarize the outcome in Block 1', 'no Step 4.5 candidate landing',
+                           'even with mcp-full')
 
-    def test_host_landing_tiers_and_docs_only_fast_path(self):
-        kinds = _section(self.host, 2)
-        for phrase in ('Tier-L (Local-only landing)', 'Table 1 canonical build/test commands',
-                       'Forbid ad-hoc `local/harness/` wrapper scripts', '**once post-merge**',
-                       'Docs-only / single-report fast landing', '**0 runtime/code diff**',
-                       'doc/link/diff/consistency checks', 'Tier-R (Remote / multi-host / load / deploy)',
-                       'Single Tested Harness Source', 'Smoke Before Scale', 'remote rollback discipline'):
-            with self.subTest(clause=phrase):
-                self.assertIn(phrase, kinds)
+    def test_closeout_order_silent_omission_and_delivery(self):
+        intro = _section(self.handoff, 2).split('### Block 1')[0]
+        self.assertClauses(intro, 'applicable blocks in strict order', 'Always give Block 1',
+                           'Silently omit inapplicable Blocks 2 and 3', 'Never print omission notices',
+                           'Host merge and verification receipts', 'verified Direct-Edit Fast Lane',
+                           'Leader full-surface diff + targeted verification receipts',
+                           'Table 4 (local/master-handoff-YYYYMMDD.md', 'commit SHAs', 'job IDs',
+                           'candidate_digest', 'content_digest', 'round_metrics', 'per-track receipts')
+        step = _body(self.skill, 'Step 5')
+        self.assertClauses(step, 'applicable blocks in order', 'Silently omit inapplicable blocks',
+                           'without omission notices')
+        self.assertEqual(re.findall(r'^### Block (\d+)', self.handoff, re.M), ['1', '2', '3'])
+        self.assertEqual([n for n, _ in _numbered(step)], [1, 2, 3, 4])
+        for text in (step, _section(self.handoff, 2)):
+            self.assertNotRegex(text, r'(?i)Finished & verified:|Block [23] omitted\b')
 
-    def test_host_depth_boundary_and_leader_merged_cleanup_handoff(self):
-        discipline = _section(self.host, 1)
-        for phrase in ('AI_BRIDGE_DEPTH=1', 'no MCP access',
-                       'leaves clean, already-merged bridge worktrees intact',
-                       'never touches private bridge state files or calls bridge tools recursively',
-                       'Leader immediately calls MCP `worktree_cleanup(..., merged_only=True)`',
-                       'AI_BRIDGE_DEPTH=0', 'under a reacquired landing lock'):
-            self.assertIn(phrase, discipline)
+    def test_human_summary_and_audit_separation(self):
+        summary = _body(self.handoff, 'Block 1', 3)
+        self.assertClauses(summary, "user's language", 'no forced English labels', '10 seconds',
+                           'what finished and the core outcome', '3–5 plain-language bullets',
+                           'risks or open issues needing attention', 'or “None”',
+                           'what to do right now in one clear sentence',
+                           'Link to Table 4 exactly once when active',
+                           'Never dump machine audit trails into Block 1', 'No 40-character commit SHAs',
+                           'job_id values', 'candidate_digest strings', 'raw metrics',
+                           'per-track receipts', 'wide four-column per-track tables')
+        step = dict(_numbered(_body(self.skill, 'Step 5')))[1]
+        self.assertClauses(step, "Block 1 always uses the user's language", '10-second scan',
+                           '3–5 plain bullets on completed work and outcome',
+                           'risks or open issues (or None)', 'one clear sentence on what to do now',
+                           'Link active Table 4 once', 'Keep all audit details there',
+                           'Never print 40-character SHAs', 'job_id', 'candidate_digest',
+                           'raw metrics', 'per-track receipts', 'wide four-column track tables')
+        for text in (step, summary):
+            self.assertNotRegex(text, r'\b[0-9a-f]{32,64}\b|sha256:[0-9a-f]+|(?m:^\s*\|.*\|.*\|.*\|.*\|)')
+
+    def test_host_prompt_condition_and_preface(self):
+        host = _body(self.handoff, 'Block 2', 3)
+        self.assertClauses(host, 'Only when unmerged code or worktrees await landing',
+                           "outside this session's privileges", 'a Host aborted with work outstanding',
+                           'human-only operational steps remain', 'Skip completed steps',
+                           'Omit for landed and verified work', 'pure read-only audits',
+                           "Above the copyable prompt, give a one-line note in the user's language",
+                           'explaining why and where to paste it', 'privileged terminal session',
+                           'start with a mutex warning', 'Table 4', 'post-merge joint verification')
+        self.assertClauses(dict(_numbered(_body(self.skill, 'Step 5')))[2],
+                           'Block 2 only for outstanding unmerged work outside session privileges',
+                           'human-only operations', "Above the prompt, give a one-line note in the user's language",
+                           'why and where to paste it in a privileged session')
+
+    def test_next_leader_handoff_boundaries(self):
+        step = dict(_numbered(_body(self.skill, 'Step 5')))[3]
+        for name, text in (('Step 5', step),
+                           ('Block 3', _body(self.handoff, 'Block 3', 3))):
+            with self.subTest(document=name):
+                rules = _flow(FENCE_RE.sub('', text)).casefold()
+                omit, marker, triggers = rules.partition('emit block 3 only when')
+                self.assertTrue(marker, 'Missing exclusive handoff conditions')
+                self.assertClauses(omit, 'silently omit block 3',
+                                   'no active milestone — awaiting new goal',
+                                   'a single-round task or /go-work retro completed cleanly',
+                                   'only human milestone sign-off remains',
+                                   'waiting for an external event',
+                                   'save state to table 4', 'end block 1', 'completion note')
+                self.assertClauses(triggers, 'incomplete active milestone requires handoff',
+                                   'to a fresh session', 'call_cap', 'approaching context compaction',
+                                   'hard blocker', 'user stop', 'unmerged or active in-flight tracks',
+                                   'for the next leader to continue')
+                self.assertRegex(triggers, r'fresh session.*?\bor (?:\(b\) )?unmerged')
+
+    def test_compact_delta_handoff_prompt(self):
+        block = _body(self.handoff, 'Block 3', 3)
+        pointer = 'Follow SKILL.md Step 5 closeout rules.'
+        step = dict(_numbered(_body(self.skill, 'Step 5')))[3]
+        for text in (step, block):
+            self.assertClauses(text.casefold(), 'immediately above the copyable box',
+                               "one-line note in the user's language", 'open a fresh session',
+                               'paste the prompt below', '5–10 line delta-context pointer',
+                               '/go-work', 'loads skill.md automatically', 'table 4',
+                               'rounds_since_retro', 'last_retro_summary')
+        self.assertClauses(step, 'task is unfinished', 'repo path', 'target branch',
+                           'current baseline SHA', 'local/master-handoff-YYYYMMDD.md',
+                           'active topic file', 'single top priority', pointer)
+        self.assertClauses(block, 'local/handoff-<topic>-YYYYMMDD.md', 'omit the tracks line')
+        prompts = list(FENCE_RE.finditer(block))
+        self.assertEqual(len(prompts), 1)
+        box = prompts[0]
+        intro = block[:box.start()].rstrip().splitlines()[-1].casefold()
+        self.assertRegex(intro, r"isn't finished|unfinished|not finished|work remains")
+        self.assertClauses(intro, 'open a fresh session', 'paste the prompt below')
+        prompt = box.group(2)
+        lines = prompt.splitlines()
+        self.assertGreaterEqual(len(lines), 5)
+        self.assertLessEqual(len(lines), 10)
+        self.assertTrue(all(line.strip() for line in lines))
+        self.assertEqual(lines[0], '/go-work')
+        self.assertClauses(lines[1].casefold(), 'repo', 'target branch', 'baseline sha')
+        self.assertClauses(lines[2], 'Table 4', 'local/master-handoff-YYYYMMDD.md')
+        self.assertClauses('\n'.join(lines[3:-1]).casefold(), 'unmerged or active tracks',
+                           'top priority', 'rounds_since_retro', 'last_retro_summary')
+        self.assertEqual(lines[-1], pointer)
+        self.assertNotRegex(_flow(prompt), r'(?i)call_cap|vertical[- ]slice|p0[–/-]p1|'
+                            r'rework|confirm unclear')
+
+    def test_no_broad_trigger_or_perpetual_boilerplate(self):
+        for name, text in (('SKILL.md', self.skill), ('handoff', self.handoff),
+                           ('README.md', self.readmes['README.md'])):
+            with self.subTest(document=name):
+                self.assertNotRegex(_flow(text).casefold(), r'or follow-up work|before ending this session'
+                                    r'|closeout rule[^.]*verbatim|perpetual 3-block closeout')
+
+    def test_sign_off_here_without_a_new_session(self):
+        self.assertClauses(_body(self.handoff, 'Block 1', 3),
+                           'all waves, verification and landing are complete',
+                           'only human milestone sign-off remains',
+                           'You can reply right here in this session to sign off and archive',
+                           'Never require a new session for sign-off', 'Omit both prompts',
+                           'Archive only after explicit human confirmation')
+        self.assertClauses(dict(_numbered(_body(self.skill, 'Step 5')))[4],
+                           'only human milestone sign-off remains after all waves, verification and landing',
+                           'reply right here in this session to sign off and archive',
+                           'No new session or prompt is needed')
+
+    def test_host_landing_tiers_and_fast_path(self):
+        self.assertClauses(_section(self.host, 2), 'Tier-L (Local-only landing)',
+                           'Table 1 canonical build/test commands', 'once post-merge',
+                           'Forbid ad-hoc local/harness/ wrapper scripts',
+                           'Tier-R', 'host-remote.md')
+        self.assertClauses(_section(self.host, 1), 'Mutex', 'checkout ownership',
+                           'Candidates stay pristine until merge', 'Git', 'SVN',
+                           'Clean-tree verification', 'Probe before gate', 'Privilege boundary')
+        landing = _body(_section(self.host, 2), 'Landing', 3)
+        fast = next((p for p in landing.split('\n- ') if _flow(p).startswith('Docs-only')), '')
+        self.assertClauses(fast, 'Docs-only / retro / devtools fast landing', 'single report',
+                           'standalone devtools/ helper scripts', 'AGENTS.md', '/go-work retro',
+                           '0 business-runtime and 0 existing test-suite diff', 'Run only',
+                           "new or edited script's --self-test", 'targeted doc/link/contract checks',
+                           'Never re-run slow full regression suites',
+                           'never hand-write unittest stdout regex parsers',
+                           'process exit code', 'native final summary line')
+
+    def test_verified_retro_light_closeout(self):
+        retro = _section(self.documents['references/retro.md'], 4)
+        self.assertClauses(retro.casefold(), '[host-local.md](./host-local.md) §2',
+                           'applied and verified', 'rounds_since_retro', 'last_retro_summary',
+                           'no incomplete active milestone', 'only a concise plain-language summary',
+                           'what changed and how it was verified', 'omit block 3 by default',
+                           'silently omit block 2 if already landed')
+
+    def test_host_dispatch_verify_and_reapproval(self):
+        self.assertClauses(_section(self.host, 2), 'run_kind: verify', 'tracked_tree_snapshot',
+                           'verify_mutation_detected', 'Zero-business-diff fast path',
+                           'Keep the landing lock', 'No merge, commit', 'remote write')
+        self.assertClauses(_section(self.host, 3), 'host_profile', 'advisory only', 'auto', 'subagent',
+                           'candidate_inspect(repo_path, worktree_path)', 'resume_scope_ok',
+                           'minimal_env + AI_BRIDGE_DEPTH=1', 'timeout_sec defaults to 3600s',
+                           'After blocked', 'inspect.content_digest == reviewed_content_digest',
+                           'missing or different content evidence', 're-review before approval')
+
+    def test_merged_cleanup_authority_and_lock_handoff(self):
+        local = _section(self.host, 1)
+        bridge = _body(self.bridge, 'Merged Worktree Cleanup', 3)
+        for name, text in (('HL §1', local), ('bridge README', bridge)):
+            with self.subTest(document=name):
+                self.assertClauses(text, 'native or human Host at AI_BRIDGE_DEPTH=0 calls MCP '
+                                   'worktree_cleanup(repo_path, worktree_path, branch_name, '
+                                   'merged_only=True) under the landing lock',
+                                   'mcp-full at AI_BRIDGE_DEPTH=1 has no MCP access',
+                                   'leaves clean, already-merged bridge worktrees intact',
+                                   'never touches private bridge state files or calls bridge tools recursively',
+                                   'After settlement with landing_status: landed, the depth-0 Leader',
+                                   'snapshot_refs', 'snapshot_oids', 'merged ancestry', 'clean tree')
+                self.assertRegex(_flow(text), r'depth-0 Leader (?:\(AI_BRIDGE_DEPTH=0\) )?'
+                                 r'reacquires the landing lock and (?:immediately )?calls MCP '
+                                 r'worktree_cleanup\(\.\.\., merged_only=True\)')
+        self.assertClauses(_section(self.host, 2), 'For bridge worktrees follow §1')
+        self.assertClauses(self.bridge, 'idle, already-merged non-bridge worktrees',
+                           'For bridge worktrees follow [merged worktree cleanup](#merged-worktree-cleanup)')
+        for text in (_body(self.skill, 'Step 4'), _body(self.handoff, 'Block 2', 3),
+                     _section(self.vcs, 1), _section(self.vcs, 2)):
+            self.assertRegex(_flow(text), r'\[host-local\.md\]\(\./(?:references/)?host-local\.md\) §1')
+            self.assertIn('cleanup', text)
+
+        # No secondary instructions can bypass the two checked authority sections.
+        for name, text in {**self.documents, 'bridge README': self.bridge}.items():
+            with self.subTest(document=name):
+                rest = _flow(text.replace(local, '').replace(bridge, ''))
+                self.assertNotRegex(rest, r'(?i)merged_only\s*=\s*true|worktree_cleanup\('
+                                    r'|(?:remove|delete|clean up) (?:clean, )?(?:already-)?'
+                                    r'(?:merged )?bridge(?:-owned)? worktrees')
+                if name != 'references/vcs-and-mode-b.md':
+                    self.assertNotIn('git worktree remove', rest)
+
+    def test_tier_r_single_source_probes_and_rollback(self):
+        self.assertClauses(_section(self.remote, 1), 'devtools/', 'local/harness/', 'offline unit tests',
+                           'ExecStart', 'zero lifetime journalctl errors', 'business readiness',
+                           'outer wrapper timeout strictly above', 'ConnectTimeout')
+        self.assertClauses(_section(self.remote, 2), '<5s', 'same-protocol', 'every participating host',
+                           'UDP STUN', '>2 min', 'every service restart or pprof toggle',
+                           'internal process readiness signal', '1-unit real E2E business transaction')
+        self.assertClauses(_section(self.remote, 3), 'trap/finally', 'graceful=True',
+                           'AI_BRIDGE_PAUSE_FILE', 'AI_BRIDGE_PROGRESS_FILE', 'ZERO retries',
+                           'rolled_back', 'remote_failed', 'Bounded Post-Restore Read-Only Harness Fix',
+                           'all remote side effects are already cleanly restored',
+                           'all core health assertions pass', 'zero remote writes')
 
     def test_same_cause_fault_equivalence_and_anti_thrash(self):
-        accounting = _section(self.host, 5)
-        for phrase in ('**Same-cause equivalence key**', '`fault_id + phase`',
-                       'same concrete underlying fault at the same workflow phase',
-                       'Two consecutive matching keys → human',
-                       'Different faults still count toward the circuit breaker',
-                       '**2 consecutive landing runs**', '**0 core output**',
-                       'full-chain verify/diagnose', '**1-unit real E2E smoke**'):
-            self.assertIn(phrase, accounting)
+        self.assertClauses(_section(self.host, 5), 'Same-cause equivalence key', 'fault_id + phase',
+                           'same concrete underlying fault at the same workflow phase',
+                           'Two consecutive matching keys → human',
+                           'Different faults still count toward the circuit breaker')
+        self.assertClauses(_section(self.remote, 4), '2 consecutive landing runs', '0 core output',
+                           'even with different causes', 'full-chain verify/diagnose',
+                           'full static harness audit', 'Batch all scaffold', '1-unit real E2E smoke',
+                           'before resuming full landing')
 
     def test_mock_checks_do_not_replace_real_target_acceptance(self):
-        for name, text in (('SKILL.md', self.skill), ('host-integrator.md', self.host)):
-            with self.subTest(document=name):
-                for phrase in ('Offline/mock sandbox green proves code-level scope only, '
+        for text in (_body(self.skill, 'Step 4'), _section(self.remote, 2)):
+            self.assertClauses(text, 'Offline/mock sandbox green proves code-level scope only, '
                                'never real-environment acceptance',
-                               'MUST include real-target verification in `criteria.json`',
-                               'target/non-HTTPS origin boot', 'worst-case state/viewport visual checks'):
-                    self.assertIn(phrase, text)
+                               'MUST include real-target verification in criteria.json',
+                               'target/non-HTTPS origin boot', 'worst-case state/viewport visual checks')
 
     def test_custom_release_playbook_escape_hatch(self):
-        kinds = _section(self.host, 2)
-        for phrase in ('authoritative custom release playbook', 'non-standard multi-worktree layout',
-                       "explicitly follow the repo's documented playbook/layout",
-                       'preferring a native subagent or Block 2 manual handoff'):
-            self.assertIn(phrase, kinds)
+        self.assertClauses(_section(self.host, 2), 'authoritative custom release playbook',
+                           'non-standard multi-worktree layout',
+                           "explicitly follow the repo's documented playbook/layout",
+                           'preferring a native subagent or Block 2 manual handoff')
 
     def test_cumulative_budget_defaults_and_landing_accounting(self):
-        for name, text in (('SKILL.md', self.skill), ('setup.md', self.setup)):
-            with self.subTest(document=name):
-                self.assertIn('max(1, call_cap // 3)', text)
-                for example in ('15→5', '20→6', '25→8', '30→10'):
-                    self.assertIn(example, text)
-                for phrase in ('`1..33` overrides', 'AFK', 'default_call_cap'):
-                    self.assertIn(phrase, text)
-        self.assertIn('one cumulative cap', self.skill)
-        self.assertIn('never reset per wave', self.skill)
-        self.assertIn('1 `call_cap`, 0 `max_landing_cycles`, 0 candidates, 0 approvals', self.host)
-        self.assertIn('`run_kind: landing` + `landing_status: landed`', self.skill)
-        self.assertIn('`max_premerge_retries` (default `2`', self.skill)
+        for text in (self.skill, self.setup):
+            self.assertClauses(text, 'max(1, call_cap // 3)', '15→5', '20→6', '25→8', '30→10',
+                               '1..33 overrides', 'AFK', 'default_call_cap')
+        self.assertClauses(self.skill, 'one cumulative cap', 'never reset per wave',
+                           'run_kind: landing + landing_status: landed',
+                           'max_premerge_retries (default 2')
+        self.assertClauses(self.host, '1 call_cap, 0 max_landing_cycles, 0 candidates, 0 approvals')
+
+    def test_environment_variable_parity(self):
+        engines = _constant_values(BRIDGE_DIR / 'runner.py', ('ENGINES',))['ENGINES']
+        names = set()
+        # Literal names include env keys stored in constants, kwargs and runtime markers.
+        # Engine keys are composed from a prefix and suffix in runner and jobs.
+        for module in ('runner', 'jobs', 'worktree', 'server', 'watch', 'wait'):
+            source = (BRIDGE_DIR / f'{module}.py').read_text(encoding='utf-8')
+            names.update(_environment_names(source, engines))
+            if 'AI_BRIDGE_' in source and '.upper()' in source:
+                for suffix in re.findall(r"""['"]_(BIN|MODEL|EFFORT)['"]""", source):
+                    names.update(f'AI_BRIDGE_{engine.upper()}_{suffix}' for engine in engines)
+        for engine in engines:
+            for suffix in ('BIN', 'MODEL', 'EFFORT'):
+                self.assertIn(f'AI_BRIDGE_{engine.upper()}_{suffix}', names)
+        injected = {'AI_BRIDGE_JOB_ID', 'AI_BRIDGE_DEPTH', 'AI_BRIDGE_PROGRESS_FILE',
+                    'AI_BRIDGE_PAUSE_FILE'}
+        # Require the reference section itself to be complete. Also reject unknown
+        # variables introduced in examples elsewhere in the README.
+        reference = _body(self.bridge, 'Optional Environment Variables', 3)
+        self.assertEqual(names | injected, _environment_names(reference, engines))
+        self.assertEqual(names | injected, _environment_names(self.bridge, engines))
 
     def test_bridge_readme_operator_and_boundary_clauses(self):
-        readme = self.readmes['mcp/ai-bridge-mcp/README.md']
-        for phrase in ('AI_BRIDGE_OPENCODE_OMIT_STANDALONE', 'ai-bridge-watch --read-only',
-                       'strictly zero-write', 'opencode mcp add --global ai-codex --',
-                       "external_directory: 'deny'", 'fail closed', 'merged_only=True',
-                       'assume-unchanged', 'skip-worktree',
-                       'depth-0 Leader reacquires the landing lock',
-                       'idle, already-merged non-bridge worktrees',
-                       'resume_allowed_paths', 'incremental `delta_files`',
-                       'immutable candidate-level `allowed_paths`',
-                       'all six suites', 'test_skill_consistency'):
-            with self.subTest(clause=phrase):
-                self.assertIn(phrase, readme)
-        root_readme = self.readmes['README.md']
-        self.assertIn('parallel work retains full isolation and high-risk work receives independent second review', root_readme)
-        self.assertIn('并行任务保留完整隔离，高风险任务执行独立二审', root_readme)
+        self.assertClauses(self.bridge, 'AI_BRIDGE_OPENCODE_OMIT_STANDALONE',
+                           'ai-bridge-watch --read-only', 'strictly zero-write',
+                           'opencode mcp add --global ai-codex --', "external_directory: 'deny'",
+                           'fail closed', 'assume-unchanged', 'skip-worktree', 'resume_allowed_paths',
+                           'incremental delta_files', 'immutable candidate-level allowed_paths',
+                           'serverInfo.version', 'workspace_status(repo_path)', 'resume_scope_ok',
+                           'review_truncated', 'review_full_chars', 'receipt_valid',
+                           'receipt_missing_fields', 'snapshot_oids')
+        overview = self.readmes['README.md']
+        self.assertClauses(overview, 'Parallel work retains full isolation and high-risk work receives '
+                           'independent second review', '并行任务保留完整隔离，高风险任务执行独立二审')
+
+    def test_seven_documented_suites(self):
+        section = _body(self.bridge, 'Run Unit Tests')
+        expected = {'test_bridge', 'test_wait', 'test_resume_review', 'test_stage_verify',
+                    'test_watch', 'test_runner_v160', 'test_skill_consistency'}
+        self.assertEqual(set(re.findall(r'`(test_\w+)\.py`', section)), expected)
+        commands = [body for _, body in FENCE_RE.findall(section) if 'unittest test_' in body]
+        self.assertEqual(len(commands), 1)
+        self.assertEqual(set(re.findall(r'\btest_\w+', commands[0])), expected)
 
 
 if __name__ == '__main__':

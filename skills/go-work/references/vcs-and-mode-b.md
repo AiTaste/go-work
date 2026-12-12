@@ -13,7 +13,7 @@ Discover root (`git rev-parse --show-toplevel` / `svn info`) and actual target b
 | **Parallel isolation** | `git worktree` + disjoint dirs & semantic boundaries | Large-SVN strategies below |
 | **Full review surface** | `git status --short`, `git diff <base>` (committed + staged + unstaged), **+ all untracked files** | `svn status`, `svn diff`, **+ all unversioned/added files** |
 | **Base drift** | `git -C <repo_root> log --oneline <base_sha>..<target_ref>` | `svn log -r <base_rev>:HEAD` |
-| **Host land & cleanup** | Commit per branch, merge into target, joint verify, non-force `push`, remove merged worktrees/branches | `svn update`, verify `svn status`/`svn diff`, joint verify, `svn commit`/merge, clean extra WCs/clones/snapshots |
+| **Host land & cleanup** | Commit per branch, merge into target, joint verify, authorized non-force `push`, merged cleanup per [host-local.md](./host-local.md) §1 | `svn update`, verify `svn status`/`svn diff`, joint verify, `svn commit`/merge, clean extra WCs/clones/snapshots |
 
 ### Large-SVN Parallel Isolation (`svn_isolation`)
 
@@ -28,12 +28,12 @@ Never full-copy large repos; select by OS/FS:
   - Exit `0`: wait condition met (including `unsettled`, `corrupt`, or `needs_reconcile`—does **not** imply success). Exit `124`: timeout. Exit `2`: invalid input or missing/unreadable receipt.
   - Always call `*_task_status(job_id, wait_sec=0)` once per completed ID to reconcile (especially `needs_reconcile`) and read compact results; never clean up unsettled/unknown jobs.
   - Fallback when unavailable: `*_task_status(job_id, wait_sec=90..120)`. Never read/cat/grep raw undocumented files under `~/.local/state/ai-bridge-mcp/`.
-  - Status exposes `stage`/`stage_progress`/`command_category`; graceful cancel (`*_task_cancel(..., graceful=True, drain_sec=N)`) is specified in [host-integrator.md](./host-integrator.md) §1.9.
+  - Status exposes `stage`/`stage_progress`/`command_category`; use `*_task_cancel(..., graceful=True, drain_sec=N)` for cooperative drain. For Tier-R signals and rollback see [host-remote.md](./host-remote.md) §3.
 - **Micro-rework (`resume_worktree` + `since_snapshot`)**:
-  - Reuse an owned idle worktree: `*_task_start(repo_path=..., prompt=..., resume_worktree=..., expected_digest=...)`. Supply both `resume_worktree` and `expected_digest`; omit `base_ref`, `branch_name`, and `worktree_root`; keep `keep_worktree=true`; never widen manifest `allowed_paths`. A narrower `allowed_paths` becomes `resume_allowed_paths`, enforced on incremental `delta_files` via `delta_out_of_scope_files` / `delta_out_of_scope_count`. The immutable candidate-level `allowed_paths` still governs full `base_sha..worktree` inspection/approval, so valid initial-round edits outside the narrowed rework slice remain in scope.
+  - Reuse an owned idle worktree: `*_task_start(repo_path=..., prompt=..., resume_worktree=..., expected_digest=...)`. Supply both `resume_worktree` and `expected_digest`; omit `base_ref`, `branch_name`, and `worktree_root`; keep `keep_worktree=true`; never widen manifest `allowed_paths`. A narrower `allowed_paths` becomes `resume_allowed_paths`, enforced on incremental `delta_files` via `delta_out_of_scope_files` / `delta_out_of_scope_count`. Require `resume_scope_ok` for narrowed rework. The immutable candidate-level `allowed_paths` still governs full `base_sha..worktree` inspection/approval, so valid initial-round edits outside the narrowed rework slice remain in scope.
   - Save `prior_digest` and pre-resume `snapshot_ref`; final results report `delta_files` (up to 200) and `delta_files_count`.
   - Delta re-review: `*_review` or `*_review_start` with `cwd=...`, `since_snapshot=<snapshot_ref>`, `expected_digest=<new candidate_digest>`. `since_snapshot` excludes `base`, `commit`, and `uncommitted`.
-  - Snapshot refs under `refs/ai-bridge-snap/` reject symbolic refs, use zero-OID creation guards, and are removed automatically by `worktree_cleanup`.
+  - Snapshot refs under `refs/ai-bridge-snap/` reject symbolic refs, use zero-OID creation guards, and bind to `snapshot_oids`. For merged bridge cleanup follow [host-local.md](./host-local.md) §1.
 - **Detached async review (`*_review_start`)**: read-only review without creating a worktree; default timeout `600s` (max `900s`), avoiding the `150s` sync RPC cap without lowering effort. Uses the same wait/status/cancel tools.
 
 ## 3. Mode B Native Worktrees & Concurrent Sessions
@@ -43,14 +43,15 @@ Native Git conventions (not bridge APIs). Choose a unique `<session-id>` per sta
 **Canonical lock slug rule (all Mode A / Mode B sessions sharing a repo)**: use ONE primitive: atomic `mkdir <main-repo-root>/local/locks/<slug>.lock` directory locks, atomic `owner` file writes, and verified-owner cleanup. Never mix `flock` and `mkdir` on the same resource. File locks use `<slug> = <canonical-file-slug>`; landing locks use `<slug> = landing-<target-branch-slug>`.
 
 - `<canonical-file-slug>`: lowercase 64-hex SHA-256 of the UTF-8 canonical repo-relative POSIX path. Resolve symlinks against the resolved `<main-repo-root>`, reject paths escaping it, then relativize to that root; use `/` separators, no leading `./` or `/`. Preserve case and exact Unicode bytes; do not hash an alias or absolute path.
-- `<target-branch-slug>`: lowercase 64-hex SHA-256 of the exact UTF-8 Git branch name without `refs/heads/`; preserve all other bytes. No punctuation substitution, case folding, Unicode normalization, trailing newline, or hash truncation in either algorithm.
+- `<target-branch-slug>`: hash only the exact bare branch name (UTF-8, lowercase 64-hex SHA-256). Never strip a `refs/heads/` prefix from a bare branch name. Only callers starting with a fully qualified `refs/heads/<name>` ref strip the single leading `refs/heads/` namespace once before hashing. For example, the full ref `refs/heads/refs/heads/foo` denotes the literal bare branch `refs/heads/foo`. Determine the input type from its source, never by guessing from the prefix. No punctuation substitution, case folding, Unicode normalization, trailing newline, or hash truncation in either algorithm.
 
-Three exact conformance vectors (`sha256(input.encode("utf-8")).hexdigest()`):
+Seven exact conformance vectors (`sha256(input.encode("utf-8")).hexdigest()`):
 
 | Vector | Exact canonical input → slug |
 |---|---|
 | Branch punctuation pair | `feat/a-b` → `e983c6ccfc012b3b8ec014cbb1febeda47b1b591b0e58c83d2d09b22d007b9e1`; `feat-a/b` → `17ba8339476fc7adf75ab313d026297da83bad8ad1f6b5e0b034561d1612194a` |
 | Branch underscore pair | `feat_a` → `a40a705023ad225eefb6413f0ec883db9ef14559244572fd2c7dc82254c28b8b`; `feat-a` → `f4ff5ff42e0723a628061d14b84a4ffc92950b9a74e94b6cf384a71b568b0f3d` |
+| Bare branch pair | `foo` → `2c26b46b68ffc68ff99b453c1d30413413422d706483bfa0f98a5e886266e7ae` and `refs/heads/foo` → `c86b97391a6ad5cecee334e580f90c43befec37ef04c5f474d0a2d5f0818938b` |
 | File path | `local/master-handoff-20261211.md` → `f26648a5ac6be399e8d98e0c60bf200ba1753da07e30e05d3899a5030aee0e7a` |
 
 Zero-dependency one-line command (POSIX shell + Python standard library; supply the exact canonical input above):
@@ -68,8 +69,8 @@ Each branch pair yields distinct slugs. A symlink alias resolving to `<main-repo
   Record path, sidecar, branch, and base in Table 4. Cross-check sidecar against `git worktree list --porcelain`, checked-out branch, and base ancestry before mutating; mismatch/missing owner → stop, preserve workspace, ask owner/human.
 - **Separate local state**: use topic-keyed `local/` files ([handoff-and-tables.md](./handoff-and-tables.md) §1); include `<session-id>` in `<topic>` if concurrent sessions share a topic.
 - **Shared-file updates**: create `local/locks/`, acquire `mkdir <main-repo-root>/local/locks/<canonical-file-slug>.lock` atomically, then atomically write its `owner` file (session/PID/time plus a unique ownership token, temp file + rename inside the acquired directory). Under lock: re-read latest file, update only owned rows/keys, atomically replace, and release in trap/finally only after verifying the `owner` token still matches this acquisition. Wait/pause on contention; clear stale locks only after proving owner inactive or with human confirmation. Applies to handoffs, criteria, retro counters, and shared Tables 2–3.
-- **Shared target landing**: every Mode A Host and Mode B CLI uses `<main-repo-root>/local/locks/landing-<target-branch-slug>.lock` and checkout ownership checks ([host-integrator.md](./host-integrator.md) §1.2). Never switch/reset another session's target checkout.
-- **Native discard cleanup**: only after track is terminal, edits/logs/receipts carried over, and `.owner.json` + worktree identity verified, run `git worktree remove <path> && git branch -D <branch>` (no `--force` on dirty work; preserve/resolve first), then remove matching sidecar. Keep unmerged GO candidates for Host; merged candidates use `git branch -d <branch>` after the same checks. Never clean under landing mutex.
+- **Shared target landing**: every Mode A Host and Mode B CLI uses `<main-repo-root>/local/locks/landing-<target-branch-slug>.lock` and checkout ownership checks ([host-local.md](./host-local.md) §1). Never switch/reset another session's target checkout.
+- **Native discard cleanup**: only after track is terminal, edits/logs/receipts carried over, and `.owner.json` + worktree identity verified, run `git worktree remove <path> && git branch -D <branch>` (no `--force` on dirty work; preserve/resolve first), then remove matching sidecar. Keep unmerged GO candidates for Host; merged candidates use `git branch -d <branch>` after the same checks. Never run parallel cleanup during landing.
 
 ## 4. Mode B CLI Capabilities & Flag Notes
 
