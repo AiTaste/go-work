@@ -584,9 +584,34 @@ def run_cli(engine, args, cwd, timeout, stdin='', cancel=None, progress=None, ex
     return result, output
 
 
-def _failure_kind(engine, result, output):
+# Allow line wrapping up to the end of the local contract or the shared host
+# receipt. If the echo is truncated, preserve diagnostics on subsequent lines.
+_CONTRACT_ECHO = re.compile(
+    r'\blocal\s+isolated\s+bridge\s+task\.(?:.{0,512}?start\s+listeners\.|[^\n]*)'
+    r'|\bfull-access\s+host\s+(?:landing|verify-only)\b(?:.{0,4096}?blockers_or_anomalies\.|[^\n]*)',
+    re.IGNORECASE | re.DOTALL)
+
+
+def _strip_echoed_prompt(text, prompt=None):
+    """Remove CLI echoes before interpreting diagnostic keywords."""
+    text = text.replace('\r\n', '\n').replace('\r', '\n')
+    if isinstance(prompt, str) and prompt.strip():
+        normalized = prompt.replace('\r\n', '\n').replace('\r', '\n').strip()
+        if normalized.isalnum():
+            # A short prompt such as "q" must not corrupt "request" or "required".
+            text = re.sub(r'\b' + re.escape(normalized) + r'\b', '', text)
+        else:
+            # CLIs can trim each line or include the prompt inside JSON errors.
+            echoes = (normalized, '\n'.join(line.strip() for line in normalized.split('\n')),
+                      json.dumps(prompt, ensure_ascii=False)[1:-1], json.dumps(prompt)[1:-1])
+            for echo in dict.fromkeys(echoes):
+                text = text.replace(echo, '')
+    return _CONTRACT_ECHO.sub('', text)
+
+
+def _failure_kind(engine, result, output, prompt=None):
     """Classify transient CLI diagnostics in memory; return only a fixed vocabulary."""
-    text = (output.get('stderr', '') + '\n' + output.get('stdout', '')).lower()
+    text = _strip_echoed_prompt(output.get('stderr', '') + '\n' + output.get('stdout', ''), prompt).lower()
     if engine == 'codex' and (result.get('timed_out') or 'timed out' in text or 'timeout' in text):
         return 'timeout'
     if engine == 'claude' and (any(word in text for word in ('bwrap', 'bubblewrap', 'socat', 'sandbox'))
@@ -601,12 +626,20 @@ def _failure_kind(engine, result, output):
             'unavailable', 'not available', 'not found', 'unsupported', 'not supported', 'invalid', 'unknown')):
         return 'variant-unavailable'
     if (any(phrase in text for phrase in (
-            'model_not_found', 'unknown model', 'invalid model', 'unsupported model', 'no access to model'))
+            'model_not_found', 'unknown model', 'invalid model', 'unsupported model', 'no access to model',
+            'not in the list of supported models', '不支持的模型'))
+            or re.search(r'\bmodel\s+metadata\s+for\s+["\'`]?[a-z0-9._:/-]{1,128}["\'`]?\s+not\s+found\b', text)
+            or re.search(r'\bmodel\s+[^\n]{0,256}\bnot supported\b', text)
+            or re.search(r'模型[^\n]{0,120}(?:不在[^\n]{0,40}支持列表|不支持|不存在|不可用|未找到)', text)
             or re.search(r'\bmodel\b(?:\s+["\'`]?[a-z0-9._:/-]{1,80}["\'`]?)?\s+(?:is\s+)?'
                          r'(?:not found|unavailable|not available|does not exist|unsupported|not supported)\b', text)):
         return 'model-unavailable'
     if any(word in text for word in ('authentication', 'unauthorized', 'api key', 'api_key',
-            'authorization', 'oauth', 'credentials', 'access token', 'bearer token',
+            'authorization', 'oauth', 'access token', 'bearer token',
+            'invalid credentials', 'missing credentials', 'no credentials', 'expired credentials',
+            'credentials expired', 'credentials invalid', 'bad credentials', 'failed to load credentials',
+            'unable to locate credentials', 'could not load credentials', 'credentials not found',
+            'credential error', 'credential invalid',
             'invalid token', 'token expired', 'auth failed', 'not authenticated',
             'login required', 'please log in', 'please login', 'not logged in', '401', '403')):
         return 'auth'
@@ -617,8 +650,8 @@ def _failure_kind(engine, result, output):
     return 'cli-error'
 
 
-def _classify_failure(engine, result, output):
-    result['error_kind'] = _failure_kind(engine, result, output)
+def _classify_failure(engine, result, output, prompt=None):
+    result['error_kind'] = _failure_kind(engine, result, output, prompt)
     result.setdefault('error', engine.capitalize() + ' failed; raw CLI output intentionally not persisted (credential safety)')
 
 
@@ -769,12 +802,12 @@ def codex_exec(prompt, cwd, timeout, model=None, reasoning_effort=None, write=Fa
             answer = f.read(MAX_OUTPUT + 1)
         if len(answer) > MAX_OUTPUT:
             result.update(ok=False, error='answer output limit exceeded')
-        result['answer'] = answer[:MAX_OUTPUT].decode('utf-8', errors='replace')
+        result['answer'] = answer.decode('utf-8', errors='replace') if result['ok'] else ''
         result.update(model=model, reasoning_effort=effort)
         if not full_access:
             _check_codex_sandbox(result, output, 'answer', observer.detected if observer is not None else False)
         if not result['ok'] and 'error' not in result:
-            _classify_failure('codex', result, output)
+            _classify_failure('codex', result, output, prompt)
         return result
     finally:
         os.unlink(output_path)
@@ -800,14 +833,13 @@ def codex_review_exec(cwd, timeout, target, value=None, model=None, reasoning_ef
         text = review_bytes[:MAX_OUTPUT].decode('utf-8', errors='replace').strip()
         if not text:
             text = output['stdout'].strip()
-        result['review'] = text
+        result['review'] = text if result['ok'] else ''
         result.update(model=model, reasoning_effort=effort)
         if result['ok'] and not result['review']:
             result.update(ok=False, error='Codex review returned no review text')
         _check_codex_sandbox(result, output, 'review')
         if not result['ok'] and 'error' not in result:
             _classify_failure('codex', result, output)
-            result['review'] = ''
         return result
     finally:
         os.unlink(output_path)
@@ -845,7 +877,7 @@ def agy_exec(prompt, cwd, timeout, model=None, effort=None, write=False, cancel=
     except (ValueError, AttributeError):
         result.update(ok=False, answer='', error='AGY returned no valid JSON result')
     if not result['ok']:
-        _classify_failure('agy', result, output)
+        _classify_failure('agy', result, output, prompt)
         result['answer'] = ''
     return result
 
@@ -891,15 +923,15 @@ def claude_exec(prompt, cwd, timeout, model=None, effort=None, write=False, canc
         answer = value.get('result', value.get('response', value.get('answer', '')))
         result['answer'] = answer if isinstance(answer, str) else json.dumps(answer, ensure_ascii=False)
         if value.get('is_error') or value.get('error') or not result['ok']:
-            diag_output = dict(output, stdout=json.dumps(value, ensure_ascii=True))
+            diag_output = dict(output, stdout=json.dumps(value, ensure_ascii=False))
             result.update(ok=False)
-            _classify_failure('claude', result, diag_output)
+            _classify_failure('claude', result, diag_output, prompt)
             result['answer'] = ''
         if result['ok'] and not result['answer']:
             result.update(ok=False, error='Claude Code JSON contained no result')
     except (ValueError, AttributeError):
         if not result['ok']:
-            _classify_failure('claude', result, output)
+            _classify_failure('claude', result, output, prompt)
             result['answer'] = ''
         else:
             result.update(ok=False, answer='', error='Claude Code returned no valid JSON result')
@@ -997,7 +1029,7 @@ def opencode_exec(prompt, cwd, timeout, model=None, effort=None, write=False, ca
     elif result['ok'] and not result['answer']:
         result.update(ok=False, error='OpenCode returned no final text output')
     if not result['ok']:
-        _classify_failure('opencode', result, output)
+        _classify_failure('opencode', result, output, prompt)
         result['answer'] = ''
     return result
 
@@ -1042,7 +1074,7 @@ def deepseek_exec(prompt, cwd, timeout, model=None, effort=None, write=False, ca
     if result['ok'] and not result['answer']:
         result.update(ok=False, error='DeepSeek Harness returned no output')
     if not result['ok']:
-        _classify_failure('deepseek', result, output)
+        _classify_failure('deepseek', result, output, prompt)
         result['answer'] = ''
     return result
 

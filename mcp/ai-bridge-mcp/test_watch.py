@@ -626,6 +626,12 @@ class DisplayTests(unittest.TestCase):
                 self.assertNotIn('[pausing]', brief)
                 self.assertIn('[finished]', self.detail_block(self.render_row(**fields))[2])
 
+    def test_heartbeat_ignores_non_string_command_category(self):
+        for category in (['git'], {}, 1, True, None):
+            with self.subTest(category=category):
+                row = dict(command_category=category, stage='testing', stage_progress=30)
+                self.assertEqual(watch.heartbeat(row), '  [testing 30%]')
+
     def test_command_category_exact_allowlist(self):
         allowed = set(watch.jobs.COMMAND_CATEGORIES.values()) | {'other'}
         for brief in (False, True):
