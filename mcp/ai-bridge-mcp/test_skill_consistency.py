@@ -464,6 +464,15 @@ class SkillConsistencyTests(unittest.TestCase):
         self.assertEqual(set(ws_props), {'repo_path', 'lock_owner_token'})
         ws_req = [elt.value for elt in tool_calls['workspace_status'].args[3].elts if isinstance(elt, ast.Constant)]
         self.assertEqual(ws_req, ['repo_path'], 'lock_owner_token must remain optional on workspace_status')
+        self.assertIn('candidate_inspect', tool_calls)
+        ci_props = {k.value: v for k, v in zip(tool_calls['candidate_inspect'].args[2].keys,
+                                               tool_calls['candidate_inspect'].args[2].values)}
+        self.assertEqual(set(ci_props), {'repo_path', 'worktree_path', 'list_offset', 'list_limit'})
+        ci_req = [elt.value for elt in tool_calls['candidate_inspect'].args[3].elts if isinstance(elt, ast.Constant)]
+        self.assertEqual(ci_req, ['repo_path', 'worktree_path'])
+        ws_tok_kw = {item.arg: item.value.value for item in ws_props['lock_owner_token'].keywords
+                     if isinstance(item.value, ast.Constant)}
+        self.assertEqual(ws_tok_kw.get('pattern'), r'^[A-Za-z0-9._:@/+-]{1,256}$')
         for cname in ('worktree_cleanup', 'codex_worktree_cleanup'):
             self.assertIn(cname, tool_calls)
             c_props = {k.value: v for k, v in zip(tool_calls[cname].args[2].keys,
@@ -473,7 +482,7 @@ class SkillConsistencyTests(unittest.TestCase):
             self.assertEqual(merged_call.args[0].value, 'boolean')
             kw = {item.arg: item.value.value for item in merged_call.keywords if isinstance(item.value, ast.Constant)}
             self.assertIs(kw.get('default'), False)
-        # Verify per-engine tool generation loop exposes all 7 standard engine tools (including review_start) for every engine.
+        # Verify per-engine tool generation loop uses `_engine + suffix` AND verify actual tools_for('all') inventory.
         engine_loop = next(
             node for node in server_tree.body
             if isinstance(node, ast.For) and isinstance(node.target, ast.Name) and node.target.id == '_engine'
@@ -484,10 +493,25 @@ class SkillConsistencyTests(unittest.TestCase):
         for sub in ast.walk(engine_loop):
             if (isinstance(sub, ast.Call) and isinstance(sub.func, ast.Name) and sub.func.id == 'tool'
                     and sub.args and isinstance(sub.args[0], ast.BinOp) and isinstance(sub.args[0].op, ast.Add)
+                    and isinstance(sub.args[0].left, ast.Name) and sub.args[0].left.id == '_engine'
                     and isinstance(sub.args[0].right, ast.Constant) and isinstance(sub.args[0].right.value, str)):
                 generated_suffixes.add(sub.args[0].right.value)
-        for suffix in ('_ask', '_review', '_review_start', '_task', '_task_start', '_task_status', '_task_cancel'):
+        expected_suffixes = ('_ask', '_review', '_review_start', '_task', '_task_start', '_task_status', '_task_cancel')
+        for suffix in expected_suffixes:
             self.assertIn(suffix, generated_suffixes, f'Missing generated engine tool suffix {suffix}')
+        probe = subprocess.run(
+            [sys.executable, '-c',
+             'import json, sys; sys.path.insert(0, sys.argv[1]); import runner, server; '
+             'print(json.dumps({"engines": list(runner.ENGINES), "tools": [t["name"] for t in server.tools_for("all")]}))',
+             str(BRIDGE_DIR)],
+            env={'PATH': '/usr/bin:/bin', 'HOME': str(Path.home()), 'PYTHONDONTWRITEBYTECODE': '1'},
+            stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True, timeout=15, check=True)
+        inv = json.loads(probe.stdout)
+        tool_names = set(inv['tools'])
+        for eng in ('codex', 'agy', 'claude', 'opencode', 'deepseek'):
+            self.assertIn(eng, inv['engines'])
+            for suffix in expected_suffixes:
+                self.assertIn(eng + suffix, tool_names, f'Missing runtime tool {eng + suffix}')
         self.assertRegex(self.server_source, r"'serverInfo'\s*:\s*\{[^}]*'version'\s*:\s*'1\.6\.0'")
         self.assertIn("('worktree_cleanup', 'candidate_inspect', 'workspace_status')", self.server_source)
 
@@ -547,22 +571,33 @@ class SkillConsistencyTests(unittest.TestCase):
             if name != 'README.md':
                 self.assertIn('fetch', actions, name)
         self.assertEqual(len(pins), 1, 'Install and upgrade must agree on the release pin')
-        # Also verify dashboard/wait install blocks contain zero `#` comments (safe in interactive zsh).
-        dashboard_sec = _body(self.bridge, 'Zero-Token Waiting & Live Dashboard')
-        for lang, body in FENCE_RE.findall(dashboard_sec):
-            if lang in ('sh', 'bash', 'shell'):
-                for line in body.splitlines():
-                    self.assertFalse(line.lstrip().startswith('#'),
-                                     f'Dashboard block must not contain `#` comment: {line}')
-                    self.assertNotIn(' #', line, f'Dashboard block must not contain inline `#` comment: {line}')
-        self._verify_install_blocks_in_shells(install_blocks)
+        # Also verify dashboard/wait, registration, and AGENTS.md shell blocks contain zero `#` comments or `<...>` redirects.
+        agents_text = (ROOT / 'AGENTS.md').read_text(encoding='utf-8')
+        copyable_shell_blocks = []
+        for doc_label, sec_text in (
+            ('bridge:Zero-Token Waiting', _body(self.bridge, 'Zero-Token Waiting & Live Dashboard')),
+            ('bridge:Register', _body(self.bridge, 'Register as an MCP Server', 3)),
+            ('bridge:Run Unit Tests', _body(self.bridge, 'Run Unit Tests')),
+            ('AGENTS.md:Canonical Verification', _body(agents_text, '2. Canonical Verification Commands')),
+        ):
+            for lang, body in FENCE_RE.findall(sec_text):
+                if lang in ('sh', 'bash', 'shell'):
+                    for line in body.splitlines():
+                        self.assertFalse(line.lstrip().startswith('#'),
+                                         f'{doc_label} block must not contain `#` comment: {line}')
+                        self.assertNotIn(' #', line, f'{doc_label} block must not contain inline `#` comment: {line}')
+                    self.assertNotRegex(body, r'<[a-zA-Z0-9_.-]+>',
+                                        f'{doc_label} block must not contain angle-bracket redirection placeholders')
+                    if not any(re.match(r'\s*git\s+.*\b(?:clone|fetch)\b', ln) for ln in body.splitlines()):
+                        copyable_shell_blocks.append((doc_label, body))
+        self._verify_install_blocks_in_shells(install_blocks, copyable_shell_blocks)
 
-    def _verify_install_blocks_in_shells(self, install_blocks):
-        """Exercise copyable install/upgrade blocks under bash and interactive zsh with inert stubs."""
-        shells = [('bash', ['/bin/bash', '-c'])]
+    def _verify_install_blocks_in_shells(self, install_blocks, copyable_shell_blocks=()):
+        """Exercise copyable shell blocks under bash and genuine interactive zsh stdin with inert stubs."""
+        shells = [('bash', ['/bin/bash', '-s'])]
         zsh = '/bin/zsh' if Path('/bin/zsh').exists() else shutil.which('zsh')
         if zsh:
-            shells.append(('zsh-interactive', [zsh, '-f', '-i', '-c']))
+            shells.append(('zsh-interactive-stdin', [zsh, '-f', '-i', '-s']))
         good_sha = 'a' * 40
         bad_sha = 'b' * 40
         stub_header = (
@@ -576,6 +611,14 @@ class SkillConsistencyTests(unittest.TestCase):
             '  esac\n'
             '}\n'
             'agy() { printf "agy %s\\n" "$*" >> "$log"; return 0; }\n'
+            'codex() { printf "codex %s\\n" "$*" >> "$log"; return 0; }\n'
+            'claude() { printf "claude %s\\n" "$*" >> "$log"; return 0; }\n'
+            'opencode() { printf "opencode %s\\n" "$*" >> "$log"; return 0; }\n'
+            'python3() { printf "python3 %s\\n" "$*" >> "$log"; return 0; }\n'
+            'ai-bridge-wait() { printf "wait %s\\n" "$*" >> "$log"; return 0; }\n'
+            'ai-bridge-watch() { printf "watch %s\\n" "$*" >> "$log"; return 0; }\n'
+            'env() { printf "env %s\\n" "$*" >> "$log"; return 0; }\n'
+            'cd() { printf "cd %s\\n" "$*" >> "$log"; return 0; }\n'
             'chmod() { printf "chmod %s\\n" "$*" >> "$log"; return 0; }\n'
             'ln() { printf "ln %s\\n" "$*" >> "$log"; return 0; }\n'
             'mkdir() { printf "mkdir %s\\n" "$*" >> "$log"; return 0; }\n'
@@ -597,14 +640,18 @@ class SkillConsistencyTests(unittest.TestCase):
                                 'PATH': '/usr/bin:/bin',
                                 'HOME': tmp,
                                 'GO_WORK_SHA': target_sha,
+                                'PREV_TAG': 'v1.5.1',
                                 'STUB_LOG': str(log_file),
                                 'STUB_REV_SHA': rev_sha,
                                 'STUB_STATUS_RC': str(st_rc),
                                 'STUB_STATUS_OUT': st_out,
                             }
-                            proc = subprocess.run(argv + [stub_header + body], env=env,
-                                                  stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True, timeout=10)
+                            proc = subprocess.run(argv, input=stub_header + body + '\n', env=env,
+                                                  stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True,
+                                                  timeout=10, start_new_session=True)
                             logged = log_file.read_text()
+                            self.assertNotIn('command not found: #', proc.stderr)
+                            self.assertNotIn('bad pattern', proc.stderr)
                             if expect_ok:
                                 self.assertEqual(proc.returncode, 0, proc.stderr)
                                 self.assertIn('checkout --detach ' + target_sha, logged)
@@ -614,6 +661,24 @@ class SkillConsistencyTests(unittest.TestCase):
                                 self.assertNotIn('checkout --detach', logged)
                                 self.assertNotIn('agy mcp add', logged)
                                 self.assertNotIn('ln -sf', logged)
+            for idx, (doc_label, body) in enumerate(copyable_shell_blocks):
+                for shell_name, argv in shells:
+                    with self.subTest(doc=doc_label, idx=idx, shell=shell_name):
+                        log_file = Path(tmp) / f'copy-{idx}-{shell_name}.log'
+                        log_file.write_text('')
+                        env = {
+                            'PATH': '/usr/bin:/bin',
+                            'HOME': tmp,
+                            'PREV_TAG': 'v1.5.1',
+                            'STUB_LOG': str(log_file),
+                        }
+                        proc = subprocess.run(argv, input=stub_header + body + '\n', env=env,
+                                              stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True,
+                                              timeout=10, start_new_session=True)
+                        self.assertEqual(proc.returncode, 0, f'{doc_label} failed in {shell_name}: {proc.stderr}')
+                        self.assertNotIn('command not found', proc.stderr)
+                        self.assertNotIn('bad pattern', proc.stderr)
+                        self.assertNotIn('unmatched', proc.stderr)
 
     def test_nine_numbered_user_security_invariants(self):
         gates = _body(self.skill, 'Gates and precedence')
@@ -1126,24 +1191,59 @@ class SkillConsistencyTests(unittest.TestCase):
                            'fail closed', 'assume-unchanged', 'skip-worktree', 'resume_allowed_paths',
                            'incremental delta_files', 'immutable candidate-level allowed_paths',
                            'serverInfo.version', 'workspace_status(repo_path, lock_owner_token=...)',
+                           '[A-Za-z0-9._:@/+-]{1,256}', 'list_offset', 'list_limit',
                            'resume_scope_ok', 'review_truncated', 'review_full_chars', 'receipt_valid',
                            'receipt_missing_fields', 'summary_truncated', 'receipt_truncated',
-                           'snapshot_oids', 'snapshot_heads',
-                           'Upgrade prerequisite', 'initial 1.5 release', 'lacks merged_only',
+                           'snapshot_oids', 'snapshot_heads')
+        # Scope legacy recovery assertions strictly to the Upgrade prerequisite paragraph.
+        m_upg = re.search(r'\*\*Upgrade prerequisite.*?(?:\n\n|\Z)', text, flags=re.S)
+        self.assertIsNotNone(m_upg, 'Missing Upgrade prerequisite paragraph')
+        upg = m_upg.group(0)
+        self.assertClauses(upg, 'tools/list', 'snapshot_sha', 'git symbolic-ref --quiet',
+                           'git rev-parse --verify --end-of-options', 'initial 1.5 release',
+                           'lacks merged_only', 'stop before destructive removal',
                            'preserve unmerged work', 'restart')
+        # Validate zero-write vs reconciling dashboard fences independently.
+        dash_sec = _body(text, 'Zero-Token Waiting & Live Dashboard')
+        _, sep0, after_zero_hdr = dash_sec.partition('Strictly zero-write / read-only inspection')
+        self.assertTrue(sep0, 'Missing Strictly zero-write / read-only inspection heading')
+        zero_part, sep, recon_part = after_zero_hdr.partition('Default reconciling dashboard')
+        self.assertTrue(sep, 'Missing Default reconciling dashboard heading')
+        zero_fences = [body for lang, body in FENCE_RE.findall(zero_part) if lang in ('sh', 'bash', 'shell')]
+        recon_fences = [body for lang, body in FENCE_RE.findall(recon_part) if lang in ('sh', 'bash', 'shell')]
+        self.assertTrue(zero_fences and recon_fences, 'Dashboard must separate zero-write and reconciling fences')
+        zero_watch_lines = [ln.strip() for b in zero_fences for ln in b.splitlines()
+                            if re.match(r'^ai-bridge-watch\b', ln.strip())]
+        self.assertTrue(zero_watch_lines, 'Zero-write block must show ai-bridge-watch --read-only')
+        for ln in zero_watch_lines:
+            self.assertIn('--read-only', ln, f'Reconciling watch command leaked into zero-write block: {ln}')
 
     def test_bridge_readme_operator_and_boundary_clauses(self):
         self._assert_bridge_operator_clauses(self.bridge)
-        # Negative mutation: removing legacy upgrade recovery paragraph must fail the check.
-        stripped = re.sub(r'\*\*Upgrade prerequisite.*?\n\n', '\n\n', self.bridge, count=1, flags=re.S)
-        self.assertNotEqual(stripped, self.bridge)
-        with self.assertRaises(AssertionError):
-            self._assert_bridge_operator_clauses(stripped)
+        # Negative mutations: removing whole upgrade paragraph, individual safeguards, or polluting zero-write dashboard must fail.
+        def _mut_upg(s, old, new):
+            return re.sub(r'(\*\*Upgrade prerequisite.*?(?:\n\n|\Z))',
+                          lambda m: m.group(1).replace(old, new), s, count=1, flags=re.S)
+        mutations = [
+            ('strip_upgrade_para', lambda s: re.sub(r'\*\*Upgrade prerequisite.*?\n\n', '\n\n', s, count=1, flags=re.S)),
+            ('drop_tools_list', lambda s: _mut_upg(s, '`tools/list`', 'schema')),
+            ('drop_snapshot_sha', lambda s: _mut_upg(s, '`snapshot_sha`', 'receipt')),
+            ('drop_destructive_stop', lambda s: s.replace('stop before destructive removal', 'continue with removal')),
+            ('pollute_zero_write_dash', lambda s: s.replace('ai-bridge-watch --read-only --once', 'ai-bridge-watch --once', 1)),
+        ]
+        for label, mutate in mutations:
+            with self.subTest(mutation=label):
+                mutated = mutate(self.bridge)
+                self.assertNotEqual(mutated, self.bridge, f'Mutation {label} was a no-op')
+                with self.assertRaises(AssertionError, msg=f'Guard missed mutation {label}'):
+                    self._assert_bridge_operator_clauses(mutated)
         overview = self.readmes['README.md']
         self.assertClauses(overview, 'Parallel work retains full isolation and high-risk work receives '
                            'independent second review', '并行任务保留完整隔离，高风险任务执行独立二审',
                            'macOS APFS cp -c -R', 'XFS cp --reflink=always -a',
                            'default 1 rework loop')
+        self.assertClauses(self.vcs, 'Effort-suffixed model IDs', 'rewrites known family suffixes to match --effort')
+        self.assertNotIn('conflicts with separate --effort', _flow(self.vcs))
 
     def test_seven_documented_suites(self):
         section = _body(self.bridge, 'Run Unit Tests')

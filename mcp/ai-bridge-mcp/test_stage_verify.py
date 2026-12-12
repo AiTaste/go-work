@@ -1308,6 +1308,47 @@ class CorePrerequisiteContractTests(_Fixture):
         self.assertIn('only ownership-checked cleanup of idle, already-merged worktrees under the landing lock is '
                       'permitted only for non-bridge worktrees inside verify (AI_BRIDGE_DEPTH=1)',
                       server.VERIFY_CONTRACT)
+
+    def test_r4_receipt_truncation_container_fences_lock_grammar_and_byte_budget(self):
+        # R4-1A-P1-01: Oversized 8011-char receipt ending with duplicate valid key must fail closed.
+        base_fields = '\n'.join(f'{k}: ok' for k in server.RECEIPT_FIELDS[:-1])
+        last_k = server.RECEIPT_FIELDS[-1]
+        pad_len = 8000 - len(base_fields) - len(f'\n{last_k}: ')
+        over_8011 = base_fields + f'\n{last_k}: ' + ('x' * pad_len) + '\nchecks: ok'
+        self.assertEqual(len(over_8011), 8011)
+        c1 = jobs.compact_result({'summary': over_8011, 'receipt_valid': True})
+        self.assertIs(c1['receipt_valid'], False)
+        self.assertIs(c1.get('receipt_truncated'), True)
+        c2 = jobs.compact_result(c1)
+        self.assertIs(c2['receipt_valid'], False)
+        self.assertIs(c2.get('receipt_truncated'), True)
+        # R4-1A-P1-02 & R4-2-P1-02: Container-prefixed fake closers must not expose fenced receipts.
+        full_rcpt = '\n'.join(f'{k}: ok' for k in server.RECEIPT_FIELDS)
+        for fake_closer in ('> ~~~', '- ~~~', '    ~~~'):
+            parsed = jobs.parse_host_receipt(f'~~~text\n{fake_closer}\n{full_rcpt}\n')
+            self.assertIs(parsed['receipt_valid'], False, fake_closer)
+        comp_p = jobs.compact_result({'summary': '~~~text\n> ~~~\n' + ('a' * 9000) + '\n~~~\n\n' + full_rcpt, 'receipt_valid': True})
+        self.assertIs(comp_p['receipt_valid'], True)
+        self.assertIs(jobs.parse_host_receipt(comp_p['summary'])['receipt_valid'], True)
+        # R4-1A-P1-09 & R4-2-P1-06: Unified lock owner grammar (no '=', reject bare CR).
+        lock_dir = self.root / 'r4-owner-lock'
+        lock_dir.mkdir()
+        for raw, exp in ((b'owner_token=abc-123\n', 'abc-123'), (b'abc-123\n', 'abc-123'),
+                         (b'owner_token=abc-123\r\n', 'abc-123'), (b'owner_token=q==\n', None),
+                         (b'q==\n', None), (b'owner_token=q\r', None), (b'owner_token= q\n', None)):
+            (lock_dir / 'owner').write_bytes(raw)
+            self.assertEqual(jobs._read_lock_owner(lock_dir), exp, raw)
+        # R4-1A-P1-11 & R4-2-P1-03: Aggregate byte postcondition + producer/scope truncation flags and counts.
+        huge = {'ok': False, 'error': 'E' * worktree.MAX_STATE_BYTES,
+                'changed_files': [f'f{i}.py' for i in range(200)], 'changed_files_count': 201,
+                'ignored_new_entries': [f'i{i}' for i in range(20)], 'ignored_new_count': 21,
+                'allowed_paths': ['a' * 200 for _ in range(400)]}
+        comp = jobs.compact_result(huge)
+        self.assertLessEqual(len(json.dumps(comp, ensure_ascii=False).encode('utf-8')), jobs.MAX_RESULT_BYTES)
+        self.assertIs(comp.get('changed_files_truncated'), True)
+        self.assertIs(comp.get('ignored_new_entries_truncated'), True)
+        self.assertIs(comp.get('allowed_paths_truncated'), True)
+        self.assertEqual(comp.get('allowed_paths_count'), 400)
         self.assertIn('merged bridge-owned worktrees are removed by the Leader via '
                       'worktree_cleanup(..., merged_only=True) at AI_BRIDGE_DEPTH=0, under a reacquired landing lock '
                       'after settlement (for landings with landing_status: landed)', server.VERIFY_CONTRACT)
@@ -1458,6 +1499,75 @@ else:
         self.assertFalse(row['ok'])
         self.assertTrue(row['verify_mutation_detected'])
         self.assertTrue(row['tracked_tree_mutated'])
+
+    def test_r4_workspace_enotdir_launch_pending_sync_review_and_impossible_pairs(self):
+        repo, _ = self.repo()
+        base_sha = worktree.git(str(repo), 'rev-parse', 'HEAD')
+        # R4-1A-P1-04: _settle_launch_failure retains unsettled when launch_pending=True.
+        jid = '1' * 32
+        jdata = dict(job_id=jid, engine='codex', status='running', phase='running',
+                     model='gpt-6.1-sol', reasoning_effort='high', started_at='2026-12-12T00:00:00Z',
+                     repo_path=str(repo), worktree_path=str(repo), branch_name='main',
+                     base_sha=base_sha, started_epoch=1.0, updated_at=1.0, launch_pending=True,
+                     worker_pid=999999, worker_pgid=999999, recent_events=[], changed_files_count=0,
+                     mode='verify', run_kind='verify')
+        jobs.atomic(jobs.job_path(jid), jdata)
+        fake_proc = mock.MagicMock(pid=999999)
+        fake_proc.poll.return_value = 1
+        with mock.patch.object(jobs, 'worker_group_state', return_value='dead'), \
+             mock.patch.object(jobs, 'cli_group_state', return_value='dead'):
+            jobs._settle_launch_failure(jid, fake_proc, 'fake-ident')
+        self.assertEqual(jobs.load(jid)['status'], 'unsettled')
+        self.assertNotEqual(jobs.workspace_status({'repo_path': str(repo)})['state'], 'idle')
+        jobs.job_path(jid).unlink()
+        # R4-1A-P1-05: Unsettled synchronous review persists record while child group is alive.
+        with mock.patch.object(runner, 'run_engine', return_value={'ok': False, 'unsettled': True, 'unsettled_pgid': 33333, 'error': 'unsettled'}), \
+             mock.patch.object(jobs, 'cli_group_state', return_value='alive'):
+            res_rev = server.execute('claude_review', {'cwd': str(repo), 'base': base_sha})
+            self.assertTrue(res_rev.get('unsettled'))
+            ws_rev = jobs.workspace_status({'repo_path': str(repo)})
+            self.assertEqual(ws_rev['state'], 'busy')
+            self.assertIn('active_job', ws_rev['reasons'])
+        for f in (runner.STATE / 'sync-reviews').glob('*.json'):
+            f.unlink()
+        # R4-1A-P1-06 & 07: Missing/symlinked result on done job, string markers, terminal launch_pending, orphan failed+ok=True.
+        jid2 = '2' * 32
+        rpath2 = jobs.job_path(jid2).with_suffix('.result.json')
+        done_rec = dict(jdata, job_id=jid2, status='done', phase='done', launch_pending=False)
+        jobs.atomic(jobs.job_path(jid2), done_rec)
+        v = jobs.view(done_rec)
+        self.assertIs(v['ok'], False)
+        self.assertIs(v.get('result_unverified'), True)
+        self.assertEqual(jobs.workspace_status({'repo_path': str(repo)})['state'], 'unknown')
+        ext = self.root / 'ext-res.json'
+        ext.write_text(json.dumps({'ok': True, 'terminal_status': 'done', 'summary': 'ok'}))
+        rpath2.symlink_to(ext)
+        self.assertIs(jobs.view(done_rec)['ok'], False)
+        rpath2.unlink()
+        for jd, rd in (
+            (dict(done_rec, status='cancelled', settled_from_unsettled='false'), {'ok': False, 'terminal_status': 'unsettled'}),
+            (dict(done_rec, status='failed', reconciled_crash='false'), {'ok': False, 'terminal_status': 'unsettled'}),
+            (dict(done_rec, status='done', launch_pending=True), {'ok': True, 'terminal_status': 'done'}),
+        ):
+            jobs.atomic(jobs.job_path(jid2), jd)
+            jobs.atomic(rpath2, rd)
+            ws_bad = jobs.workspace_status({'repo_path': str(repo)})
+            self.assertEqual(ws_bad['state'], 'unknown')
+            self.assertIn('unsafe_jobs', ws_bad['reasons'])
+        jobs.job_path(jid2).unlink()
+        jobs.atomic(rpath2, {'ok': True, 'terminal_status': 'failed'})
+        self.assertEqual(jobs.workspace_status({'repo_path': str(repo)})['state'], 'unknown')
+        rpath2.unlink()
+        # R4-1A-P1-08: ENOTDIR in _fs_identity_chain fails closed as unsafe_jobs.
+        reg = self.root / 'not-a-dir'
+        reg.write_text('x')
+        jid3 = '3' * 32
+        jobs.atomic(jobs.job_path(jid3), dict(done_rec, job_id=jid3, status='running', phase='running',
+                                              repo_path=str(reg / 'child'), worktree_path=str(reg / 'child')))
+        ws_enotdir = jobs.workspace_status({'repo_path': str(repo)})
+        self.assertEqual(ws_enotdir['state'], 'unknown')
+        self.assertIn('unsafe_jobs', ws_enotdir['reasons'])
+        jobs.job_path(jid3).unlink()
 
 
 if __name__ == '__main__':

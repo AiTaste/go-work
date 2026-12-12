@@ -426,6 +426,150 @@ class DiagnosticTests(unittest.TestCase):
         self.assertLessEqual(len(obs.diagnostic_text().encode('utf-8')),
                              obs.STRUCT_DIAG_LIMIT + obs.PLAIN_DIAG_LIMIT + 1)
 
+    def test_r4_oversized_terminal_envelopes_turn_scoping_echoes_and_normalization(self):
+        # R4-1B-P1-01: Oversized terminal failures (65536+LF, 65537) suppress partial answers and classify auth.
+        with tempfile.TemporaryDirectory() as td:
+            for pad_size, add_lf in ((65535, True), (65536, False), (65536, True), (65537, False)):
+                prefix = '{"type":"turn.failed","message":"HTTP 401 Unauthorized","pad":"'
+                suffix = '"}'
+                line = (prefix + 'x' * max(1, pad_size - len(prefix) - len(suffix)) + suffix + ('\n' if add_lf else '')).encode()
+                def fake_exec(argv, *a, **kw):
+                    Path(argv[argv.index('-o') + 1]).write_text('PARTIAL_SECRET')
+                    kw['progress'](line)
+                    return {'ok': True, 'exit_code': 0}, {'stdout': '', 'stderr': ''}
+                with mock.patch.object(runner, 'resolve_binary', return_value='/bin/true'), \
+                     mock.patch.object(runner, '_execute', side_effect=fake_exec):
+                    res = runner.codex_exec('q', td, 10, progress=lambda _: None)
+                    self.assertFalse(res['ok'], (pad_size, add_lf))
+                    self.assertEqual(res['answer'], '')
+                    self.assertEqual(res['error_kind'], 'auth')
+        # R4-1B-P1-02 & P2-01: Explicit HTTP failure results & untyped FAILED rejected with explicit error_kind across all 5 engines.
+        with tempfile.TemporaryDirectory() as td:
+            env = {'AI_BRIDGE_ALLOW_OPENCODE_APP_POLICY': '1', 'AI_BRIDGE_DEEPSEEK_READONLY_PROFILE': 'fx'}
+            for payload_dict in (
+                {'type': 'result', 'status_code': 401, 'result': 'PARTIAL'},
+                {'type': 'result', 'http_status': 403, 'result': 'PARTIAL'},
+                {'status': 'FAILED', 'result': 'PARTIAL', 'status_code': 401},
+            ):
+                payload = json.dumps(payload_dict)
+                for eng in ('claude', 'opencode', 'agy', 'deepseek'):
+                    with mock.patch.dict(os.environ, env), \
+                         mock.patch.object(runner, 'run_cli', return_value=({'ok': True, 'exit_code': 0}, {'stdout': payload, 'stderr': ''})):
+                        res = runner.run_engine(eng, 'q', td, 10)
+                        self.assertFalse(res['ok'], (eng, payload_dict))
+                        self.assertEqual(res['answer'], '', eng)
+                        self.assertEqual(res['error_kind'], 'auth', eng)
+                def fake_codex(argv, *a, **kw):
+                    Path(argv[argv.index('-o') + 1]).write_text('PARTIAL')
+                    kw['progress']((payload + '\n').encode())
+                    return {'ok': True, 'exit_code': 0}, {'stdout': '', 'stderr': ''}
+                with mock.patch.object(runner, 'resolve_binary', return_value='/bin/true'), \
+                     mock.patch.object(runner, '_execute', side_effect=fake_codex):
+                    res = runner.codex_exec('q', td, 10, progress=lambda _: None)
+                    self.assertFalse(res['ok'])
+                    self.assertEqual(res['answer'], '')
+                    self.assertEqual(res['error_kind'], 'auth')
+        # R4-1B-P1-03: Echoed JSON never flips terminal state in either direction.
+        p_fail = server.CONTRACT + '\nExample failure:\n{"type":"turn.failed","message":"HTTP 401"}\nEnd.'
+        obs = runner._SandboxObserver(lambda _: None)
+        obs((p_fail + '\n').encode())
+        obs.finish_line()
+        self.assertFalse(obs.is_terminal_failed(prompt=p_fail))
+        p_done = server.CONTRACT + '\nExample completion:\n{"type":"turn.completed"}\nEnd.'
+        obs2 = runner._SandboxObserver(lambda _: None)
+        obs2((json.dumps({'type': 'turn.failed', 'status_code': 401}) + '\n' + p_done + '\n').encode())
+        obs2.finish_line()
+        self.assertTrue(obs2.is_terminal_failed(prompt=p_done))
+        # R4-1B-P1-04: Diagnostics from earlier completed turns are retired.
+        obs3 = runner._SandboxObserver(lambda _: None)
+        obs3((json.dumps({'type': 'error', 'message': 'operation timed out'}) + '\n'
+              + json.dumps({'type': 'turn.completed'}) + '\n'
+              + json.dumps({'type': 'turn.failed', 'status_code': 401}) + '\n').encode())
+        obs3.finish_line()
+        self.assertEqual(runner._failure_kind('codex', {}, {'stdout': '', 'stderr': ''}, observer=obs3), 'auth')
+        obs4 = runner._SandboxObserver(lambda _: None)
+        obs4((json.dumps({'type': 'error', 'status_code': 401}) + '\n'
+              + json.dumps({'type': 'turn.completed'}) + '\n'
+              + json.dumps({'type': 'turn.failed', 'message': 'failed to connect'}) + '\n').encode())
+        obs4.finish_line()
+        self.assertEqual(runner._failure_kind('codex', {}, {'stdout': '', 'stderr': ''}, observer=obs4), 'network')
+        # R4-1B-P1-05: Progress echo suppression survives >16 KiB preceding agent_message.
+        json_prompt = server.CONTRACT + '\nCheck fixture:\n{"error":"401 Unauthorized"}\nEnd.'
+        obs5 = runner._SandboxObserver(lambda _: None)
+        obs5((json.dumps({'type': 'item.completed', 'item': {'type': 'agent_message', 'text': 'A' * 20000}}) + '\n'
+              + json_prompt + '\n' + json.dumps({'type': 'turn.failed', 'message': 'failed to connect'}) + '\n').encode())
+        obs5.finish_line()
+        self.assertEqual(runner._failure_kind('codex', {}, {'stdout': '', 'stderr': ''},
+                                              prompt=json_prompt, observer=obs5), 'network')
+        # R4-1B-P1-06: Structural event type strings do not evict 8192-byte diagnostic prose.
+        msg_8192 = '401 Unauthorized ' + ('z' * (8192 - len('401 Unauthorized ')))
+        for ev in ({'type': 'turn.failed', 'message': msg_8192}, {'message': msg_8192, 'type': 'turn.failed'}):
+            obs6 = runner._SandboxObserver(lambda _: None)
+            obs6((json.dumps(ev) + '\n').encode())
+            obs6.finish_line()
+            self.assertEqual(runner._failure_kind('codex', {}, {'stdout': '', 'stderr': ''}, observer=obs6), 'auth')
+        # R4-1B-P1-07: Escaped lone surrogate does not crash observer and preserves classification.
+        obs7 = runner._SandboxObserver(lambda _: None)
+        obs7(b'{"type":"turn.failed","message":"HTTP 401 \\ud800"}\n')
+        obs7.finish_line()
+        self.assertTrue(obs7.is_terminal_failed())
+        self.assertEqual(runner._failure_kind('codex', {}, {'stdout': '', 'stderr': ''}, observer=obs7), 'auth')
+        # R4-1B-P1-08 & 09: Oversized chunk-boundary invariance & nested type isolation.
+        safe_cfg = (json.dumps({'type': 'config', 'padding': 'x' * 70000, 'sandbox': 'read-only'}) + '\n').encode()
+        idx_colon = safe_cfg.index(b'"sandbox":') + len(b'"sandbox":')
+        obs8 = runner._SandboxObserver(lambda _: None)
+        obs8(safe_cfg[:idx_colon])
+        obs8(safe_cfg[idx_colon:])
+        obs8.finish_line()
+        self.assertFalse(obs8.detected)
+        item_nested = (json.dumps({'type': 'item.completed', 'item': {
+            'type': 'agent_message', 'config': {'sandbox_policy': {'mode': 'read-only'}}, 'text': 'x' * 70000}}) + '\n').encode()
+        obs9 = runner._SandboxObserver(lambda _: None)
+        obs9(item_nested)
+        obs9.finish_line()
+        self.assertFalse(obs9.detected)
+        untyped_nested = (json.dumps({'sandbox_policy': {'type': 'danger-full-access'},
+                                      'nested': {'type': 'agent_message'}, 'padding': 'x' * 70000}) + '\n').encode()
+        obs10 = runner._SandboxObserver(lambda _: None)
+        obs10(untyped_nested)
+        obs10.finish_line()
+        self.assertTrue(obs10.detected)
+        # R4-1B-P1-10 & P2-01: Precomputed normalized prompt tokens (linear ops, single tokenization).
+        prompt_punct = 'a b ' + 'c' + ('.' * 2000)
+        seqs = runner._prompt_token_sequences(prompt_punct)
+        self.assertEqual(seqs[0][1][-1], 'c')
+        stdout_nd = json.dumps({'type': 'ping'}) + '\n' + json.dumps({'type': 'error', 'message': 'a b c ' * 1000})
+        self.assertEqual(runner._failure_kind('codex', {}, {'stdout': stdout_nd}, prompt=prompt_punct), 'cli-error')
+        # R4-1B-P1-11 & P2-01: Genuine multi-record NDJSON + short prompt matching inside error prose preserved.
+        for p_short, msg, exp in (
+            ('invalid credentials', 'backend rejected request: invalid credentials today', 'auth'),
+            ('HTTP 401', 'upstream returned HTTP 401 for token', 'auth'),
+            ('model not found', 'gateway error: model not found in region', 'model-unavailable'),
+        ):
+            nd_multi = json.dumps({'type': 'thread.started'}) + '\n' + json.dumps({'type': 'turn.failed', 'message': msg})
+            self.assertEqual(runner._failure_kind('codex', {}, {'stdout': nd_multi}, prompt=p_short), exp)
+            obs11 = runner._SandboxObserver(lambda _: None)
+            obs11((nd_multi + '\n').encode())
+            obs11.finish_line()
+            self.assertEqual(runner._failure_kind('codex', {}, {'stdout': '', 'stderr': ''},
+                                                  prompt=p_short, observer=obs11), exp)
+        # R4-1B-P1-12: Width-82 hyphen-wrapped contract, width-90 with full prompt, short quoted echoes.
+        for w in (60, 82, 90):
+            wrapped = textwrap.fill(server.CONTRACT[:180], width=w) + '\nbackend failure'
+            self.assertEqual(runner._failure_kind('codex', {}, {'stderr': wrapped}), 'cli-error')
+            self.assertEqual(runner._failure_kind('codex', {}, {'stderr': wrapped},
+                                                  prompt=server.CONTRACT + '\nFix bug.'), 'cli-error')
+        self.assertEqual(runner._failure_kind('codex', {}, {'stderr': 'prompt: "401"\nbackend fault'}, prompt='401'), 'cli-error')
+        self.assertEqual(runner._failure_kind('codex', {}, {'stderr': 'prompt: "timeout"\nbackend fault'}, prompt='timeout'), 'cli-error')
+        # R4-1B-P1-13: Trailing period on HTTP 401/403 stays auth; decimal 401.2ms stays cli-error; negated auth excluded.
+        self.assertEqual(runner._failure_kind('codex', {}, {'stderr': 'HTTP 401.'}), 'auth')
+        self.assertEqual(runner._failure_kind('codex', {}, {'stderr': 'server replied HTTP 403.'}), 'auth')
+        self.assertEqual(runner._failure_kind('codex', {}, {'stderr': 'backend fault after 401.2ms'}), 'cli-error')
+        self.assertEqual(runner._failure_kind('codex', {}, {'stderr': 'authentication is not required. Connection failed'}), 'network')
+        # R4-1B-P1-14: Chinese model-unavailable with trailing horizontal whitespace.
+        for inp in ('模型不可用 \nHTTP 403', '模型不可用 \r\ntrace', '模型不可用 '):
+            self.assertEqual(runner._failure_kind('codex', {}, {'stderr': inp}), 'model-unavailable')
+
 
 if __name__ == '__main__':
     unittest.main()

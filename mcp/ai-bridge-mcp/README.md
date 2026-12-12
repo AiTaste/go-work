@@ -34,7 +34,7 @@ OpenCode read-only permissions enforce `external_directory: 'deny'` fail closed;
 
 Step 1 — Export `GO_WORK_SHA` with the full 40-character `v1.6.0` commit SHA from GitHub Releases or the pinned README on `main`. Choose either fresh install or upgrade below. Both subshells stop before checkout if the tag resolves to a different commit, and contain no inline `#` comments so they paste cleanly into default interactive `zsh` as well as `bash`.
 
-**Upgrade prerequisite (pre-`v1.6.0` → `v1.6.0`)**: before upgrading an existing installation, settle any active pre-`v1.6.0` resumed candidate worktrees with your previous bridge (older manifests saved `snapshot_refs` without `snapshot_oids`, which `v1.6.0` rejects fail-closed and reports as `workspace_status.state == "unknown"`): land and verify retained unmerged work first. If your previous bridge's `tools/list` schema exposes verified `merged_only` cleanup, finish landed candidates via [merged worktree cleanup](#merged-worktree-cleanup); if your previous pre-`v1.6.0` release lacks `merged_only` (for example the initial 1.5 release, whose cleanup rejects `merged_only` and uses forced removal), preserve all work and stop before destructive removal, cleaning up only after verifying commits are safely on the target branch or obtaining explicit user authorization to discard unmerged work. If you upgraded before settling a legacy resumed candidate, preserve unmerged work first, check out your verified previous pre-`v1.6.0` release commit, **restart** the bridge server process so it reloads that previous code, check `tools/list` for verified `merged_only` support before finishing landing or authorized cleanup (stopping to preserve work whenever `merged_only` is unavailable until verified/authorized), then switch back to `v1.6.0` and restart once.
+**Upgrade prerequisite (pre-`v1.6.0` → `v1.6.0`)**: before upgrading an existing installation, settle any active pre-`v1.6.0` resumed candidate worktrees with your previous bridge (older manifests saved `snapshot_refs` without `snapshot_oids`, which `v1.6.0` rejects fail-closed and reports as `workspace_status.state == "unknown"`): land and verify retained unmerged work first. Because pre-`v1.6.0` bridges do not store `snapshot_oids` or verify expected OIDs before ref deletion, even if your previous bridge's `tools/list` schema exposes `merged_only`, you must first independently verify every `refs/ai-bridge-snap/*` ref is non-symbolic (`git symbolic-ref --quiet <ref>` exits 1) and resolves (`git rev-parse --verify --end-of-options <ref>`) to the saved `snapshot_sha` receipt in Table 4, stopping and preserving any mismatched, symbolic, or unverifiable ref before invoking legacy [merged worktree cleanup](#merged-worktree-cleanup). If your previous pre-`v1.6.0` release lacks `merged_only` (for example the initial 1.5 release, whose cleanup rejects `merged_only` and uses forced removal), preserve all work and stop before destructive removal, cleaning up only after verifying commits are safely on the target branch or obtaining explicit user authorization to discard unmerged work. If you upgraded before settling a legacy resumed candidate, preserve unmerged work first, check out your verified previous pre-`v1.6.0` release commit, **restart** the bridge server process so it reloads that previous code, check `tools/list` for `merged_only` support and complete the independent `snapshot_sha` verification above before finishing landing or authorized cleanup (stopping to preserve work whenever `merged_only` or snapshot verification is unavailable until verified/authorized), then switch back to `v1.6.0` and restart once.
 
 Fresh install:
 
@@ -68,25 +68,53 @@ Upgrade an existing clean checkout to `v1.6.0`:
 )
 ```
 
-Step 2 — **Only after Step 1 exits 0**, pick the command for your host CLI to register or run the bridge (pass `AI_BRIDGE_PATH` if the CLI or `node` live outside `/usr/bin:/bin`; put `~/.local/bin` on `PATH` for `ai-bridge-watch`/`ai-bridge-wait`):
+Step 2 — **Only after Step 1 exits 0**, pick the single command matching your host CLI to register or run the bridge (pass `AI_BRIDGE_PATH` if the CLI or `node` live outside `/usr/bin:/bin`; put `~/.local/bin` on `PATH` for `ai-bridge-watch`/`ai-bridge-wait`). All fences below omit `#` comments so they paste cleanly into default interactive `zsh` as well as `bash`.
+
+Register Codex bridge in Antigravity (`agy`):
 
 ```bash
-# Register specific bridges (native --env / -e flags):
 agy mcp add ai-codex -- python3 "$HOME/.local/share/go-work/mcp/ai-bridge-mcp/server.py" --mode codex
-# If your project's Worker tests need loopback sockets (e.g. Go net.Listen 127.0.0.1, Playwright),
-# opt in explicitly (note: Codex's sandbox flag also permits outbound network):
-agy mcp add --env AI_BRIDGE_CODEX_WRITE_NETWORK=1 ai-codex -- python3 "$HOME/.local/share/go-work/mcp/ai-bridge-mcp/server.py" --mode codex
-codex mcp add ai-agy -- python3 "$HOME/.local/share/go-work/mcp/ai-bridge-mcp/server.py" --mode agy
-claude mcp add --scope user ai-codex -- python3 "$HOME/.local/share/go-work/mcp/ai-bridge-mcp/server.py" --mode codex
-# OpenCode 2.5.1 (non-interactive global registration; interactive mode requires --wizard):
-opencode mcp add --global ai-codex -- python3 "$HOME/.local/share/go-work/mcp/ai-bridge-mcp/server.py" --mode codex
+```
 
-# Or invoke the stdio server directly in custom MCP configs:
-# Tier 1 sealed OS-sandboxed engines:
+Register Codex bridge in Antigravity with loopback socket opt-in (for Worker tests such as Go `net.Listen 127.0.0.1` or Playwright; note that Codex's sandbox flag also permits outbound network):
+
+```bash
+agy mcp add --env AI_BRIDGE_CODEX_WRITE_NETWORK=1 ai-codex -- python3 "$HOME/.local/share/go-work/mcp/ai-bridge-mcp/server.py" --mode codex
+```
+
+Register AGY bridge in Codex CLI:
+
+```bash
+codex mcp add ai-agy -- python3 "$HOME/.local/share/go-work/mcp/ai-bridge-mcp/server.py" --mode agy
+```
+
+Register Codex bridge in Claude Code (user scope):
+
+```bash
+claude mcp add --scope user ai-codex -- python3 "$HOME/.local/share/go-work/mcp/ai-bridge-mcp/server.py" --mode codex
+```
+
+Register Codex bridge in OpenCode 2.5.1 (non-interactive global registration; interactive mode requires `--wizard`):
+
+```bash
+opencode mcp add --global ai-codex -- python3 "$HOME/.local/share/go-work/mcp/ai-bridge-mcp/server.py" --mode codex
+```
+
+Or invoke the stdio server directly in custom MCP configs — Tier 1 sealed OS-sandboxed engines (`codex,claude`):
+
+```bash
 python3 "$HOME/.local/share/go-work/mcp/ai-bridge-mcp/server.py" --mode codex,claude
-# Tier 1 + Tier 1.5 (includes agy for trusted repos):
+```
+
+Tier 1 + Tier 1.5 (includes `agy` for trusted repositories):
+
+```bash
 python3 "$HOME/.local/share/go-work/mcp/ai-bridge-mcp/server.py" --mode codex,claude,agy
-# All 5 engines (Tier 2 write/profile guards stay fail-closed unless opted in):
+```
+
+All 5 engines (Tier 2 write/profile guards stay fail-closed unless explicitly opted in):
+
+```bash
 python3 "$HOME/.local/share/go-work/mcp/ai-bridge-mcp/server.py" --mode all
 ```
 
@@ -94,17 +122,17 @@ python3 "$HOME/.local/share/go-work/mcp/ai-bridge-mcp/server.py" --mode all
 
 For v1.6.0 Mode A, check `serverInfo.version >= 1.6.0` in the `initialize` result whenever the host exposes initialization metadata. Always confirm all nine required tools via `tools/list` (the six engine tools for ask, async tasks and review plus inspection, cleanup and workspace status), and verify both `worktree_cleanup.merged_only` and `workspace_status` in tool schemas. If the host hides `initialize` metadata, fail closed unless all nine tools and both capabilities are present; a version string alone is insufficient.
 
-- **Workspace check** — `workspace_status(repo_path, lock_owner_token=...)` returns a structured object whose `state` field is `"idle"`, `"busy"`, or `"unknown"` (alongside `branch`, `active_jobs`, `owned_worktrees`, `landing_lock_present`, optional `landing_lock_owned`, and `reasons`) without starting an engine or creating bridge state directories. It observes detached jobs, active synchronous reviews, owned worktrees, and filesystem aliases (via device/inode identity). Only `state == "idle"` permits further direct-edit checks; fail closed on `busy`, `unknown`, missing, or error results. Before editing, verify target ownership and absence of pending candidates/jobs/Host mutex, acquire the landing lock with an atomic `owner` file containing `owner_token=<token>` (with optional metadata lines, or a single bare `<token>` line; `<token>` must match `[A-Za-z0-9._:@/+=-]{1,256}` with no surrounding whitespace), and recheck under lock via `workspace_status(repo_path, lock_owner_token=<token>).state == "idle"`. Supplying `lock_owner_token` requires the landing lock to exist and match `<token>` byte-for-byte (failing closed to `busy` if the lock is missing, malformed, or mismatched) while continuing to enforce every other busy/unknown guard.
+- **Workspace check** — `workspace_status(repo_path, lock_owner_token=...)` returns a structured object whose `state` field is `"idle"`, `"busy"`, or `"unknown"` (alongside `branch`, `active_jobs`, `owned_worktrees`, `landing_lock_present`, optional `landing_lock_owned`, and `reasons`) without starting an engine or creating bridge state directories. It observes detached jobs, active synchronous reviews (including unsettled sync reviews until their child process group exits), owned worktrees, and filesystem aliases (via device/inode identity). Only `state == "idle"` permits further direct-edit checks; fail closed on `busy`, `unknown`, missing, or error results. Before editing, verify target ownership and absence of pending candidates/jobs/Host mutex, acquire the landing lock with an atomic `owner` file containing `owner_token=<token>` (with optional metadata lines, or a single bare `<token>` line, using LF or CRLF line endings with stray CR rejected; `<token>` must match `[A-Za-z0-9._:@/+-]{1,256}` with no `=` or surrounding whitespace), and recheck under lock via `workspace_status(repo_path, lock_owner_token=<token>).state == "idle"`. Supplying `lock_owner_token` requires the landing lock to exist and match `<token>` byte-for-byte (failing closed to `busy` if the lock is missing, malformed, or mismatched) while continuing to enforce every other busy/unknown guard.
 
 - **Async detached tasks (preferred)**: `<e>_task_start` (supports optional `allowed_paths` for automatic out-of-scope edit detection), `<e>_task_status` (`wait_sec=0..120`, returns `candidate_digest`, `changed_files`, and `scope_ok`/`out_of_scope_files`), `<e>_task_cancel`
 - **Independent read-only review**: `<e>_review` and detached `<e>_review_start` (`uncommitted`, `base`, `commit`, or `since_snapshot` + optional `instructions` and optional `expected_digest`; binds review receipts to `candidate_digest` and invalidates on mid-review mutation)
 - **Read-only Q&A**: `<e>_ask`
 - **Synchronous worktree task**: `<e>_task` (supports optional `allowed_paths` and returns `candidate_digest` + scope verification)
-- **Read-only candidate inspection**: `candidate_inspect(repo_path, worktree_path)` is available in every mode without `AI_BRIDGE_ALLOW_FULL_ACCESS=1`. It verifies ownership, repository, branch, idle state, and recursion depth, then returns identity, base/HEAD, both digests, changed files/count, ignored new entries/count, and manifest scope fields when present. It runs no engine.
+- **Read-only candidate inspection**: `candidate_inspect(repo_path, worktree_path, list_offset=0, list_limit=...)` is available in every mode without `AI_BRIDGE_ALLOW_FULL_ACCESS=1`. It verifies ownership, repository, branch, idle state (strictly read-only, never reconciling or signaling unrelated jobs), and recursion depth, then returns identity, base/HEAD, both digests, changed/out-of-scope/delta/ignored inventories with exact counts and `*_truncated` flags, and manifest scope fields when present. Optional `list_offset` (0-based) and `list_limit` (1..1000) paginate every inventory completely. It runs no engine.
 - **Owned cleanup** — `worktree_cleanup` (also `codex_worktree_cleanup` when Codex is enabled). See [merged worktree cleanup](#merged-worktree-cleanup).
 - **Full-access host landing/verification (DANGEROUS, off by default; `codex` / `claude` only)**: `candidate_approve` (landing only) + `<e>_land_full_access` — exposed **only** when the MCP server is registered with `AI_BRIDGE_ALLOW_FULL_ACCESS=1`. See [Optional Full-Access Host Landing](#optional-full-access-host-landing-dangerous-off-by-default).
 
-`candidate_digest` identifies an exact snapshot, including HEAD and index state. For `base` and `uncommitted` scopes, `content_digest` hashes final changed files relative to the resolved base SHA: paths, deletion markers, file bytes and executable bit, and symlink targets (never their referents). With the same base, it stays identical when unchanged content moves from uncommitted to staged to committed; use `base` inspection after a commit to preserve that base. Commit-only review keeps its existing digest fields. Stats and review verify both digests before/after and invalidate on mutation; review reports `content_digest_before` / `content_digest_after` for content changes.
+`candidate_digest` identifies an exact snapshot, including HEAD, index state, and bound raw-content bytes. For `base` and `uncommitted` scopes, `content_digest` detects working-tree raw byte/mode drifts relative to the resolved base SHA directly (bypassing `core.autocrlf`, `.gitattributes` text normalization, and Git stat cache; raw tracked-file verification is bounded at 512 MiB / 50,000 tracked files separately from the 128 MiB changed/new content digest budget) and hashes final changed files: paths, deletion markers, raw file bytes and executable bit, and symlink targets (never their referents). With the same base, `content_digest` stays identical when unchanged raw bytes move from uncommitted to staged to committed; use `base` inspection after a commit to preserve that base. Commit-only review keeps its existing digest fields. Stats and review verify both digests before/after and invalidate on mutation; review reports `content_digest_before` / `content_digest_after` for content changes.
 
 Stats, task receipts, and inspection also return `ignored_new_entries` (sorted, deduplicated, collapsed ignored directories, capped at 20) and `ignored_new_count` (the full entry count). These are visibility hints: ignored files are outside the content digest. Both digests force Git executable-bit detection even with `core.fileMode=false`. Content inspection rejects symlink parents, nested Git repositories, FIFOs and other special files; replacing a tracked file with a directory records the original as deleted and hashes each new child separately.
 
@@ -120,7 +148,7 @@ The tool checks ownership, merged ancestry and a clean tree, rejecting `assume-u
 
 ### Tool Parameters & v1.6.0 Micro-Rework
 
-All tools reject unknown arguments. Input directories `repo_path`, `cwd`, `worktree_path`, and `resume_worktree` must already exist and be absolute. `worktree_root` must be absolute but is created with mode `0700` if absent, subject to the existing ownership/placement checks. POSIX paths use lossless JSON-safe serialization (`non-utf8:hex:...` for non-UTF-8 paths); `allowed_paths` scope matching uses strict raw bytes, never lossy replacement decoding. Detached receipts never slice inside an individual path entry; when bounded by the item or aggregate serialized-byte budget, whole entries are omitted with explicit `<field>_truncated: true` indicators while preserving exact `*_count` totals (`candidate_inspect` provides the lossless full-path inspection route). Engine calls accept `model` and `reasoning_effort` (Codex) or `effort` (other engines), using the configured engine defaults above; effort values are `low`/`medium`/`high`/`xhigh`. Timeout values below are positive seconds.
+All tools reject unknown arguments. Input directories `repo_path`, `cwd`, `worktree_path`, and `resume_worktree` must already exist and be absolute. `worktree_root` must be absolute but is created with mode `0700` if absent, subject to the existing ownership/placement checks. POSIX paths use lossless JSON-safe serialization (`non-utf8:hex:...` for non-UTF-8 paths); `allowed_paths` scope matching uses strict raw bytes, never lossy replacement decoding. Detached receipts never slice inside an individual path entry; when bounded by producer item caps (200 paths / 20 ignored) or the aggregate serialized-byte budget, whole entries are omitted with explicit `<field>_truncated: true` indicators while preserving exact `*_count` totals (including `allowed_paths_count` / `resume_allowed_paths_count` when scope lists exceed byte limits), and `candidate_inspect(..., list_offset=..., list_limit=...)` provides complete lossless pagination over every inventory (including `delta_files`). Engine calls accept `model` and `reasoning_effort` (Codex) or `effort` (other engines), using the configured engine defaults above; effort values are `low`/`medium`/`high`/`xhigh`. Timeout values below are positive seconds.
 
 | Tool | Required parameters | Optional parameters and defaults |
 |---|---|---|
@@ -130,7 +158,7 @@ All tools reject unknown arguments. Input directories `repo_path`, `cwd`, `workt
 | `<e>_task_status` | `job_id` | `wait_sec=0` (0..120) |
 | `<e>_task_cancel` | `job_id` | `graceful=false`, `drain_sec=30` (0..120) |
 | `workspace_status` | `repo_path` | `lock_owner_token` (optional owner token for under-lock recheck) |
-| `candidate_inspect` | `repo_path`, `worktree_path` | None |
+| `candidate_inspect` | `repo_path`, `worktree_path` | `list_offset=0`, `list_limit` (1..1000) |
 | `worktree_cleanup` / `codex_worktree_cleanup` | `repo_path`, `worktree_path`, `branch_name` | `merged_only=false`; see [merged worktree cleanup](#merged-worktree-cleanup) for `true`. Alias exposed only with Codex enabled |
 | `candidate_approve` | `repo_path`, `worktree_path`, `expected_digest`, `note` | Full-access opt-in only; note 1..1000 characters |
 | `<e>_land_full_access` | `prompt`, `repo_path` | `model`, effort key; `run_kind="landing"`, `candidate_worktrees`, `expected_digests`, `authorized_actions=[]`, `title`, `timeout_sec=3600` (max 7200); Codex/Claude + full-access opt-in only |
@@ -276,8 +304,8 @@ Check `receipt_valid`, `receipt_missing_fields`, `summary_truncated`, and `recei
 
 **What the bridge enforces in code**
 - Hidden from `tools/list` and refused by `execute` unless `AI_BRIDGE_ALLOW_FULL_ACCESS=1`; repository files, `config.json`, and tool arguments cannot enable it. The server prints a warning on startup.
-- **Landing (`run_kind="landing"`, default)** accepts 1..16 `candidate_worktrees` and the same number of `expected_digests`, in matching order. **Explicit GO receipt per candidate**: after Step 4 review, the Leader calls `candidate_approve(repo_path, worktree_path, expected_digest, note)`. The bridge re-verifies ownership, registered branch, and digest, then stores a `0600` receipt bound to repo, worktree, branch, base, `HEAD`, and `candidate_digest`. Landing refuses candidates without a matching receipt; receipts expire after 24 h and are consumed by one landing (retries need re-approval).
-- Lands only owned, idle `ai-bridge-*` candidate worktrees that are still checked out on their registered branch (detached `HEAD` or a switched branch is refused) and whose current `candidate_digest` matches both `expected_digests` and the receipt; any byte change, unowned path, busy worktree, or second landing on the same repository is refused before launch.
+- **Landing (`run_kind="landing"`, default)** accepts 1..16 `candidate_worktrees` and the same number of `expected_digests`, in matching order. **Explicit GO receipt per candidate**: after Step 4 review, the Leader calls `candidate_approve(repo_path, worktree_path, expected_digest, note)`. The bridge re-verifies ownership, registered branch, and both digests, then stores a `0600` receipt bound to repo, worktree, branch, base, `HEAD`, `candidate_digest`, and `content_digest`. Landing refuses candidates without a matching receipt; receipts expire after 24 h and are consumed by one landing (retries need re-approval).
+- Lands only owned, idle `ai-bridge-*` candidate worktrees that are still checked out on their registered branch (detached `HEAD` or a switched branch is refused) and whose current `candidate_digest` and `content_digest` match both `expected_digests` and the receipt; any raw-byte change, unowned path, busy worktree, or second landing on the same repository is refused before launch.
 - Exclusive candidate leases are held from verification until the landing job record is published, so `worktree_cleanup` cannot race the launch; afterwards the active job blocks MCP cleanup of those worktrees.
 - Runs as a detached job (up to 2 h) with the same lifecycle guards as `*_task_start`: process-group settlement and `unsettled` protection.
 - Forwards only the minimal environment plus `SSH_AUTH_SOCK` / `SSH_AGENT_PID` and names you list in `AI_BRIDGE_FULL_ACCESS_PASS_ENV`.

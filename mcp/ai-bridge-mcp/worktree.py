@@ -528,9 +528,7 @@ def _assert_clean_index_flags(root, timeout=15):
             )
 
 
-def _tree_gitlinks(root, ref, timeout=15):
-    """Return {rel_bytes: sha_bytes} for all mode 160000 gitlinks in commit/tree ref."""
-    out = _git_bytes(root, ['ls-tree', '-r', '-z', ref], timeout=timeout)
+def _parse_tree_gitlinks(out):
     links = {}
     for entry in out.split(b'\x00'):
         if not entry or not entry.startswith(b'160000 '):
@@ -542,6 +540,11 @@ def _tree_gitlinks(root, ref, timeout=15):
         if len(meta) >= 3:
             links[entry[tab + 1:]] = meta[2]
     return links
+
+
+def _tree_gitlinks(root, ref, timeout=15):
+    """Return {rel_bytes: sha_bytes} for all mode 160000 gitlinks in commit/tree ref."""
+    return _parse_tree_gitlinks(_git_bytes(root, ['ls-tree', '-r', '-z', ref], timeout=timeout))
 
 
 def _index_gitlinks(root, timeout=15):
@@ -562,15 +565,16 @@ def _index_gitlinks(root, timeout=15):
     return links
 
 
-def _assert_no_unsupported_gitlinks(root, base_sha, changed_names=None, timeout=15):
+def _assert_no_unsupported_gitlinks(root, base_sha, changed_names=None, timeout=15, head_sha=None):
     """Fail closed on any added, removed, SHA-changed, dirty, or populated mode 160000 gitlink."""
     idx_links = _index_gitlinks(root, timeout=timeout)
-    base_links = _tree_gitlinks(root, base_sha, timeout=timeout)
-    head_links = _tree_gitlinks(root, 'HEAD', timeout=timeout)
+    base_raw = _git_bytes(root, ['ls-tree', '-r', '-z', base_sha], timeout=timeout)
+    base_links = _parse_tree_gitlinks(base_raw)
+    head_links = base_links if (head_sha is not None and head_sha == base_sha) else _tree_gitlinks(root, 'HEAD', timeout=timeout)
     if idx_links != base_links or head_links != base_links:
         raise BridgeError('added, removed, or modified gitlink/submodule entries (mode 160000) are unsupported for candidate digest')
     if not idx_links:
-        return
+        return base_raw
     if changed_names is None:
         changed = set()
         for cmd in (
@@ -607,6 +611,7 @@ def _assert_no_unsupported_gitlinks(root, base_sha, changed_names=None, timeout=
                 os.close(sub_fd)
         finally:
             os.close(dfd)
+    return base_raw
 
 
 def _changed_files_at_root(root, base_sha, timeout=15):
@@ -615,8 +620,8 @@ def _changed_files_at_root(root, base_sha, timeout=15):
     raw_diff_names = set()
     names = set()
     diff_cmds = (
-        ['-c', 'core.fileMode=true', 'diff', '--ignore-submodules=none', '--no-ext-diff', '--no-textconv', '--no-renames', '--name-only', '-z', base_sha, '--'],
-        ['-c', 'core.fileMode=true', 'diff', '--cached', '--ignore-submodules=none', '--no-ext-diff', '--no-textconv', '--no-renames', '--name-only', '-z', base_sha, '--'],
+        ['-c', 'core.fileMode=true', '-c', 'core.autocrlf=false', '-c', 'core.safecrlf=false', 'diff', '--ignore-submodules=none', '--no-ext-diff', '--no-textconv', '--no-renames', '--name-only', '-z', base_sha, '--'],
+        ['-c', 'core.fileMode=true', '-c', 'core.autocrlf=false', '-c', 'core.safecrlf=false', 'diff', '--cached', '--ignore-submodules=none', '--no-ext-diff', '--no-textconv', '--no-renames', '--name-only', '-z', base_sha, '--'],
         ['-c', 'core.fileMode=true', 'diff-tree', '-r', '--no-commit-id', '--ignore-submodules=none', '--no-renames', '--name-only', '-z', base_sha, 'HEAD', '--'],
     )
     for cmd in diff_cmds:
@@ -743,19 +748,106 @@ def _hash_untracked_entry(root_path, rel_bytes, hasher, budget):
         os.close(dfd)
 
 
-def content_digest(cwd, base_sha):
-    """Fingerprint final changed content relative to base, independent of HEAD/index state."""
-    root = git(cwd, 'rev-parse', '--show-toplevel')
-    _assert_clean_index_flags(root)
-    _assert_no_unsupported_gitlinks(root, base_sha)
+def _base_tree_raw_drifts(root, base_sha, base_raw=None):
+    """Detect any tracked working-tree byte/mode/type drift vs base_sha bypassing Git text/stat normalization."""
+    raw = _git_bytes(root, ['ls-tree', '-r', '-z', base_sha], timeout=15) if base_raw is None else base_raw
+    drifts = set()
+    root_path = Path(root)
+    scan_bytes = 0
+    scan_files = 0
+    for entry in raw.split(b'\x00'):
+        if not entry or b'\t' not in entry:
+            continue
+        meta_b, rel = entry.split(b'\t', 1)
+        parts_meta = meta_b.split()
+        if len(parts_meta) < 3:
+            continue
+        mode_b, kind_b, oid_b = parts_meta[0], parts_meta[1], parts_meta[2]
+        if mode_b == b'160000' or kind_b != b'blob':
+            continue
+        scan_files += 1
+        if scan_files > MAX_RAW_MANIFEST_FILES:
+            raise BridgeError('repository exceeds maximum tracked file count for raw content verification')
+        parts = os.fsdecode(rel).split('/')
+        if not all(parts) or any(p in ('.', '..') for p in parts):
+            raise BridgeError('unsafe path returned by git during content digest')
+        dfd = _open_untracked_parent_dir(root_path, parts[:-1], allow_missing=True)
+        if dfd is None:
+            drifts.add(rel)
+            continue
+        try:
+            leaf = parts[-1]
+            try:
+                st = os.lstat(leaf, dir_fd=dfd)
+            except (FileNotFoundError, NotADirectoryError):
+                drifts.add(rel)
+                continue
+            if stat.S_ISLNK(st.st_mode):
+                if mode_b != b'120000':
+                    drifts.add(rel)
+                    continue
+                target = os.fsencode(os.readlink(leaf, dir_fd=dfd))
+                scan_bytes += len(target)
+                if scan_bytes > MAX_RAW_MANIFEST_BYTES:
+                    raise BridgeError('repository exceeds maximum tracked byte budget for raw content verification')
+                blob_sha = hashlib.sha1(b'blob %d\x00' % len(target) + target).hexdigest().encode('ascii')
+                if blob_sha != oid_b:
+                    drifts.add(rel)
+            elif stat.S_ISREG(st.st_mode):
+                want_mode = b'100755' if (st.st_mode & 0o111) else b'100644'
+                if mode_b != want_mode:
+                    drifts.add(rel)
+                    continue
+                fd = os.open(leaf, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK, dir_fd=dfd)
+                try:
+                    fst = os.fstat(fd)
+                    if not stat.S_ISREG(fst.st_mode):
+                        drifts.add(rel)
+                        continue
+                    if fst.st_size > MAX_RAW_MANIFEST_BYTES - scan_bytes:
+                        raise BridgeError('repository exceeds maximum tracked byte budget for raw content verification')
+                    sh = hashlib.sha1(b'blob %d\x00' % fst.st_size)
+                    read_len = 0
+                    while True:
+                        chunk = os.read(fd, 65536)
+                        if not chunk:
+                            break
+                        read_len += len(chunk)
+                        scan_bytes += len(chunk)
+                        if scan_bytes > MAX_RAW_MANIFEST_BYTES:
+                            raise BridgeError('repository exceeds maximum tracked byte budget for raw content verification')
+                        sh.update(chunk)
+                    if read_len != fst.st_size or sh.hexdigest().encode('ascii') != oid_b:
+                        drifts.add(rel)
+                finally:
+                    os.close(fd)
+            else:
+                drifts.add(rel)
+        except OSError:
+            raise BridgeError('path changed or inaccessible during content digest')
+        finally:
+            os.close(dfd)
+    return drifts
+
+
+def _compute_content_digest(root, base_sha, *, prechecked=False, untracked=None, base_raw=None):
+    """Internal raw-byte content digest relative to base_sha, immune to Git text/stat normalization."""
+    if not prechecked:
+        _assert_clean_index_flags(root)
+        base_raw = _assert_no_unsupported_gitlinks(root, base_sha)
     h = hashlib.sha256(b'ai-bridge-content-v1\x00')
     _hash_record(h, b'base', base_sha.encode('ascii'))
-    raw = _git_bytes(root, ['-c', 'core.fileMode=true', 'diff', '--name-only', '-z',
+    raw = _git_bytes(root, ['-c', 'core.fileMode=true', '-c', 'core.autocrlf=false', '-c', 'core.safecrlf=false',
+                            'diff', '--name-only', '-z',
                             '--ignore-submodules=none', '--no-ext-diff', '--no-textconv',
                             '--no-renames', base_sha, '--'], timeout=15)
     diff_paths = {entry for entry in raw.split(b'\x00') if entry}
-    raw = _git_bytes(root, ['ls-files', '--others', '--exclude-standard', '-z'], timeout=15)
-    new_paths = {entry for entry in raw.split(b'\x00') if entry}
+    diff_paths.update(_base_tree_raw_drifts(root, base_sha, base_raw=base_raw))
+    if untracked is None:
+        raw = _git_bytes(root, ['ls-files', '--others', '--exclude-standard', '-z'], timeout=15)
+        new_paths = {entry for entry in raw.split(b'\x00') if entry}
+    else:
+        new_paths = set(untracked)
     budget = 0
     for rel in sorted(diff_paths | new_paths):
         parts = os.fsdecode(rel).split('/')
@@ -830,6 +922,15 @@ def content_digest(cwd, base_sha):
     return 'sha256:' + h.hexdigest()
 
 
+def content_digest(cwd, base_sha):
+    """Fingerprint final changed content relative to base, independent of HEAD/index state."""
+    root = git(cwd, 'rev-parse', '--show-toplevel')
+    return _compute_content_digest(root, base_sha)
+
+
+_ORIG_CONTENT_DIGEST = content_digest
+
+
 def candidate_digest(cwd, target='base', ref=None):
     """Compute a deterministic SHA-256 fingerprint covering the full candidate surface."""
     root = git(cwd, 'rev-parse', '--show-toplevel')
@@ -854,25 +955,30 @@ def candidate_digest(cwd, target='base', ref=None):
     head_sha = git(root, 'rev-parse', '--verify', 'HEAD^{commit}')
     base_sha = head_sha if target == 'uncommitted' else git(
         root, 'rev-parse', '--verify', '--end-of-options', ref + '^{commit}')
-    _assert_no_unsupported_gitlinks(root, base_sha)
+    base_raw = _assert_no_unsupported_gitlinks(root, base_sha, head_sha=head_sha)
     _hash_record(h, b'mode', b'worktree')
     _hash_record(h, b'base', base_sha.encode('ascii'))
     _hash_record(h, b'head', head_sha.encode('ascii'))
-    _stream_git_into_hash(root, ['-c', 'core.fileMode=true', 'diff', '--ignore-submodules=none', '--binary', '--no-ext-diff', '--no-textconv',
+    _stream_git_into_hash(root, ['-c', 'core.fileMode=true', '-c', 'core.autocrlf=false', '-c', 'core.safecrlf=false',
+                                 'diff', '--ignore-submodules=none', '--binary', '--no-ext-diff', '--no-textconv',
                                  '--no-renames', base_sha, '--'], b'diff-wt', h, budget)
-    _stream_git_into_hash(root, ['-c', 'core.fileMode=true', 'diff', '--cached', '--ignore-submodules=none', '--binary', '--no-ext-diff', '--no-textconv',
+    _stream_git_into_hash(root, ['-c', 'core.fileMode=true', '-c', 'core.autocrlf=false', '-c', 'core.safecrlf=false',
+                                 'diff', '--cached', '--ignore-submodules=none', '--binary', '--no-ext-diff', '--no-textconv',
                                  '--no-renames', base_sha, '--'], b'diff-idx', h, budget)
     untracked_raw = _git_bytes(root, ['ls-files', '--others', '--exclude-standard', '-z'], timeout=15)
     untracked = sorted(entry for entry in untracked_raw.split(b'\x00') if entry)
     root_path = Path(root)
     for rel_bytes in untracked:
         _hash_untracked_entry(root_path, rel_bytes, h, budget)
+    raw_c = _compute_content_digest(root, base_sha, prechecked=True, untracked=untracked, base_raw=base_raw)
+    _hash_record(h, b'raw-content', raw_c.encode('ascii'))
+    c_digest = raw_c if content_digest is _ORIG_CONTENT_DIGEST else content_digest(root, base_sha)
     return {
         'candidate_digest': 'sha256:' + h.hexdigest(),
         'candidate_scope': target,
         'candidate_base_sha': base_sha,
         'candidate_head_sha': head_sha,
-        'content_digest': content_digest(root, base_sha),
+        'content_digest': c_digest,
     }
 
 
@@ -1119,6 +1225,8 @@ def verify_snapshot_history(repo_or_wt, record):
     prior_allowed = normalize_allowed_paths(record.get('allowed_paths'))
     cand_sid = _scope_id(prior_allowed) if prior_allowed is not None else 'none'
     base_sha = record.get('base_sha')
+    if not isinstance(base_sha, str) or not re.fullmatch('[0-9a-f]{40}', base_sha):
+        raise BridgeError('missing or invalid base_sha in ownership manifest')
     oids, heads, scope_ids = meta['oids'], meta['heads'], meta['scope_ids']
     prev_oid = 'none'
     for idx, ref in enumerate(refs, start=1):
@@ -1166,6 +1274,10 @@ def remove_snapshot_ref(repo_root, ref, expected_oid=None):
     git(repo_root, 'update-ref', '--no-deref', '-d', ref, *([expected_oid] if expected_oid else []))
 
 
+MAX_RAW_MANIFEST_BYTES = 512 * 1024 * 1024
+MAX_RAW_MANIFEST_FILES = 50000
+
+
 def _raw_worktree_manifest(path):
     """Compute exact raw working-file fingerprints independent of Git CRLF/text/filter normalization."""
     root = Path(git(path, 'rev-parse', '--show-toplevel'))
@@ -1174,6 +1286,8 @@ def _raw_worktree_manifest(path):
     tracked = {p for p in _git_bytes(root, ['ls-files', '-z']).split(b'\x00') if p}
     untracked = {p for p in _git_bytes(root, ['ls-files', '--others', '--exclude-standard', '-z']).split(b'\x00') if p}
     all_paths = sorted(tracked | untracked)
+    if len(all_paths) > MAX_RAW_MANIFEST_FILES:
+        raise BridgeError('candidate exceeds maximum raw manifest file count')
     manifest = {}
     budget = 0
     for rel in all_paths:
@@ -1210,8 +1324,8 @@ def _raw_worktree_manifest(path):
             elif stat.S_ISLNK(st.st_mode):
                 target = os.fsencode(os.readlink(leaf, dir_fd=dfd))
                 budget += len(target)
-                if budget > MAX_DIGEST_BYTES:
-                    raise BridgeError('candidate exceeds maximum digest size limit')
+                if budget > MAX_RAW_MANIFEST_BYTES:
+                    raise BridgeError('candidate exceeds maximum raw manifest size limit')
                 manifest[rel] = 'symlink:' + hashlib.sha256(target).hexdigest()
             elif stat.S_ISREG(st.st_mode):
                 fd = os.open(leaf, os.O_RDONLY | os.O_NOFOLLOW | getattr(os, 'O_NONBLOCK', 0), dir_fd=dfd)
@@ -1220,16 +1334,16 @@ def _raw_worktree_manifest(path):
                     if not stat.S_ISREG(fst.st_mode):
                         manifest[rel] = 'special:' + oct(fst.st_mode)
                         continue
-                    if fst.st_size > MAX_DIGEST_BYTES - budget:
-                        raise BridgeError('candidate exceeds maximum digest size limit')
+                    if fst.st_size > MAX_RAW_MANIFEST_BYTES - budget:
+                        raise BridgeError('candidate exceeds maximum raw manifest size limit')
                     h = hashlib.sha256()
                     while True:
                         chunk = os.read(fd, 65536)
                         if not chunk:
                             break
                         budget += len(chunk)
-                        if budget > MAX_DIGEST_BYTES:
-                            raise BridgeError('candidate exceeds maximum digest size limit')
+                        if budget > MAX_RAW_MANIFEST_BYTES:
+                            raise BridgeError('candidate exceeds maximum raw manifest size limit')
                         h.update(chunk)
                     exec_bit = '1' if fst.st_mode & 0o111 else '0'
                     manifest[rel] = 'file:' + exec_bit + ':' + h.hexdigest()
@@ -1317,7 +1431,9 @@ def _snapshot_tree_env(path, *, read_only=False):
             tmp_obj = Path(tmp) / 'objects'
             tmp_obj.mkdir(mode=0o700)
             env['GIT_OBJECT_DIRECTORY'] = str(tmp_obj)
-            env['GIT_ALTERNATE_OBJECT_DIRECTORIES'] = str(real_obj)
+            # Quote alternate path per Git's GIT_ALTERNATE_OBJECT_DIRECTORIES syntax so ':' in paths is preserved.
+            escaped_alt = str(real_obj).replace('\\', '\\\\').replace('"', '\\"')
+            env['GIT_ALTERNATE_OBJECT_DIRECTORIES'] = '"' + escaped_alt + '"'
 
         def index_git(*args):
             proc = subprocess.run(['git', *git_config_args(path), '-C', str(path), *args],
@@ -1602,13 +1718,19 @@ def _delta_files_bytes(worktree_path, snapshot_ref, expected_oid=None, pre_head=
     return sha, sorted(names)
 
 
-def delta_files(worktree_path, snapshot_ref, limit=200, allowed_paths=None, expected_oid=None, pre_head=None):
+def delta_files(worktree_path, snapshot_ref, limit=200, allowed_paths=None, expected_oid=None, pre_head=None, offset=0):
     sha, names = _delta_files_bytes(worktree_path, snapshot_ref, expected_oid=expected_oid, pre_head=pre_head)
     files = [encode_path_json(p) for p in names]
-    result = dict(delta_files=files[:limit], delta_files_count=len(files), snapshot_sha=sha)
+    file_page = files[offset:offset + limit]
+    result = dict(delta_files=file_page, delta_files_count=len(files), snapshot_sha=sha)
+    if len(file_page) < len(files):
+        result['delta_files_truncated'] = True
     if allowed_paths is not None:
         outside = [encode_path_json(p) for p in names if not path_in_allowed_bytes(p, allowed_paths)]
-        result.update(delta_out_of_scope_files=outside[:limit], delta_out_of_scope_count=len(outside))
+        out_page = outside[offset:offset + limit]
+        result.update(delta_out_of_scope_files=out_page, delta_out_of_scope_count=len(outside))
+        if len(out_page) < len(outside):
+            result['delta_out_of_scope_files_truncated'] = True
     return result
 
 
@@ -1698,7 +1820,7 @@ def create(repo_path, base_ref='HEAD', branch_name=None, worktree_root=None, che
     return record
 
 
-def stats(record):
+def stats(record, list_offset=0, list_limit=None):
     path = record['worktree_path']
     base = record['base_sha']
     before = candidate_digest(path, target='base', ref=base)
@@ -1714,25 +1836,36 @@ def stats(record):
         raise BridgeError('worktree mutated while computing stats and digests; '
                           'content_digest_before=' + before['content_digest'] + '; '
                           'content_digest_after=' + after['content_digest'])
+    file_lim = MAX_REPORTED_FILES if list_limit is None else list_limit
+    ign_lim = MAX_IGNORED_REPORTED if list_limit is None else list_limit
+    files_page = files[list_offset:list_offset + file_lim]
+    ign_page = ignored[list_offset:list_offset + ign_lim]
     result = {
         'head_sha': head, 'commits': commits, 'commits_since_base': commits,
         'diff_stat': diff_stat, 'status_short': status_short,
-        'changed_files': files[:MAX_REPORTED_FILES],
+        'changed_files': files_page,
         'changed_files_count': len(files),
         'candidate_digest': after['candidate_digest'],
         'content_digest': after['content_digest'],
-        'ignored_new_entries': ignored[:MAX_IGNORED_REPORTED],
+        'ignored_new_entries': ign_page,
         'ignored_new_count': len(ignored),
     }
+    if len(files_page) < len(files):
+        result['changed_files_truncated'] = True
+    if len(ign_page) < len(ignored):
+        result['ignored_new_entries_truncated'] = True
     allowed = record.get('allowed_paths')
     if allowed:
         oos = [encode_path_json(f) for f in raw_files if not path_in_allowed_bytes(f, allowed)]
+        oos_page = oos[list_offset:list_offset + file_lim]
         result.update(
             allowed_paths=list(allowed),
-            out_of_scope_files=oos[:MAX_REPORTED_FILES],
+            out_of_scope_files=oos_page,
             out_of_scope_count=len(oos),
             scope_ok=(len(oos) == 0),
         )
+        if len(oos_page) < len(oos):
+            result['out_of_scope_files_truncated'] = True
     return result
 
 

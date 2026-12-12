@@ -55,7 +55,7 @@ For `run_kind: landing`, verify GO candidates, merge the reviewed changes, integ
 - **Verify** — Pass `run_kind="verify"`, omit both candidate arrays or pass empty arrays and include §2 checks and diagnostic scope in the prompt.
 - In both `mcp-full` cases list only external actions the user explicitly authorized **this turn** in `authorized_actions` (`push`, `remote-deploy`, `load-test`, `physical-device`, `credentialed`). This is a prompt contract without OS enforcement (saved Table 5 allowances apply only to native/AFK operations, never to `mcp-full` `authorized_actions`). Wait per [vcs-and-mode-b.md](./vcs-and-mode-b.md) §2 and inspect status, cancel fields and `summary`.
 
-After `blocked`, wait for settlement and lock release, then inspect again. Re-approve an identical Step 4 digest directly. For drift solely from commit/stage state with `inspect.content_digest == reviewed_content_digest` and the same base, document equality and re-approve with `expected_digest=inspect.candidate_digest` without paid review. On drift with missing or different content evidence, or any other change, inspect and re-review before approval.
+After `blocked`, wait for settlement and lock release, then inspect again. Re-approve an identical Step 4 digest directly only when both `candidate_digest` and `content_digest` match Step 4 receipts. For drift solely from commit/stage state with `inspect.content_digest == reviewed_content_digest` and the same base, document equality and re-approve with `expected_digest=inspect.candidate_digest` without paid review. On drift with missing or different content evidence, or any other change, inspect and re-review before approval.
 
 ## 4. Receipt
 

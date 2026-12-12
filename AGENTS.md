@@ -15,23 +15,38 @@
 
 ## 2. Canonical Verification Commands
 
-Run from repository root with `TMPDIR=/tmp` and `PYTHONDONTWRITEBYTECODE=1` (keep temporary logs strictly under `/tmp/` outside the repo so `test_wait.py` zero-mutation checks stay clean):
+Run from repository root with `TMPDIR=/tmp` and `PYTHONDONTWRITEBYTECODE=1` (keep temporary logs strictly under `/tmp/` outside the repo so `test_wait.py` zero-mutation checks stay clean). All blocks below omit inline `#` comments so they paste cleanly into default interactive `zsh` as well as `bash`.
+
+Zero-write syntax check and working-tree formatting check:
 
 ```bash
-# Zero-write syntax check & formatting / release-range diff check
 python3 -c 'import glob, pathlib; [compile(pathlib.Path(p).read_text(encoding="utf-8"), p, "exec") for p in sorted(glob.glob("mcp/ai-bridge-mcp/*.py"))]'
 git diff --check
-git diff --check <prev-release-tag>..HEAD
+```
 
-# Full 7-suite discovery (clean env)
+Release-range formatting check (export `PREV_TAG` to the previous release tag first):
+
+```bash
+git diff --check "${PREV_TAG:?Set PREV_TAG to the previous release tag}..HEAD"
+```
+
+Full 7-suite discovery in a clean environment:
+
+```bash
 env -u AI_BRIDGE_PROGRESS_FILE -u AI_BRIDGE_PAUSE_FILE TMPDIR=/tmp PYTHONDONTWRITEBYTECODE=1 \
   python3 -m unittest discover -s mcp/ai-bridge-mcp -p 'test_*.py'
+```
 
-# Full 7-suite discovery (synthetic heartbeat/pause env)
+Full 7-suite discovery with synthetic heartbeat/pause env vars:
+
+```bash
 AI_BRIDGE_PROGRESS_FILE=/tmp/dummy.p AI_BRIDGE_PAUSE_FILE=/tmp/dummy.q TMPDIR=/tmp PYTHONDONTWRITEBYTECODE=1 \
   python3 -m unittest discover -s mcp/ai-bridge-mcp -p 'test_*.py'
+```
 
-# Skill/doc consistency & interactive shell checks
+Skill/doc consistency and interactive shell checks:
+
+```bash
 (cd mcp/ai-bridge-mcp && PYTHONDONTWRITEBYTECODE=1 python3 -m unittest -v test_skill_consistency)
 ```
 

@@ -2013,6 +2013,84 @@ class AsyncReviewTests(Fixture):
             for stream in (proc.stdin, proc.stdout, proc.stderr):
                 stream.close()
 
+    def test_r4_missing_base_colon_repo_crlf_approval_and_readonly_paginated_inspect(self):
+        # R4-1A-P1-10: Colon-containing repo root with disposable object DB.
+        colon_repo = self.root / 'repo:colon:case'
+        colon_repo.mkdir()
+        subprocess.run(['git', 'init', '-q'], cwd=colon_repo, check=True)
+        subprocess.run(['git', 'checkout', '-q', '-b', 'main'], cwd=colon_repo, check=True)
+        subprocess.run(['git', 'config', 'user.email', 't@t'], cwd=colon_repo, check=True)
+        subprocess.run(['git', 'config', 'user.name', 't'], cwd=colon_repo, check=True)
+        (colon_repo / 'a.txt').write_text('v1\n')
+        subprocess.run(['git', 'add', 'a.txt'], cwd=colon_repo, check=True)
+        subprocess.run(['git', 'commit', '-q', '-m', 'init'], cwd=colon_repo, check=True)
+        (colon_repo / 'a.txt').write_text('v2\n')
+        with worktree._snapshot_tree_env(str(colon_repo), read_only=True) as (tree, env):
+            diff_out = worktree._git_bytes(str(colon_repo),
+                                           ['diff-tree', '-r', '--name-only', '--no-commit-id', '-z', 'HEAD', tree, '--'],
+                                           env=env)
+            self.assertEqual(diff_out, b'a.txt\x00')
+        # R4-1A-P2-01: Raw manifest enforces its dedicated budget independently of MAX_DIGEST_BYTES.
+        self.assertGreater(worktree.MAX_RAW_MANIFEST_BYTES, worktree.MAX_DIGEST_BYTES)
+        # R4-1A-P1-03, R4-2-P1-03, R4-2-P1-04, R4-2-P1-05:
+        repo, git = self.repo()
+        (repo / '.gitattributes').write_bytes(b'* text=auto\n')
+        git('add', '.gitattributes')
+        git('commit', '-m', 'attrs')
+        git('config', 'core.autocrlf', 'true')
+        rec = worktree.create(str(repo))
+        self.addCleanup(worktree.cleanup, str(repo), rec['worktree_path'], rec['branch_name'])
+        wt = Path(rec['worktree_path'])
+        base = rec['base_sha']
+        # CRLF drift under core.autocrlf=true + .gitattributes * text=auto changes BOTH digests.
+        d_lf = worktree.candidate_digest(str(wt), target='base', ref=base)
+        (wt / 'a.py').write_bytes(b'x = 1\r\n')
+        d_crlf = worktree.candidate_digest(str(wt), target='base', ref=base)
+        self.assertNotEqual(d_lf['content_digest'], d_crlf['content_digest'])
+        self.assertNotEqual(d_lf['candidate_digest'], d_crlf['candidate_digest'])
+        # Approval binds content_digest and rejects differing content_digest even if candidate_digest matches.
+        with mock.patch.dict(os.environ, {'AI_BRIDGE_ALLOW_FULL_ACCESS': '1'}):
+            jobs.approve_candidate({'repo_path': str(repo), 'worktree_path': str(wt),
+                                    'expected_digest': d_crlf['candidate_digest'], 'note': 'GO'})
+            fake_mismatch = dict(d_crlf, content_digest='sha256:' + 'f' * 64)
+            with mock.patch.object(worktree, 'candidate_digest', return_value=fake_mismatch):
+                with self.assertRaisesRegex(runner.BridgeError, 'approval receipt does not match the current candidate snapshot'):
+                    jobs._verify_land_candidates(str(repo), [str(wt)], [d_crlf['candidate_digest']])
+        # Missing base_sha in snapshot manifest fails closed.
+        worktree.prepare_resume(str(repo), str(wt), d_crlf['candidate_digest'])
+        bad_m = json.loads(worktree.manifest_path(wt).read_text())
+        bad_m.pop('base_sha')
+        with self.assertRaisesRegex(runner.BridgeError, 'base_sha'):
+            worktree.verify_snapshot_history(str(wt), bad_m)
+        # Read-only candidate_inspect never reconciles unrelated stale jobs and paginates all inventories.
+        other = self.root / 'other-unrelated'
+        other.mkdir()
+        jid = '4' * 32
+        stale = dict(job_id=jid, engine='codex', status='running', phase='running',
+                     model='gpt-6.1-sol', reasoning_effort='high', started_at='2026-12-12T00:00:00Z',
+                     repo_path=str(other), worktree_path=str(other), branch_name='other', base_sha=base,
+                     worker_pid=999998, worker_identity='dead-ident', started_epoch=1.0, updated_at=1.0,
+                     recent_events=[], changed_files_count=0)
+        jobs.atomic(jobs.job_path(jid), stale)
+        before_raw = jobs.job_path(jid).read_bytes()
+        (wt / 'p1.txt').write_text('1')
+        (wt / 'p2.txt').write_text('2')
+        with mock.patch.object(jobs, 'reconcile', side_effect=AssertionError('reconcile forbidden')), \
+             mock.patch.object(jobs.os, 'kill', side_effect=AssertionError('kill forbidden')):
+            page0 = jobs.inspect_candidate({'repo_path': str(repo), 'worktree_path': str(wt), 'list_offset': 0, 'list_limit': 1})
+            page1 = jobs.inspect_candidate({'repo_path': str(repo), 'worktree_path': str(wt), 'list_offset': 1, 'list_limit': 1})
+        self.assertEqual(jobs.job_path(jid).read_bytes(), before_raw)
+        jobs.job_path(jid).unlink()
+        self.assertTrue(page0['ok'])
+        self.assertEqual(page0['changed_files_count'], 3)
+        self.assertEqual(len(page0['changed_files']), 1)
+        self.assertIs(page0.get('changed_files_truncated'), True)
+        self.assertNotEqual(page0['changed_files'], page1['changed_files'])
+        self.assertEqual(page0['delta_files_count'], 2)
+        self.assertEqual(len(page0['delta_files']), 1)
+        self.assertIs(page0.get('delta_files_truncated'), True)
+        self.assertNotEqual(page0['delta_files'], page1['delta_files'])
+
 
 if __name__ == '__main__':
     unittest.main()

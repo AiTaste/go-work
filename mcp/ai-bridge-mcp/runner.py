@@ -586,6 +586,9 @@ def run_cli(engine, args, cwd, timeout, stdin='', cancel=None, progress=None, ex
     return result, output
 
 
+_ORIG_RUN_CLI = run_cli
+
+
 # Contract prefixes that CLIs may echo (including line-wrapped or truncated forms).
 _CONTRACT_STARTS = (
     re.compile(r'\blocal\s+isolated\s+bridge\s+task\.', re.IGNORECASE),
@@ -597,6 +600,11 @@ _CONTRACT_TAILS = (
 )
 _FAILED_STATUSES = frozenset({'error', 'failed', 'cancelled', 'canceled', 'aborted', 'rejected', 'timeout', 'timed_out'})
 _FAILED_TYPES = frozenset({'error', 'turn.failed', 'response.failed', 'run.failed'})
+_STRUCTURAL_EVENT_TYPES = frozenset({
+    'error', 'turn.failed', 'response.failed', 'run.failed', 'turn.completed',
+    'turn.started', 'thread.started', 'result', 'item.started', 'item.updated',
+    'item.completed', 'agent_message', 'text',
+})
 _JSON_PROMPT_KEYS = frozenset({'prompt', 'input', 'user_prompt', 'request', 'instructions', 'stdin', 'system_prompt', 'messages'})
 _JSON_DIAG_KEYS = frozenset({'error', 'message', 'detail', 'details', 'reason', 'stderr', 'status_message',
                              'error_message', 'description', 'title', 'code', 'status', 'status_code', 'http_status'})
@@ -605,8 +613,9 @@ _NEGATED_AUTH_RE = re.compile(
     r'\bno\s+(?:auth(?:entication)?|credentials?|api[\s_-]?key|token)\s+'
     r'(?:(?:are|is|were|was)\s+)?'
     r'(?:error|errors|issue|issues|failure|failures|problem|problems|required|needed)\b'
-    r'|\bcredentials?\s+(?:are|is|were|was)\s+not\s+(?:required|needed)\b', re.IGNORECASE)
-_HTTP_AUTH_STATUS_RE = re.compile(r'(?<!id=)(?<!id:)(?<![a-z0-9_./-])(?:401|403)(?![a-z0-9_.])', re.IGNORECASE)
+    r'|\b(?:auth(?:entication)?|credentials?|api[\s_-]?key|token)\s+'
+    r'(?:are|is|were|was)\s+not\s+(?:required|needed)\b', re.IGNORECASE)
+_HTTP_AUTH_STATUS_RE = re.compile(r'(?<!id=)(?<!id:)(?<![a-z0-9_/-])(?<![0-9]\.)(?:401|403)(?![a-z0-9_])(?!\.[0-9])', re.IGNORECASE)
 _CREDENTIAL_AUTH_RES = (
     re.compile(r'\b(?:invalid|expired|missing|revoked|unauthorized|bad|incorrect|failed|corrupt)\s+'
                r'(?:api\s+|auth\s+)?credentials?\b', re.IGNORECASE),
@@ -619,7 +628,7 @@ _CREDENTIAL_AUTH_RES = (
     re.compile(r'\bcredential\s+(?:error|invalid|expired|missing|failure)\b', re.IGNORECASE),
 )
 _MODEL_IDENT = r'["\'`]?[a-z0-9._:/#-]{1,128}["\'`]?'
-_ZH_CLAUSE_END = r'(?=$|[\r\n，。；！？,.;:!?)）\]】])'
+_ZH_CLAUSE_END = r'(?=[ \t]*(?:$|[\r\n，。；！？,.;:!?)）\]】]))'
 _HARD_MODEL_UNAVAILABLE_RES = (
     re.compile(r'\bmodel\b(?:\s+' + _MODEL_IDENT + r')?\s+(?:is\s+|was\s+)?(?:currently\s+)?'
                r'(?:not\s+(?:currently\s+)?(?:found|available|supported)|unavailable|'
@@ -633,6 +642,9 @@ _SOFT_MODEL_METADATA_RE = re.compile(
     r'\bmodel\s+metadata\s+for\s+' + _MODEL_IDENT + r'\s+not\s+found\b', re.IGNORECASE)
 _TOKEN_RE = re.compile(r'[^\s"\'`]+')
 _TRAIL_PUNCT = '.,;:!?…'
+_LABELLED_QUOTED_ECHO_RE = re.compile(
+    r'(?i)\b(?:prompt|input|user_prompt|user)\s*:\s*(?:"([^"\n]*)"|\'([^\'\n]*)\'|`([^`\n]*)`)')
+_ECHO_PREFIX_RE = re.compile(r'^\s*(?:prompt|input|user_prompt|user)\s*:\s*', re.IGNORECASE)
 
 
 def _split_ndjson_lines(text):
@@ -642,17 +654,33 @@ def _split_ndjson_lines(text):
     return [line[:-1] if line.endswith('\r') else line for line in text.split('\n')]
 
 
+def _safe_utf8_text(text):
+    if not text:
+        return ''
+    return text.encode('utf-8', errors='replace').decode('utf-8')
+
+
 def _utf8_len(text):
-    return len(text.encode('utf-8'))
+    return len(text.encode('utf-8', errors='replace'))
 
 
 def _truncate_utf8(text, max_bytes):
     if max_bytes <= 0 or not text:
         return ''
-    raw = text.encode('utf-8')
+    raw = text.encode('utf-8', errors='replace')
     if len(raw) <= max_bytes:
-        return text
+        return raw.decode('utf-8')
     return raw[:max_bytes].decode('utf-8', errors='ignore')
+
+
+def _has_http_error_code(obj):
+    if not isinstance(obj, dict):
+        return False
+    for key in _HTTP_NUMERIC_KEYS:
+        val = obj.get(key)
+        if type(val) is int and (val in (401, 403) or (key in ('status_code', 'http_status') and 400 <= val <= 599)):
+            return True
+    return False
 
 
 def _is_failed_envelope(obj):
@@ -665,6 +693,8 @@ def _is_failed_envelope(obj):
         return True
     kind_val = str(obj.get('type') or '').strip().lower()
     if kind_val in _FAILED_TYPES:
+        return True
+    if _has_http_error_code(obj):
         return True
     return False
 
@@ -679,11 +709,11 @@ def _contract_token_sequences():
         contracts = (srv.CONTRACT, srv.LAND_CONTRACT, srv.VERIFY_CONTRACT)
     except Exception:
         contracts = ()
-    return tuple(_TOKEN_RE.findall(c) for c in contracts if isinstance(c, str) and c.strip())
+    return tuple(tuple(t.lower() for t in _TOKEN_RE.findall(c)) for c in contracts if isinstance(c, str) and c.strip())
 
 
 def _strip_contract_spans(text):
-    """Remove complete, wrapped, or truncated bridge contract echoes without crossing JSON boundaries."""
+    """Remove complete, wrapped (including hyphen-wrapped), or truncated bridge contract echoes cleanly."""
     out = text
     contract_seqs = _contract_token_sequences()
     for start_re, tail_re in zip(_CONTRACT_STARTS, _CONTRACT_TAILS):
@@ -701,30 +731,48 @@ def _strip_contract_spans(text):
             if tail:
                 pos = m.start() + tail.end()
             else:
-                # Truncated or wrapped contract echo: match against exact known contract token sequences
-                # without crossing JSON quote/brace delimiters or consuming unrelated diagnostics.
                 json_cut = len(window)
                 for delim in ('"', '}'):
                     idx = window.find(delim)
                     if idx != -1 and idx < json_cut:
                         json_cut = idx
                 sub = window[:json_cut]
-                toks = [(tm.start(), tm.end(), tm.group(0)) for tm in _TOKEN_RE.finditer(sub)]
+                toks = [(tm.start(), tm.end(), tm.group(0).lower()) for tm in _TOKEN_RE.finditer(sub)]
                 best_end = 0
                 for seq in contract_seqs:
-                    k = 0
-                    while k < len(toks) and k < len(seq):
-                        tv, sv = toks[k][2], seq[k]
-                        if tv.lower() == sv.lower():
-                            k += 1
+                    ti = 0
+                    si = 0
+                    matched_end = 0
+                    while ti < len(toks) and si < len(seq):
+                        tv, sv = toks[ti][2], seq[si]
+                        if tv == sv:
+                            matched_end = toks[ti][1]
+                            ti += 1
+                            si += 1
                             continue
-                        tv_s, sv_s = tv.rstrip(_TRAIL_PUNCT).lower(), sv.rstrip(_TRAIL_PUNCT).lower()
+                        # Handle hyphen-wrapped compound words (e.g. `non-\nloopback` -> `non-loopback`).
+                        if tv.endswith('-') and ti + 1 < len(toks):
+                            joined_tok = tv + toks[ti + 1][2]
+                            if joined_tok == sv:
+                                matched_end = toks[ti + 1][1]
+                                ti += 2
+                                si += 1
+                                continue
+                            j_s, sv_s = joined_tok.rstrip(_TRAIL_PUNCT), sv.rstrip(_TRAIL_PUNCT)
+                            if j_s and j_s == sv_s:
+                                matched_end = toks[ti + 1][1]
+                                ti += 2
+                                si += 1
+                                break
+                        tv_s, sv_s = tv.rstrip(_TRAIL_PUNCT), sv.rstrip(_TRAIL_PUNCT)
                         if tv_s and tv_s == sv_s:
-                            k += 1
+                            matched_end = toks[ti][1]
+                            ti += 1
+                            si += 1
                             break
                         break
-                    if k >= 3 and toks[k - 1][1] > best_end:
-                        best_end = toks[k - 1][1]
+                    if si >= 3 and matched_end > best_end:
+                        best_end = matched_end
                 if best_end > 0:
                     pos = m.start() + best_end
                 else:
@@ -757,7 +805,7 @@ def _kmp_lps(seq):
 
 
 def _prompt_token_sequences(prompt):
-    """Precompute linear token sequences + KMP tables once per classification (O(M))."""
+    """Precompute linear token sequences, normalized tokens, and KMP tables once per classification (O(M))."""
     if not isinstance(prompt, str) or not prompt.strip():
         return ()
     norm = prompt.replace('\r\n', '\n').replace('\r', '\n').strip()
@@ -771,41 +819,33 @@ def _prompt_token_sequences(prompt):
         if not toks or toks in seen:
             continue
         seen.add(toks)
+        norm_toks = tuple(t.rstrip(_TRAIL_PUNCT) for t in toks)
         prefix = toks[:-1] if len(toks) >= 2 else toks
-        seqs.append((toks, _kmp_lps(prefix)))
+        seqs.append((toks, norm_toks, _kmp_lps(prefix)))
     return tuple(seqs)
 
 
-def _token_final_match(t_val, s_val):
-    if t_val == s_val:
-        return True
-    ts = t_val.rstrip(_TRAIL_PUNCT)
-    ss = s_val.rstrip(_TRAIL_PUNCT)
-    return bool(ts) and ts == ss
-
-
-def _find_token_echo_spans(text, prompt_seqs, *, require_full=False):
-    """Strictly linear O(N + M) search for exact, wrapped, quoted, or truncated prompt echoes."""
+def _find_token_echo_spans(text, prompt_seqs, *, require_full=False, min_embedded_tokens=2, min_embedded_chars=20):
+    """Strictly O(|prompt| + |text|) character-complexity search for exact, wrapped, quoted, or truncated echoes."""
     if not prompt_seqs or not text:
         return []
-    text_toks = [(m.start(), m.end(), m.group(0)) for m in _TOKEN_RE.finditer(text)]
+    text_toks = [(m.start(), m.end(), m.group(0), m.group(0).rstrip(_TRAIL_PUNCT)) for m in _TOKEN_RE.finditer(text)]
     n_text = len(text_toks)
     if not n_text:
         return []
     spans = []
-    for seq, prefix_lps in prompt_seqs:
+    for seq, norm_seq, prefix_lps in prompt_seqs:
         n_seq = len(seq)
         if require_full or n_seq < 3:
             if n_seq == 1:
-                s0 = seq[0]
-                for i in range(n_text):
-                    if _token_final_match(text_toks[i][2], s0):
-                        span_len = text_toks[i][1] - text_toks[i][0]
-                        if span_len >= 20:
-                            spans.append((text_toks[i][0], text_toks[i][1]))
+                s0, sn0 = seq[0], norm_seq[0]
+                for start, end, tv, tn in text_toks:
+                    if tv == s0 or (tn and tn == sn0):
+                        if end - start >= min_embedded_chars:
+                            spans.append((start, end))
                 continue
-            # Full-sequence match via KMP over seq[:-1] + O(1) final token check -> strictly O(N + M).
             m_pre = n_seq - 1
+            s_last, sn_last = seq[m_pre], norm_seq[m_pre]
             i = 0
             j = 0
             while i < n_text:
@@ -813,23 +853,23 @@ def _find_token_echo_spans(text, prompt_seqs, *, require_full=False):
                     i += 1
                     j += 1
                     if j == m_pre:
-                        if i < n_text and _token_final_match(text_toks[i][2], seq[m_pre]):
-                            start_idx = i - m_pre
-                            span_len = text_toks[i][1] - text_toks[start_idx][0]
-                            if n_seq >= 2 or span_len >= 20:
-                                spans.append((text_toks[start_idx][0], text_toks[i][1]))
-                                i += 1
-                                j = 0
-                                continue
+                        if i < n_text:
+                            t_last, tn_last = text_toks[i][2], text_toks[i][3]
+                            if t_last == s_last or (tn_last and tn_last == sn_last):
+                                start_idx = i - m_pre
+                                span_len = text_toks[i][1] - text_toks[start_idx][0]
+                                if n_seq >= min_embedded_tokens or span_len >= min_embedded_chars:
+                                    spans.append((text_toks[start_idx][0], text_toks[i][1]))
+                                    i += 1
+                                    j = 0
+                                    continue
                         j = prefix_lps[j - 1]
                 elif j > 0:
                     j = prefix_lps[j - 1]
                 else:
                     i += 1
         else:
-            # Prefix match (k >= 3, span >= 20 or full match): since every k >= 11 guarantees
-            # span >= 21 >= 20, any long match advances i += k in one jump -> strictly O(N + M).
-            s0, s1, s2 = seq[0], seq[1], seq[2]
+            s0, s1 = seq[0], seq[1]
             i = 0
             while i < n_text:
                 if i + 2 >= n_text or text_toks[i][2] != s0 or text_toks[i + 1][2] != s1:
@@ -837,19 +877,19 @@ def _find_token_echo_spans(text, prompt_seqs, *, require_full=False):
                     continue
                 k = 2
                 while i + k < n_text and k < n_seq:
-                    t_val = text_toks[i + k][2]
-                    s_val = seq[k]
-                    if t_val == s_val:
+                    tv, tn = text_toks[i + k][2], text_toks[i + k][3]
+                    sv, sn = seq[k], norm_seq[k]
+                    if tv == sv:
                         k += 1
                         continue
-                    if _token_final_match(t_val, s_val):
+                    if tn and tn == sn:
                         k += 1
                         break
                     break
                 if k >= 3:
                     span_len = text_toks[i + k - 1][1] - text_toks[i][0]
                     is_full = (k == n_seq)
-                    if (is_full and (k >= 2 or span_len >= 20)) or (k >= 3 and span_len >= 20):
+                    if (is_full and (k >= min_embedded_tokens or span_len >= min_embedded_chars)) or (k >= 3 and span_len >= 20):
                         spans.append((text_toks[i][0], text_toks[i + k - 1][1]))
                         i += k
                         continue
@@ -880,6 +920,19 @@ def _apply_remove_spans(text, spans):
     return ''.join(parts)
 
 
+def _strip_labelled_quoted_echoes(text, prompt_seqs):
+    """Strip explicitly labelled quoted echoes like `prompt: "401"` matching the user prompt."""
+    if not prompt_seqs or not text:
+        return text
+    exact_toks = {seq for seq, _, _ in prompt_seqs}
+    def repl(match):
+        quoted = next((g for g in match.groups() if g is not None), '')
+        if tuple(_TOKEN_RE.findall(quoted)) in exact_toks:
+            return ' '
+        return match.group(0)
+    return _LABELLED_QUOTED_ECHO_RE.sub(repl, text)
+
+
 def _strip_prompt_echo_spans(text, prompt=None, *, explicit_error_field=False, prompt_seqs=None):
     """Remove wrapped, exact, quoted, or truncated prompt echoes in O(N + M) without harming genuine diagnostics."""
     norm_text = text.replace('\r\n', '\n').replace('\r', '\n')
@@ -887,9 +940,23 @@ def _strip_prompt_echo_spans(text, prompt=None, *, explicit_error_field=False, p
     seqs = _prompt_token_sequences(prompt) if prompt_seqs is None else prompt_seqs
     if not seqs:
         return out
+    out = _strip_labelled_quoted_echoes(out, seqs)
     if explicit_error_field:
         has_contract = out != norm_text
-        spans = _find_token_echo_spans(out, seqs, require_full=not has_contract)
+        # Whole-field echo check (exact match ignoring whitespace/quotes/trailing punct).
+        out_toks = tuple(_TOKEN_RE.findall(out))
+        if out_toks and any(out_toks == seq for seq, _, _ in seqs):
+            return ''
+        # Explicit echo prefix (`prompt: ...`, `user: ...`) followed by full prompt.
+        has_echo_prefix = bool(_ECHO_PREFIX_RE.match(out))
+        if has_contract:
+            spans = _find_token_echo_spans(out, seqs, require_full=False)
+        elif has_echo_prefix:
+            spans = _find_token_echo_spans(out, seqs, require_full=True, min_embedded_tokens=1, min_embedded_chars=1)
+        else:
+            # Embedded inside an explicit error field without contract/label: require a substantial prompt
+            # (>= 5 tokens or >= 40 chars) so short prompts like `invalid credentials` never erase real errors.
+            spans = _find_token_echo_spans(out, seqs, require_full=True, min_embedded_tokens=5, min_embedded_chars=40)
     else:
         spans = _find_token_echo_spans(out, seqs, require_full=False)
     return _apply_remove_spans(out, spans)
@@ -898,17 +965,11 @@ def _strip_prompt_echo_spans(text, prompt=None, *, explicit_error_field=False, p
 def _has_diagnostic_content(obj):
     if not isinstance(obj, dict):
         return False
-    if _is_failed_envelope(obj):
-        return True
-    for key in _HTTP_NUMERIC_KEYS:
-        val = obj.get(key)
-        if type(val) is int and val in (401, 403):
-            return True
-    return False
+    return _is_failed_envelope(obj)
 
 
 def _collect_json_diagnostics_typed(obj, text_out, http_out, in_error=False):
-    """Extract diagnostic text strings and typed numeric HTTP codes separately, skipping prompt keys."""
+    """Extract diagnostic text strings and typed numeric HTTP codes separately, skipping prompt & structural labels."""
     stack = [(obj, in_error)]
     visited = 0
     while stack and visited < 512:
@@ -924,7 +985,8 @@ def _collect_json_diagnostics_typed(obj, text_out, http_out, in_error=False):
                     http_out.append(v)
                     continue
                 if kl == 'type' and err_ctx and isinstance(v, str) and v.strip():
-                    text_out.append(v)
+                    if v.strip().lower() not in _STRUCTURAL_EVENT_TYPES:
+                        text_out.append(v)
                     continue
                 if kl in _JSON_DIAG_KEYS or (is_err_obj and kl in ('result', 'response', 'answer', 'text')):
                     if isinstance(v, str) and v.strip():
@@ -950,31 +1012,28 @@ def _collect_json_diagnostics(obj, out, in_error=False):
 
 
 def _echoed_line_indices(lines, prompt_seqs):
-    """Identify indices of lines completely enclosed within an echoed prompt span across an ordered line stream."""
+    """Identify indices of lines completely enclosed within an echoed prompt span with minimal memory."""
     if not lines or not prompt_seqs:
         return set()
-    offsets = []
-    pos = 0
-    for idx, line in enumerate(lines):
-        end = pos + len(line)
-        offsets.append((idx, pos, end))
-        pos = end + 1
     joined = '\n'.join(lines)
     spans = _find_token_echo_spans(joined, prompt_seqs, require_full=False)
     if not spans:
         return set()
     echoed = set()
     s_idx = 0
-    for idx, start, end in offsets:
-        line = lines[idx]
-        if not line.strip():
-            continue
-        ls = start + (len(line) - len(line.lstrip()))
-        le = end - (len(line) - len(line.rstrip()))
-        while s_idx < len(spans) and spans[s_idx][1] < ls:
-            s_idx += 1
-        if s_idx < len(spans) and spans[s_idx][0] <= ls and spans[s_idx][1] >= le:
-            echoed.add(idx)
+    pos = 0
+    n_spans = len(spans)
+    for idx, line in enumerate(lines):
+        end = pos + len(line)
+        stripped_len = len(line.strip())
+        if stripped_len:
+            ls = pos + (len(line) - len(line.lstrip()))
+            le = end - (len(line) - len(line.rstrip()))
+            while s_idx < n_spans and spans[s_idx][1] < ls:
+                s_idx += 1
+            if s_idx < n_spans and spans[s_idx][0] <= ls and spans[s_idx][1] >= le:
+                echoed.add(idx)
+        pos = end + 1
     return echoed
 
 
@@ -998,6 +1057,7 @@ def _extract_diagnostic_stream_typed(raw, prompt=None, *, prompt_seqs=None):
             pass
     lines = _split_ndjson_lines(raw)
     echoed_lines = _echoed_line_indices(lines, seqs)
+    # Strip complete/wrapped/truncated bridge contract spans on non-JSON raw lines before line removal can split them.
     texts = []
     http_codes = []
     plain_buf = []
@@ -1022,8 +1082,16 @@ def _extract_diagnostic_stream_typed(raw, prompt=None, *, prompt_seqs=None):
                 pass
         plain_buf.append(line)
     if plain_buf:
-        texts.append(_strip_prompt_echo_spans('\n'.join(plain_buf), prompt,
-                                              explicit_error_field=False, prompt_seqs=seqs))
+        # Run contract stripping on the full raw non-JSON view if any echoed lines preceded plain lines so
+        # wrapped truncated contracts whose first lines matched echoed_lines cannot leave orphaned contract tails.
+        if echoed_lines:
+            raw_non_json = '\n'.join(ln for ln in lines if not (ln.strip().startswith('{') and ln.strip().endswith('}')))
+            cleaned_all = _strip_prompt_echo_spans(raw_non_json, prompt, explicit_error_field=False, prompt_seqs=seqs)
+            if cleaned_all.strip():
+                texts.append(cleaned_all)
+        else:
+            texts.append(_strip_prompt_echo_spans('\n'.join(plain_buf), prompt,
+                                                  explicit_error_field=False, prompt_seqs=seqs))
     return texts, http_codes
 
 
@@ -1135,15 +1203,293 @@ def _sandbox_config_line(line):
     return False
 
 
-_OVERSIZED_ITEM_TYPE_RE = re.compile(r'(?<!\\)"type"\s*:\s*"(?:item\.[^"\\]*|agent_message)"')
-_OVERSIZED_CONFIG_TYPE_RE = re.compile(r'(?<!\\)"type"\s*:\s*"(?:config|thread\.started|(?:session|config)\.[^"\\]*)"')
-_OVERSIZED_SANDBOX_KEY_RE = re.compile(r'(?<!\\)"sandbox(?:_mode|_policy)?"\s*:')
-_OVERSIZED_DANGER_VAL_RE = re.compile(r'(?<!\\)"danger-full-access"', re.IGNORECASE)
-_OVERSIZED_SAFE_STR_SANDBOX_RE = re.compile(r'(?<!\\)"sandbox(?:_mode|_policy)?"\s*:\s*"(?:read-only|workspace-write)"', re.IGNORECASE)
+_SANDBOX_FIELDS = frozenset({'sandbox', 'sandbox_mode', 'sandbox_policy'})
+_DIAG_STR_KEYS = frozenset({'message', 'error', 'detail', 'details', 'reason'})
+
+
+class _StreamingJsonMeta:
+    """Chunk-boundary-invariant, nesting-exact O(1)-memory streaming JSON metadata scanner for oversized lines."""
+    MAX_DEPTH = 64
+    STR_CAP = 256
+    MAX_SNIPPETS = 8
+
+    def __init__(self):
+        self.reset()
+
+    def reset(self):
+        self.active = False
+        self.broken = False
+        self.stack = []  # list of [kind ('{'|'['), state ('key'|'colon'|'val'|'comma'), key_name]
+        self.extra_depth = 0
+        self.in_str = False
+        self.escape = False
+        self.u_hex = None
+        self.str_buf = []
+        self.str_len = 0
+        self.str_truncated = False
+        self.str_roll = ''
+        self.prim_buf = []
+        self.in_prim = False
+        self.top_type = None
+        self.top_status = None
+        self.top_is_error = False
+        self.http_codes = []
+        self.diag_snippets = []
+        self.sandbox_top_depth = None
+        self.sandbox_nested_depth = None
+        self.top_sandbox_danger = False
+        self.nested_sandbox_danger = False
+
+    def _current_depth(self):
+        return len(self.stack) + self.extra_depth
+
+    def _in_direct_sandbox_val(self):
+        return (self.extra_depth == 0 and bool(self.stack) and self.stack[-1][0] == '{'
+                and self.stack[-1][1] == 'val' and (self.stack[-1][2] or '').lower() in _SANDBOX_FIELDS)
+
+    def _in_diag_val(self):
+        return (self.extra_depth == 0 and bool(self.stack) and self.stack[-1][0] == '{'
+                and self.stack[-1][1] == 'val' and (self.stack[-1][2] or '').lower() in _DIAG_STR_KEYS)
+
+    def _record_sandbox_str(self, val, roll):
+        low = (val + roll).lower()
+        if 'danger-full-access' not in low:
+            return
+        if self.sandbox_top_depth is not None:
+            self.top_sandbox_danger = True
+        elif self.sandbox_nested_depth is not None:
+            self.nested_sandbox_danger = True
+        elif self._in_direct_sandbox_val():
+            if len(self.stack) == 1:
+                self.top_sandbox_danger = True
+            else:
+                self.nested_sandbox_danger = True
+
+    def _append_str_piece(self, piece):
+        if not piece:
+            return
+        need_roll = (self.sandbox_top_depth is not None or self.sandbox_nested_depth is not None
+                     or self._in_direct_sandbox_val() or self._in_diag_val())
+        if not self.str_truncated and self.str_len < self.STR_CAP:
+            room = self.STR_CAP - self.str_len
+            take = piece[:room]
+            self.str_buf.append(take)
+            self.str_len += len(take)
+            rem = piece[room:]
+            if rem:
+                self.str_truncated = True
+                if need_roll:
+                    tail_seed = ''.join(self.str_buf)[-256:]
+                    self._check_roll_overflow(tail_seed, rem)
+        else:
+            self.str_truncated = True
+            if need_roll:
+                self._check_roll_overflow(self.str_roll, piece)
+
+    def _check_roll_overflow(self, prior, piece):
+        if (self.sandbox_top_depth is not None or self.sandbox_nested_depth is not None
+                or self._in_direct_sandbox_val()):
+            win = (prior[-64:] + piece).lower()
+            if 'danger-full-access' in win:
+                self._record_sandbox_str('', win)
+        combined = prior + piece
+        self.str_roll = combined[-256:]
+
+    def _finish_primitive(self):
+        if not self.in_prim:
+            return
+        raw = ''.join(self.prim_buf).strip()
+        self.prim_buf.clear()
+        self.in_prim = False
+        if not self.stack or self.extra_depth > 0:
+            return
+        top = self.stack[-1]
+        if top[0] == '{' and top[1] == 'val':
+            key = (top[2] or '').lower()
+            depth = len(self.stack)
+            if depth == 1 and key == 'is_error' and raw == 'true':
+                self.top_is_error = True
+            elif depth == 1 and key == 'error' and raw not in ('null', 'false', '0', ''):
+                self.top_is_error = True
+            elif key in _HTTP_NUMERIC_KEYS and raw.isdigit():
+                code = int(raw)
+                if code in (401, 403) or (key in ('status_code', 'http_status') and 400 <= code <= 599):
+                    self.http_codes.append(code)
+            top[1] = 'comma'
+            top[2] = None
+
+    def _on_string_complete(self):
+        val = ''.join(self.str_buf)
+        roll = self.str_roll
+        trunc = self.str_truncated
+        self.str_buf.clear()
+        self.str_len = 0
+        self.str_roll = ''
+        self.str_truncated = False
+        if (self.sandbox_top_depth is not None or self.sandbox_nested_depth is not None
+                or self._in_direct_sandbox_val()):
+            self._record_sandbox_str(val, roll)
+        if not self.stack or self.extra_depth > 0:
+            return
+        top = self.stack[-1]
+        if top[0] == '{':
+            if top[1] == 'key':
+                top[2] = val if not trunc else ''
+                top[1] = 'colon'
+            elif top[1] == 'val':
+                key = (top[2] or '').lower()
+                depth = len(self.stack)
+                if depth == 1:
+                    if key == 'type' and not trunc:
+                        self.top_type = val
+                    elif key == 'status' and not trunc:
+                        self.top_status = val
+                    elif key == 'error' and val:
+                        self.top_is_error = True
+                if key in _DIAG_STR_KEYS and len(self.diag_snippets) < self.MAX_SNIPPETS:
+                    snippet = (val + (' ' + roll if trunc and roll else '')).strip()
+                    if snippet:
+                        self.diag_snippets.append(_safe_utf8_text(snippet))
+                top[1] = 'comma'
+                top[2] = None
+
+    def feed(self, text):
+        if self.broken or not text:
+            return
+        i = 0
+        n = len(text)
+        while i < n:
+            if self.in_str:
+                if self.u_hex is not None:
+                    need = 4 - len(self.u_hex)
+                    take = text[i:i + need]
+                    self.u_hex += take
+                    i += len(take)
+                    if len(self.u_hex) == 4:
+                        try:
+                            decoded = chr(int(self.u_hex, 16))
+                        except ValueError:
+                            decoded = '\ufffd'
+                        self.u_hex = None
+                        self._append_str_piece(_safe_utf8_text(decoded))
+                    continue
+                if self.escape:
+                    ch = text[i]
+                    self.escape = False
+                    i += 1
+                    if ch == 'u':
+                        self.u_hex = ''
+                    else:
+                        esc_map = {'n': '\n', 'r': '\r', 't': '\t', '"': '"', '\\': '\\', '/': '/'}
+                        self._append_str_piece(esc_map.get(ch, ch))
+                    continue
+                nq = text.find('"', i)
+                nb = text.find('\\', i)
+                nxt = n
+                if nq != -1 and nq < nxt:
+                    nxt = nq
+                if nb != -1 and nb < nxt:
+                    nxt = nb
+                if nxt > i:
+                    self._append_str_piece(text[i:nxt])
+                if nxt == n:
+                    break
+                ch = text[nxt]
+                i = nxt + 1
+                if ch == '\\':
+                    self.escape = True
+                else:
+                    self.in_str = False
+                    self._on_string_complete()
+                continue
+            ch = text[i]
+            i += 1
+            if ch in ' \t\r\n':
+                self._finish_primitive()
+                continue
+            if ch == '"':
+                self._finish_primitive()
+                self.in_str = True
+                self.escape = False
+                self.u_hex = None
+                self.str_buf.clear()
+                self.str_len = 0
+                self.str_truncated = False
+                self.str_roll = ''
+                continue
+            if ch in ('{', '['):
+                self._finish_primitive()
+                if not self.active:
+                    if ch != '{':
+                        self.broken = True
+                        return
+                    self.active = True
+                elif self.stack and self.extra_depth == 0:
+                    top = self.stack[-1]
+                    if top[0] == '{' and top[1] == 'val':
+                        key = (top[2] or '').lower()
+                        depth = len(self.stack)
+                        if depth == 1 and key == 'error':
+                            self.top_is_error = True
+                        if key in _SANDBOX_FIELDS:
+                            if depth == 1 and self.sandbox_top_depth is None:
+                                self.sandbox_top_depth = depth + 1
+                            elif depth >= 2 and self.sandbox_nested_depth is None:
+                                self.sandbox_nested_depth = depth + 1
+                if len(self.stack) < self.MAX_DEPTH:
+                    self.stack.append([ch, 'key' if ch == '{' else 'val', None])
+                else:
+                    self.extra_depth += 1
+                continue
+            if ch in ('}', ']'):
+                self._finish_primitive()
+                cur_d = self._current_depth()
+                if self.sandbox_top_depth is not None and cur_d <= self.sandbox_top_depth:
+                    self.sandbox_top_depth = None
+                if self.sandbox_nested_depth is not None and cur_d <= self.sandbox_nested_depth:
+                    self.sandbox_nested_depth = None
+                if self.extra_depth > 0:
+                    self.extra_depth -= 1
+                elif self.stack:
+                    self.stack.pop()
+                    if self.stack and self.stack[-1][0] == '{' and self.stack[-1][1] == 'val':
+                        self.stack[-1][1] = 'comma'
+                        self.stack[-1][2] = None
+                continue
+            if ch == ':':
+                self._finish_primitive()
+                if self.stack and self.extra_depth == 0 and self.stack[-1][0] == '{' and self.stack[-1][1] == 'colon':
+                    self.stack[-1][1] = 'val'
+                continue
+            if ch == ',':
+                self._finish_primitive()
+                if self.stack and self.extra_depth == 0 and self.stack[-1][0] == '{':
+                    self.stack[-1][1] = 'key'
+                    self.stack[-1][2] = None
+                continue
+            self.in_prim = True
+            if len(self.prim_buf) < 16:
+                self.prim_buf.append(ch)
+
+    def finalize(self):
+        self._finish_primitive()
+        t = (self.top_type or '').strip()
+        tl = t.lower()
+        sl = (self.top_status or '').strip().lower()
+        if t.startswith('item.') or t == 'agent_message':
+            sandbox_detected = False
+        elif t in ('config', 'thread.started') or t.startswith(('session.', 'config.')):
+            sandbox_detected = self.top_sandbox_danger or self.nested_sandbox_danger
+        else:
+            sandbox_detected = self.top_sandbox_danger
+        has_http_err = any(c in (401, 403) or c >= 400 for c in self.http_codes)
+        is_failed = (tl in _FAILED_TYPES) or (tl in ('', 'result') and (self.top_is_error or sl in _FAILED_STATUSES or has_http_err))
+        is_completed = (tl == 'turn.completed') or (tl == 'result' and not is_failed)
+        return sandbox_detected, is_failed, is_completed, list(self.http_codes), list(self.diag_snippets)
 
 
 class _SandboxObserver:
-    """Bounded stdout line observer preserving progress forwarding, sandbox checks, and ordered typed diagnostics."""
+    """Bounded stdout line observer preserving progress forwarding, sandbox checks, and turn-scoped typed diagnostics."""
     LIMIT = 65536
     STRUCT_DIAG_LIMIT = 8192
     PLAIN_DIAG_LIMIT = 8192
@@ -1158,23 +1504,38 @@ class _SandboxObserver:
         self.oversized_line = False
         self.header = bytearray()
         self.detected = False
-        self.terminal_failed = False
         self._seq = 0
+        self._terminal_transitions = []  # (seq, is_failed_bool)
         self._struct_entries = []  # (seq, text, utf8_bytes)
         self._struct_bytes = 0
         self._plain_entries = []  # (seq, text, utf8_bytes)
         self._plain_bytes = 0
         self._http_entries = []  # (seq, code)
-        self._stream_lines = []  # (seq, raw_line) bounded for multiline prompt-echo span matching
+        self._stream_lines = []  # (seq, raw_line, utf8_bytes) rolling tail for prompt-echo span matching
         self._stream_bytes = 0
-        self._reset_oversized_flags()
+        self._json_meta = _StreamingJsonMeta()
 
-    def _reset_oversized_flags(self):
-        self._line_has_item_type = False
-        self._line_has_config_type = False
-        self._line_has_sandbox_key = False
-        self._line_has_danger_val = False
-        self._line_has_non_safe_sandbox = False
+    @property
+    def terminal_failed(self):
+        return self.is_terminal_failed()
+
+    def _compute_echoed_seqs(self, prompt=None, prompt_seqs=None):
+        seqs = _prompt_token_sequences(prompt) if prompt_seqs is None else prompt_seqs
+        echoed_seqs = set()
+        if self._stream_lines and seqs:
+            raw_lines = [line for _, line, _ in self._stream_lines]
+            for idx in _echoed_line_indices(raw_lines, seqs):
+                echoed_seqs.add(self._stream_lines[idx][0])
+        return echoed_seqs
+
+    def is_terminal_failed(self, prompt=None, prompt_seqs=None):
+        echoed = self._compute_echoed_seqs(prompt, prompt_seqs)
+        failed = False
+        for seq, is_fail in self._terminal_transitions:
+            if seq in echoed:
+                continue
+            failed = is_fail
+        return failed
 
     @property
     def structured_diagnostics(self):
@@ -1189,16 +1550,16 @@ class _SandboxObserver:
         return self.structured_diagnostics + self.plain_diagnostics + [f'http {c}' for _, c in self._http_entries]
 
     def _record_stream_line(self, seq, line):
-        if self._stream_bytes >= self.STREAM_ECHO_LIMIT:
+        piece = _truncate_utf8(line, self.STREAM_ECHO_LIMIT)
+        if not piece:
             return
+        blen = _utf8_len(piece)
         sep = 1 if self._stream_lines else 0
-        room = self.STREAM_ECHO_LIMIT - self._stream_bytes - sep
-        if room <= 0:
-            return
-        piece = _truncate_utf8(line, room)
-        if piece:
-            self._stream_lines.append((seq, piece))
-            self._stream_bytes += _utf8_len(piece) + sep
+        self._stream_lines.append((seq, piece, blen))
+        self._stream_bytes += blen + sep
+        while self._stream_bytes > self.STREAM_ECHO_LIMIT and len(self._stream_lines) > 1:
+            _, _, removed_len = self._stream_lines.pop(0)
+            self._stream_bytes -= removed_len + 1
 
     def _record_diag(self, seq, text, *, structured=False):
         if not text:
@@ -1231,26 +1592,31 @@ class _SandboxObserver:
             del self._http_entries[:-self.HTTP_CODE_LIMIT]
 
     def _inspect_line_diagnostics(self, line):
-        s = line.strip()
+        s = _safe_utf8_text(line).strip()
         if not s:
             return
         seq = self._seq
         self._seq += 1
-        self._record_stream_line(seq, s)
         if s.startswith('{') and s.endswith('}'):
             try:
                 event = json.loads(s)
             except (ValueError, TypeError, RecursionError):
+                self._record_stream_line(seq, s)
                 self._record_diag(seq, s, structured=False)
                 return
             if not isinstance(event, dict):
+                self._record_stream_line(seq, s)
                 self._record_diag(seq, s, structured=False)
                 return
             kind = str(event.get('type', '')).strip().lower()
-            if kind in ('turn.failed', 'response.failed', 'run.failed') or (kind == 'result' and _is_failed_envelope(event)):
-                self.terminal_failed = True
+            # Exclude ordinary item/agent_message streaming output from the prompt-echo rolling window
+            # so large assistant output never evicts late multiline prompt echoes.
+            if not kind.startswith('item.') and kind != 'agent_message':
+                self._record_stream_line(seq, s)
+            if kind in _FAILED_TYPES or (kind in ('', 'result') and _is_failed_envelope(event)):
+                self._terminal_transitions.append((seq, True))
             elif kind == 'turn.completed' or (kind == 'result' and not _is_failed_envelope(event)):
-                self.terminal_failed = False
+                self._terminal_transitions.append((seq, False))
             if _has_diagnostic_content(event):
                 items = []
                 codes = []
@@ -1260,38 +1626,29 @@ class _SandboxObserver:
                 for item in items:
                     self._record_diag(seq, item, structured=True)
         else:
+            self._record_stream_line(seq, s)
             self._record_diag(seq, s, structured=False)
 
-    def _scan_oversized_chunk(self, raw):
-        if not self.check_sandbox:
-            return
-        header = self.header.decode('utf-8', errors='replace')
-        self.detected |= _sandbox_banner(header)
-        if not header.startswith('{'):
-            return
-        chunk_text = raw.decode('utf-8', errors='replace')
-        if _OVERSIZED_ITEM_TYPE_RE.search(chunk_text):
-            self._line_has_item_type = True
-        if _OVERSIZED_CONFIG_TYPE_RE.search(chunk_text):
-            self._line_has_config_type = True
-        if _OVERSIZED_DANGER_VAL_RE.search(chunk_text):
-            self._line_has_danger_val = True
-        for m in _OVERSIZED_SANDBOX_KEY_RE.finditer(chunk_text):
-            self._line_has_sandbox_key = True
-            if not _OVERSIZED_SAFE_STR_SANDBOX_RE.match(chunk_text, m.start()):
-                self._line_has_non_safe_sandbox = True
-
     def _finalize_oversized_line(self):
-        if not self.check_sandbox:
-            return
         header = self.header.decode('utf-8', errors='replace')
-        self.detected |= _sandbox_banner(header)
+        if self.check_sandbox:
+            self.detected |= _sandbox_banner(header)
         if not header.startswith('{'):
             return
-        if self._line_has_item_type and not self._line_has_config_type:
-            return
-        if self._line_has_sandbox_key and (self._line_has_danger_val or self._line_has_non_safe_sandbox):
+        sandbox_det, is_failed, is_completed, http_codes, diag_snippets = self._json_meta.finalize()
+        if self.check_sandbox and sandbox_det:
             self.detected = True
+        seq = self._seq
+        self._seq += 1
+        if is_failed:
+            self._terminal_transitions.append((seq, True))
+        elif is_completed:
+            self._terminal_transitions.append((seq, False))
+        for code in http_codes:
+            self._record_http(seq, code)
+        if is_failed or http_codes:
+            for snippet in diag_snippets:
+                self._record_diag(seq, snippet, structured=True)
 
     def __call__(self, data):
         # Split strictly on LF so embedded control chars cannot fragment JSON events.
@@ -1315,56 +1672,71 @@ class _SandboxObserver:
                 self.buffer.extend(part[:take])
                 offset = take
                 if take < len(part):
+                    initial_text = self.buffer.decode('utf-8', errors='replace')
                     if self.check_sandbox:
-                        self.detected |= _sandbox_config_line(self.buffer.decode('utf-8', errors='replace'))
-                        self._scan_oversized_chunk(self.buffer)
-                    self.buffer[:] = self.buffer[-512:]
+                        self.detected |= _sandbox_banner(self.header.decode('utf-8', errors='replace'))
+                    if self.header.decode('utf-8', errors='replace').startswith('{'):
+                        self._json_meta.feed(initial_text)
+                    self.buffer[:] = self.buffer[-256:]
                     self.skipping = True
                     self.oversized_line = True
             if self.skipping:
+                is_json = self.header.decode('utf-8', errors='replace').startswith('{')
                 while offset < len(part):
                     chunk = part[offset:offset + 32768]
                     self.buffer.extend(chunk)
-                    self._scan_oversized_chunk(self.buffer)
-                    self.buffer[:] = self.buffer[-512:]
+                    if is_json:
+                        self._json_meta.feed(chunk.decode('utf-8', errors='replace'))
+                    elif self.check_sandbox:
+                        self.detected |= _sandbox_banner(self.header.decode('utf-8', errors='replace'))
+                    self.buffer[:] = self.buffer[-256:]
                     offset += len(chunk)
             if ended:
                 self.finish_line()
         self.progress(data)
 
     def finish_line(self):
-        if self.buffer:
-            if self.skipping:
-                self._scan_oversized_chunk(self.buffer)
-                self._finalize_oversized_line()
-            else:
-                text = self.buffer.decode('utf-8', errors='replace')
-                if self.check_sandbox:
-                    self.detected |= _sandbox_config_line(text)
-                self._inspect_line_diagnostics(text)
-        self.buffer.clear()
-        self.header.clear()
-        self.skipping = False
-        self._reset_oversized_flags()
+        try:
+            if self.buffer:
+                if self.skipping:
+                    self._finalize_oversized_line()
+                else:
+                    text = self.buffer.decode('utf-8', errors='replace')
+                    if self.check_sandbox:
+                        self.detected |= _sandbox_config_line(text)
+                    self._inspect_line_diagnostics(text)
+        finally:
+            self.buffer.clear()
+            self.header.clear()
+            self.skipping = False
+            self._json_meta.reset()
 
     def extract_diagnostics(self, prompt=None, prompt_seqs=None):
-        """Return (cleaned_text_list, typed_http_codes) after removing multiline echoed-prompt line spans."""
+        """Return (cleaned_text_list, typed_http_codes) scoped to the active/final turn after removing echoes."""
         seqs = _prompt_token_sequences(prompt) if prompt_seqs is None else prompt_seqs
-        echoed_seqs = set()
-        if self._stream_lines and seqs:
-            raw_lines = [line for _, line in self._stream_lines]
-            for idx in _echoed_line_indices(raw_lines, seqs):
-                echoed_seqs.add(self._stream_lines[idx][0])
-        texts = []
-        for seq, text, _ in self._struct_entries:
+        echoed_seqs = self._compute_echoed_seqs(prompt, seqs)
+        # Retire diagnostics from earlier turns that succeeded before a later failure.
+        cutoff_seq = -1
+        for seq, is_fail in self._terminal_transitions:
             if seq in echoed_seqs:
                 continue
-            texts.append(_strip_prompt_echo_spans(text, prompt, explicit_error_field=True, prompt_seqs=seqs))
-        plain_kept = [text for seq, text, _ in self._plain_entries if seq not in echoed_seqs]
-        if plain_kept:
-            texts.append(_strip_prompt_echo_spans('\n'.join(plain_kept), prompt,
-                                                  explicit_error_field=False, prompt_seqs=seqs))
-        http_codes = [code for seq, code in self._http_entries if seq not in echoed_seqs]
+            if not is_fail:
+                cutoff_seq = seq
+        def collect_after(min_seq):
+            t_out = []
+            for seq, text, _ in self._struct_entries:
+                if seq <= min_seq or seq in echoed_seqs:
+                    continue
+                t_out.append(_strip_prompt_echo_spans(text, prompt, explicit_error_field=True, prompt_seqs=seqs))
+            plain_kept = [text for seq, text, _ in self._plain_entries if seq > min_seq and seq not in echoed_seqs]
+            if plain_kept:
+                t_out.append(_strip_prompt_echo_spans('\n'.join(plain_kept), prompt,
+                                                      explicit_error_field=False, prompt_seqs=seqs))
+            h_out = [code for seq, code in self._http_entries if seq > min_seq and seq not in echoed_seqs]
+            return t_out, h_out
+        texts, http_codes = collect_after(cutoff_seq)
+        if cutoff_seq >= 0 and not any(t.strip() for t in texts) and not http_codes:
+            texts, http_codes = collect_after(-1)
         return texts, http_codes
 
     def diagnostic_text(self):
@@ -1416,7 +1788,7 @@ def codex_exec(prompt, cwd, timeout, model=None, reasoning_effort=None, write=Fa
         result, output = run_cli('codex', args, cwd, timeout, prompt, cancel, **kw)
         if observer is not None:
             observer.finish_line()
-            if observer.terminal_failed:
+            if observer.is_terminal_failed(prompt=prompt):
                 result['ok'] = False
         with open(output_path, 'rb') as f:
             answer = f.read(MAX_OUTPUT + 1)
@@ -1433,7 +1805,7 @@ def codex_exec(prompt, cwd, timeout, model=None, reasoning_effort=None, write=Fa
         os.unlink(output_path)
 
 
-def codex_review_exec(cwd, timeout, target, value=None, model=None, reasoning_effort=None, cancel=None):
+def codex_review_exec(cwd, timeout, target, value=None, model=None, reasoning_effort=None, cancel=None, on_spawn=None):
     """Run native `codex exec ... review` with full config/rules/sandbox isolation."""
     depth()
     model, effort = selection('codex', model, reasoning_effort)
@@ -1445,7 +1817,8 @@ def codex_review_exec(cwd, timeout, target, value=None, model=None, reasoning_ef
                 '-o', output_path, '-c', 'approval_policy="never"']
         args += codex_options(model, effort)
         args += ['review', '--' + target] + ([value] if value else [])
-        result, output = run_cli('codex', args, cwd, timeout, cancel=cancel)
+        kw = {'on_spawn': on_spawn} if on_spawn is not None else {}
+        result, output = run_cli('codex', args, cwd, timeout, cancel=cancel, **kw)
         with open(output_path, 'rb') as f:
             review_bytes = f.read(MAX_OUTPUT + 1)
         if len(review_bytes) > MAX_OUTPUT:

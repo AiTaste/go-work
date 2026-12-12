@@ -1069,6 +1069,7 @@ class BridgeTests(unittest.TestCase):
 
     def test_agy_task_effort_override(self):
         def fake(engine, args, *other, **kwargs):
+            self.assertEqual(args[args.index('--model') + 1], 'gemini-4-neon-low')
             self.assertEqual(args[args.index('--effort') + 1], 'low')
             self.assertEqual(args[args.index('--mode') + 1], 'accept-edits')
             self.assertIn('--sandbox', args)

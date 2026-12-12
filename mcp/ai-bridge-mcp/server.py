@@ -105,11 +105,15 @@ TOOLS = [
     tool('workspace_status', 'Check repository jobs, owned worktrees and the landing lock without changing state.',
          {'repo_path': PATH_PROP,
           'lock_owner_token': prop('string', minLength=1, maxLength=256,
-                                   pattern=r'^[A-Za-z0-9._:@/+=-]{1,256}$',
+                                   pattern=r'^[A-Za-z0-9._:@/+-]{1,256}$',
                                    description='Optional owner token for verifying an already-held landing lock during under-lock recheck')},
          ['repo_path'], readonly=True),
     tool('candidate_inspect', 'Inspect an owned, idle candidate without launching an engine.',
-         {'repo_path': PATH_PROP, 'worktree_path': PATH_PROP},
+         {'repo_path': PATH_PROP, 'worktree_path': PATH_PROP,
+          'list_offset': prop('integer', minimum=0, default=0,
+                              description='Optional 0-based page offset for changed/out-of-scope/delta/ignored inventories'),
+          'list_limit': prop('integer', minimum=1, maximum=1000,
+                             description='Optional page size (1..1000) for changed/out-of-scope/delta/ignored inventories')},
          ['repo_path', 'worktree_path'], readonly=True),
     tool('worktree_cleanup', 'Remove only a worktree and branch verified by a bridge ownership manifest.',
          {'repo_path': PATH_PROP, 'worktree_path': PATH_PROP, 'branch_name': prop('string'),
@@ -290,7 +294,7 @@ def validate(spec, values):
 
 
 def review(engine, a, cancel):
-    with jobs.active_sync_review(a['cwd'], engine):
+    with jobs.active_sync_review(a['cwd'], engine) as tracker:
         owned = worktree.owned_worktree_paths(a['cwd'])
         if owned:
             with contextlib.ExitStack() as leases:
@@ -300,8 +304,16 @@ def review(engine, a, cancel):
                     raise runner.BridgeError('worktree ownership changed before review')
                 worktree._assert_owned_manifests_idle(owned)
                 jobs._assert_no_conflicting_writer(owned)
-                return jobs.run_review(jobs.prepare_review(engine, a), CONTRACT, cancel=cancel)
-        return jobs.run_review(jobs.prepare_review(engine, a), CONTRACT, cancel=cancel)
+                ctx = jobs.prepare_review(engine, a)
+                tracker.mark_launch_pending()
+                res = jobs.run_review(ctx, CONTRACT, cancel=cancel)
+                tracker.finish(res)
+                return res
+        ctx = jobs.prepare_review(engine, a)
+        tracker.mark_launch_pending()
+        res = jobs.run_review(ctx, CONTRACT, cancel=cancel)
+        tracker.finish(res)
+        return res
 
 
 def execute(name, a, cancel=None):
