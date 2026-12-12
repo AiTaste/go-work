@@ -1569,6 +1569,76 @@ else:
         self.assertIn('unsafe_jobs', ws_enotdir['reasons'])
         jobs.job_path(jid3).unlink()
 
+    def test_r5_container_exit_nbsp_contradictory_receipts_sync_review_and_budget(self):
+        repo, _ = self.repo()
+        # R5-1A-P1-03 & R5-2-P1-01: Blockquote/list container exit + ASCII-only closing fence (NBSP rejected).
+        t1, o1 = jobs._scan_fences('> ```\n> quoted\n\n```\nreal_fenced\n')
+        self.assertFalse(t1[2][3])
+        self.assertTrue(t1[4][3])
+        self.assertIsNotNone(o1)
+        t2, o2 = jobs._scan_fences('- ```\n  in list\n\n```\nreal_fenced\n')
+        self.assertTrue(t2[4][3])
+        self.assertIsNotNone(o2)
+        t3, o3 = jobs._scan_fences('```\ncode\n```\u00a0\nstill_fenced\n')
+        self.assertTrue(t3[3][3])
+        self.assertIsNotNone(o3)
+        self.assertEqual(jobs._trailing_receipt_block('> ```\n> quoted\n\n```\nstatus: landed\n')[0], [])
+        self.assertEqual(jobs._trailing_receipt_block('- ```\n  list\n\n```\nstatus: landed\n')[0], [])
+        self.assertEqual(jobs._trailing_receipt_block('```\ncode\n```\u00a0\nstatus: landed\n')[0], [])
+        entries, _, _, _ = jobs._trailing_receipt_block(
+            '> ```\n> quoted\n\n```\nstatus: fake\n```\u00a0\nstatus: still_fake\n```\nstatus: landed\n')
+        self.assertEqual(entries, ['status: landed'])
+        # R5-1A-P1-05: Contradictory timed_out/ok/marker receipts fail closed; explicit reconciled_crash=False respected.
+        for bad_res in (
+            {'ok': True, 'timed_out': True},
+            {'ok': False, 'terminal_status': 'done', 'timed_out': True},
+            {'ok': True, 'terminal_status': 'done', 'timed_out': True},
+        ):
+            self.assertFalse(jobs._result_self_consistent(bad_res))
+        ok_res = {'ok': True, 'terminal_status': 'done'}
+        for bad_job in (
+            {'status': 'done', 'launch_pending': 'yes'},
+            {'status': 'done', 'reconciled_crash': 'no'},
+            {'status': 'done', 'settled_from_unsettled': 1},
+            {'status': 'done', 'launch_pending': True},
+            {'status': 'failed', 'ok': False, 'reconciled_crash': False,
+             'recent_events': ['supervisor exited without final receipt']},
+        ):
+            self.assertFalse(jobs._receipt_pair_valid(bad_job, ok_res))
+        # R5-1A-P1-02 & P2-01: Active sync review blocks active_job_for_worktree; preflight/pre-spawn errors stay clean.
+        rec = worktree.create(str(repo), 'main', 'ai-bridge/r5-sync')
+        self.addCleanup(worktree.cleanup, str(repo), rec['worktree_path'], rec['branch_name'])
+        wt = rec['worktree_path']
+        with jobs.active_sync_review(wt, 'codex') as tracker:
+            self.assertEqual(jobs.active_job_for_worktree(wt), tracker.rev_id)
+            self.assertIsNone(jobs.active_job_for_worktree(wt, exclude_modes=('review',)))
+        self.assertIsNone(jobs.active_job_for_worktree(wt))
+        marked = []
+        orig_mlp = jobs._SyncReviewTracker.mark_launch_pending
+        def spy_mlp(tr):
+            marked.append(True)
+            return orig_mlp(tr)
+        with mock.patch.object(jobs._SyncReviewTracker, 'mark_launch_pending', spy_mlp):
+            with self.assertRaises(runner.BridgeError):
+                server.execute('codex_review', {'cwd': wt, 'instructions': 'review', 'expected_digest': '0' * 64})
+        self.assertEqual(marked, [])
+        with mock.patch.object(jobs._SyncReviewTracker, 'mark_launch_pending', spy_mlp), \
+             mock.patch.object(runner, 'codex_exec', side_effect=runner.BridgeError('pre-spawn boom')):
+            with self.assertRaisesRegex(runner.BridgeError, 'pre-spawn boom'):
+                server.execute('codex_review', {'cwd': wt, 'instructions': 'review'})
+        self.assertEqual(marked, [True])
+        sr_dir = runner.STATE / 'sync-reviews'
+        self.assertEqual(list(sr_dir.iterdir()) if sr_dir.exists() else [], [])
+        # R5-1A-P2-04 & P2-05: Non-string field budget & sticky review_truncated/review_full_chars recompaction.
+        r_huge = {'ok': True, 'review': 'x' * 90000, 'bogus': ['z' * 500000]}
+        c1 = jobs.compact_result(r_huge)
+        self.assertTrue(c1['review_truncated'])
+        self.assertEqual(c1['review_full_chars'], 90000)
+        self.assertLessEqual(len(json.dumps(c1).encode('utf-8')), jobs.MAX_RESULT_BYTES)
+        c2 = jobs.compact_result(c1)
+        self.assertTrue(c2['review_truncated'])
+        self.assertEqual(c2['review_full_chars'], 90000)
+
 
 if __name__ == '__main__':
     unittest.main()

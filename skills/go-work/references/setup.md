@@ -13,7 +13,7 @@ Persist per-machine defaults once; optional per-project overrides live in VCS-ig
   "leader_model": "gemini-4-neon-high",
   "worker_model": "gpt-6.1-sol",
   "worker_reasoning": "high",
-  "worker_timeout_sec": 1680,
+  "worker_timeout_sec": 1800,
   "default_call_cap": 15,
   "mcp_bridge": "none",
   "svn_isolation": "auto",
@@ -31,7 +31,7 @@ All four numeric keys (`worker_timeout_sec`, `default_call_cap`, `max_landing_cy
 
 | Key | Allowed | Default |
 |---|---|---|
-| `worker_timeout_sec` | `60..1800` | `1680` |
+| `worker_timeout_sec` | `60..3600` | `1800` |
 | `default_call_cap` | `1..100` | `15` |
 | `max_landing_cycles` | `"auto"` or `1..33` | `"auto"` = `max(1, call_cap // 3)` |
 | `max_premerge_retries` | `0..10` | `2` |
@@ -72,7 +72,7 @@ Aligned with `ai-bridge-mcp` `runner.py`. Always present these exact defaults du
      - **Use my current AI tool directly** *(ready now, zero setup)* → `mode: "native"`, `mcp_bridge: "none"`.
      - **Pair two AI tools across models** *(current AI plans/reviews, paired CLI codes in isolated worktrees; requires you to install & register `ai-bridge-mcp` manually per the `AiTaste/go-work` repository's README and restart once)* → `mode: "mcp"` + chosen bridge.
   2. **Preferred models**: 2–3 options from the Flagship Presets above for planning/review (`leader_model`) and coding (`worker_model`, `worker_reasoning: "high"`). Add one short note that Other/Write-in supports custom wrappers, sandbox network opt-in, another model, or `cli-default` (CLI's own default model; not supported on OpenCode).
-- Silently fill remaining defaults (`small_task_policy: "ask"`, `worker_timeout_sec: 1680`, `default_call_cap: 15`, `svn_isolation: "auto"`, `host_integrator: "auto"`, `max_landing_cycles: "auto"`, `max_premerge_retries: 2`). Ask SVN isolation only in an SVN repo.
+- Silently fill remaining defaults (`small_task_policy: "ask"`, `worker_timeout_sec: 1800`, `default_call_cap: 15`, `svn_isolation: "auto"`, `host_integrator: "auto"`, `max_landing_cycles: "auto"`, `max_premerge_retries: 2`). Ask SVN isolation only in an SVN repo.
 - Save `~/.config/go-work/config.json`. If cross-model pairing was chosen and the required bridge tools are not loaded in this session, stop and follow §3 below (never download code or edit host MCP configuration automatically).
 
 ## 3. Missing or Outdated Mode A MCP Bridge (User-Executed Setup Only)

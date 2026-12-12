@@ -9,7 +9,7 @@
 2. **Complex / multi-file / multi-module tasks — use `/go-work`**:
    - New features, cross-module refactors (`worktree.py` + `jobs.py` + `server.py` + `runner.py` + `skills/go-work/`), or multi-wave release work use `/go-work` vertical slicing, isolated worktrees, and Host-Integrator landing.
 3. **Mandatory pre-release MCP GPT audit gate (most important rule)**:
-   - After completing **any** feature, refactor, or release work on this repository (whether done directly or via `/go-work`), **always** invoke the `ai-codex` MCP server (`codex_review_start`, split into focused passes when the diff spans both Python bridge code and Skill/docs so full reasoning depth finishes cleanly within the 900s review window) for a strict, adversarial independent GPT audit across the full release diff.
+   - After completing **any** feature, refactor, or release work on this repository (whether done directly or via `/go-work`), **always** invoke the `ai-codex` MCP server (`codex_review_start`, split into focused passes when the diff spans both Python bridge code and Skill/docs so full reasoning depth finishes cleanly within the 1800s review window) for a strict, adversarial independent GPT audit across the full release diff.
    - Fix every confirmed **P0 and P1** finding directly (without re-invoking `/go-work`) and re-run the MCP GPT audit loop until **0 P0 / 0 P1** and explicit **`GATE: GO`** on all passes.
    - **Never** tag, `git push`, sync `~/.agents/skills/go-work/`, or upgrade `~/.local/share/go-work` before achieving a clean `GATE: GO`.
 

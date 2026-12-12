@@ -111,8 +111,32 @@ def branch(value):
     return value
 
 
-def manifest_path(path):
-    root = private_dir(STATE / 'worktrees')
+def _existing_worktrees_dir():
+    """Return verified existing STATE/worktrees directory without creating or chmodding anything, or None."""
+    state = Path(STATE)
+    wt_dir = state / 'worktrees'
+    try:
+        st_s = os.lstat(str(state))
+    except FileNotFoundError:
+        return None
+    if stat.S_ISLNK(st_s.st_mode) or not stat.S_ISDIR(st_s.st_mode) or st_s.st_uid != os.getuid() or (st_s.st_mode & 0o077):
+        raise BridgeError('unsafe bridge state directory')
+    try:
+        st_w = os.lstat(str(wt_dir))
+    except FileNotFoundError:
+        return None
+    if stat.S_ISLNK(st_w.st_mode) or not stat.S_ISDIR(st_w.st_mode) or st_w.st_uid != os.getuid() or (st_w.st_mode & 0o077):
+        raise BridgeError('unsafe bridge worktrees state directory')
+    return wt_dir
+
+
+def manifest_path(path, *, create=True):
+    if create:
+        root = private_dir(STATE / 'worktrees')
+    else:
+        root = _existing_worktrees_dir()
+        if root is None:
+            return None
     return root / (hashlib.sha256(str(path).encode()).hexdigest() + '.json')
 
 
@@ -153,15 +177,19 @@ def _read_manifest_file(mp):
     return data
 
 
-def owned_worktree_paths(cwd, *, manifests=None):
-    """Find owned ancestors outermost first. A pre-read inventory avoids creating state."""
+def owned_worktree_paths(cwd, *, manifests=None, create=True):
+    """Find owned ancestors outermost first. A pre-read inventory or create=False avoids creating state."""
     try:
         cur = Path(cwd).resolve()
     except OSError:
         return []
     found = []
     for root in (cur, *cur.parents):
-        record = manifests.get(str(root)) if manifests is not None else _read_manifest_file(manifest_path(root))
+        if manifests is not None:
+            record = manifests.get(str(root))
+        else:
+            mp = manifest_path(root, create=create)
+            record = _read_manifest_file(mp) if mp is not None else None
         if record is None:
             continue
         try:
@@ -180,14 +208,15 @@ def owned_worktree_paths(cwd, *, manifests=None):
     return found
 
 
-def _assert_owned_manifests_idle(paths, exclude=()):
+def _assert_owned_manifests_idle(paths, exclude=(), *, create=True):
     """Fail closed if any owned worktree manifest in paths (excluding exclude) is not active and idle."""
     excluded = {Path(p).resolve() for p in exclude}
     for wt in paths:
         resolved = Path(wt).resolve()
         if resolved in excluded:
             continue
-        rec = _read_manifest_file(manifest_path(resolved))
+        mp = manifest_path(resolved, create=create)
+        rec = _read_manifest_file(mp) if mp is not None else None
         if not isinstance(rec, dict) or rec.get('worktree_path') != str(resolved):
             raise BridgeError('invalid worktree ownership manifest')
         state = rec.get('state')
@@ -231,14 +260,48 @@ def _nested_owned_worktree(parent_path):
     return None
 
 
-def lease_path(path):
-    return manifest_path(path).with_suffix('.lease.lock')
+def lease_path(path, *, create=True):
+    mp = manifest_path(path, create=create)
+    return None if mp is None else mp.with_suffix('.lease.lock')
 
 
 @contextlib.contextmanager
-def hold_lease(worktree_path, exclusive=False, nonblocking=False):
+def hold_lease(worktree_path, exclusive=False, nonblocking=False, readonly=False):
     """Hold an advisory flock lease while a synchronous or async task owns this worktree."""
     path = Path(worktree_path).resolve()
+    if readonly:
+        if exclusive:
+            raise BridgeError('readonly lease cannot be exclusive')
+        lp = lease_path(path, create=False)
+        if lp is None:
+            yield
+            return
+        try:
+            fd = os.open(str(lp), os.O_RDONLY | os.O_NOFOLLOW | os.O_CLOEXEC)
+        except FileNotFoundError:
+            mp = manifest_path(path, create=False)
+            if mp is None or not mp.exists() or mp.is_symlink():
+                yield
+                return
+            raise BridgeError('missing worktree lease file; refusing unlocked read-only inspection')
+        except OSError as exc:
+            raise BridgeError('unsafe worktree lease file') from exc
+        stream = os.fdopen(fd, 'rb')
+        try:
+            st = os.fstat(stream.fileno())
+            if not stat.S_ISREG(st.st_mode) or st.st_uid != os.getuid():
+                raise BridgeError('unsafe worktree lease file')
+            try:
+                fcntl.flock(stream, fcntl.LOCK_SH | (fcntl.LOCK_NB if nonblocking else 0))
+            except BlockingIOError:
+                raise BridgeError('worktree is currently leased by an active task; wait or cancel first')
+            yield
+        finally:
+            try:
+                fcntl.flock(stream, fcntl.LOCK_UN)
+            finally:
+                stream.close()
+        return
     lp = lease_path(path)
     fd = os.open(str(lp), os.O_RDWR | os.O_CREAT | os.O_NOFOLLOW, 0o600)
     stream = os.fdopen(fd, 'a')
@@ -297,7 +360,7 @@ def acquire_ancestor_leases(paths):
 
 
 @contextlib.contextmanager
-def hold_ancestor_leases(path, exclusive=True, nonblocking=True):
+def hold_ancestor_leases(path, exclusive=True, nonblocking=True, readonly=False):
     """Lease a target and every owned ancestor, and revalidate the ancestry."""
     if exclusive and nonblocking:
         streams = acquire_ancestor_leases([path])
@@ -308,13 +371,13 @@ def hold_ancestor_leases(path, exclusive=True, nonblocking=True):
                 release_lease(stream)
         return
     resolved = Path(path).resolve()
-    owned = owned_worktree_paths(path)
+    owned = owned_worktree_paths(path, create=not readonly)
     with contextlib.ExitStack() as leases:
         for target in sorted(set(owned + [resolved])):
-            leases.enter_context(hold_lease(target, exclusive=exclusive, nonblocking=nonblocking))
-        if owned_worktree_paths(path) != owned:
+            leases.enter_context(hold_lease(target, exclusive=exclusive, nonblocking=nonblocking, readonly=readonly))
+        if owned_worktree_paths(path, create=not readonly) != owned:
             raise BridgeError('worktree ownership changed while acquiring leases')
-        _assert_owned_manifests_idle(owned, exclude=[resolved])
+        _assert_owned_manifests_idle(owned, exclude=[resolved], create=not readonly)
         yield
 
 
@@ -630,7 +693,8 @@ def _changed_files_at_root(root, base_sha, timeout=15):
             if entry:
                 raw_diff_names.add(entry)
                 names.add(entry)
-    _assert_no_unsupported_gitlinks(root, base_sha, changed_names=raw_diff_names, timeout=timeout)
+    base_raw = _assert_no_unsupported_gitlinks(root, base_sha, changed_names=raw_diff_names, timeout=timeout)
+    names.update(_base_tree_raw_drifts(root, base_sha, base_raw=base_raw))
     out = _git_bytes(root, ['ls-files', '--others', '--exclude-standard', '-z'], timeout=timeout)
     for entry in out.split(b'\x00'):
         if entry:
@@ -1208,8 +1272,11 @@ def _owned_snapshot_refs_in_git(repo_or_wt, snap_key):
 
 
 def verify_snapshot_history(repo_or_wt, record):
-    """Verify full snapshot ref inventory, predecessor chain, base/candidate-scope bindings, and raw manifests."""
+    """Verify full snapshot ref inventory, canonical base_sha, predecessor chain, scope bindings, and raw manifests."""
     meta = validate_snapshot_metadata(record)
+    base_sha = record.get('base_sha')
+    if not isinstance(base_sha, str) or not re.fullmatch('[0-9a-f]{40}', base_sha):
+        raise BridgeError('missing or invalid base_sha in ownership manifest')
     if 'worktree_path' not in record and not meta['refs'] and 'snapshot_key' not in record:
         key = _snapshot_key(dict(record, worktree_path=str(Path(repo_or_wt).resolve())))
     else:
@@ -1224,9 +1291,6 @@ def verify_snapshot_history(repo_or_wt, record):
         return meta
     prior_allowed = normalize_allowed_paths(record.get('allowed_paths'))
     cand_sid = _scope_id(prior_allowed) if prior_allowed is not None else 'none'
-    base_sha = record.get('base_sha')
-    if not isinstance(base_sha, str) or not re.fullmatch('[0-9a-f]{40}', base_sha):
-        raise BridgeError('missing or invalid base_sha in ownership manifest')
     oids, heads, scope_ids = meta['oids'], meta['heads'], meta['scope_ids']
     prev_oid = 'none'
     for idx, ref in enumerate(refs, start=1):
@@ -1544,21 +1608,27 @@ def capture_snapshot(repo_root, worktree_path, snap_key, seq, scope_id=None, *,
     return {'snapshot_ref': ref, 'snapshot_sha': oid, 'snapshot_head': head_sha}
 
 
-def owned_manifest(repo, raw_path):
+def owned_manifest(repo, raw_path, *, create=True):
     if not isinstance(raw_path, str) or not Path(raw_path).is_absolute():
         raise BridgeError('worktree_path must be absolute')
     _reject_symlink_components(raw_path)
     path = cwd_path(raw_path)
-    mp = manifest_path(path)
-    if not mp.exists() or mp.is_symlink():
+    mp = manifest_path(path, create=create)
+    if mp is None:
         raise BridgeError('candidate is not an owned bridge worktree')
     try:
-        record = json.loads(mp.read_text())
-    except (OSError, ValueError):
-        raise BridgeError('invalid ownership manifest')
+        record = read_state_json(mp)
+    except FileNotFoundError:
+        raise BridgeError('candidate is not an owned bridge worktree')
+    except OSError as exc:
+        raise BridgeError('candidate is not an owned bridge worktree') from exc
+    except (ValueError, RecursionError) as exc:
+        raise BridgeError('invalid ownership manifest') from exc
     if (not isinstance(record, dict) or record.get('repo_path') != repo
             or record.get('worktree_path') != path):
         raise BridgeError('candidate ownership manifest mismatch')
+    if not isinstance(record.get('base_sha'), str) or not re.fullmatch('[0-9a-f]{40}', record['base_sha']):
+        raise BridgeError('missing or invalid base_sha in ownership manifest')
     if record.get('state') != 'active' or record.get('status', 'idle') != 'idle':
         raise BridgeError('candidate worktree is not idle')
     verify_registered_branch(repo, path, branch(record.get('branch_name')))
@@ -1805,6 +1875,9 @@ def create(repo_path, base_ref='HEAD', branch_name=None, worktree_root=None, che
     fd = os.open(str(mp), os.O_WRONLY | os.O_CREAT | os.O_EXCL | os.O_NOFOLLOW, 0o600)
     with os.fdopen(fd, 'w') as f:
         json.dump(record, f)
+    # Pre-create the lease lock alongside the manifest so read-only candidate_inspect can hold LOCK_SH via O_RDONLY.
+    lfd = os.open(str(mp.with_suffix('.lease.lock')), os.O_WRONLY | os.O_CREAT | os.O_NOFOLLOW, 0o600)
+    os.close(lfd)
     try:
         # Always add with --no-checkout first so includeIf.onbranch / includeIf.gitdir rules
         # cannot execute filters before we inspect the new worktree's own config context.
@@ -1837,7 +1910,7 @@ def stats(record, list_offset=0, list_limit=None):
                           'content_digest_before=' + before['content_digest'] + '; '
                           'content_digest_after=' + after['content_digest'])
     file_lim = MAX_REPORTED_FILES if list_limit is None else list_limit
-    ign_lim = MAX_IGNORED_REPORTED if list_limit is None else list_limit
+    ign_lim = (MAX_REPORTED_FILES if list_offset else MAX_IGNORED_REPORTED) if list_limit is None else list_limit
     files_page = files[list_offset:list_offset + file_lim]
     ign_page = ignored[list_offset:list_offset + ign_lim]
     result = {
@@ -1890,6 +1963,15 @@ def _write_manifest(mp, record):
         except OSError:
             pass
         raise
+    # Ensure the companion 0-byte lease file exists so read-only candidate_inspect can hold LOCK_SH
+    # via O_RDONLY with zero writes/creates.
+    lp = mp.with_suffix('.lease.lock')
+    if not lp.exists():
+        try:
+            lfd = os.open(str(lp), os.O_WRONLY | os.O_CREAT | os.O_NOFOLLOW | os.O_CLOEXEC, 0o600)
+            os.close(lfd)
+        except OSError:
+            pass
 
 
 def begin_run(worktree_path):

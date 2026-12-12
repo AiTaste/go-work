@@ -95,13 +95,13 @@ Read the five tables per [handoff-and-tables.md](./references/handoff-and-tables
 
 Give every Worker the objective, base revision, allowed paths, contract tests and Table 1 Worker Environment.
 
-- Proceed directly when clear. Before changing shared behavior read package and downstream assertions. Report conflicts. Reproduce or run baseline tests before production edits, then prove the fix.
-- Use ephemeral ports and separate temp directories and databases. Reuse read-only external caches and never build or install dependency caches inside worktrees. Redirect unwritable caches to sandbox temp first. Never weaken tests, build settings or lockfiles.
-- Classify failures as `[real-regression]`, `[pre-existing]` or `[unclassified]`. Use `[sandbox-boundary]` only with denial evidence, never for a broken baseline. Require quantitative summaries of at most 15 lines including limits.
-- Use `*_task_start` for disjoint Mode A jobs with configured model, effort, `timeout_sec` from `worker_timeout_sec` (default 1680), `keep_worktree=true`, `branch_name="ai-bridge/<track>"` (optional topic prefix under `ai-bridge/`) and `allowed_paths`. Respect bridge concurrency limits.
+- Proceed directly when clear. Read package/downstream assertions first and report conflicts. Reproduce baseline, then run only slice-targeted tests and fast static checks in Workers/micro-rework; leave slow full E2E/integration suites for Step 4.5.
+- Use ephemeral ports and isolated temp dirs/DBs. Reuse read-only caches and never build or install dependency caches inside worktrees; redirect unwritable caches to sandbox temp first. Never weaken tests, build settings or lockfiles.
+- Classify failures as `[real-regression]`, `[pre-existing]` or `[unclassified]`. Use `[sandbox-boundary]` only with denial evidence, never for a broken baseline. Require ≤15-line quantitative summaries with limits.
+- Use `*_task_start` (and `resume_worktree`) for Mode A jobs with configured model, effort, `timeout_sec` from `worker_timeout_sec` (default 1800), `keep_worktree=true`, `branch_name="ai-bridge/<track>"` (optional topic under `ai-bridge/`) and `allowed_paths`. Respect bridge caps.
 - Mode B Git uses owned worktrees, `.owner.json` sidecars and shared locks ([vcs-and-mode-b.md](./references/vcs-and-mode-b.md) §3); SVN uses §1 isolation.
 - Checkpoint each dispatch in Table 4 with job ID, branch, workspace, base, scope and deps. In Mode A, wait via background `ai-bridge-wait`, reconcile each completed ID once via `*_task_status(job_id, wait_sec=0)`, fallback `wait_sec=90..120` ([vcs-and-mode-b.md](./references/vcs-and-mode-b.md) §2). Never read private bridge state files.
-- Inspect unknown states before acting. Never invent completion or blindly redispatch. Confirm terminal settlement after timeout or cancellation and salvage edits. Proceed to Step 4 or escalate.
+- Inspect unknown states first. Never invent completion or blindly redispatch. Confirm terminal settlement after timeout/cancel and salvage edits; proceed to Step 4 or escalate.
 
 ## Step 4 — Full-surface review and candidate gate
 
@@ -109,11 +109,11 @@ Give every Worker the objective, base revision, allowed paths, contract tests an
 - Check target drift in the main repo via `git log --oneline <base_sha>..<target_ref>` or `svn log -r <base_rev>:HEAD`. Pass drift commits to Host.
 - GO needs in-scope acceptance plus correctness, security, resource, concurrency, compatibility and test review. Keep Host-only and proven sandbox limits pending. Offline/mock sandbox green proves code-level scope only, never real-environment acceptance. UI and live milestones MUST include real-target verification in `criteria.json` and Host acceptance, including target/non-HTTPS origin boot and worst-case state/viewport visual checks for UI.
 - Require one independent second review for core protocols, concurrency/hot paths, security, accounting, cross-platform contracts, remote/process orchestration or major architecture/business logic. For low risk use Leader review and passing tests.
-- Mode B needs a fresh read-only reviewer. Mode A uses `*_review` (≤150s) or detached `*_review_start` at full effort, binding `expected_digest` to `candidate_digest`. Changed bytes invalidate review. Record both digests per HL §3. On reviewer outage use setup §4.
-- For docs >30 KB or >8 new files use async review or explicitly scope to production/P0–P1. Treat `review_truncated` as incomplete. Recover coverage or label Scoped/Partial Independent Review, list covered and uncovered files and Leader-review the rest.
+- Mode B uses a fresh read-only reviewer; Mode A uses `*_review` (≤150s) or `*_review_start` (1200s default, 1800s max) at full effort, binding `expected_digest` to `candidate_digest`. Keep reviews static (no unrequested heavy test suites) and check existing contract tests before flagging behavior changes. Changed bytes invalidate review; record both digests (HL §3); outage uses setup §4.
+- For docs >30 KB or >8 new files use async review or scope to production/P0–P1. Treat `review_truncated` as incomplete: recover coverage or label Scoped/Partial Independent Review, list covered/uncovered files and Leader-review the rest.
 - Rework unmet criteria, P0 (security, data loss, crash, core contract) or P1 (defect, race, leak, boundary, missing critical test). Log P2 polish and escalate systemic clusters. Allow one rework per track, a second only for unresolved security/data-loss P0, then escalate. Pre-launch blocks and zero-edit hesitations consume a call only, not remediation.
-- Mode A micro-rework uses `resume_worktree` + `expected_digest` and delta review via `since_snapshot` per [vcs-and-mode-b.md](./references/vcs-and-mode-b.md) §2. Record explicit GO, conditional GO or escalation per track.
-- Preserve unmerged GO candidates. Discard only terminal superseded work after carry-over and ownership checks (Mode A routes discard cleanup via `worktree_cleanup`). For merged bridge cleanup follow [host-local.md](./references/host-local.md) §1.
+- Mode A micro-rework uses `resume_worktree` + `expected_digest` and `since_snapshot` delta review ([vcs-and-mode-b.md](./references/vcs-and-mode-b.md) §2). Record explicit GO, conditional GO or escalation per track.
+- Preserve unmerged GO candidates. Discard terminal superseded work after carry-over/ownership checks (Mode A routes discard cleanup via `worktree_cleanup`); merged bridge cleanup follows [host-local.md](./references/host-local.md) §1.
 
 ### Step 4.5 — Host-Integrator loop
 

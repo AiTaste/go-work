@@ -467,7 +467,7 @@ class SkillConsistencyTests(unittest.TestCase):
         self.assertIn('candidate_inspect', tool_calls)
         ci_props = {k.value: v for k, v in zip(tool_calls['candidate_inspect'].args[2].keys,
                                                tool_calls['candidate_inspect'].args[2].values)}
-        self.assertEqual(set(ci_props), {'repo_path', 'worktree_path', 'list_offset', 'list_limit'})
+        self.assertEqual(set(ci_props), {'repo_path', 'worktree_path', 'since_snapshot', 'list_offset', 'list_limit'})
         ci_req = [elt.value for elt in tool_calls['candidate_inspect'].args[3].elts if isinstance(elt, ast.Constant)]
         self.assertEqual(ci_req, ['repo_path', 'worktree_path'])
         ws_tok_kw = {item.arg: item.value.value for item in ws_props['lock_owner_token'].keywords
@@ -507,11 +507,12 @@ class SkillConsistencyTests(unittest.TestCase):
             env={'PATH': '/usr/bin:/bin', 'HOME': str(Path.home()), 'PYTHONDONTWRITEBYTECODE': '1'},
             stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True, timeout=15, check=True)
         inv = json.loads(probe.stdout)
-        tool_names = set(inv['tools'])
-        for eng in ('codex', 'agy', 'claude', 'opencode', 'deepseek'):
-            self.assertIn(eng, inv['engines'])
-            for suffix in expected_suffixes:
-                self.assertIn(eng + suffix, tool_names, f'Missing runtime tool {eng + suffix}')
+        expected_engines = ['codex', 'agy', 'claude', 'opencode', 'deepseek']
+        self.assertEqual(inv['engines'], expected_engines)
+        expected_tools = ({'workspace_status', 'candidate_inspect', 'worktree_cleanup', 'codex_worktree_cleanup'}
+                          | {eng + suffix for eng in expected_engines for suffix in expected_suffixes})
+        self.assertEqual(len(inv['tools']), len(expected_tools), 'Duplicate or unexpected tools in default all inventory')
+        self.assertEqual(set(inv['tools']), expected_tools, 'Default all tool inventory mismatch')
         self.assertRegex(self.server_source, r"'serverInfo'\s*:\s*\{[^}]*'version'\s*:\s*'1\.6\.0'")
         self.assertIn("('worktree_cleanup', 'candidate_inspect', 'workspace_status')", self.server_source)
 
@@ -577,6 +578,7 @@ class SkillConsistencyTests(unittest.TestCase):
         for doc_label, sec_text in (
             ('bridge:Zero-Token Waiting', _body(self.bridge, 'Zero-Token Waiting & Live Dashboard')),
             ('bridge:Register', _body(self.bridge, 'Register as an MCP Server', 3)),
+            ('bridge:Optional Full-Access', _body(self.bridge, 'Optional Full-Access Host Landing (Dangerous, Off by Default)')),
             ('bridge:Run Unit Tests', _body(self.bridge, 'Run Unit Tests')),
             ('AGENTS.md:Canonical Verification', _body(agents_text, '2. Canonical Verification Commands')),
         ):
@@ -708,7 +710,7 @@ class SkillConsistencyTests(unittest.TestCase):
                            'Validate after merging project overrides', 'warning',
                            'never silently clamp', 'only max_landing_cycles also allows "auto"')
         for key, bounds, default in (
-            ('worker_timeout_sec', '60..1800', '1680'),
+            ('worker_timeout_sec', '60..3600', '1800'),
             ('default_call_cap', '1..100', '15'),
             ('max_landing_cycles', '1..33', '"auto"'),
             ('max_premerge_retries', '0..10', '2'),
@@ -962,8 +964,18 @@ class SkillConsistencyTests(unittest.TestCase):
         self.assertClauses(_section(self.host, 3), 'host_profile', 'advisory only', 'auto', 'subagent',
                            'candidate_inspect(repo_path, worktree_path)', 'resume_scope_ok',
                            'minimal_env + AI_BRIDGE_DEPTH=1', 'timeout_sec defaults to 3600s',
+                           'default 1800s',
                            'After blocked', 'inspect.content_digest == reviewed_content_digest',
                            'missing or different content evidence', 're-review before approval')
+        # Async timeout ceilings and slice-only / static contract-aware review rules stay aligned across Skill & README.
+        self.assertClauses(self.skill, 'worker_timeout_sec (default 1800)', 'slice-targeted tests',
+                           'leave slow full E2E/integration suites for Step 4.5',
+                           '1200s default, 1800s max', 'Keep reviews static',
+                           'check existing contract tests before flagging behavior changes')
+        self.assertClauses(self.vcs, 'default 1800s, max 3600s', 'slice-targeted tests',
+                           'default timeout 1200s (max 1800s)', 'Keep reviews static read-only by default',
+                           'inspect existing contract tests')
+        self.assertClauses(self.bridge, '1800 async (max 3600)', '1200 async (max 1800)')
 
     def test_merged_cleanup_authority_and_lock_handoff(self):
         local = _section(self.host, 1)
@@ -1199,10 +1211,10 @@ class SkillConsistencyTests(unittest.TestCase):
         m_upg = re.search(r'\*\*Upgrade prerequisite.*?(?:\n\n|\Z)', text, flags=re.S)
         self.assertIsNotNone(m_upg, 'Missing Upgrade prerequisite paragraph')
         upg = m_upg.group(0)
-        self.assertClauses(upg, 'tools/list', 'snapshot_sha', 'git symbolic-ref --quiet',
-                           'git rev-parse --verify --end-of-options', 'initial 1.5 release',
-                           'lacks merged_only', 'stop before destructive removal',
-                           'preserve unmerged work', 'restart')
+        self.assertClauses(upg, 'tools/list', 'snapshot_sha', 'git symbolic-ref --quiet <ref> exits 1',
+                           'git rev-parse --verify --end-of-options', 'stopping and preserving any mismatched, symbolic, or unverifiable ref',
+                           'initial 1.5 release', 'lacks merged_only', 'stop before destructive removal',
+                           'preserve unmerged work', 'restart the bridge server process so it reloads that previous code')
         # Validate zero-write vs reconciling dashboard fences independently.
         dash_sec = _body(text, 'Zero-Token Waiting & Live Dashboard')
         _, sep0, after_zero_hdr = dash_sec.partition('Strictly zero-write / read-only inspection')
@@ -1217,10 +1229,15 @@ class SkillConsistencyTests(unittest.TestCase):
         self.assertTrue(zero_watch_lines, 'Zero-write block must show ai-bridge-watch --read-only')
         for ln in zero_watch_lines:
             self.assertIn('--read-only', ln, f'Reconciling watch command leaked into zero-write block: {ln}')
+        recon_watch_lines = [ln.strip() for b in recon_fences for ln in b.splitlines()
+                             if re.match(r'^ai-bridge-watch\b', ln.strip())]
+        self.assertTrue(recon_watch_lines, 'Reconciling block must show actual ai-bridge-watch commands')
+        self.assertTrue(any('--read-only' not in ln for ln in recon_watch_lines),
+                        'Reconciling block must include at least one non-read-only reconciling command')
 
     def test_bridge_readme_operator_and_boundary_clauses(self):
         self._assert_bridge_operator_clauses(self.bridge)
-        # Negative mutations: removing whole upgrade paragraph, individual safeguards, or polluting zero-write dashboard must fail.
+        # Negative mutations: removing whole upgrade paragraph, individual safeguards, or mutating either dashboard block must fail.
         def _mut_upg(s, old, new):
             return re.sub(r'(\*\*Upgrade prerequisite.*?(?:\n\n|\Z))',
                           lambda m: m.group(1).replace(old, new), s, count=1, flags=re.S)
@@ -1228,8 +1245,12 @@ class SkillConsistencyTests(unittest.TestCase):
             ('strip_upgrade_para', lambda s: re.sub(r'\*\*Upgrade prerequisite.*?\n\n', '\n\n', s, count=1, flags=re.S)),
             ('drop_tools_list', lambda s: _mut_upg(s, '`tools/list`', 'schema')),
             ('drop_snapshot_sha', lambda s: _mut_upg(s, '`snapshot_sha`', 'receipt')),
+            ('reverse_symref_exit', lambda s: _mut_upg(s, 'exits 1', 'exits 0')),
+            ('drop_mismatch_preserve', lambda s: _mut_upg(s, 'stopping and preserving any mismatched', 'deleting any mismatched')),
+            ('drop_prev_restart', lambda s: _mut_upg(s, '**restart** the bridge server process so it reloads that previous code', 'keep running the server')),
             ('drop_destructive_stop', lambda s: s.replace('stop before destructive removal', 'continue with removal')),
             ('pollute_zero_write_dash', lambda s: s.replace('ai-bridge-watch --read-only --once', 'ai-bridge-watch --once', 1)),
+            ('hollow_recon_dash', lambda s: re.sub(r'(Default reconciling dashboard.*?```bash\n).*?(```)', r'\1true\n\2', s, count=1, flags=re.S)),
         ]
         for label, mutate in mutations:
             with self.subTest(mutation=label):

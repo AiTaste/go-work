@@ -110,6 +110,8 @@ TOOLS = [
          ['repo_path'], readonly=True),
     tool('candidate_inspect', 'Inspect an owned, idle candidate without launching an engine.',
          {'repo_path': PATH_PROP, 'worktree_path': PATH_PROP,
+          'since_snapshot': prop('string', minLength=1, maxLength=256,
+                                 description='Optional manifest-owned snapshot ref to paginate historical delta_files from'),
           'list_offset': prop('integer', minimum=0, default=0,
                               description='Optional 0-based page offset for changed/out-of-scope/delta/ignored inventories'),
           'list_limit': prop('integer', minimum=1, maximum=1000,
@@ -143,7 +145,7 @@ for _engine in runner.ENGINES:
     _start_props = dict(_task_props,
                         title=prop('string', minLength=1, maxLength=200,
                                    description='Optional short dashboard task title; defaults to neutral <engine>-task-<id> when omitted'),
-                        timeout_sec=prop('number', exclusiveMinimum=0, maximum=1800, default=900))
+                        timeout_sec=prop('number', exclusiveMinimum=0, maximum=3600, default=1800))
     _review_props = {'cwd': PATH_PROP, 'base': prop('string'), 'commit': prop('string'),
                      'uncommitted': prop('boolean'), 'since_snapshot': prop('string', minLength=1, maxLength=256),
                      'model': COMMON['model'], _ek: COMMON[_ek],
@@ -159,7 +161,7 @@ for _engine in runner.ENGINES:
              _review_props, ['cwd'], True),
         tool(_engine + '_review_start', f'Start detached read-only {_engine} review; poll task_status for the receipt.',
              dict(_review_props, title=prop('string', minLength=1, maxLength=200),
-                  timeout_sec=prop('number', exclusiveMinimum=0, maximum=900, default=600)), ['cwd'], True),
+                  timeout_sec=prop('number', exclusiveMinimum=0, maximum=1800, default=1200)), ['cwd'], True),
         tool(_engine + '_task', f'Run {_engine} synchronously in an owned isolated Git worktree. Never push or edit main workspace.',
              _task_props, ['prompt', 'repo_path']),
         tool(_engine + '_task_start', f'Start detached {_engine} task; returns immediately. Poll status; use cancel to stop.',
@@ -305,12 +307,10 @@ def review(engine, a, cancel):
                 worktree._assert_owned_manifests_idle(owned)
                 jobs._assert_no_conflicting_writer(owned)
                 ctx = jobs.prepare_review(engine, a)
-                tracker.mark_launch_pending()
                 res = jobs.run_review(ctx, CONTRACT, cancel=cancel)
                 tracker.finish(res)
                 return res
         ctx = jobs.prepare_review(engine, a)
-        tracker.mark_launch_pending()
         res = jobs.run_review(ctx, CONTRACT, cancel=cancel)
         tracker.finish(res)
         return res
@@ -523,7 +523,7 @@ class Server:
         except Exception:
             result = {'ok': False, 'error': 'internal bridge error (details suppressed for credential safety)'}
         try:
-            if name != 'workspace_status':
+            if name not in ('workspace_status', 'candidate_inspect'):
                 with self.lock:
                     handshake = self._pending_handshake
                     self._pending_handshake = None

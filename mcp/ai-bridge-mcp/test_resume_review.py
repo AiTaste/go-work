@@ -601,9 +601,12 @@ class ReviewTests(Fixture):
             spec = next(t for t in server.TOOLS if t['name'] == engine + '_review_start')
             self.assertTrue(spec['annotations']['readOnlyHint'])
             props = spec['inputSchema']['properties']
-            self.assertEqual(props['timeout_sec']['default'], 600)
-            self.assertEqual(props['timeout_sec']['maximum'], 900)
+            self.assertEqual(props['timeout_sec']['default'], 1200)
+            self.assertEqual(props['timeout_sec']['maximum'], 1800)
             self.assertIn('since_snapshot', props)
+            task_start_props = next(t for t in server.TOOLS if t['name'] == engine + '_task_start')['inputSchema']['properties']
+            self.assertEqual(task_start_props['timeout_sec']['default'], 1800)
+            self.assertEqual(task_start_props['timeout_sec']['maximum'], 3600)
             self.assertIn('resume_worktree', next(t for t in server.TOOLS if t['name'] == engine + '_task')['inputSchema']['properties'])
 
     def test_start_review_fail_fast_and_no_worktrees(self):
@@ -2037,14 +2040,14 @@ class AsyncReviewTests(Fixture):
         (repo / '.gitattributes').write_bytes(b'* text=auto\n')
         git('add', '.gitattributes')
         git('commit', '-m', 'attrs')
-        git('config', 'core.autocrlf', 'true')
         rec = worktree.create(str(repo))
         self.addCleanup(worktree.cleanup, str(repo), rec['worktree_path'], rec['branch_name'])
         wt = Path(rec['worktree_path'])
         base = rec['base_sha']
-        # CRLF drift under core.autocrlf=true + .gitattributes * text=auto changes BOTH digests.
+        git('config', 'core.autocrlf', 'true')
+        # Tracked CRLF drift under core.autocrlf=true + .gitattributes * text=auto changes BOTH digests and changed_files.
         d_lf = worktree.candidate_digest(str(wt), target='base', ref=base)
-        (wt / 'a.py').write_bytes(b'x = 1\r\n')
+        (wt / 'original.txt').write_bytes(b'main unchanged\r\n')
         d_crlf = worktree.candidate_digest(str(wt), target='base', ref=base)
         self.assertNotEqual(d_lf['content_digest'], d_crlf['content_digest'])
         self.assertNotEqual(d_lf['candidate_digest'], d_crlf['candidate_digest'])
@@ -2090,6 +2093,126 @@ class AsyncReviewTests(Fixture):
         self.assertEqual(len(page0['delta_files']), 1)
         self.assertIs(page0.get('delta_files_truncated'), True)
         self.assertNotEqual(page0['delta_files'], page1['delta_files'])
+
+    def test_r5_raw_scope_empty_base_land_recheck_zero_write_and_historical_inspect(self):
+        repo, git = self.repo()
+        (repo / '.gitignore').write_text('local/\n*.tmp\n', encoding='utf-8')
+        (repo / '.gitattributes').write_bytes(b'* text=auto\n')
+        (repo / 'src').mkdir()
+        (repo / 'src' / 'a.py').write_bytes(b'x = 1\n')
+        (repo / 'outside.txt').write_bytes(b'line1\nline2\n')
+        git('add', '-A')
+        git('commit', '-m', 'r5-init')
+        # R5-1A-P1-01 & R5-2-P1-02: Raw LF->CRLF drift on tracked outside.txt under * text=auto appears in scope_ok=False.
+        rec = worktree.create(str(repo), 'main', 'ai-bridge/r5-crlf', allowed_paths=['src'])
+        self.addCleanup(worktree.cleanup, str(repo), rec['worktree_path'], rec['branch_name'])
+        wt = Path(rec['worktree_path'])
+        (wt / 'outside.txt').write_bytes(b'line1\r\nline2\r\n')
+        st = worktree.stats(rec)
+        self.assertIn('outside.txt', st['changed_files'])
+        self.assertIn('outside.txt', st['out_of_scope_files'])
+        self.assertIs(st['scope_ok'], False)
+        insp = server.execute('candidate_inspect', {'repo_path': str(repo), 'worktree_path': str(wt)})
+        self.assertIn('outside.txt', insp['changed_files'])
+        self.assertIs(insp['scope_ok'], False)
+        # Restore outside.txt and verify R5-1A-P1-04 (corrupt base_sha with empty snapshot_refs fails closed).
+        (wt / 'outside.txt').write_bytes(b'line1\nline2\n')
+        mpath = worktree.manifest_path(str(wt))
+        orig_m = json.loads(mpath.read_text(encoding='utf-8'))
+        bad_m = dict(orig_m, base_sha='not-a-sha', snapshot_refs=[])
+        mpath.write_text(json.dumps(bad_m), encoding='utf-8')
+        try:
+            with self.assertRaises(runner.BridgeError):
+                worktree.owned_manifest(str(repo), str(wt))
+            with self.assertRaises(runner.BridgeError):
+                worktree.verify_snapshot_history(str(repo), bad_m)
+        finally:
+            mpath.write_text(json.dumps(orig_m), encoding='utf-8')
+        # R5-2-P1-04 & R5-1A-P2-06: Strictly zero-write candidate_inspect on valid & rejected candidates.
+        (wt / 'src' / 'a.py').write_bytes(b'x = 2\n')
+        real_open = os.open
+        def forbid_write_open(path, flags, *a, **kw):
+            if os.fspath(path) != os.devnull and (flags & (os.O_WRONLY | os.O_RDWR | os.O_CREAT | os.O_TRUNC | os.O_APPEND)):
+                raise AssertionError(f'Write open forbidden during candidate_inspect: {path!r} flags={flags}')
+            return real_open(path, flags, *a, **kw)
+        logs_before = set((runner.STATE / 'logs').iterdir()) if (runner.STATE / 'logs').exists() else set()
+        with mock.patch('os.open', side_effect=forbid_write_open), \
+             mock.patch('os.mkdir', side_effect=AssertionError('mkdir forbidden')), \
+             mock.patch('os.makedirs', side_effect=AssertionError('makedirs forbidden')), \
+             mock.patch('os.chmod', side_effect=AssertionError('chmod forbidden')):
+            ro_ok = server.execute('candidate_inspect', {'repo_path': str(repo), 'worktree_path': str(wt)})
+            self.assertTrue(ro_ok['ok'])
+            with self.assertRaises(runner.BridgeError):
+                server.execute('candidate_inspect', {'repo_path': str(repo), 'worktree_path': str(repo)})
+        logs_after = set((runner.STATE / 'logs').iterdir()) if (runner.STATE / 'logs').exists() else set()
+        self.assertEqual(logs_before, logs_after)
+        # R5-1A-P2-02: Offset-only pagination uses 200-entry default for ignored_new_entries too (no 20..199 gap).
+        for i in range(25):
+            (wt / f'ign-{i:02d}.tmp').write_text('x')
+        off_only = server.execute('candidate_inspect', {'repo_path': str(repo), 'worktree_path': str(wt), 'list_offset': 20})
+        self.assertEqual(off_only['list_limit'], worktree.MAX_REPORTED_FILES)
+        self.assertEqual(len(off_only['ignored_new_entries']), 5)
+        # R5-2-P2-01 & R5-2-P1-03: add_resume_delta clears stale truncated flag; historical since_snapshot pagination works.
+        resumed = worktree.prepare_resume(str(repo), str(wt), expected_digest=ro_ok['candidate_digest'])
+        snap_ref = resumed['snapshot_ref']
+        resumed['resume_allowed_paths'] = ['src']
+        res_delta = {'ok': True, 'delta_out_of_scope_files_truncated': True}
+        jobs.add_resume_delta(res_delta, resumed)
+        self.assertTrue(res_delta.get('resume_scope_ok'))
+        self.assertNotIn('delta_out_of_scope_files_truncated', res_delta)
+        (wt / 'src' / 'a.py').write_bytes(b'x = 3\n')
+        hist = server.execute('candidate_inspect', {
+            'repo_path': str(repo), 'worktree_path': str(wt), 'since_snapshot': snap_ref,
+            'list_offset': 0, 'list_limit': 10,
+        })
+        self.assertEqual(hist['since_snapshot'], snap_ref)
+        self.assertIn('src/a.py', hist['delta_files'])
+        # R5-1A-P1-06: start_land persists content_digest and land_worker blocks post-dispatch mutation before engine spawn.
+        insp_land = server.execute('candidate_inspect', {'repo_path': str(repo), 'worktree_path': str(wt)})
+        captured = {}
+        def fake_launch(job_id, data, payload, engine):
+            data['worker_pid'] = os.getpid()
+            data['worker_identity'] = jobs.identity(os.getpid())
+            jobs.atomic(jobs.job_path(job_id), data)
+            captured['payload'] = payload
+        with mock.patch.dict(os.environ, {'AI_BRIDGE_ALLOW_FULL_ACCESS': '1'}):
+            jobs.approve_candidate({
+                'repo_path': str(repo), 'worktree_path': str(wt),
+                'branch_name': rec['branch_name'], 'expected_digest': insp_land['candidate_digest'],
+                'reviewed_by': 'codex', 'second_review_by': 'none', 'note': 'GO',
+            })
+            with mock.patch.object(jobs, '_launch_worker', side_effect=fake_launch):
+                launched = jobs.start_land('codex', {
+                    'repo_path': str(repo), 'target_branch': 'main',
+                    'candidate_worktrees': [str(wt)], 'expected_digests': [insp_land['candidate_digest']],
+                    'prompt': 'merge', 'remote_actions': [],
+                }, server.LAND_CONTRACT)
+            jid = launched['job_id']
+            self.assertEqual(jobs.load(jid)['candidates'][0].get('content_digest'), insp_land['content_digest'])
+            (wt / 'src' / 'a.py').write_bytes(b'x = 4\n')
+            with mock.patch.object(runner, 'codex_exec', side_effect=AssertionError('engine must not run')):
+                jobs.land_worker(jid, captured['payload'], threading.Event())
+            lstat = jobs.status(jid, wait_sec=0)
+            self.assertEqual(lstat['status'], 'failed')
+            self.assertIs(lstat['ok'], False)
+            self.assertIn('drifted', lstat.get('error', '').lower())
+        # R5-1A-P2-03 & R5-2-P2-02: Sibling worker under repo/local/worktrees.noindex/B never blocks inspect of sibling A.
+        in_repo_root = str(repo / 'local' / 'worktrees.noindex')
+        wt_a = worktree.create(str(repo), 'main', 'ai-bridge/r5-sib-a', worktree_root=in_repo_root)
+        wt_b = worktree.create(str(repo), 'main', 'ai-bridge/r5-sib-b', worktree_root=in_repo_root)
+        self.addCleanup(worktree.cleanup, str(repo), wt_a['worktree_path'], wt_a['branch_name'])
+        self.addCleanup(worktree.cleanup, str(repo), wt_b['worktree_path'], wt_b['branch_name'])
+        sjid = 'd' * 32
+        jobs.atomic(jobs.job_path(sjid), {
+            'job_id': sjid, 'engine': 'codex', 'mode': 'task', 'status': 'running',
+            'repo_path': str(repo), 'cwd': wt_b['worktree_path'],
+            'worktree_path': wt_b['worktree_path'], 'worker_pid': os.getpid(),
+            'worker_identity': jobs.identity(os.getpid()), 'recent_events': [], 'started_at': time.time(),
+        })
+        self.addCleanup(lambda: jobs.job_path(sjid).unlink() if jobs.job_path(sjid).exists() else None)
+        self.assertTrue(server.execute('candidate_inspect', {'repo_path': str(repo), 'worktree_path': wt_a['worktree_path']})['ok'])
+        with self.assertRaises(runner.BridgeError):
+            server.execute('candidate_inspect', {'repo_path': str(repo), 'worktree_path': wt_b['worktree_path']})
 
 
 if __name__ == '__main__':

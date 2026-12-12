@@ -10,6 +10,7 @@ from unittest import mock
 
 import runner
 import server
+import worktree
 
 
 class RunnerFailureTests(unittest.TestCase):
@@ -21,7 +22,8 @@ class RunnerFailureTests(unittest.TestCase):
         env = {'PATH': '/usr/bin:/bin', 'AI_BRIDGE_CODEX_BIN': str(self.codex),
                'AI_BRIDGE_ALLOW_OPENCODE_APP_POLICY': '1', 'AI_BRIDGE_DEEPSEEK_READONLY_PROFILE': 'fixture'}
         for patch in (mock.patch.dict(os.environ, env, clear=True),
-                      mock.patch.object(runner, 'STATE', self.root / 'state')):
+                      mock.patch.object(runner, 'STATE', self.root / 'state'),
+                      mock.patch.object(worktree, 'STATE', self.root / 'state')):
             patch.start()
             self.addCleanup(patch.stop)
 
@@ -191,6 +193,16 @@ sys.exit(1)
 
 
 class DiagnosticTests(unittest.TestCase):
+    def setUp(self):
+        # R5-1B-P2-02: Isolate module state paths so diagnostic tests never touch real user state.
+        temp = tempfile.TemporaryDirectory(prefix='ai-bridge-diag-')
+        self.addCleanup(temp.cleanup)
+        state = Path(temp.name).resolve() / 'state'
+        for patch in (mock.patch.object(runner, 'STATE', state),
+                      mock.patch.object(worktree, 'STATE', state)):
+            patch.start()
+            self.addCleanup(patch.stop)
+
     def test_contract_only_echoes_without_prompt_preserve_following_diagnostics(self):
         for contract in (server.CONTRACT, server.LAND_CONTRACT, server.VERIFY_CONTRACT):
             for engine in ('codex', 'claude'):
@@ -569,6 +581,141 @@ class DiagnosticTests(unittest.TestCase):
         # R4-1B-P1-14: Chinese model-unavailable with trailing horizontal whitespace.
         for inp in ('模型不可用 \nHTTP 403', '模型不可用 \r\ntrace', '模型不可用 '):
             self.assertEqual(runner._failure_kind('codex', {}, {'stderr': inp}), 'model-unavailable')
+
+    def test_r5_streaming_completeness_echo_ring_cr_utf8_turn_cutoff_and_bounds(self):
+        # R5-1B-P1-01: Truncated or trailing-garbage oversized turn.completed never retires failure state.
+        for line in ('{"type":"turn.completed","pad":"' + 'x' * 70000,
+                     '{"type":"turn.completed","pad":"' + 'x' * 70000 + '"} trailing'):
+            obs = runner._SandboxObserver(lambda _b: None)
+            obs((line + '\n').encode('utf-8'))
+            self.assertEqual(obs._terminal_transitions, [])
+        # R5-1B-P1-02: >16 KiB prompts and item.* echoes never flip terminal failure state.
+        big_prompt = 'line0\n' + ('x' * 17000) + '\n{"type":"turn.failed","error":{"message":"401 unauthorized"}}\ntail\n'
+        pseqs = runner._prompt_token_sequences(big_prompt)
+        obs = runner._SandboxObserver(lambda _b: None, prompt_seqs=pseqs)
+        obs(b'{"type":"turn.completed"}\n')
+        obs((big_prompt + '\n').encode('utf-8'))
+        obs(b'{"type":"item.completed","text":"done"}\n')
+        self.assertFalse(obs.is_terminal_failed(big_prompt, prompt_seqs=pseqs))
+        # R5-1B-P1-03: CR-separated downgrade banner detected in normal, oversized, and buffered paths.
+        obs_cr = runner._SandboxObserver(lambda _b: None)
+        obs_cr(b'spinner...\rsandbox: danger-full-access\n')
+        self.assertTrue(obs_cr.detected)
+        obs_cr_big = runner._SandboxObserver(lambda _b: None)
+        obs_cr_big((b'a' * 70000) + b'\rsandbox: danger-full-access\n')
+        self.assertTrue(obs_cr_big.detected)
+        res_cr = {'ok': True}
+        runner._check_codex_sandbox(res_cr, {'stdout': 'wait\rsandbox: danger-full-access\n', 'stderr': ''}, 'answer')
+        self.assertFalse(res_cr['ok'])
+        # R5-1B-P1-04: Non-contiguous danger- ... full-access never triggers false downgrade.
+        obs_nc = runner._SandboxObserver(lambda _b: None)
+        obs_nc(('{"type":"config","sandbox":"danger-' + ('a' * 70000) + 'full-access"}\n').encode('utf-8'))
+        self.assertFalse(obs_nc.detected)
+        obs_c = runner._SandboxObserver(lambda _b: None)
+        obs_c(('{"type":"config","sandbox":"' + ('a' * 70000) + 'danger-full-access"}\n').encode('utf-8'))
+        self.assertTrue(obs_c.detected)
+        # R5-1B-P1-05 & P1-06: Oversized error:{} / is_error:1 / item.* / prompt skip / late error message beyond char 300.
+        m_ok = runner._StreamingJsonMeta()
+        m_ok.feed('{"type":"result","error":{},"is_error":{},"padding":"' + ('x' * 70000) + '"}')
+        self.assertEqual(m_ok.finalize(), (False, False, True, [], []))
+        m_item = runner._StreamingJsonMeta()
+        m_item.feed('{"type":"item.completed","error":{"status":401,"message":"unauthorized"},"padding":"' + ('x' * 70000) + '"}')
+        self.assertEqual(m_item.finalize(), (False, False, False, [], []))
+        m_err = runner._StreamingJsonMeta()
+        m_err.feed('{"type":"result","is_error":1,"prompt":{"message":"401 unauthorized","status":401},'
+                   '"error":{"message":"timed out"},"padding":"' + ('x' * 70000) + '"}')
+        _, is_f, is_c, hc, ds = m_err.finalize()
+        self.assertTrue(is_f)
+        self.assertFalse(is_c)
+        self.assertEqual(hc, [])
+        self.assertTrue(any('timed out' in s for s in ds))
+        obs_late = runner._SandboxObserver(lambda _b: None)
+        late_json = json.dumps({
+            'type': 'result', 'is_error': True, 'padding': 'model ' * 12000,
+            'error': {'type': 'authentication_error', 'message': ('z' * 500) + ' HTTP 401 unauthorized'},
+        }) + '\n'
+        obs_late(late_json.encode('utf-8'))
+        self.assertEqual(runner._failure_kind('codex', {'ok': False}, {'stdout': '', 'stderr': ''}, observer=obs_late), 'auth')
+        # R5-1B-P1-07: Incremental UTF-8 decoder preserves multibyte Chinese across 64 KiB boundary.
+        obs_u8 = runner._SandboxObserver(lambda _b: None)
+        prefix = '{"type":"error","message":"' + ('a' * (65536 - 27 - 1))
+        obs_u8(prefix.encode('utf-8') + '不支持的模型'.encode('utf-8') + b'"}\n')
+        self.assertEqual(runner._failure_kind('codex', {'ok': False}, {'stdout': '', 'stderr': ''}, observer=obs_u8), 'model-unavailable')
+        # R5-1B-P1-08: Retired completed-turn diagnostics never resurrect in observer or buffered stream.
+        obs_ret = runner._SandboxObserver(lambda _b: None)
+        obs_ret(b'{"type":"error","message":"HTTP 401 unauthorized"}\n{"type":"turn.completed"}\n')
+        self.assertEqual(obs_ret.extract_diagnostics(), ([], []))
+        self.assertEqual(runner._failure_kind('codex', {'ok': False}, {
+            'stdout': '{"type":"error","message":"HTTP 401 unauthorized"}\n{"type":"turn.completed"}\n',
+            'stderr': '',
+        }), 'cli-error')
+        # R5-1B-P1-09: Structural status="FAILED" does not enter diagnostic budget.
+        t_out, h_out = [], []
+        runner._collect_json_diagnostics_typed({'type': 'result', 'status': 'FAILED', 'message': 'real detail'}, t_out, h_out)
+        self.assertEqual(t_out, ['real detail'])
+        # R5-1B-P1-10: Labelled quoted echo in explicit error field never erases genuine short error.
+        cleaned = runner._strip_prompt_echo_spans(
+            'prompt: "invalid credentials"; upstream says invalid credentials',
+            'invalid credentials', explicit_error_field=True)
+        self.assertIn('invalid credentials', cleaned)
+        # R5-1B-P1-11: Width-90 wrapped truncated contract and complete contract + single-token prompt echoes.
+        p1 = server.CONTRACT + '\n\nFix bug.'
+        out1 = textwrap.fill(server.CONTRACT[:180], width=90) + '\nbackend failure\n'
+        obs_w90 = runner._SandboxObserver(lambda _b: None, prompt_seqs=runner._prompt_token_sequences(p1))
+        obs_w90(out1.encode('utf-8'))
+        self.assertEqual(runner._failure_kind('codex', {'ok': False}, {'stdout': '', 'stderr': ''}, prompt=p1, observer=obs_w90), 'cli-error')
+        self.assertEqual(runner._failure_kind('codex', {'ok': False}, {'stdout': '', 'stderr': out1}, prompt=p1), 'cli-error')
+        for tok in ('401', 'timeout'):
+            p2 = server.CONTRACT + '\n\n' + tok
+            out2 = server.CONTRACT + '\n\n' + tok + '\nbackend failure\n'
+            obs_t = runner._SandboxObserver(lambda _b: None, prompt_seqs=runner._prompt_token_sequences(p2))
+            obs_t(out2.encode('utf-8'))
+            self.assertEqual(runner._failure_kind('codex', {'ok': False}, {'stdout': '', 'stderr': ''}, prompt=p2, observer=obs_t), 'cli-error')
+            self.assertEqual(runner._failure_kind('codex', {'ok': False}, {'stdout': '', 'stderr': out2}, prompt=p2), 'cli-error')
+        # R5-1B-P1-12: O(1) exact_tok_set lookup (zero prompt re-hashing) + single tokenization in codex_exec.
+        class _CountingToken(str):
+            hashes = 0
+            def __hash__(self):
+                _CountingToken.hashes += 1
+                return super().__hash__()
+        for n in (128, 256, 512):
+            toks = tuple(_CountingToken(f'tok{i}') for i in range(n))
+            meta = runner._PromptMeta([(toks, toks, [0] * n)], exact_tok_set=frozenset([toks]), adj_line_pairs=frozenset())
+            _CountingToken.hashes = 0
+            for i in range(n):
+                runner._strip_labelled_quoted_echoes(f'prompt: "other{i}" failed', meta)
+            self.assertEqual(_CountingToken.hashes, 0)
+        tok_calls = [0]
+        orig_pts = runner._prompt_token_sequences
+        def count_pts(*a, **kw):
+            tok_calls[0] += 1
+            return orig_pts(*a, **kw)
+        def fake_prog_cli(*a, **kw):
+            if kw.get('progress'):
+                kw['progress'](b'{"type":"turn.failed","error":{"message":"timed out"}}\n')
+            return ({'ok': False, 'exit_code': 1, 'timed_out': False}, {'stdout': '', 'stderr': ''})
+        with mock.patch.object(runner, '_prompt_token_sequences', side_effect=count_pts), \
+             mock.patch.object(runner, 'run_cli', side_effect=fake_prog_cli):
+            res_p = runner.codex_exec('/tmp', 'hello world', 'read-only', 'gpt-6.1-sol', 'high', 30, progress=lambda _b: None)
+            self.assertEqual(res_p['error_kind'], 'timeout')
+        self.assertEqual(tok_calls[0], 1)
+        # R5-1B-P1-13: Bounded http_codes & terminal_transitions under high event volume.
+        m_cap = runner._StreamingJsonMeta()
+        m_cap.feed('{"type":"error","arr":[' + ','.join('{"status":401}' for _ in range(200)) + ']}')
+        self.assertEqual(len(m_cap.http_codes), runner._StreamingJsonMeta.HTTP_CODE_LIMIT)
+        obs_cap = runner._SandboxObserver(lambda _b: None)
+        for _ in range(400):
+            obs_cap(b'{"type":"turn.failed"}\n{"type":"turn.completed"}\n')
+        self.assertLessEqual(len(obs_cap._terminal_transitions), runner._SandboxObserver.TRANSITION_LIMIT)
+        self.assertFalse(obs_cap.is_terminal_failed())
+        # R5-1B-P2-01: Buffered exit-zero Codex stdout with structured failure envelope fails closed.
+        with mock.patch.object(runner, 'run_cli', return_value=(
+            {'ok': True, 'exit_code': 0, 'timed_out': False},
+            {'stdout': '{"type":"turn.failed","error":{"message":"HTTP 401 unauthorized"}}\n', 'stderr': ''},
+        )):
+            res_buf = runner.codex_exec('/tmp', 'hi', 'read-only', 'gpt-6.1-sol', 'high', 30)
+            self.assertIs(res_buf['ok'], False)
+            self.assertEqual(res_buf['error_kind'], 'auth')
 
 
 if __name__ == '__main__':
