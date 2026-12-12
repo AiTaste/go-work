@@ -1108,15 +1108,16 @@ class DiagnosticTests(unittest.TestCase):
         oc_code_only = json.dumps({'type': 'error', 'error': {'name': 'APIError', 'data': {'statusCode': 401}}})
         self.assertEqual(runner._failure_kind('opencode', {'ok': False}, {'stdout': oc_code_only + '\n', 'stderr': ''}), 'auth')
 
-        # R9-1B-04: Short 2-token prompt "401 Unauthorized" never erases genuine embedded stderr error.
-        self.assertEqual(
-            runner._failure_kind('codex', {'ok': False},
-                                 {'stdout': '', 'stderr': 'ERROR: unexpected status 401 Unauthorized: request rejected'},
-                                 prompt='401 Unauthorized'),
-            'auth')
+        # R9-1B-04 & R10: Short 2-token and 4-token prompts never erase genuine embedded stderr error.
+        for short_p in ('401 Unauthorized', 'unexpected status 401 Unauthorized'):
+            self.assertEqual(
+                runner._failure_kind('codex', {'ok': False},
+                                     {'stdout': '', 'stderr': 'ERROR: unexpected status 401 Unauthorized: request rejected'},
+                                     prompt=short_p),
+                'auth', short_p)
 
-        # R9-1B-05: 10 KiB error message followed by short sibling `code` is NOT evicted regardless of field order.
-        big_msg = 'HTTP 401 Unauthorized ' + ('z' * 10000)
+        # R9-1B-05: 10 KiB space-separated error message (fills full 8 KiB) followed by `code` is NOT evicted in either order.
+        big_msg = 'HTTP 401 Unauthorized ' + ('z ' * 5000)
         for ev in (
             {'type': 'turn.failed', 'message': big_msg, 'code': 'access_denied'},
             {'type': 'turn.failed', 'code': 'access_denied', 'message': big_msg},
@@ -1124,11 +1125,15 @@ class DiagnosticTests(unittest.TestCase):
             obs_b = runner._SandboxObserver(lambda _b: None)
             obs_b((json.dumps(ev) + '\n').encode('utf-8'))
             obs_b.finish_line()
+            self.assertEqual(len(obs_b._struct_entries), 2)
             self.assertEqual(runner._failure_kind('codex', {'ok': False}, {'stdout': '', 'stderr': ''}, observer=obs_b), 'auth')
 
-        # R9-1B-06: Long ASCII identifier (>64 chars) spanning head/tail cut never manufactures standalone 401.
-        long_id = 'prefix_' + ('a' * 120) + '401' + ('b' * 120)
-        ht = runner._head_tail_utf8('detail ' + long_id + ' end', 180)
+        # R9-1B-06: Long ASCII identifier (>64 chars) spanning tail cut never manufactures standalone 401.
+        # At max_bytes=200 (tail=100 bytes), tail_raw starts with `a`*64 + `401 status=` + `b`*25 (100 bytes):
+        # a 64-char trim cap would stop right before `401` and yield `http\n401` (`auth`), while unbounded trim drops it.
+        sliced_tok = ('http ' + ('x' * 120) + ' ' + ('a' * 84) + '401 status=' + ('b' * 25))
+        ht = runner._head_tail_utf8(sliced_tok, 200)
+        self.assertNotIn('401', ht)
         self.assertEqual(runner._failure_kind('codex', {'ok': False}, {'stdout': '', 'stderr': ht}), 'cli-error')
 
 

@@ -1983,6 +1983,7 @@ def create(repo_path, base_ref='HEAD', branch_name=None, worktree_root=None, che
     fd = os.open(str(mp), os.O_WRONLY | os.O_CREAT | os.O_EXCL | os.O_NOFOLLOW, 0o600)
     with os.fdopen(fd, 'w') as f:
         json.dump(record, f)
+    worktree_added = False
     try:
         # Pre-create the lease lock alongside the manifest inside the failure guard so any failure marks create_failed.
         lfd = os.open(str(mp.with_suffix('.lease.lock')), os.O_WRONLY | os.O_CREAT | os.O_NOFOLLOW | os.O_CLOEXEC, 0o600)
@@ -1990,6 +1991,7 @@ def create(repo_path, base_ref='HEAD', branch_name=None, worktree_root=None, che
         # Always add with --no-checkout first so includeIf.onbranch / includeIf.gitdir rules
         # cannot execute filters before we inspect the new worktree's own config context.
         git(repo, 'worktree', 'add', '--no-checkout', '-b', name, str(path), base_sha)
+        worktree_added = True
         if checkout:
             git(str(path), 'reset', '--hard', 'HEAD')
             captured = _base_tree_raw_drifts(path, base_sha, capture_digests=True)
@@ -1999,6 +2001,16 @@ def create(repo_path, base_ref='HEAD', branch_name=None, worktree_root=None, che
         _atomic_replace_manifest(mp, record)
     except Exception:
         _unlink_checkout_sidecar(mp)
+        if worktree_added:
+            try:
+                git(repo, 'worktree', 'remove', '--force', str(path))
+            except Exception:
+                pass
+            try:
+                if git(repo, 'branch', '--list', '--', name):
+                    git(repo, 'branch', '-D', '--', name)
+            except Exception:
+                pass
         record['state'] = 'create_failed'
         try:
             _atomic_replace_manifest(mp, record)

@@ -1720,6 +1720,8 @@ else:
         self.assertIs(jobs.parse_host_receipt(nested_then_top_gt, server.RECEIPT_FIELDS)['receipt_valid'], False)
         nested_dedent_gt = '- Checks\n  - Tests\n\n  > Note\n\n  ```text\n  output\n\n```\n' + fields + '\n'
         self.assertIs(jobs.parse_host_receipt(nested_dedent_gt, server.RECEIPT_FIELDS)['receipt_valid'], False)
+        list_transition = '- Checks\n  - Tests\n\n  > Note\n\n  ~~~text\n  output\n\n1. Receipt example\n\n  ~~~yaml\n' + fields + '\n'
+        self.assertIs(jobs.parse_host_receipt(list_transition, server.RECEIPT_FIELDS)['receipt_valid'], False)
         for hr in ('* * *', '- - -', '___'):
             self.assertIs(jobs.parse_host_receipt(hr + '\n\n  ~~~\n' + fields + '\n', server.RECEIPT_FIELDS)['receipt_valid'], False, hr)
         nested_closed_by_dedent = '- item\n  > quoted\n\n  ~~~\n' + fields + '\n'

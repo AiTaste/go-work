@@ -969,7 +969,8 @@ def _find_token_echo_spans(text, prompt_seqs, *, require_full=False, min_embedde
                 if k >= 3:
                     span_len = text_toks[ti - 1][1] - text_toks[i][0]
                     is_full = (k == n_seq)
-                    if (is_full and (k >= min_embedded_tokens or span_len >= min_embedded_chars)) or (k >= 3 and span_len >= 20):
+                    if (is_full and (k >= min_embedded_tokens or span_len >= min_embedded_chars)) or (
+                            not is_full and k >= max(3, min_embedded_tokens) and span_len >= max(20, min_embedded_chars)):
                         spans.append((text_toks[i][0], text_toks[ti - 1][1]))
                         i = ti
                         continue

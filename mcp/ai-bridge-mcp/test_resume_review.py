@@ -2608,7 +2608,7 @@ class AsyncReviewTests(Fixture):
         worktree.cleanup(str(repo), rec2['worktree_path'], rec2['branch_name'])
         self.assertFalse(worktree._checkout_sidecar_path(mp2).exists())
 
-        # R9-1A-01: Sidecar limit failure during create() transitions manifest cleanly to create_failed (not creating).
+        # R9-1A-01: Sidecar limit failure during create() transitions manifest to create_failed and rolls back checkout/branch.
         with mock.patch.object(worktree, 'MAX_CHECKOUT_SIDECAR_BYTES', 16):
             with self.assertRaises(runner.BridgeError):
                 worktree.create(str(repo), 'main', 'ai-bridge/r9-sidecar-cap', allowed_paths=['src'])
@@ -2616,6 +2616,8 @@ class AsyncReviewTests(Fixture):
         failed_recs = [m for m in manifests if m.get('branch_name') == 'ai-bridge/r9-sidecar-cap']
         self.assertEqual(len(failed_recs), 1)
         self.assertEqual(failed_recs[0]['state'], 'create_failed')
+        self.assertFalse(Path(failed_recs[0]['worktree_path']).exists())
+        self.assertEqual(git('branch', '--list', 'ai-bridge/r9-sidecar-cap').strip(), '')
 
 
 if __name__ == '__main__':

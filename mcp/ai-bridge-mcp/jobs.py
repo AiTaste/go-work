@@ -2650,8 +2650,8 @@ def _parse_line_containers(line, list_stack):
             post_gt_pos, post_gt_col = pos, col
             had_marker = True
             continue
-        if pos < n and line[pos] in ('*', '-', '_') and _THEMATIC_BREAK_RE.match(line[pos:]):
-            # CommonMark §4.1 thematic breaks (* * *, - - -, _ _ _) take precedence over list markers.
+        if pos < n and line[pos] in ('*', '-', '_') and not had_marker and _THEMATIC_BREAK_RE.match(line[pos:]):
+            # CommonMark §4.1 thematic breaks (* * *, - - -, _ _ _) take precedence over list markers (checked once).
             pos, col = save_pos, save_col
             break
         if pos < n and line[pos] in ('-', '*', '+') and (pos + 1 == n or line[pos + 1] in (' ', '\t')):
@@ -2698,7 +2698,7 @@ def _scan_fences(text):
             if gt < o_gt:
                 open_fence = None
                 open_abs_lcol = 0
-            elif open_abs_lcol > 0 and not blank_after_gt and ind_col < open_abs_lcol and not had_marker:
+            elif open_abs_lcol > 0 and not blank_after_gt and ind_col < open_abs_lcol:
                 open_fence = None
                 open_abs_lcol = 0
         if open_fence is None:
@@ -2722,8 +2722,6 @@ def _scan_fences(text):
                     if ind_col >= open_abs_lcol:
                         s_pos, _ = _strip_cols(raw_line, open_abs_lcol, pg_pos, pg_col)
                         cand_close = raw_line[s_pos:]
-                    elif had_marker and eff_lcol >= open_abs_lcol:
-                        cand_close = raw_line[f_pos:]
                     else:
                         cand_close = ''
                 elif o_gt > 0:
