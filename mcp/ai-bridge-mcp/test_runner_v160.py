@@ -1074,6 +1074,63 @@ class DiagnosticTests(unittest.TestCase):
             obs_tok.finish_line()
             self.assertEqual(runner._failure_kind('codex', {'ok': False}, {'stdout': '', 'stderr': ''}, observer=obs_tok), 'cli-error')
 
+            # 6. R9-1B-01: >LIMIT status:FAILED & reordered trailing type:turn.failed both register terminal failure.
+            for line in (
+                '{"type":"result","status":"FAILED","result":"' + X + '"}\n',
+                '{"error":{"message":"HTTP 401"},"pad":"' + X + '","type":"turn.failed"}\n',
+            ):
+                obs_o = runner._SandboxObserver(lambda _b: None)
+                obs_o(line.encode('utf-8'))
+                obs_o.finish_line()
+                self.assertTrue(obs_o.oversized_line)
+                self.assertTrue(obs_o.is_terminal_failed(), line[:40])
+
+    def test_r9_fenced_answers_opencode_data_short_prompt_budget_and_long_token_trim(self):
+        # R9-1B-02: Synchronous Markdown answer/review containing fenced or prose JSON API example is NOT discarded.
+        md_ans = 'API error format:\n\n```json\n{"error":"Not found"}\n```\n\nOr bare:\n\n{"error":"Not found"}\n'
+        with tempfile.TemporaryDirectory(dir='/tmp', prefix='ai-bridge-r9-') as td, \
+             mock.patch.object(runner, 'STATE', Path(td) / 'state'):
+            def fake_cli(engine, args, cwd, timeout, *rest, **kw):
+                Path(args[args.index('-o') + 1]).write_text(md_ans, encoding='utf-8')
+                return ({'ok': True, 'exit_code': 0}, {'stdout': md_ans, 'stderr': ''})
+            with mock.patch.object(runner, 'run_cli', side_effect=fake_cli):
+                res_a = runner.codex_exec('explain API', td, 30, 'gpt-6.1-sol', 'high', write=False)
+                self.assertTrue(res_a['ok'])
+                self.assertIn('{"error":"Not found"}', res_a['answer'])
+                res_r = runner.codex_review_exec(td, 30, 'uncommitted', None, 'gpt-6.1-sol', 'high')
+                self.assertTrue(res_r['ok'])
+                self.assertIn('{"error":"Not found"}', res_r['review'])
+        self.assertFalse(runner._stdout_has_terminal_failure('Summary:\n```json\n{"type":"turn.failed"}\n```\n'))
+
+        # R9-1B-03: OpenCode error.data.message and error.data.statusCode classify as auth.
+        oc_err = json.dumps({'type': 'error', 'error': {'name': 'APIError', 'data': {'message': 'Unauthorized', 'statusCode': 401}}})
+        self.assertEqual(runner._failure_kind('opencode', {'ok': False}, {'stdout': oc_err + '\n', 'stderr': ''}), 'auth')
+        oc_code_only = json.dumps({'type': 'error', 'error': {'name': 'APIError', 'data': {'statusCode': 401}}})
+        self.assertEqual(runner._failure_kind('opencode', {'ok': False}, {'stdout': oc_code_only + '\n', 'stderr': ''}), 'auth')
+
+        # R9-1B-04: Short 2-token prompt "401 Unauthorized" never erases genuine embedded stderr error.
+        self.assertEqual(
+            runner._failure_kind('codex', {'ok': False},
+                                 {'stdout': '', 'stderr': 'ERROR: unexpected status 401 Unauthorized: request rejected'},
+                                 prompt='401 Unauthorized'),
+            'auth')
+
+        # R9-1B-05: 10 KiB error message followed by short sibling `code` is NOT evicted regardless of field order.
+        big_msg = 'HTTP 401 Unauthorized ' + ('z' * 10000)
+        for ev in (
+            {'type': 'turn.failed', 'message': big_msg, 'code': 'access_denied'},
+            {'type': 'turn.failed', 'code': 'access_denied', 'message': big_msg},
+        ):
+            obs_b = runner._SandboxObserver(lambda _b: None)
+            obs_b((json.dumps(ev) + '\n').encode('utf-8'))
+            obs_b.finish_line()
+            self.assertEqual(runner._failure_kind('codex', {'ok': False}, {'stdout': '', 'stderr': ''}, observer=obs_b), 'auth')
+
+        # R9-1B-06: Long ASCII identifier (>64 chars) spanning head/tail cut never manufactures standalone 401.
+        long_id = 'prefix_' + ('a' * 120) + '401' + ('b' * 120)
+        ht = runner._head_tail_utf8('detail ' + long_id + ' end', 180)
+        self.assertEqual(runner._failure_kind('codex', {'ok': False}, {'stdout': '', 'stderr': ht}), 'cli-error')
+
 
 if __name__ == '__main__':
     unittest.main()

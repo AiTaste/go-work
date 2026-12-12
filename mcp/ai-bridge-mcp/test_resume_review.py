@@ -2563,7 +2563,7 @@ class AsyncReviewTests(Fixture):
         git('add', '.gitattributes', 'gradlew.bat', 'src/app.py')
         git('commit', '-m', 'add gitattributes crlf bat')
 
-        # 1. Sync checkout path (worktree.create checkout=True)
+        # 1. Sync checkout path (worktree.create checkout=True): stored in .checkout sidecar, not manifest.json.
         rec = worktree.create(str(repo), 'main', 'ai-bridge/r8-crlf-sync', allowed_paths=['src'])
         self.addCleanup(worktree.cleanup, str(repo), rec['worktree_path'], rec['branch_name'])
         wt = Path(rec['worktree_path'])
@@ -2573,8 +2573,11 @@ class AsyncReviewTests(Fixture):
         self.assertEqual(st['changed_files'], [])
         self.assertEqual(st['out_of_scope_files'], [])
         self.assertTrue(st['scope_ok'])
-        man = worktree.owned_manifest(str(repo), str(wt))
-        self.assertIn('gradlew.bat', man.get('checkout_raw_digests', {}))
+        mp = worktree.manifest_path(wt, create=False)
+        sp = worktree._checkout_sidecar_path(mp)
+        self.assertTrue(sp.is_file())
+        self.assertNotIn('checkout_raw_digests', worktree.owned_manifest(str(repo), str(wt)))
+        self.assertIn('gradlew.bat', json.loads(sp.read_text())['digests'])
 
         # Editing gradlew.bat (even converting CRLF -> LF matching blob or changing bytes) MUST be caught.
         (wt / 'gradlew.bat').write_bytes(b'@echo off\necho hello\n')
@@ -2591,15 +2594,28 @@ class AsyncReviewTests(Fixture):
 
         # 2. Deferred async checkout path (checkout=False + git reset --hard HEAD + record_checkout_baseline)
         rec2 = worktree.create(str(repo), 'main', 'ai-bridge/r8-crlf-async', allowed_paths=['src'], checkout=False)
-        self.addCleanup(worktree.cleanup, str(repo), rec2['worktree_path'], rec2['branch_name'])
         wt2 = Path(rec2['worktree_path'])
+        mp2 = worktree.manifest_path(wt2, create=False)
         subprocess.run(['git', 'reset', '--hard', 'HEAD'], cwd=wt2, check=True, stdout=subprocess.PIPE, stderr=subprocess.PIPE)
         worktree.record_checkout_baseline(str(wt2), rec2['base_sha'])
+        self.assertTrue(worktree._checkout_sidecar_path(mp2).is_file())
         st2 = worktree.stats(rec2)
         self.assertEqual(st2['changed_files'], [])
         self.assertTrue(st2['scope_ok'])
         (wt2 / 'gradlew.bat').write_bytes(b'@echo off\r\necho edited\r\n')
         self.assertFalse(worktree.stats(rec2)['scope_ok'])
+        # Cleanup removes the .checkout sidecar cleanly.
+        worktree.cleanup(str(repo), rec2['worktree_path'], rec2['branch_name'])
+        self.assertFalse(worktree._checkout_sidecar_path(mp2).exists())
+
+        # R9-1A-01: Sidecar limit failure during create() transitions manifest cleanly to create_failed (not creating).
+        with mock.patch.object(worktree, 'MAX_CHECKOUT_SIDECAR_BYTES', 16):
+            with self.assertRaises(runner.BridgeError):
+                worktree.create(str(repo), 'main', 'ai-bridge/r9-sidecar-cap', allowed_paths=['src'])
+        manifests = [json.loads(p.read_text()) for p in (runner.STATE / 'worktrees').glob('*.json')]
+        failed_recs = [m for m in manifests if m.get('branch_name') == 'ai-bridge/r9-sidecar-cap']
+        self.assertEqual(len(failed_recs), 1)
+        self.assertEqual(failed_recs[0]['state'], 'create_failed')
 
 
 if __name__ == '__main__':

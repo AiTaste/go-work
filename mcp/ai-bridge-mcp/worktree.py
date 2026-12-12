@@ -812,12 +812,64 @@ def _hash_untracked_entry(root_path, rel_bytes, hasher, budget):
         os.close(dfd)
 
 
+MAX_CHECKOUT_SIDECAR_BYTES = 16 * 1024 * 1024
+
+
+def _checkout_sidecar_path(mp):
+    return mp.with_suffix('.checkout')
+
+
+def _unlink_checkout_sidecar(mp):
+    sp = _checkout_sidecar_path(mp)
+    try:
+        if sp.exists() or sp.is_symlink():
+            sp.unlink()
+    except OSError:
+        pass
+
+
+def _write_checkout_sidecar(mp, base_sha, digests):
+    sp = _checkout_sidecar_path(mp)
+    if not digests:
+        _unlink_checkout_sidecar(mp)
+        return
+    encoded = json.dumps({'base_sha': base_sha, 'digests': digests}).encode('utf-8')
+    if len(encoded) > MAX_CHECKOUT_SIDECAR_BYTES:
+        raise BridgeError('checkout baseline sidecar exceeds maximum size limit')
+    tmp = mp.with_suffix('.checkout.tmp.' + uuid.uuid4().hex[:8])
+    fd = os.open(str(tmp), os.O_WRONLY | os.O_CREAT | os.O_EXCL | os.O_NOFOLLOW, 0o600)
+    try:
+        with os.fdopen(fd, 'wb') as f:
+            f.write(encoded)
+        os.replace(str(tmp), str(sp))
+    except Exception:
+        try:
+            tmp.unlink()
+        except OSError:
+            pass
+        raise
+
+
 def _load_checkout_raw_digests(root, base_sha):
-    """Read-only lookup of clean checkout raw fingerprints from an owned manifest (zero writes)."""
+    """Read-only lookup of clean checkout raw fingerprints from an owned sidecar/manifest (zero writes)."""
     try:
         mp = manifest_path(Path(root).resolve(), create=False)
         if mp is None or not mp.exists() or mp.is_symlink():
             return {}
+        sp = _checkout_sidecar_path(mp)
+        if sp.exists() and not sp.is_symlink():
+            fd = os.open(str(sp), os.O_RDONLY | os.O_NOFOLLOW)
+            try:
+                st = os.fstat(fd)
+                if stat.S_ISREG(st.st_mode) and st.st_uid == os.getuid() and st.st_size <= MAX_CHECKOUT_SIDECAR_BYTES:
+                    with os.fdopen(fd, 'rb') as f:
+                        obj = json.loads(f.read().decode('utf-8'))
+                    fd = -1
+                    if isinstance(obj, dict) and obj.get('base_sha') == base_sha and isinstance(obj.get('digests'), dict):
+                        return obj['digests']
+            finally:
+                if fd >= 0:
+                    os.close(fd)
         rec = read_state_json(mp)
         if not isinstance(rec, dict) or rec.get('base_sha') != base_sha:
             return {}
@@ -936,7 +988,7 @@ def _base_tree_raw_drifts(root, base_sha, base_raw=None, *, baseline_digests=Non
 
 
 def record_checkout_baseline(worktree_path, base_sha):
-    """Persist clean-checkout raw fingerprints (e.g. eol=crlf files) into the owned manifest right after reset."""
+    """Persist clean-checkout raw fingerprints (e.g. eol=crlf files) into the owned .checkout sidecar right after reset."""
     path = Path(worktree_path).resolve()
     mp = manifest_path(path, create=False)
     if mp is None or not mp.exists() or mp.is_symlink():
@@ -945,10 +997,7 @@ def record_checkout_baseline(worktree_path, base_sha):
     if not isinstance(rec, dict) or rec.get('base_sha') != base_sha:
         return
     captured = _base_tree_raw_drifts(path, base_sha, capture_digests=True)
-    if not captured:
-        return
-    rec['checkout_raw_digests'] = captured
-    _write_manifest(mp, rec)
+    _write_checkout_sidecar(mp, base_sha, captured)
 
 
 def _compute_content_digest(root, base_sha, *, prechecked=False, untracked=None, base_raw=None):
@@ -1945,13 +1994,17 @@ def create(repo_path, base_ref='HEAD', branch_name=None, worktree_root=None, che
             git(str(path), 'reset', '--hard', 'HEAD')
             captured = _base_tree_raw_drifts(path, base_sha, capture_digests=True)
             if captured:
-                record['checkout_raw_digests'] = captured
+                _write_checkout_sidecar(mp, base_sha, captured)
+        record['state'] = 'active'
+        _atomic_replace_manifest(mp, record)
     except Exception:
+        _unlink_checkout_sidecar(mp)
         record['state'] = 'create_failed'
-        mp.write_bytes(_encode_manifest(record))
+        try:
+            _atomic_replace_manifest(mp, record)
+        except OSError:
+            pass
         raise
-    record['state'] = 'active'
-    mp.write_bytes(_encode_manifest(record))
     return record
 
 
@@ -2013,7 +2066,7 @@ def _encode_manifest(record):
     return encoded
 
 
-def _write_manifest(mp, record):
+def _atomic_replace_manifest(mp, record):
     encoded = _encode_manifest(record)
     tmp = mp.with_suffix('.json.tmp.' + uuid.uuid4().hex[:8])
     fd = os.open(str(tmp), os.O_WRONLY | os.O_CREAT | os.O_EXCL | os.O_NOFOLLOW, 0o600)
@@ -2027,6 +2080,10 @@ def _write_manifest(mp, record):
         except OSError:
             pass
         raise
+
+
+def _write_manifest(mp, record):
+    _atomic_replace_manifest(mp, record)
     # Ensure the companion 0-byte lease file exists so read-only candidate_inspect can hold LOCK_SH
     # via O_RDONLY with zero writes/creates.
     lp = mp.with_suffix('.lease.lock')
@@ -2194,6 +2251,7 @@ def cleanup(repo_path, worktree_path, branch_name, allow_active_job=False, exclu
             git(repo, 'branch', '-d' if merged_only else '-D', '--', name)
         record['state'] = 'removed'
         _write_manifest(mp, record)
+        _unlink_checkout_sidecar(mp)
         result = {'ok': True, 'cleaned': True, 'worktree_path': str(path), 'branch_name': name}
         if merged_only:
             result.update(merged_only=True, removed_snapshot_refs=removed_refs)

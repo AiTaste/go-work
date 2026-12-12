@@ -1559,11 +1559,19 @@ def _receipt_pair_valid(job_data, result_data):
             return False
         if res_unsettled is not True and term in (None, 'cancelled'):
             return True
-        return job_data.get('settled_from_unsettled') is True and term == 'unsettled'
+        if job_data.get('settled_from_unsettled') is True and term == 'unsettled':
+            return True
+        # Legacy v1.5.1 settled-from-unsettled receipt pair (prior cancel omitted settled_from_unsettled).
+        return (res_unsettled is True and term in (None, 'unsettled')
+                and job_data.get('ok') is not True and job_data.get('settled_from_unsettled') is not False)
     if st == 'failed':
         if rok is False and res_unsettled is not True and term in (None, 'failed'):
             return True
         if rok is False and job_data.get('settled_from_unsettled') is True and term == 'unsettled':
+            return True
+        # Legacy v1.5.1 settled-from-unsettled receipt pair (prior reconcile/cancel omitted settled_from_unsettled).
+        if (rok is False and res_unsettled is True and term in (None, 'unsettled')
+                and job_data.get('ok') is not True and job_data.get('settled_from_unsettled') is not False):
             return True
         events = job_data.get('recent_events')
         if 'reconciled_crash' in job_data:
@@ -2571,6 +2579,9 @@ def _consume_list_post_spaces(line, pos, col):
     return ws_pos, ws_col
 
 
+_THEMATIC_BREAK_RE = re.compile(r'^([*\-_])(?:[ \t]*\1){2,}[ \t]*$')
+
+
 def _parse_line_containers(line, list_stack):
     """Strictly O(N) CommonMark container scanner tracking nested blockquotes and a full list_stack.
 
@@ -2580,7 +2591,7 @@ def _parse_line_containers(line, list_stack):
     pos = 0
     col = 0
     gt = 0
-    # Step 1: Consume leading blockquotes (stopping if indentation already enters an active list at current gt).
+    # Step 1: Consume leading blockquotes (stopping if indentation already enters any active list at current gt).
     while pos < n:
         save_pos, save_col = pos, col
         spaces = 0
@@ -2589,7 +2600,7 @@ def _parse_line_containers(line, list_stack):
             col += 1
             spaces += 1
         if (pos < n and line[pos] == '>'
-                and not (list_stack and list_stack[-1][0] == gt and col >= list_stack[-1][1])):
+                and not any(entry[0] == gt and col >= entry[1] for entry in list_stack)):
             gt += 1
             pos += 1
             col += 1
@@ -2639,6 +2650,10 @@ def _parse_line_containers(line, list_stack):
             post_gt_pos, post_gt_col = pos, col
             had_marker = True
             continue
+        if pos < n and line[pos] in ('*', '-', '_') and _THEMATIC_BREAK_RE.match(line[pos:]):
+            # CommonMark §4.1 thematic breaks (* * *, - - -, _ _ _) take precedence over list markers.
+            pos, col = save_pos, save_col
+            break
         if pos < n and line[pos] in ('-', '*', '+') and (pos + 1 == n or line[pos + 1] in (' ', '\t')):
             pos += 1
             col += 1

@@ -615,7 +615,7 @@ _STRUCTURAL_EVENT_TYPES = frozenset({
 _JSON_PROMPT_KEYS = frozenset({'prompt', 'input', 'user_prompt', 'request', 'instructions', 'stdin', 'system_prompt', 'messages'})
 _JSON_DIAG_KEYS = frozenset({'error', 'errors', 'message', 'detail', 'details', 'reason', 'stderr', 'status_message',
                              'error_message', 'description', 'title', 'code', 'status', 'status_code', 'http_status'})
-_HTTP_NUMERIC_KEYS = frozenset({'code', 'status', 'status_code', 'http_status'})
+_HTTP_NUMERIC_KEYS = frozenset({'code', 'status', 'status_code', 'http_status', 'statuscode'})
 
 
 def _reject_json_constant(_value):
@@ -703,7 +703,7 @@ def _head_tail_utf8(text, max_bytes):
     head = raw[:half].decode('utf-8', errors='ignore')
     if head and half < len(raw) and raw[half] < 128 and (chr(raw[half]).isalnum() or chr(raw[half]) in '._-'):
         end = len(head)
-        while end > max(0, len(head) - 64) and head[end - 1].isascii() and (head[end - 1].isalnum() or head[end - 1] in '._-'):
+        while end > 0 and head[end - 1].isascii() and (head[end - 1].isalnum() or head[end - 1] in '._-'):
             end -= 1
         head = head[:end].rstrip()
     tail_raw = raw[-(max_bytes - 1 - half):]
@@ -712,9 +712,9 @@ def _head_tail_utf8(text, max_bytes):
         i += 1
     tail = tail_raw[i:].decode('utf-8', errors='ignore')
     cut = 0
-    while cut < min(len(tail), 64) and tail[cut].isascii() and (tail[cut].isalnum() or tail[cut] in '._-'):
+    while cut < len(tail) and tail[cut].isascii() and (tail[cut].isalnum() or tail[cut] in '._-'):
         cut += 1
-    if 0 < cut < len(tail):
+    if 0 < cut <= len(tail):
         tail = tail[cut:].lstrip()
     return f'{head}\n{tail}' if (head and tail) else (head or tail)
 
@@ -1043,7 +1043,23 @@ def _strip_prompt_echo_spans(text, prompt=None, *, explicit_error_field=False, p
             spans = _find_token_echo_spans(out, seqs, require_full=True, min_embedded_tokens=5, min_embedded_chars=40)
     else:
         out = _strip_labelled_quoted_echoes(after_contract, seqs)
-        spans = _find_token_echo_spans(out, seqs, require_full=False)
+        exact_toks = getattr(seqs, 'exact_tok_set', None)
+        if exact_toks is None:
+            exact_toks = frozenset(seq for seq, _, _ in seqs)
+        kept_lines = []
+        for ln in out.split('\n'):
+            ln_toks = tuple(_TOKEN_RE.findall(ln))
+            if ln_toks and ln_toks in exact_toks:
+                continue
+            kept_lines.append(ln)
+        out = '\n'.join(kept_lines)
+        has_echo_prefix = bool(_ECHO_PREFIX_RE.match(out))
+        if has_contract:
+            spans = _find_token_echo_spans(out, seqs, require_full=False)
+        elif has_echo_prefix:
+            spans = _find_token_echo_spans(out, seqs, require_full=False, min_embedded_tokens=1, min_embedded_chars=1)
+        else:
+            spans = _find_token_echo_spans(out, seqs, require_full=False, min_embedded_tokens=5, min_embedded_chars=40)
     return _apply_remove_spans(out, spans)
 
 
@@ -1084,7 +1100,7 @@ def _collect_json_diagnostics_typed(obj, text_out, http_out, in_error=False):
                     continue
                 if kl == 'status' and isinstance(v, str) and v.strip().lower() in _STRUCTURAL_STATUS_VALUES:
                     continue
-                if kl in _JSON_DIAG_KEYS or (is_err_obj and kl in ('result', 'response', 'answer', 'text')):
+                if kl in _JSON_DIAG_KEYS or (err_ctx and kl == 'data') or (is_err_obj and kl in ('result', 'response', 'answer', 'text')):
                     if isinstance(v, str) and v.strip():
                         text_out.append(v)
                     elif isinstance(v, (dict, list)):
@@ -1332,10 +1348,9 @@ def _sandbox_config_line(line):
 
 
 _OVERSIZED_ITEM_HDR_RE = re.compile(r'^\{\s*"type"\s*:\s*"(?:item\.[^"]*|agent_message)"')
-_OVERSIZED_FAIL_HDR_RE = re.compile(
-    r'^\{\s*(?:"type"\s*:\s*"(?:error|turn\.failed|response\.failed|run\.failed)"'
+_OVERSIZED_FAIL_SIG_RE = re.compile(
+    r'(?:"type"\s*:\s*"(?:error|turn\.failed|response\.failed|run\.failed)"'
     r'|"is_error"\s*:\s*(?:true|[1-9])'
-    r'|"type"\s*:\s*"result"\s*,\s*"is_error"\s*:\s*(?:true|[1-9])'
     r'|"status"\s*:\s*"(?:error|failed|cancelled|canceled|aborted|rejected|timeout|timed_out)")',
     re.IGNORECASE,
 )
@@ -1736,8 +1751,28 @@ class _SandboxObserver:
                 _collect_json_diagnostics_typed(event, items, codes, in_error=True)
                 for code in codes:
                     self._record_http(seq, code, online_echoed=online_echoed)
-                for item in items:
-                    self._record_diag(seq, item, structured=True, online_echoed=online_echoed)
+                if len(items) == 1:
+                    self._record_diag(seq, items[0], structured=True, online_echoed=online_echoed)
+                elif items:
+                    avail = max(64, self.STRUCT_DIAG_LIMIT - (len(items) - 1))
+                    sizes = [_utf8_len(it) for it in items]
+                    if sum(sizes) <= avail:
+                        capped = items
+                    else:
+                        order = sorted(range(len(items)), key=lambda k: sizes[k])
+                        rem = avail
+                        capped = [None] * len(items)
+                        for pos_i, orig_i in enumerate(order):
+                            left = len(order) - pos_i
+                            share = max(1, rem // left)
+                            if sizes[orig_i] <= share:
+                                capped[orig_i] = items[orig_i]
+                                rem -= sizes[orig_i]
+                            else:
+                                capped[orig_i] = _head_tail_utf8(items[orig_i], share)
+                                rem -= _utf8_len(capped[orig_i])
+                    for item in capped:
+                        self._record_diag(seq, item, structured=True, online_echoed=online_echoed)
         else:
             self._record_stream_line(seq, s)
             self._record_diag(seq, s, structured=False, online_echoed=online_echoed)
@@ -1763,18 +1798,19 @@ class _SandboxObserver:
         self._record_oversized_echo(seq, self._line_hasher.digest())
         online_echoed = seq in self._online_echoed
         # Strictly fail-closed: an unparsed >LIMIT line can never emit turn completion or clear prior failure.
-        if is_json and _OVERSIZED_FAIL_HDR_RE.match(header):
-            self._record_terminal(seq, True, online_echoed=online_echoed)
-            self._record_diag(seq, _safe_utf8_text(header), structured=True, online_echoed=online_echoed)
+        if is_json and not _OVERSIZED_ITEM_HDR_RE.match(header):
             tail = _safe_utf8_text(self._over_tail).strip()
             if len(self._over_tail) == 2048 and tail:
                 cut = 0
-                while cut < min(len(tail), 64) and tail[cut].isascii() and (tail[cut].isalnum() or tail[cut] in '._-'):
+                while cut < len(tail) and tail[cut].isascii() and (tail[cut].isalnum() or tail[cut] in '._-'):
                     cut += 1
-                if 0 < cut < len(tail):
+                if 0 < cut <= len(tail):
                     tail = tail[cut:].lstrip()
-            if tail and tail != header:
-                self._record_diag(seq, tail, structured=True, online_echoed=online_echoed)
+            if _OVERSIZED_FAIL_SIG_RE.search(header) or (tail and _OVERSIZED_FAIL_SIG_RE.search(tail)):
+                self._record_terminal(seq, True, online_echoed=online_echoed)
+                self._record_diag(seq, _safe_utf8_text(header), structured=True, online_echoed=online_echoed)
+                if tail and tail != header:
+                    self._record_diag(seq, tail, structured=True, online_echoed=online_echoed)
 
     def __call__(self, data):
         start = 0
@@ -1904,8 +1940,11 @@ def _check_codex_sandbox(result, output, field, observed=False):
         result[field] = ''
 
 
-def _stdout_has_terminal_failure(raw, prompt=None, *, prompt_seqs=None):
-    """Detect structured JSON failure envelopes on buffered exit-zero Codex stdout with full echo & multiline parity."""
+_MD_FENCE_RE = re.compile(r'^ {0,3}(`{3,}|~{3,})(.*)$')
+
+
+def _stdout_has_terminal_failure(raw, prompt=None, *, prompt_seqs=None, allow_untyped=True):
+    """Detect structured JSON failure envelopes on buffered exit-zero Codex stdout with full echo, fence & multiline parity."""
     if not isinstance(raw, str) or not raw.strip():
         return False
     seqs = _prompt_token_sequences(prompt) if prompt_seqs is None else prompt_seqs
@@ -1925,51 +1964,75 @@ def _stdout_has_terminal_failure(raw, prompt=None, *, prompt_seqs=None):
     for ln in lines:
         offsets.append(pos)
         pos += len(ln) + 1
+    # Only accept bare untyped JSON (no `"type"` key) when stdout is purely JSON/NDJSON rather than Markdown prose.
+    pure_json_stream = allow_untyped and not any(
+        ln.strip() and not ln.strip().startswith('{') for ln in lines
+        if not ln.strip().startswith(('}', ']', '"'))
+    )
     obs = _SandboxObserver(lambda _b: None, check_sandbox=False, prompt_seqs=seqs)
     idx = 0
     n_lines = len(lines)
+    fence = None  # (char, length) while inside a Markdown fenced code block
     while idx < n_lines:
         ln = lines[idx]
+        fm = _MD_FENCE_RE.match(ln)
+        if fence is not None:
+            if fm and fm.group(1)[0] == fence[0] and len(fm.group(1)) >= fence[1] and not fm.group(2).strip():
+                fence = None
+            idx += 1
+            continue
+        if fm and (fm.group(1)[0] == '~' or '`' not in fm.group(2)):
+            fence = (fm.group(1)[0], len(fm.group(1)))
+            idx += 1
+            continue
         s = ln.strip()
         if s.startswith('{'):
-            single_ok = False
+            single_obj = None
             if s.endswith('}'):
                 try:
-                    if isinstance(_strict_json_loads(s), dict):
-                        single_ok = True
+                    parsed = _strict_json_loads(s)
+                    if isinstance(parsed, dict):
+                        single_obj = parsed
                 except (ValueError, TypeError, RecursionError):
                     pass
-            if not single_ok:
-                brace_off = offsets[idx] + ln.find('{')
-                try:
-                    obj, end_off = _STRICT_JSON_DECODER.raw_decode(joined, brace_off)
-                except (ValueError, TypeError, RecursionError):
-                    obj = None
-                if isinstance(obj, dict):
-                    span_lines = joined[brace_off:end_off].count('\n')
-                    end_idx = idx + span_lines
-                    tail_on_end_line = joined[end_off:offsets[end_idx] + len(lines[end_idx])]
-                    if not tail_on_end_line.strip():
-                        # Check whether this multiline JSON block was echoed verbatim from the prompt.
-                        block_nonempty = [j for j in range(idx, end_idx + 1) if lines[j].strip()]
-                        is_echoed_block = bool(block_nonempty) and all(j in echoed_phys for j in block_nonempty)
-                        if not is_echoed_block and seqs:
-                            raw_toks = tuple(_TOKEN_RE.findall(joined[brace_off:end_off]))
-                            if raw_toks and raw_toks in getattr(seqs, 'exact_tok_set', frozenset()):
-                                is_echoed_block = True
-                        seq = obs._seq
-                        obs._seq += 1
-                        obs._record_stream_barrier(seq)
-                        obs._prev_line = None
-                        if not is_echoed_block:
-                            kind = str(obj.get('type', '')).strip().lower()
-                            if not kind.startswith('item.') and kind != 'agent_message':
-                                if kind in _FAILED_TYPES or (kind in ('', 'result') and _is_failed_envelope(obj)):
-                                    obs._record_terminal(seq, True, online_echoed=False)
-                                elif kind == 'turn.completed' or (kind == 'result' and not _is_failed_envelope(obj)):
-                                    obs._record_terminal(seq, False, online_echoed=False)
-                        idx = end_idx + 1
-                        continue
+            if single_obj is not None:
+                kind = str(single_obj.get('type', '')).strip().lower()
+                if not kind and not pure_json_stream:
+                    idx += 1
+                    continue
+                obs((ln + '\n').encode('utf-8', errors='replace'))
+                idx += 1
+                continue
+            brace_off = offsets[idx] + ln.find('{')
+            try:
+                obj, end_off = _STRICT_JSON_DECODER.raw_decode(joined, brace_off)
+            except (ValueError, TypeError, RecursionError):
+                obj = None
+            if isinstance(obj, dict):
+                span_lines = joined[brace_off:end_off].count('\n')
+                end_idx = idx + span_lines
+                tail_on_end_line = joined[end_off:offsets[end_idx] + len(lines[end_idx])]
+                if not tail_on_end_line.strip():
+                    # Check whether this multiline JSON block was echoed verbatim from the prompt.
+                    block_nonempty = [j for j in range(idx, end_idx + 1) if lines[j].strip()]
+                    is_echoed_block = bool(block_nonempty) and all(j in echoed_phys for j in block_nonempty)
+                    if not is_echoed_block and seqs:
+                        raw_toks = tuple(_TOKEN_RE.findall(joined[brace_off:end_off]))
+                        if raw_toks and raw_toks in getattr(seqs, 'exact_tok_set', frozenset()):
+                            is_echoed_block = True
+                    seq = obs._seq
+                    obs._seq += 1
+                    obs._record_stream_barrier(seq)
+                    obs._prev_line = None
+                    if not is_echoed_block:
+                        kind = str(obj.get('type', '')).strip().lower()
+                        if (kind or pure_json_stream) and not kind.startswith('item.') and kind != 'agent_message':
+                            if kind in _FAILED_TYPES or (kind in ('', 'result') and _is_failed_envelope(obj)):
+                                obs._record_terminal(seq, True, online_echoed=False)
+                            elif kind == 'turn.completed' or (kind == 'result' and not _is_failed_envelope(obj)):
+                                obs._record_terminal(seq, False, online_echoed=False)
+                    idx = end_idx + 1
+                    continue
         obs((ln + '\n').encode('utf-8', errors='replace'))
         idx += 1
     obs.finish_line()
@@ -2011,17 +2074,20 @@ def codex_exec(prompt, cwd, timeout, model=None, reasoning_effort=None, write=Fa
         if full_access:
             kw['extra_env'] = full_access_env_extra()
         result, output = run_cli('codex', args, cwd, timeout, prompt, cancel, **kw)
-        if observer is not None:
-            observer.finish_line()
-            if observer.is_terminal_failed(prompt=prompt, prompt_seqs=prompt_seqs):
-                result['ok'] = False
-        elif result['ok'] and _stdout_has_terminal_failure(output.get('stdout', ''), prompt=prompt, prompt_seqs=prompt_seqs):
-            result['ok'] = False
         with open(output_path, 'rb') as f:
             answer = f.read(MAX_OUTPUT + 1)
         if len(answer) > MAX_OUTPUT:
             result.update(ok=False, error='answer output limit exceeded')
-        result['answer'] = answer.decode('utf-8', errors='replace') if result['ok'] else ''
+        answer_text = answer[:MAX_OUTPUT].decode('utf-8', errors='replace')
+        has_prose_answer = bool(answer_text.strip()) and not answer_text.lstrip().startswith('{')
+        if observer is not None:
+            observer.finish_line()
+            if observer.is_terminal_failed(prompt=prompt, prompt_seqs=prompt_seqs):
+                result['ok'] = False
+        elif result['ok'] and _stdout_has_terminal_failure(
+                output.get('stdout', ''), prompt=prompt, prompt_seqs=prompt_seqs, allow_untyped=not has_prose_answer):
+            result['ok'] = False
+        result['answer'] = answer_text if result['ok'] else ''
         result.update(model=model, reasoning_effort=effort)
         if not full_access:
             _check_codex_sandbox(result, output, 'answer', observer.detected if observer is not None else False)
@@ -2046,13 +2112,14 @@ def codex_review_exec(cwd, timeout, target, value=None, model=None, reasoning_ef
         args += ['review', '--' + target] + ([value] if value else [])
         kw = {'on_spawn': on_spawn} if on_spawn is not None else {}
         result, output = run_cli('codex', args, cwd, timeout, cancel=cancel, **kw)
-        if result['ok'] and _stdout_has_terminal_failure(output.get('stdout', '')):
-            result['ok'] = False
         with open(output_path, 'rb') as f:
             review_bytes = f.read(MAX_OUTPUT + 1)
         if len(review_bytes) > MAX_OUTPUT:
             result.update(ok=False, error='review output limit exceeded')
         text = review_bytes[:MAX_OUTPUT].decode('utf-8', errors='replace').strip()
+        has_prose_review = bool(text) and not text.startswith('{')
+        if result['ok'] and _stdout_has_terminal_failure(output.get('stdout', ''), allow_untyped=not has_prose_review):
+            result['ok'] = False
         if not text:
             text = output['stdout'].strip()
         result['review'] = text if result['ok'] else ''
