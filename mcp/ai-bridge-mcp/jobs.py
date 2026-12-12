@@ -1477,7 +1477,7 @@ def _job_meta_valid(data):
     for key in _BOOL_RECEIPT_MARKERS:
         if key in data and type(data[key]) is not bool:
             return False
-    if st in TERMINAL | {'unsettled'} and data.get('launch_pending') is True:
+    if st in TERMINAL and data.get('launch_pending') is True:
         return False
     if data.get('timed_out') is True and (st == 'done' or data.get('ok') is True):
         return False
@@ -1506,12 +1506,12 @@ def _result_self_consistent(result_data):
         return False
     if result_data.get('launch_pending') is True:
         return False
+    if 'unsettled' in result_data and type(result_data['unsettled']) is not bool:
+        return False
     res_unsettled = result_data.get('unsettled')
-    if res_unsettled is not None and type(res_unsettled) is not bool:
+    if 'timed_out' in result_data and type(result_data['timed_out']) is not bool:
         return False
     res_timed_out = result_data.get('timed_out')
-    if res_timed_out is not None and type(res_timed_out) is not bool:
-        return False
     if (result_data.get('reconciled_crash') is True or result_data.get('settled_from_unsettled') is True):
         if rok is True or term == 'done':
             return False
@@ -2580,7 +2580,7 @@ def _parse_line_containers(line, list_stack):
     pos = 0
     col = 0
     gt = 0
-    # Step 1: Consume leading blockquotes.
+    # Step 1: Consume leading blockquotes (stopping if indentation already enters an active list at current gt).
     while pos < n:
         save_pos, save_col = pos, col
         spaces = 0
@@ -2588,7 +2588,8 @@ def _parse_line_containers(line, list_stack):
             pos += 1
             col += 1
             spaces += 1
-        if pos < n and line[pos] == '>':
+        if (pos < n and line[pos] == '>'
+                and not (list_stack and list_stack[-1][0] == gt and col >= list_stack[-1][1])):
             gt += 1
             pos += 1
             col += 1
@@ -2604,13 +2605,17 @@ def _parse_line_containers(line, list_stack):
     post_gt_pos, post_gt_col = pos, col
     ind_pos, ind_col = _leading_indent_after(line, post_gt_pos, post_gt_col)
     blank_after_gt = ind_pos == n
-    # Step 2: Update active list_stack (popping lists deeper than current gt or exceeding non-blank indent).
-    stack = [entry for entry in list_stack if entry[0] <= gt]
-    if not blank_after_gt:
-        while stack and stack[-1][0] == gt and ind_col < stack[-1][1]:
-            stack.pop()
+    # Step 2: Retain only lists at the exact current blockquote depth (a top-level `>` terminates prior lists);
+    # avoid allocating a copy on blank lines when depth matches.
+    if blank_after_gt and (not list_stack or all(e[0] == gt for e in list_stack)):
+        stack = list_stack
+    else:
+        stack = [entry for entry in list_stack if entry[0] == gt]
+        if not blank_after_gt:
+            while stack and ind_col < stack[-1][1]:
+                stack.pop()
     # Advance to innermost active list content column at this gt depth.
-    if stack and stack[-1][0] == gt and not blank_after_gt:
+    if stack and not blank_after_gt:
         pos, col = _strip_cols(line, stack[-1][1], post_gt_pos, post_gt_col)
     # Step 3: Consume any new list markers (and nested blockquotes/lists) on this line in strictly O(N) time.
     had_marker = False
@@ -3100,8 +3105,16 @@ def worker(job_id, payload, stop):
                 elif prep_gate == 'timed_out':
                     prep = {'ok': False, 'timed_out': True, 'error': 'task timed out before preparation'}
                 else:
-                    prep, _ = runner._execute(['git', *worktree.git_config_args(record['worktree_path']), 'reset', '--hard', 'HEAD'],
-                        record['worktree_path'], max(.001, deadline - time.monotonic()), prep_env, cancel=stop, on_spawn=record_cli_pid)
+                    git_cfg = worktree.git_config_args(record['worktree_path'])
+                    prep_rem = deadline - time.monotonic()
+                    if prep_rem <= 0:
+                        update(job_id, launch_pending=False)
+                        prep = {'ok': False, 'timed_out': True, 'error': 'task timed out before preparation'}
+                    else:
+                        prep, _ = runner._execute(['git', *git_cfg, 'reset', '--hard', 'HEAD'],
+                            record['worktree_path'], prep_rem, prep_env, cancel=stop, on_spawn=record_cli_pid)
+                        if prep['ok']:
+                            worktree.record_checkout_baseline(record['worktree_path'], record['base_sha'])
             if not prep['ok']:
                 result.update(prep)
             else:
@@ -3302,21 +3315,10 @@ def land_worker(job_id, payload, stop):
                             or c_snap.get('content_digest') != cand['content_digest']):
                         raise runner.BridgeError('candidate snapshot drifted before landing execution; re-review and re-approve')
 
+                # Under simultaneous exclusive leases across all candidates, one full pass (with before/after manifest
+                # branch validation) plus target-branch & active-job verification avoids redundant multi-pass disk scans.
                 for cand in cands:
                     _recheck_candidate(cand)
-                # Re-verify ALL candidates in full (A..Z) and re-check branch identities immediately before release.
-                if len(cands) > 1:
-                    for cand in cands:
-                        _recheck_candidate(cand)
-                for cand in cands:
-                    c_rec_final = worktree.owned_manifest(repo, cand['worktree_path'])
-                    if (c_rec_final.get('branch_name') != cand.get('branch_name')
-                            or c_rec_final.get('base_sha') != cand.get('base_sha')):
-                        raise runner.BridgeError('candidate identity changed before landing execution')
-                    c_dig_final = worktree.candidate_digest(cand['worktree_path'], target='base', ref=c_rec_final['base_sha'])
-                    if (c_dig_final['candidate_digest'] != cand.get('candidate_digest')
-                            or c_dig_final.get('content_digest') != cand['content_digest']):
-                        raise runner.BridgeError('candidate snapshot drifted before landing execution; re-review and re-approve')
                 if (_exact_bare_branch(repo) or 'HEAD') != data.get('branch_name'):
                     raise runner.BridgeError('target repository branch changed before landing execution')
                 overlap = active_job_for_worktree(repo, exclude_job_id=job_id)

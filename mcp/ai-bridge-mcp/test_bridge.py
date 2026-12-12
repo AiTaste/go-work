@@ -168,31 +168,33 @@ class BridgeTests(unittest.TestCase):
         json.dumps(delta, ensure_ascii=False).encode('utf-8')
 
     def test_sandbox_observer_65536_and_65537_byte_boundaries(self):
+        self.assertEqual(runner._SandboxObserver.LIMIT, 2 * 1024 * 1024)
         banner = b'sandbox: danger-full-access'
-        for size in (65536, 65537):
-            for late in (False, True):
-                with self.subTest(size=size, late=late):
-                    raw = (b' ' * size + banner if late else banner + b' ' * (size - len(banner))) + b'\n'
-                    chunks = []
-                    observer = runner._SandboxObserver(chunks.append)
-                    for offset in range(0, len(raw), 17):
-                        observer(raw[offset:offset + 17])
-                        self.assertLessEqual(len(observer.buffer), 65536)
-                    observer.finish_line()
-                    self.assertTrue(observer.detected)
-                    self.assertTrue(observer.oversized_line)
-                    self.assertEqual(b''.join(chunks), raw)
-        for raw in (b'sandbox:' + b' ' * 65537 + b'danger-full-access\n',
-                    b'{"type":"config","padding":"' + b'x' * 65537 + b'","sandbox":"danger-full-access"}\n'):
+        with mock.patch.object(runner._SandboxObserver, 'LIMIT', 65536):
+            for size in (65536, 65537):
+                for late in (False, True):
+                    with self.subTest(size=size, late=late):
+                        raw = (b' ' * size + banner if late else banner + b' ' * (size - len(banner))) + b'\n'
+                        chunks = []
+                        observer = runner._SandboxObserver(chunks.append)
+                        for offset in range(0, len(raw), 17):
+                            observer(raw[offset:offset + 17])
+                            self.assertLessEqual(len(observer.buffer), 65536)
+                        observer.finish_line()
+                        self.assertTrue(observer.detected)
+                        self.assertTrue(observer.oversized_line)
+                        self.assertEqual(b''.join(chunks), raw)
+            for raw in (b'sandbox:' + b' ' * 65537 + b'danger-full-access\n',
+                        b'{"type":"config","padding":"' + b'x' * 65537 + b'","sandbox":"danger-full-access"}\n'):
+                observer = runner._SandboxObserver(lambda data: None)
+                for offset in range(0, len(raw), 113):
+                    observer(raw[offset:offset + 113])
+                self.assertTrue(observer.detected)
             observer = runner._SandboxObserver(lambda data: None)
-            for offset in range(0, len(raw), 113):
-                observer(raw[offset:offset + 113])
+            observer(banner + b' ' * (65536 - len(banner)))
+            self.assertFalse(observer.oversized_line)
+            observer.finish_line()
             self.assertTrue(observer.detected)
-        observer = runner._SandboxObserver(lambda data: None)
-        observer(banner + b' ' * (65536 - len(banner)))
-        self.assertFalse(observer.oversized_line)
-        observer.finish_line()
-        self.assertTrue(observer.detected)
 
     def test_structured_claude_errors_clear_answer_and_classify(self):
         for payload, ok, stderr, kind in (

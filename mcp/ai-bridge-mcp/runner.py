@@ -616,8 +616,6 @@ _JSON_PROMPT_KEYS = frozenset({'prompt', 'input', 'user_prompt', 'request', 'ins
 _JSON_DIAG_KEYS = frozenset({'error', 'errors', 'message', 'detail', 'details', 'reason', 'stderr', 'status_message',
                              'error_message', 'description', 'title', 'code', 'status', 'status_code', 'http_status'})
 _HTTP_NUMERIC_KEYS = frozenset({'code', 'status', 'status_code', 'http_status'})
-_HEX_DIGITS = frozenset('0123456789abcdefABCDEF')
-_JSON_STR_STOP_RE = re.compile(r'["\\\x00-\x1f]')
 
 
 def _reject_json_constant(_value):
@@ -691,6 +689,34 @@ def _truncate_utf8(text, max_bytes):
     if len(raw) <= max_bytes:
         return raw.decode('utf-8')
     return raw[:max_bytes].decode('utf-8', errors='ignore')
+
+
+def _head_tail_utf8(text, max_bytes):
+    if max_bytes <= 0 or not text:
+        return ''
+    raw = text.encode('utf-8', errors='replace')
+    if len(raw) <= max_bytes:
+        return raw.decode('utf-8')
+    if max_bytes < 16:
+        return raw[:max_bytes].decode('utf-8', errors='ignore')
+    half = (max_bytes - 1) // 2
+    head = raw[:half].decode('utf-8', errors='ignore')
+    if head and half < len(raw) and raw[half] < 128 and (chr(raw[half]).isalnum() or chr(raw[half]) in '._-'):
+        end = len(head)
+        while end > max(0, len(head) - 64) and head[end - 1].isascii() and (head[end - 1].isalnum() or head[end - 1] in '._-'):
+            end -= 1
+        head = head[:end].rstrip()
+    tail_raw = raw[-(max_bytes - 1 - half):]
+    i = 0
+    while i < len(tail_raw) and (tail_raw[i] & 0xC0) == 0x80:
+        i += 1
+    tail = tail_raw[i:].decode('utf-8', errors='ignore')
+    cut = 0
+    while cut < min(len(tail), 64) and tail[cut].isascii() and (tail[cut].isalnum() or tail[cut] in '._-'):
+        cut += 1
+    if 0 < cut < len(tail):
+        tail = tail[cut:].lstrip()
+    return f'{head}\n{tail}' if (head and tail) else (head or tail)
 
 
 def _has_http_error_code(obj):
@@ -1305,19 +1331,16 @@ def _sandbox_config_line(line):
     return False
 
 
-_SANDBOX_FIELDS = frozenset({'sandbox', 'sandbox_mode', 'sandbox_policy'})
-# Single-source-of-truth prefilter built directly from every phrase tuple and regex used by _failure_kind().
-_OVERSIZED_DIAG_HIT_RE = re.compile(
-    r'(?i)(?:' + '|'.join(
-        [_HTTP_AUTH_STATUS_RE.pattern, _SOFT_MODEL_METADATA_RE.pattern]
-        + [p.pattern for p in _HARD_MODEL_UNAVAILABLE_RES]
-        + [p.pattern for p in _CREDENTIAL_AUTH_RES]
-        + [re.escape(w) for w in (
-            _TIMEOUT_PHRASES + _CLAUDE_SANDBOX_WORDS + _FLAG_CONFLICT_PHRASES + ('variant',)
-            + _MODEL_UNAVAILABLE_PHRASES + _AUTH_PHRASES + _NETWORK_PHRASES
-        )]
-    ) + r')'
+_OVERSIZED_ITEM_HDR_RE = re.compile(r'^\{\s*"type"\s*:\s*"(?:item\.[^"]*|agent_message)"')
+_OVERSIZED_FAIL_HDR_RE = re.compile(
+    r'^\{\s*(?:"type"\s*:\s*"(?:error|turn\.failed|response\.failed|run\.failed)"'
+    r'|"is_error"\s*:\s*(?:true|[1-9])'
+    r'|"type"\s*:\s*"result"\s*,\s*"is_error"\s*:\s*(?:true|[1-9])'
+    r'|"status"\s*:\s*"(?:error|failed|cancelled|canceled|aborted|rejected|timeout|timed_out)")',
+    re.IGNORECASE,
 )
+_OVERSIZED_SANDBOX_KEY_RE = re.compile(r'"(?:sandbox|sandbox_mode|sandbox_policy)"\s*:')
+_OVERSIZED_CR_JSON_RE = re.compile(r'\r[ \t]*\{')
 
 
 class _CrBannerScanner:
@@ -1399,586 +1422,6 @@ class _CrBannerScanner:
         self.reset()
 
 
-class _StreamingJsonMeta:
-    """Chunk-boundary-invariant, RFC-8259-strict O(1)-memory streaming JSON metadata scanner for oversized lines."""
-    MAX_DEPTH = 4096
-    STR_CAP = 256
-    MAX_SNIPPETS = 32
-    HEAD_SNIPPETS = 8
-    HTTP_CODE_LIMIT = 64
-    HOLD_BACK = 128
-
-    def __init__(self):
-        self.reset()
-
-    def reset(self):
-        self.active = False
-        self.closed_root = False
-        self.broken = False
-        # stack entries: [kind ('{'|'['), state, key_name, diag_ok_bool]
-        self.stack = []
-        self.in_str = False
-        self.escape = False
-        self.u_hex = None
-        self.str_buf = []
-        self.str_len = 0
-        self.str_truncated = False
-        self.sandbox_roll = ''
-        self.diag_win = ''
-        self.diag_tail = ''
-        # Primitive state: either keyword ('kw') or unbounded O(1)-memory RFC-8259 number DFA ('num')
-        self.prim_mode = None  # None | 'kw' | 'num'
-        self.kw_buf = ''
-        self.num_state = ''  # sign|zero|int|dot|frac|exp_sign|exp_digit|exp
-        self.num_nonzero = False
-        self.num_int_buf = ''  # first 8 digits of pure unsigned integer for HTTP status_code detection
-        self.num_pure_int = True
-        self.top_type = None
-        self.top_status = None
-        self.top_is_error = False
-        self.top_http_err = False
-        self.top_error_container_depth = None
-        self.http_codes = []
-        self.diag_snippets = []
-        self.sandbox_top_depth = None
-        self.sandbox_nested_depth = None
-        self.top_sandbox_danger = False
-        self.nested_sandbox_danger = False
-
-    def _in_direct_sandbox_val(self):
-        return (bool(self.stack) and self.stack[-1][0] == '{'
-                and self.stack[-1][1] == 'val' and (self.stack[-1][2] or '').lower() in _SANDBOX_FIELDS)
-
-    def _in_sandbox_context(self):
-        return (self.sandbox_top_depth is not None or self.sandbox_nested_depth is not None
-                or self._in_direct_sandbox_val())
-
-    def _in_diag_context(self):
-        if not self.stack:
-            return False
-        top = self.stack[-1]
-        if not top[3]:
-            return False
-        if top[0] == '[':
-            return True
-        if top[0] == '{' and top[1] == 'val':
-            key = (top[2] or '').lower()
-            if key in _JSON_PROMPT_KEYS:
-                return False
-            if len(self.stack) == 1 and key in ('type', 'status'):
-                return False
-            if key == 'type':
-                return len(self.stack) >= 2 and self.top_error_container_depth is not None
-            return key in _JSON_DIAG_KEYS or key in ('result', 'response', 'answer', 'text')
-        return False
-
-    def _push_diag_snippet(self, snip):
-        if not snip or (self.diag_snippets and self.diag_snippets[-1] == snip):
-            return
-        if len(self.diag_snippets) < self.MAX_SNIPPETS:
-            self.diag_snippets.append(snip)
-        else:
-            del self.diag_snippets[self.HEAD_SNIPPETS]
-            self.diag_snippets.append(snip)
-
-    def _mark_top_error_nonempty(self):
-        if self.top_error_container_depth is not None and len(self.stack) >= self.top_error_container_depth:
-            self.top_is_error = True
-
-    def _record_sandbox_danger(self):
-        if self.sandbox_top_depth is not None:
-            self.top_sandbox_danger = True
-        elif self.sandbox_nested_depth is not None:
-            self.nested_sandbox_danger = True
-        elif self._in_direct_sandbox_val():
-            if len(self.stack) == 1:
-                self.top_sandbox_danger = True
-            else:
-                self.nested_sandbox_danger = True
-
-    def _scan_diag_chunk(self, piece, *, final=False):
-        if piece:
-            self.diag_win += piece
-            self.diag_tail = (self.diag_tail + piece)[-256:]
-        win = self.diag_win
-        if not win:
-            return
-        safe_end = len(win) if final else (len(win) - self.HOLD_BACK)
-        if safe_end <= 0:
-            return
-        last_consumed = 0
-        for m in _OVERSIZED_DIAG_HIT_RE.finditer(win):
-            if m.end() > safe_end:
-                break
-            lo = max(0, m.start() - 96)
-            if lo > 0:
-                while lo < m.start() and (win[lo - 1].isalnum() or win[lo - 1] in '._-'):
-                    lo += 1
-            # Never slice past safe_end or mid-token so unfinished/straddling tokens (e.g. `401ms`) never become `401`.
-            hi = min(safe_end, m.end() + 160)
-            if hi < len(win):
-                while hi > m.end() and (win[hi - 1].isalnum() or win[hi - 1] in '._-'):
-                    hi -= 1
-            snip = _safe_utf8_text(win[lo:hi]).strip()
-            self._push_diag_snippet(snip)
-            last_consumed = m.end()
-        if final:
-            self.diag_win = ''
-        else:
-            keep_from = max(last_consumed, len(win) - (self.HOLD_BACK + 128))
-            self.diag_win = win[keep_from:]
-
-    def _append_str_piece(self, piece):
-        if not piece:
-            return
-        if self._in_sandbox_context():
-            win = (self.sandbox_roll + piece).lower()
-            if 'danger-full-access' in win:
-                self._record_sandbox_danger()
-            self.sandbox_roll = (self.sandbox_roll + piece)[-64:]
-        if self._in_diag_context():
-            self._scan_diag_chunk(piece, final=False)
-        if not self.str_truncated and self.str_len < self.STR_CAP:
-            room = self.STR_CAP - self.str_len
-            take = piece[:room]
-            self.str_buf.append(take)
-            self.str_len += len(take)
-            if len(piece) > room:
-                self.str_truncated = True
-        else:
-            self.str_truncated = True
-
-    def _step_number_dfa(self, ch):
-        st = self.num_state
-        if st == 'sign':
-            if ch == '0':
-                self.num_state = 'zero'
-                self.num_pure_int = False
-                return True
-            if '1' <= ch <= '9':
-                self.num_state = 'int'
-                self.num_nonzero = True
-                self.num_pure_int = False
-                return True
-            return False
-        if st == 'zero':
-            if ch == '.':
-                self.num_state = 'dot'
-                self.num_pure_int = False
-                return True
-            if ch in ('e', 'E'):
-                self.num_state = 'exp_sign'
-                self.num_pure_int = False
-                return True
-            return False
-        if st == 'int':
-            if '0' <= ch <= '9':
-                if self.num_pure_int:
-                    if len(self.num_int_buf) < 8:
-                        self.num_int_buf += ch
-                    else:
-                        self.num_pure_int = False
-                return True
-            if ch == '.':
-                self.num_state = 'dot'
-                self.num_pure_int = False
-                return True
-            if ch in ('e', 'E'):
-                self.num_state = 'exp_sign'
-                self.num_pure_int = False
-                return True
-            return False
-        if st == 'dot':
-            if '0' <= ch <= '9':
-                self.num_state = 'frac'
-                if ch != '0':
-                    self.num_nonzero = True
-                return True
-            return False
-        if st == 'frac':
-            if '0' <= ch <= '9':
-                if ch != '0':
-                    self.num_nonzero = True
-                return True
-            if ch in ('e', 'E'):
-                self.num_state = 'exp_sign'
-                return True
-            return False
-        if st == 'exp_sign':
-            if ch in ('+', '-'):
-                self.num_state = 'exp_digit'
-                return True
-            if '0' <= ch <= '9':
-                self.num_state = 'exp'
-                return True
-            return False
-        if st == 'exp_digit':
-            if '0' <= ch <= '9':
-                self.num_state = 'exp'
-                return True
-            return False
-        if st == 'exp':
-            return '0' <= ch <= '9'
-        return False
-
-    def _finish_primitive(self):
-        if self.prim_mode is None:
-            return
-        mode = self.prim_mode
-        self.prim_mode = None
-        if mode == 'kw':
-            raw = self.kw_buf
-            self.kw_buf = ''
-            if raw not in ('true', 'false', 'null'):
-                self.broken = True
-                return
-            prim_truthy = (raw == 'true')
-            pure_int_str = None
-        else:
-            st = self.num_state
-            self.num_state = ''
-            if st not in ('zero', 'int', 'frac', 'exp'):
-                self.broken = True
-                return
-            prim_truthy = self.num_nonzero
-            pure_int_str = self.num_int_buf if (self.num_pure_int and self.num_int_buf) else None
-            self.num_int_buf = ''
-            self.num_nonzero = False
-            self.num_pure_int = True
-        self._mark_top_error_nonempty()
-        if not self.stack:
-            return
-        top = self.stack[-1]
-        if top[0] == '[':
-            if top[1] not in ('val', 'val_or_end'):
-                self.broken = True
-                return
-            top[1] = 'comma_or_end'
-            return
-        if top[0] == '{':
-            if top[1] != 'val':
-                self.broken = True
-                return
-            key = (top[2] or '').lower()
-            depth = len(self.stack)
-            if depth == 1 and key in ('is_error', 'error') and prim_truthy:
-                self.top_is_error = True
-            elif top[3] and key in _HTTP_NUMERIC_KEYS and pure_int_str is not None:
-                code = int(pure_int_str)
-                is_err_code = code in (401, 403) or (key in ('status_code', 'http_status') and 400 <= code <= 599)
-                if is_err_code:
-                    if depth == 1:
-                        self.top_http_err = True
-                    if code in (401, 403) and len(self.http_codes) < self.HTTP_CODE_LIMIT:
-                        self.http_codes.append(code)
-            top[1] = 'comma_or_end'
-            top[2] = None
-
-    def _on_string_complete(self):
-        was_diag = self._in_diag_context()
-        if was_diag:
-            self._scan_diag_chunk('', final=True)
-        tail_snip = _safe_utf8_text(self.diag_tail).strip() if was_diag else ''
-        if self.str_truncated and len(self.diag_tail) == 256 and tail_snip:
-            # Drop any partial leading ASCII token sliced at the 256-char boundary so `123|401` cannot become `401`.
-            cut = 0
-            while cut < min(len(tail_snip), 64) and (tail_snip[cut].isascii() and (tail_snip[cut].isalnum() or tail_snip[cut] in '._-')):
-                cut += 1
-            if 0 < cut < len(tail_snip):
-                tail_snip = tail_snip[cut:].lstrip()
-        val = ''.join(self.str_buf)
-        trunc = self.str_truncated
-        self.str_buf.clear()
-        self.str_len = 0
-        self.str_truncated = False
-        self.sandbox_roll = ''
-        self.diag_win = ''
-        self.diag_tail = ''
-        self._mark_top_error_nonempty()
-        if not self.stack:
-            return
-        top = self.stack[-1]
-        if top[0] == '[':
-            if top[1] not in ('val', 'val_or_end'):
-                self.broken = True
-                return
-            if was_diag:
-                if not trunc and val.strip():
-                    self._push_diag_snippet(_safe_utf8_text(val).strip())
-                elif trunc and tail_snip:
-                    self._push_diag_snippet(tail_snip)
-            top[1] = 'comma_or_end'
-            return
-        if top[0] == '{':
-            if top[1] in ('key', 'key_or_end'):
-                top[2] = val if not trunc else ''
-                top[1] = 'colon'
-            elif top[1] == 'val':
-                key = (top[2] or '').lower()
-                depth = len(self.stack)
-                if depth == 1:
-                    if key == 'type' and not trunc:
-                        self.top_type = val
-                    elif key == 'status' and not trunc:
-                        self.top_status = val
-                    elif key in ('is_error', 'error') and val:
-                        self.top_is_error = True
-                if was_diag:
-                    if key == 'status' and not trunc and val.strip().lower() in _STRUCTURAL_STATUS_VALUES:
-                        pass
-                    elif key == 'type' and not trunc and val.strip().lower() in _STRUCTURAL_EVENT_TYPES:
-                        pass
-                    elif not trunc and val.strip():
-                        self._push_diag_snippet(_safe_utf8_text(val).strip())
-                    elif trunc and tail_snip:
-                        self._push_diag_snippet(tail_snip)
-                top[1] = 'comma_or_end'
-                top[2] = None
-            else:
-                self.broken = True
-
-    def feed(self, text):
-        if self.broken or not text:
-            return
-        i = 0
-        n = len(text)
-        while i < n:
-            if self.in_str:
-                if self.u_hex is not None:
-                    need = 4 - len(self.u_hex)
-                    take = text[i:i + need]
-                    for hch in take:
-                        if hch not in _HEX_DIGITS:
-                            self.broken = True
-                            return
-                    self.u_hex += take
-                    i += len(take)
-                    if len(self.u_hex) == 4:
-                        decoded = chr(int(self.u_hex, 16))
-                        self.u_hex = None
-                        self._append_str_piece(_safe_utf8_text(decoded))
-                    continue
-                if self.escape:
-                    ch = text[i]
-                    self.escape = False
-                    i += 1
-                    if ch == 'u':
-                        self.u_hex = ''
-                    elif ch in ('n', 'r', 't', '"', '\\', '/', 'b', 'f'):
-                        esc_map = {'n': '\n', 'r': '\r', 't': '\t', '"': '"', '\\': '\\', '/': '/', 'b': '\b', 'f': '\f'}
-                        self._append_str_piece(esc_map[ch])
-                    else:
-                        self.broken = True
-                        return
-                    continue
-                m = _JSON_STR_STOP_RE.search(text, i)
-                nxt = m.start() if m is not None else n
-                if nxt > i:
-                    self._append_str_piece(text[i:nxt])
-                if nxt == n:
-                    break
-                ch = text[nxt]
-                i = nxt + 1
-                if ch == '\\':
-                    self.escape = True
-                elif ch == '"':
-                    self.in_str = False
-                    self._on_string_complete()
-                    if self.broken:
-                        return
-                else:
-                    # RFC-8259 §7 forbids unescaped U+0000..U+001F control characters inside strings.
-                    self.broken = True
-                    return
-                continue
-            ch = text[i]
-            i += 1
-            if ch in ' \t\r\n':
-                self._finish_primitive()
-                if self.broken:
-                    return
-                continue
-            if self.closed_root:
-                self.broken = True
-                return
-            if ch == '"':
-                if self.prim_mode is not None or not self.active:
-                    self.broken = True
-                    return
-                if self.stack:
-                    top = self.stack[-1]
-                    if top[0] == '{' and top[1] not in ('key', 'key_or_end', 'val'):
-                        self.broken = True
-                        return
-                    if top[0] == '[' and top[1] not in ('val', 'val_or_end'):
-                        self.broken = True
-                        return
-                self.in_str = True
-                self.escape = False
-                self.u_hex = None
-                self.str_buf.clear()
-                self.str_len = 0
-                self.str_truncated = False
-                self.sandbox_roll = ''
-                self.diag_win = ''
-                self.diag_tail = ''
-                continue
-            if ch in ('{', '['):
-                if self.prim_mode is not None:
-                    self.broken = True
-                    return
-                if not self.active:
-                    if ch != '{':
-                        self.broken = True
-                        return
-                    self.active = True
-                    child_diag_ok = True
-                else:
-                    top = self.stack[-1]
-                    if top[0] == '{' and top[1] != 'val':
-                        self.broken = True
-                        return
-                    if top[0] == '[' and top[1] not in ('val', 'val_or_end'):
-                        self.broken = True
-                        return
-                    self._mark_top_error_nonempty()
-                    if top[0] == '{' and top[1] == 'val':
-                        key = (top[2] or '').lower()
-                        depth = len(self.stack)
-                        if depth == 1 and key in ('error', 'is_error') and self.top_error_container_depth is None:
-                            self.top_error_container_depth = depth + 1
-                        child_diag_ok = (top[3] and key not in _JSON_PROMPT_KEYS
-                                         and (key in _JSON_DIAG_KEYS or key in ('result', 'response', 'answer', 'text')))
-                        if key in _SANDBOX_FIELDS:
-                            if depth == 1 and self.sandbox_top_depth is None:
-                                self.sandbox_top_depth = depth + 1
-                            elif depth >= 2 and self.sandbox_nested_depth is None:
-                                self.sandbox_nested_depth = depth + 1
-                    else:
-                        child_diag_ok = top[3]
-                if len(self.stack) >= self.MAX_DEPTH:
-                    self.broken = True
-                    return
-                self.stack.append([ch, 'key_or_end' if ch == '{' else 'val_or_end', None, child_diag_ok])
-                continue
-            if ch in ('}', ']'):
-                self._finish_primitive()
-                if self.broken:
-                    return
-                expected_open = '{' if ch == '}' else '['
-                cur_d = len(self.stack)
-                if self.sandbox_top_depth is not None and cur_d <= self.sandbox_top_depth:
-                    self.sandbox_top_depth = None
-                if self.sandbox_nested_depth is not None and cur_d <= self.sandbox_nested_depth:
-                    self.sandbox_nested_depth = None
-                if self.top_error_container_depth is not None and cur_d <= self.top_error_container_depth:
-                    self.top_error_container_depth = None
-                if not self.stack:
-                    self.broken = True
-                    return
-                frame = self.stack[-1]
-                if frame[0] != expected_open or frame[1] not in ('key_or_end', 'val_or_end', 'comma_or_end'):
-                    self.broken = True
-                    return
-                self.stack.pop()
-                if not self.stack:
-                    self.closed_root = True
-                else:
-                    parent = self.stack[-1]
-                    if parent[0] == '{' and parent[1] == 'val':
-                        parent[1] = 'comma_or_end'
-                        parent[2] = None
-                    elif parent[0] == '[' and parent[1] in ('val', 'val_or_end'):
-                        parent[1] = 'comma_or_end'
-                continue
-            if ch == ':':
-                if self.prim_mode is not None or not self.stack or self.stack[-1][0] != '{' or self.stack[-1][1] != 'colon':
-                    self.broken = True
-                    return
-                self.stack[-1][1] = 'val'
-                continue
-            if ch == ',':
-                self._finish_primitive()
-                if self.broken:
-                    return
-                if not self.stack or self.stack[-1][1] != 'comma_or_end':
-                    self.broken = True
-                    return
-                if self.stack[-1][0] == '{':
-                    self.stack[-1][1] = 'key'
-                    self.stack[-1][2] = None
-                else:
-                    self.stack[-1][1] = 'val'
-                continue
-            if not self.active:
-                self.broken = True
-                return
-            if self.prim_mode is None:
-                if self.stack:
-                    top = self.stack[-1]
-                    if top[0] == '{' and top[1] != 'val':
-                        self.broken = True
-                        return
-                    if top[0] == '[' and top[1] not in ('val', 'val_or_end'):
-                        self.broken = True
-                        return
-                if ch in ('t', 'f', 'n'):
-                    self.prim_mode = 'kw'
-                    self.kw_buf = ch
-                elif ch == '-':
-                    self.prim_mode = 'num'
-                    self.num_state = 'sign'
-                    self.num_nonzero = False
-                    self.num_int_buf = ''
-                    self.num_pure_int = False
-                elif ch == '0':
-                    self.prim_mode = 'num'
-                    self.num_state = 'zero'
-                    self.num_nonzero = False
-                    self.num_int_buf = '0'
-                    self.num_pure_int = True
-                elif '1' <= ch <= '9':
-                    self.prim_mode = 'num'
-                    self.num_state = 'int'
-                    self.num_nonzero = True
-                    self.num_int_buf = ch
-                    self.num_pure_int = True
-                else:
-                    self.broken = True
-                    return
-            elif self.prim_mode == 'kw':
-                if len(self.kw_buf) >= 5:
-                    self.broken = True
-                    return
-                self.kw_buf += ch
-            else:
-                if not self._step_number_dfa(ch):
-                    self.broken = True
-                    return
-
-    def finalize(self):
-        self._finish_primitive()
-        complete = (self.active and self.closed_root and not self.broken
-                    and not self.in_str and self.prim_mode is None and self.u_hex is None)
-        t = (self.top_type or '').strip()
-        tl = t.lower()
-        sl = (self.top_status or '').strip().lower()
-        if t.startswith('item.') or t == 'agent_message':
-            return False, False, False, [], []
-        if t in ('config', 'thread.started') or t.startswith(('session.', 'config.')):
-            sandbox_detected = self.top_sandbox_danger or self.nested_sandbox_danger
-        else:
-            sandbox_detected = self.top_sandbox_danger
-        is_failed = (tl in _FAILED_TYPES) or (tl in ('', 'result') and (self.top_is_error or sl in _FAILED_STATUSES or self.top_http_err))
-        is_completed = complete and ((tl == 'turn.completed') or (tl == 'result' and not is_failed))
-        if not is_failed:
-            return sandbox_detected, False, is_completed, [], []
-        snippets = list(self.diag_snippets)
-        if sl in ('timeout', 'timed_out'):
-            snippets.append(sl)
-        return sandbox_detected, True, False, list(self.http_codes), snippets
-
-
 class _StrippedLineHasher:
     """O(1)-memory RLE streaming blake2b digest matching _line_digest(line) for arbitrarily long whitespace runs."""
     RUN_CAP = 4096
@@ -2041,7 +1484,7 @@ class _StrippedLineHasher:
 
 class _SandboxObserver:
     """Bounded stdout line observer preserving progress forwarding, sandbox checks, and turn-scoped typed diagnostics."""
-    LIMIT = 65536
+    LIMIT = 2 * 1024 * 1024
     STRUCT_DIAG_LIMIT = 8192
     PLAIN_DIAG_LIMIT = 8192
     STREAM_ECHO_LIMIT = 16384
@@ -2072,9 +1515,11 @@ class _SandboxObserver:
         self._echo_ring = []  # (seq, 16-byte blake2b digest or None sentinel) bounded O(1)-size ring
         self._online_echoed = set()  # bounded set of seqs echoed online (pruned to active min seq)
         self._prev_line = None  # (seq, 16-byte digest) for O(1)-memory online adjacent-pair echo tracking
-        self._json_meta = _StreamingJsonMeta()
-        self._cr_json_meta = _StreamingJsonMeta()
-        self._cr_json_seen_cr = False
+        self._over_roll = ''
+        self._over_tail = ''
+        self._over_cr_json = False
+        self._over_seen_sb_key = False
+        self._over_seen_danger = False
         self._utf8_decoder = codecs.getincrementaldecoder('utf-8')('replace')
         self._banner_scanner = _CrBannerScanner()
         self._line_hasher = _StrippedLineHasher()
@@ -2206,7 +1651,7 @@ class _SandboxObserver:
         if not text:
             return
         if structured:
-            piece = _truncate_utf8(text, self.STRUCT_DIAG_LIMIT)
+            piece = _head_tail_utf8(text, self.STRUCT_DIAG_LIMIT)
             if not piece:
                 return
             blen = _utf8_len(piece)
@@ -2218,7 +1663,7 @@ class _SandboxObserver:
                 self._struct_bytes -= removed_len + 1
         else:
             # Rolling newest 8 KiB tail so retired earlier-turn plaintext never starves late-turn diagnostics.
-            piece = _truncate_utf8(text, self.PLAIN_DIAG_LIMIT)
+            piece = _head_tail_utf8(text, self.PLAIN_DIAG_LIMIT)
             if not piece:
                 return
             blen = _utf8_len(piece)
@@ -2242,26 +1687,20 @@ class _SandboxObserver:
             if removed_len:
                 self._stream_bytes -= removed_len + 1
 
-    def _feed_cr_json_sandbox(self, text):
-        if not self.check_sandbox or self.detected or not text:
+    def _scan_oversized_chunk(self, text):
+        if not text:
             return
-        pos = 0
-        n = len(text)
-        while pos < n:
-            cr = text.find('\r', pos)
-            seg = text[pos:] if cr == -1 else text[pos:cr]
-            if self._cr_json_seen_cr and seg:
-                self._cr_json_meta.feed(seg)
-            if cr != -1:
-                if self._cr_json_seen_cr and self._cr_json_meta.active:
-                    if self._cr_json_meta.finalize()[0]:
-                        self.detected = True
-                        return
-                self._cr_json_meta.reset()
-                self._cr_json_seen_cr = True
-                pos = cr + 1
-            else:
-                break
+        if self.check_sandbox and not self.detected:
+            for off in range(0, len(text), 65536):
+                win = self._over_roll + text[off:off + 65536].lower()
+                if not self._over_cr_json and _OVERSIZED_CR_JSON_RE.search(win):
+                    self._over_cr_json = True
+                if not self._over_seen_sb_key and _OVERSIZED_SANDBOX_KEY_RE.search(win):
+                    self._over_seen_sb_key = True
+                if not self._over_seen_danger and 'danger-full-access' in win:
+                    self._over_seen_danger = True
+                self._over_roll = win[-64:]
+        self._over_tail = (self._over_tail + text[-2048:])[-2048:]
 
     def _inspect_line_diagnostics(self, line):
         s = _safe_utf8_text(line).strip()
@@ -2305,38 +1744,37 @@ class _SandboxObserver:
 
     def _finalize_oversized_line(self):
         tail_dec = self._utf8_decoder.decode(b'', final=True)
-        header = self.header.decode('utf-8', errors='replace')
+        header = self.header.decode('utf-8', errors='replace').lstrip()
         is_json = header.startswith('{')
         if tail_dec:
             self._line_hasher.feed(tail_dec)
+            self._scan_oversized_chunk(tail_dec)
             if self.check_sandbox:
                 self._banner_scanner.feed(tail_dec)
-                self._feed_cr_json_sandbox(tail_dec)
-            if is_json:
-                self._json_meta.feed(tail_dec)
         if self.check_sandbox:
             self._banner_scanner.finish()
             self.detected |= self._banner_scanner.detected
-            if self._cr_json_seen_cr and self._cr_json_meta.active and self._cr_json_meta.finalize()[0]:
+            if (not self.detected and (is_json or self._over_cr_json)
+                    and (self._over_cr_json or not _OVERSIZED_ITEM_HDR_RE.match(header))
+                    and self._over_seen_sb_key and self._over_seen_danger):
                 self.detected = True
         seq = self._seq
         self._seq += 1
         self._record_oversized_echo(seq, self._line_hasher.digest())
         online_echoed = seq in self._online_echoed
-        if not is_json:
-            return
-        sandbox_det, is_failed, is_completed, http_codes, diag_snippets = self._json_meta.finalize()
-        if self.check_sandbox and sandbox_det:
-            self.detected = True
-        if is_failed:
+        # Strictly fail-closed: an unparsed >LIMIT line can never emit turn completion or clear prior failure.
+        if is_json and _OVERSIZED_FAIL_HDR_RE.match(header):
             self._record_terminal(seq, True, online_echoed=online_echoed)
-        elif is_completed:
-            self._record_terminal(seq, False, online_echoed=online_echoed)
-        for code in http_codes:
-            self._record_http(seq, code, online_echoed=online_echoed)
-        if is_failed or http_codes:
-            for snippet in diag_snippets:
-                self._record_diag(seq, snippet, structured=True, online_echoed=online_echoed)
+            self._record_diag(seq, _safe_utf8_text(header), structured=True, online_echoed=online_echoed)
+            tail = _safe_utf8_text(self._over_tail).strip()
+            if len(self._over_tail) == 2048 and tail:
+                cut = 0
+                while cut < min(len(tail), 64) and tail[cut].isascii() and (tail[cut].isalnum() or tail[cut] in '._-'):
+                    cut += 1
+                if 0 < cut < len(tail):
+                    tail = tail[cut:].lstrip()
+            if tail and tail != header:
+                self._record_diag(seq, tail, structured=True, online_echoed=online_echoed)
 
     def __call__(self, data):
         start = 0
@@ -2352,7 +1790,9 @@ class _SandboxObserver:
                 start = nl + 1
                 ended = True
             if len(self.header) < 256:
-                self.header[:] = re.sub(rb'[ \t]+', b' ', bytes(self.header) + part).lstrip()[:256]
+                sample = part.lstrip(b' \t') if not self.header else part
+                if sample:
+                    self.header[:] = re.sub(rb'[ \t]+', b' ', bytes(self.header) + sample[:512]).lstrip()[:256]
             offset = 0
             if not self.skipping:
                 take = min(len(part), self.LIMIT - len(self.buffer))
@@ -2361,30 +1801,23 @@ class _SandboxObserver:
                 if take < len(part):
                     initial_text = self._utf8_decoder.decode(bytes(self.buffer), final=False)
                     self._line_hasher.feed(initial_text)
-                    header_text = self.header.decode('utf-8', errors='replace')
-                    is_json = header_text.lstrip().startswith('{')
+                    self._scan_oversized_chunk(initial_text)
                     if self.check_sandbox:
                         self._banner_scanner.feed(initial_text)
-                        self._feed_cr_json_sandbox(initial_text)
                         self.detected |= self._banner_scanner.detected
-                    if is_json:
-                        self._json_meta.feed(initial_text)
                     self.buffer[:] = self.buffer[-256:]
                     self.skipping = True
                     self.oversized_line = True
             if self.skipping:
-                is_json = self.header.decode('utf-8', errors='replace').lstrip().startswith('{')
                 while offset < len(part):
                     chunk = part[offset:offset + 32768]
                     self.buffer.extend(chunk)
                     dec = self._utf8_decoder.decode(chunk, final=False)
                     self._line_hasher.feed(dec)
+                    self._scan_oversized_chunk(dec)
                     if self.check_sandbox:
                         self._banner_scanner.feed(dec)
-                        self._feed_cr_json_sandbox(dec)
                         self.detected |= self._banner_scanner.detected
-                    if is_json:
-                        self._json_meta.feed(dec)
                     self.buffer[:] = self.buffer[-256:]
                     offset += len(chunk)
             if ended:
@@ -2411,9 +1844,11 @@ class _SandboxObserver:
             self.buffer.clear()
             self.header.clear()
             self.skipping = False
-            self._json_meta.reset()
-            self._cr_json_meta.reset()
-            self._cr_json_seen_cr = False
+            self._over_roll = ''
+            self._over_tail = ''
+            self._over_cr_json = False
+            self._over_seen_sb_key = False
+            self._over_seen_danger = False
             self._utf8_decoder.reset()
             self._banner_scanner.reset()
             self._line_hasher.reset()

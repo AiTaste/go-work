@@ -812,9 +812,35 @@ def _hash_untracked_entry(root_path, rel_bytes, hasher, budget):
         os.close(dfd)
 
 
-def _base_tree_raw_drifts(root, base_sha, base_raw=None):
-    """Detect any tracked working-tree byte/mode/type drift vs base_sha bypassing Git text/stat normalization."""
+def _load_checkout_raw_digests(root, base_sha):
+    """Read-only lookup of clean checkout raw fingerprints from an owned manifest (zero writes)."""
+    try:
+        mp = manifest_path(Path(root).resolve(), create=False)
+        if mp is None or not mp.exists() or mp.is_symlink():
+            return {}
+        rec = read_state_json(mp)
+        if not isinstance(rec, dict) or rec.get('base_sha') != base_sha:
+            return {}
+        raw = rec.get('checkout_raw_digests')
+        return raw if isinstance(raw, dict) else {}
+    except Exception:
+        return {}
+
+
+def _base_tree_raw_drifts(root, base_sha, base_raw=None, *, baseline_digests=None, capture_digests=False):
+    """Detect any tracked working-tree byte/mode/type drift vs base_sha bypassing Git text/stat normalization.
+
+    Files whose clean checkout bytes differ from base_sha's blob solely due to Git checkout filters
+    (e.g. `*.bat text eol=crlf`) are matched against `checkout_raw_digests` recorded at clean checkout so
+    untouched files never fail scope while any subsequent byte/mode edit is still caught.
+    """
     raw = _git_bytes(root, ['ls-tree', '-r', '-z', base_sha], timeout=15) if base_raw is None else base_raw
+    if capture_digests:
+        baseline = {}
+        captured = {}
+    else:
+        baseline = _load_checkout_raw_digests(root, base_sha) if baseline_digests is None else baseline_digests
+        captured = None
     drifts = set()
     root_path = Path(root)
     scan_bytes = 0
@@ -858,8 +884,11 @@ def _base_tree_raw_drifts(root, base_sha, base_raw=None):
                 if blob_sha != oid_b:
                     drifts.add(rel)
             elif stat.S_ISREG(st.st_mode):
-                want_mode = b'100755' if (st.st_mode & 0o100) else b'100644'
-                if mode_b != want_mode:
+                exec_bit = '1' if (st.st_mode & 0o100) else '0'
+                want_mode = b'100755' if exec_bit == '1' else b'100644'
+                rel_key = encode_path_json(rel) if (capture_digests or baseline) else None
+                expected_fp = baseline.get(rel_key) if rel_key is not None else None
+                if mode_b != want_mode and expected_fp is None and not capture_digests:
                     drifts.add(rel)
                     continue
                 fd = os.open(leaf, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK, dir_fd=dfd)
@@ -868,9 +897,12 @@ def _base_tree_raw_drifts(root, base_sha, base_raw=None):
                     if not stat.S_ISREG(fst.st_mode):
                         drifts.add(rel)
                         continue
+                    f_exec = '1' if (fst.st_mode & 0o100) else '0'
+                    f_mode = b'100755' if f_exec == '1' else b'100644'
                     if fst.st_size > MAX_RAW_MANIFEST_BYTES - scan_bytes:
                         raise BridgeError('repository exceeds maximum tracked byte budget for raw content verification')
                     sh = hashlib.sha1(b'blob %d\x00' % fst.st_size)
+                    sh256 = hashlib.sha256() if (capture_digests or expected_fp is not None) else None
                     read_len = 0
                     while True:
                         chunk = os.read(fd, 65536)
@@ -881,7 +913,16 @@ def _base_tree_raw_drifts(root, base_sha, base_raw=None):
                         if scan_bytes > MAX_RAW_MANIFEST_BYTES:
                             raise BridgeError('repository exceeds maximum tracked byte budget for raw content verification')
                         sh.update(chunk)
-                    if read_len != fst.st_size or sh.hexdigest().encode('ascii') != oid_b:
+                        if sh256 is not None:
+                            sh256.update(chunk)
+                    blob_diff = (read_len != fst.st_size or sh.hexdigest().encode('ascii') != oid_b or mode_b != f_mode)
+                    if capture_digests:
+                        if blob_diff and read_len == fst.st_size:
+                            captured[rel_key] = f_exec + ':' + sh256.hexdigest()
+                    elif expected_fp is not None:
+                        if read_len != fst.st_size or (f_exec + ':' + sh256.hexdigest()) != expected_fp:
+                            drifts.add(rel)
+                    elif blob_diff:
                         drifts.add(rel)
                 finally:
                     os.close(fd)
@@ -891,7 +932,23 @@ def _base_tree_raw_drifts(root, base_sha, base_raw=None):
             raise BridgeError('path changed or inaccessible during content digest')
         finally:
             os.close(dfd)
-    return drifts
+    return captured if capture_digests else drifts
+
+
+def record_checkout_baseline(worktree_path, base_sha):
+    """Persist clean-checkout raw fingerprints (e.g. eol=crlf files) into the owned manifest right after reset."""
+    path = Path(worktree_path).resolve()
+    mp = manifest_path(path, create=False)
+    if mp is None or not mp.exists() or mp.is_symlink():
+        return
+    rec = read_state_json(mp)
+    if not isinstance(rec, dict) or rec.get('base_sha') != base_sha:
+        return
+    captured = _base_tree_raw_drifts(path, base_sha, capture_digests=True)
+    if not captured:
+        return
+    rec['checkout_raw_digests'] = captured
+    _write_manifest(mp, rec)
 
 
 def _compute_content_digest(root, base_sha, *, prechecked=False, untracked=None, base_raw=None):
@@ -1886,6 +1943,9 @@ def create(repo_path, base_ref='HEAD', branch_name=None, worktree_root=None, che
         git(repo, 'worktree', 'add', '--no-checkout', '-b', name, str(path), base_sha)
         if checkout:
             git(str(path), 'reset', '--hard', 'HEAD')
+            captured = _base_tree_raw_drifts(path, base_sha, capture_digests=True)
+            if captured:
+                record['checkout_raw_digests'] = captured
     except Exception:
         record['state'] = 'create_failed'
         mp.write_bytes(_encode_manifest(record))

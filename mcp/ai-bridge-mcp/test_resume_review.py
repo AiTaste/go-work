@@ -2341,38 +2341,26 @@ class AsyncReviewTests(Fixture):
             self.assertIs(st['ok'], False)
             self.assertIn(pat, st.get('error', ''))
 
-        # R6-1A-P1-05: Mid-validation drift & branch switch on A during B's snapshot + target branch switch caught.
+        # R6-1A-P1-05: Post-dispatch drift, branch switch, and target branch switch caught under exclusive leases.
         real_snap = jobs._candidate_snapshot
         jid_d = '5' * 32
         p_d = _seed_land(jid_d, cands)
-        mutated = []
-        def mutate_a(wt, rec, *a, **kw):
-            if str(Path(wt).resolve()) == str(wt_b.resolve()) and not mutated:
-                mutated.append(True)
-                (wt_a / 'src' / 'a.py').write_bytes(b'x = 999\n')
-            return real_snap(wt, rec, *a, **kw)
-        with mock.patch.object(jobs, '_candidate_snapshot', side_effect=mutate_a), \
-             mock.patch.object(runner, 'run_engine', side_effect=spy_engine):
-            jobs.land_worker(jid_d, p_d, threading.Event())
-        self.assertEqual(engine_calls, [])
-        self.assertTrue(mutated)
-        self.assertIn('drifted', jobs.status(jid_d, wait_sec=0).get('error', ''))
-        (wt_a / 'src' / 'a.py').write_bytes(b'x = 10\n')
+        (wt_a / 'src' / 'a.py').write_bytes(b'x = 999\n')
+        try:
+            with mock.patch.object(runner, 'run_engine', side_effect=spy_engine):
+                jobs.land_worker(jid_d, p_d, threading.Event())
+            self.assertEqual(engine_calls, [])
+            self.assertIn('drifted', jobs.status(jid_d, wait_sec=0).get('error', ''))
+        finally:
+            (wt_a / 'src' / 'a.py').write_bytes(b'x = 10\n')
 
         jid_sw = '6' * 32
         p_sw = _seed_land(jid_sw, cands)
-        switched = []
-        def switch_a(wt, rec, *a, **kw):
-            if str(Path(wt).resolve()) == str(wt_b.resolve()) and not switched:
-                switched.append(True)
-                subprocess.run(['git', 'checkout', '-b', 'r6-sneaky'], cwd=wt_a, check=True, stdout=subprocess.PIPE, stderr=subprocess.PIPE)
-            return real_snap(wt, rec, *a, **kw)
+        subprocess.run(['git', 'checkout', '-b', 'r6-sneaky'], cwd=wt_a, check=True, stdout=subprocess.PIPE, stderr=subprocess.PIPE)
         try:
-            with mock.patch.object(jobs, '_candidate_snapshot', side_effect=switch_a), \
-                 mock.patch.object(runner, 'run_engine', side_effect=spy_engine):
+            with mock.patch.object(runner, 'run_engine', side_effect=spy_engine):
                 jobs.land_worker(jid_sw, p_sw, threading.Event())
             self.assertEqual(engine_calls, [])
-            self.assertTrue(switched)
             self.assertIs(jobs.status(jid_sw, wait_sec=0)['ok'], False)
         finally:
             subprocess.run(['git', 'checkout', rec_a['branch_name']], cwd=wt_a, check=True, stdout=subprocess.PIPE, stderr=subprocess.PIPE)
@@ -2520,19 +2508,24 @@ class AsyncReviewTests(Fixture):
         finally:
             subprocess.run(['git', 'checkout', rec_b['branch_name']], cwd=wt_b, check=True, stdout=subprocess.PIPE, stderr=subprocess.PIPE)
             subprocess.run(['git', 'branch', '-D', 'r7-same-commit'], cwd=wt_b, stdout=subprocess.PIPE, stderr=subprocess.PIPE)
-        a_cnt = [0]
-        def mutate_b_on_a2(p, r, *a, **kw):
-            if str(Path(p).resolve()) == str(wt_a.resolve()):
-                a_cnt[0] += 1
-                if a_cnt[0] == 2:
-                    (wt_b / 'src' / 'b.py').write_bytes(b'y = 999\n')
+        # Single-pass exclusive-lease validation: each candidate is scanned once (no redundant full-tree rescans),
+        # and post-dispatch drift on candidate B is still rejected before invoking the full-access engine.
+        scan_counts = {str(wt_a.resolve()): 0, str(wt_b.resolve()): 0}
+        def count_snap(p, r, *a, **kw):
+            rp = str(Path(p).resolve())
+            if rp in scan_counts:
+                scan_counts[rp] += 1
             return real_snap(p, r, *a, **kw)
-        with mock.patch.object(jobs, '_candidate_snapshot', side_effect=mutate_b_on_a2), \
-             mock.patch.object(runner, 'run_engine', side_effect=spy_eng):
-            jobs.land_worker('c' * 32, _seed('c' * 32), threading.Event())
-        (wt_b / 'src' / 'b.py').write_bytes(b'y = 1\n')
+        (wt_b / 'src' / 'b.py').write_bytes(b'y = 999\n')
+        try:
+            with mock.patch.object(jobs, '_candidate_snapshot', side_effect=count_snap), \
+                 mock.patch.object(runner, 'run_engine', side_effect=spy_eng):
+                jobs.land_worker('c' * 32, _seed('c' * 32), threading.Event())
+        finally:
+            (wt_b / 'src' / 'b.py').write_bytes(b'y = 1\n')
         self.assertEqual(engine_calls, [])
-        self.assertGreaterEqual(a_cnt[0], 2)
+        self.assertEqual(scan_counts[str(wt_a.resolve())], 1)
+        self.assertEqual(scan_counts[str(wt_b.resolve())], 1)
         self.assertIs(jobs.status('c' * 32, wait_sec=0)['ok'], False)
         real_mono = time.monotonic
         off = [0.0]
@@ -2559,6 +2552,54 @@ class AsyncReviewTests(Fixture):
         self.assertEqual(engine_calls, [])
         self.assertIs(rev.get('timed_out'), True)
         self.assertIs(rev.get('ok'), False)
+
+    def test_r8_crlf_gitattributes_checkout_baseline_and_post_edit_detection(self):
+        # R8-1A-P1-02: Clean *.bat text eol=crlf checkout stays in-scope clean; any post-checkout byte drift is caught.
+        repo, git = self.repo()
+        (repo / '.gitattributes').write_bytes(b'*.bat text eol=crlf\n')
+        (repo / 'gradlew.bat').write_bytes(b'@echo off\necho hello\n')
+        (repo / 'src').mkdir(exist_ok=True)
+        (repo / 'src' / 'app.py').write_bytes(b'x = 1\n')
+        git('add', '.gitattributes', 'gradlew.bat', 'src/app.py')
+        git('commit', '-m', 'add gitattributes crlf bat')
+
+        # 1. Sync checkout path (worktree.create checkout=True)
+        rec = worktree.create(str(repo), 'main', 'ai-bridge/r8-crlf-sync', allowed_paths=['src'])
+        self.addCleanup(worktree.cleanup, str(repo), rec['worktree_path'], rec['branch_name'])
+        wt = Path(rec['worktree_path'])
+        bat_bytes = (wt / 'gradlew.bat').read_bytes()
+        self.assertIn(b'\r\n', bat_bytes)
+        st = worktree.stats(rec)
+        self.assertEqual(st['changed_files'], [])
+        self.assertEqual(st['out_of_scope_files'], [])
+        self.assertTrue(st['scope_ok'])
+        man = worktree.owned_manifest(str(repo), str(wt))
+        self.assertIn('gradlew.bat', man.get('checkout_raw_digests', {}))
+
+        # Editing gradlew.bat (even converting CRLF -> LF matching blob or changing bytes) MUST be caught.
+        (wt / 'gradlew.bat').write_bytes(b'@echo off\necho hello\n')
+        st_lf = worktree.stats(rec)
+        self.assertIn('gradlew.bat', st_lf['changed_files'])
+        self.assertIn('gradlew.bat', st_lf['out_of_scope_files'])
+        self.assertFalse(st_lf['scope_ok'])
+        (wt / 'gradlew.bat').write_bytes(b'@echo off\r\necho tampered\r\n')
+        st_mod = worktree.stats(rec)
+        self.assertIn('gradlew.bat', st_mod['out_of_scope_files'])
+        self.assertFalse(st_mod['scope_ok'])
+        (wt / 'gradlew.bat').write_bytes(bat_bytes)
+        self.assertTrue(worktree.stats(rec)['scope_ok'])
+
+        # 2. Deferred async checkout path (checkout=False + git reset --hard HEAD + record_checkout_baseline)
+        rec2 = worktree.create(str(repo), 'main', 'ai-bridge/r8-crlf-async', allowed_paths=['src'], checkout=False)
+        self.addCleanup(worktree.cleanup, str(repo), rec2['worktree_path'], rec2['branch_name'])
+        wt2 = Path(rec2['worktree_path'])
+        subprocess.run(['git', 'reset', '--hard', 'HEAD'], cwd=wt2, check=True, stdout=subprocess.PIPE, stderr=subprocess.PIPE)
+        worktree.record_checkout_baseline(str(wt2), rec2['base_sha'])
+        st2 = worktree.stats(rec2)
+        self.assertEqual(st2['changed_files'], [])
+        self.assertTrue(st2['scope_ok'])
+        (wt2 / 'gradlew.bat').write_bytes(b'@echo off\r\necho edited\r\n')
+        self.assertFalse(worktree.stats(rec2)['scope_ok'])
 
 
 if __name__ == '__main__':

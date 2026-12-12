@@ -614,21 +614,21 @@ class DiagnosticTests(unittest.TestCase):
         obs_c = runner._SandboxObserver(lambda _b: None)
         obs_c(('{"type":"config","sandbox":"' + ('a' * 70000) + 'danger-full-access"}\n').encode('utf-8'))
         self.assertTrue(obs_c.detected)
-        # R5-1B-P1-05 & P1-06: Oversized error:{} / is_error:1 / item.* / prompt skip / late error message beyond char 300.
-        m_ok = runner._StreamingJsonMeta()
-        m_ok.feed('{"type":"result","error":{},"is_error":{},"padding":"' + ('x' * 70000) + '"}')
-        self.assertEqual(m_ok.finalize(), (False, False, True, [], []))
-        m_item = runner._StreamingJsonMeta()
-        m_item.feed('{"type":"item.completed","error":{"status":401,"message":"unauthorized"},"padding":"' + ('x' * 70000) + '"}')
-        self.assertEqual(m_item.finalize(), (False, False, False, [], []))
-        m_err = runner._StreamingJsonMeta()
-        m_err.feed('{"type":"result","is_error":1,"prompt":{"message":"401 unauthorized","status":401},'
-                   '"error":{"message":"timed out"},"padding":"' + ('x' * 70000) + '"}')
-        _, is_f, is_c, hc, ds = m_err.finalize()
-        self.assertTrue(is_f)
-        self.assertFalse(is_c)
-        self.assertEqual(hc, [])
-        self.assertTrue(any('timed out' in s for s in ds))
+        # R5-1B-P1-05 & P1-06: Large (70 KiB) error:{} / is_error:1 / item.* / prompt skip / late error message.
+        obs_ok = runner._SandboxObserver(lambda _b: None)
+        obs_ok(('{"type":"result","error":{},"is_error":{},"padding":"' + ('x' * 70000) + '"}\n').encode('utf-8'))
+        self.assertFalse(obs_ok.detected)
+        self.assertFalse(obs_ok.is_terminal_failed())
+        obs_item = runner._SandboxObserver(lambda _b: None)
+        obs_item(('{"type":"item.completed","error":{"status":401,"message":"unauthorized"},"padding":"' + ('x' * 70000) + '"}\n').encode('utf-8'))
+        self.assertFalse(obs_item.detected)
+        self.assertFalse(obs_item.is_terminal_failed())
+        self.assertEqual(obs_item.extract_diagnostics(), ([], []))
+        obs_err = runner._SandboxObserver(lambda _b: None)
+        obs_err(('{"type":"result","is_error":1,"prompt":{"message":"401 unauthorized","status":401},'
+                 '"error":{"message":"timed out"},"padding":"' + ('x' * 70000) + '"}\n').encode('utf-8'))
+        self.assertTrue(obs_err.is_terminal_failed())
+        self.assertEqual(runner._failure_kind('codex', {'ok': False}, {'stdout': '', 'stderr': ''}, observer=obs_err), 'timeout')
         obs_late = runner._SandboxObserver(lambda _b: None)
         late_json = json.dumps({
             'type': 'result', 'is_error': True, 'padding': 'model ' * 12000,
@@ -707,9 +707,9 @@ class DiagnosticTests(unittest.TestCase):
         self.assertIn('read-only', seen_args[0][1])
         self.assertEqual(seen_args[0][2], 30)
         # R5-1B-P1-13: Bounded http_codes & terminal_transitions under high event volume.
-        m_cap = runner._StreamingJsonMeta()
-        m_cap.feed('{"type":"error","errors":[' + ','.join('{"status":401}' for _ in range(200)) + ']}')
-        self.assertEqual(len(m_cap.http_codes), runner._StreamingJsonMeta.HTTP_CODE_LIMIT)
+        obs_h = runner._SandboxObserver(lambda _b: None)
+        obs_h(('{"type":"error","errors":[' + ','.join('{"status":401}' for _ in range(200)) + ']}\n').encode('utf-8'))
+        self.assertEqual(len(obs_h._http_entries), runner._SandboxObserver.HTTP_CODE_LIMIT)
         obs_cap = runner._SandboxObserver(lambda _b: None)
         for _ in range(400):
             obs_cap(b'{"type":"turn.failed"}\n{"type":"turn.completed"}\n')
@@ -1008,6 +1008,71 @@ class DiagnosticTests(unittest.TestCase):
         obs_to2(b'{"type":"result","status":"TIMED_OUT"}\n')
         obs_to2.finish_line()
         self.assertEqual(_obs_kind(obs_to2, 'do task', seqs_to2), 'timeout')
+
+    def test_r8_oversized_above_limit_fail_closed_fallback(self):
+        """Lines exceeding _SandboxObserver.LIMIT (2 MiB prod; patched to 64 KiB here) stay strictly fail-closed."""
+        X = 'x' * 70000
+        F = '{"type":"turn.failed","status_code":401}'
+        D = '{"type":"turn.completed"}'
+        C = server.CONTRACT
+        with mock.patch.object(runner._SandboxObserver, 'LIMIT', 65536):
+            # 1. Unparsed >LIMIT turn.completed NEVER clears an earlier genuine failure.
+            obs = runner._SandboxObserver(lambda _b: None)
+            obs((F + '\n{"type":"turn.completed","pad":"' + X + '"}\n').encode('utf-8'))
+            obs.finish_line()
+            self.assertTrue(obs.oversized_line)
+            self.assertTrue(obs.is_terminal_failed())
+
+            # 2. >LIMIT turn.failed preserves terminal failure & auth classification from header or tail.
+            for line in (
+                '{"type":"turn.failed","message":"HTTP 401 Unauthorized","pad":"' + X + '"}\n',
+                '{"type":"turn.failed","pad":"' + X + '","message":"HTTP 401 Unauthorized"}\n',
+            ):
+                obs_f = runner._SandboxObserver(lambda _b: None)
+                obs_f(line.encode('utf-8'))
+                obs_f.finish_line()
+                self.assertTrue(obs_f.oversized_line)
+                self.assertTrue(obs_f.is_terminal_failed())
+                self.assertEqual(runner._failure_kind('codex', {'ok': False}, {'stdout': '', 'stderr': ''}, observer=obs_f), 'auth')
+
+            # 3. >LIMIT sandbox downgrade detected (JSON, CR-JSON, CR-banner), while item.* prose / non-contiguous / mid-line stay clean.
+            for bad in (
+                '{"type":"config","pad":"' + X + '","sandbox":"danger-full-access"}\n',
+                '{"type":"session.configured","pad":"' + X + '","sandbox_policy":{"mode":"danger-full-access"}}\n',
+                'spinner\r{"type":"config","sandbox":"danger-full-access","pad":"' + X + '"}\n',
+                '{"pad":"' + X + '"}\rsandbox: danger-full-access\n',
+            ):
+                obs_b = runner._SandboxObserver(lambda _b: None)
+                obs_b(bad.encode('utf-8'))
+                obs_b.finish_line()
+                self.assertTrue(obs_b.oversized_line)
+                self.assertTrue(obs_b.detected, bad[:40])
+            for safe in (
+                '{"type":"item.completed","item":{"text":"' + X + ' \\"sandbox_policy\\": \\"danger-full-access\\""}}\n',
+                '{"type":"config","sandbox":"danger-' + X + 'full-access"}\n',
+                ('x' * 70000) + 'sandbox: danger-full-access...\n',
+            ):
+                obs_s = runner._SandboxObserver(lambda _b: None)
+                obs_s(safe.encode('utf-8'))
+                obs_s.finish_line()
+                self.assertTrue(obs_s.oversized_line)
+                self.assertFalse(obs_s.detected, safe[:40])
+
+            # 4. >LIMIT _StrippedLineHasher echo digest + trailing spaces preserves adjacent echo & does not bridge.
+            big_item = '{"type":"item.completed","text":"' + X + '"}'
+            p_ws = C + '\n' + big_item + '\n' + D + '\nEnd.'
+            seqs_ws = runner._prompt_token_sequences(p_ws)
+            obs_ws = runner._SandboxObserver(lambda _b: None, prompt_seqs=seqs_ws)
+            obs_ws((F + '\n' + big_item + (' ' * 4096) + '\n' + D + '\n' + ('pad\n' * 5000)).encode('utf-8'))
+            obs_ws.finish_line()
+            self.assertTrue(obs_ws.oversized_line)
+            self.assertTrue(obs_ws.is_terminal_failed(prompt=p_ws, prompt_seqs=seqs_ws))
+
+            # 5. >LIMIT tail drops partial leading ASCII token so `123401` / `401ms` never fabricates auth.
+            obs_tok = runner._SandboxObserver(lambda _b: None)
+            obs_tok(('{"type":"turn.failed","pad":"' + X + '","message":"fault after 401ms"}\n').encode('utf-8'))
+            obs_tok.finish_line()
+            self.assertEqual(runner._failure_kind('codex', {'ok': False}, {'stdout': '', 'stderr': ''}, observer=obs_tok), 'cli-error')
 
 
 if __name__ == '__main__':

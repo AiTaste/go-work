@@ -1709,6 +1709,51 @@ else:
                                                   {'ok': False, 'terminal_status': 'timed_out', 'timed_out': False}))
         self.assertFalse(jobs._result_self_consistent({'ok': True, 'terminal_status': ['done']}))
 
+    def test_r8_blockquote_after_list_receipt_validation_and_byte_budget(self):
+        fields = '\n'.join(f'{k}: ok' for k in server.RECEIPT_FIELDS)
+        # R8-1A-P1-01: Top-level blockquote after a list terminates list context; unclosed fenced receipt fails closed.
+        trapped = '- checks completed\n\n> Diagnostic example\n\n  ~~~text\n' + fields + '\n'
+        self.assertIs(jobs.parse_host_receipt(trapped, server.RECEIPT_FIELDS)['receipt_valid'], False)
+        nested_indented = '- item\n  > quoted\n\n  ~~~\n' + '\n'.join('  ' + ln for ln in fields.splitlines()) + '\n'
+        self.assertIs(jobs.parse_host_receipt(nested_indented, server.RECEIPT_FIELDS)['receipt_valid'], False)
+        nested_then_top_gt = '- item\n  > quoted\n\n> top quote\n\n  ~~~\n' + fields + '\n'
+        self.assertIs(jobs.parse_host_receipt(nested_then_top_gt, server.RECEIPT_FIELDS)['receipt_valid'], False)
+        nested_closed_by_dedent = '- item\n  > quoted\n\n  ~~~\n' + fields + '\n'
+        self.assertIs(jobs.parse_host_receipt(nested_closed_by_dedent, server.RECEIPT_FIELDS)['receipt_valid'], True)
+        valid_after_closed = '- checks completed\n\n> Diagnostic example\n\n  ~~~text\n  sample\n  ~~~\n\n' + fields + '\n'
+        self.assertIs(jobs.parse_host_receipt(valid_after_closed, server.RECEIPT_FIELDS)['receipt_valid'], True)
+
+        # R8-1A-P2-01 & P2-02: Legitimate unsettled+launch_pending allowed; explicit null unsettled/timed_out rejected.
+        unsettled_meta = {'job_id': 'a' * 32, 'status': 'unsettled', 'ok': False, 'launch_pending': True,
+                          'engine': 'codex', 'mode': 'task', 'pid': os.getpid()}
+        self.assertTrue(jobs._job_meta_valid(unsettled_meta))
+        self.assertFalse(jobs._job_meta_valid(dict(unsettled_meta, status='failed')))
+        self.assertFalse(jobs._result_self_consistent({'ok': False, 'unsettled': None}))
+        self.assertFalse(jobs._result_self_consistent({'ok': False, 'timed_out': None}))
+
+        # R8-1A-P2-04: True aggregate byte-budget enforcement (both patched cap on multi-field shrinker and real 1 MiB cap).
+        heavy_raw = {
+            'ok': True,
+            'terminal_status': 'done',
+            'review': '中' * 65536,  # ~196 KiB UTF-8, fits 65536 char cap alone
+            'summary': '文' * 7500,  # ~22.5 KiB UTF-8
+            'changed_files': [f'pkg/mod_{i:03d}/' + ('a' * 200) + '.py' for i in range(200)],
+            'allowed_paths': [f'pkg/mod_{i:03d}/' + ('b' * 200) + '.py' for i in range(200)],
+        }
+        with mock.patch.object(jobs, 'MAX_RESULT_BYTES', 16384):
+            with mock.patch.object(jobs, '_enforce_result_byte_budget', side_effect=lambda x: x):
+                unbudgeted = jobs.compact_result(heavy_raw)
+            self.assertGreater(len(json.dumps(unbudgeted, ensure_ascii=False).encode('utf-8')), 16384)
+            budgeted = jobs.compact_result(heavy_raw)
+            self.assertLessEqual(len(json.dumps(budgeted, ensure_ascii=False).encode('utf-8')), 16384)
+            self.assertTrue(budgeted.get('changed_files_truncated'))
+            self.assertTrue(budgeted.get('allowed_paths_truncated'))
+            self.assertEqual(budgeted.get('allowed_paths_count'), 200)
+            self.assertTrue(budgeted.get('review_truncated'))
+        huge_unpatched = dict(heavy_raw, authorized_actions=['x' * 50000 for _ in range(30)])
+        bounded_real = jobs.compact_result(huge_unpatched)
+        self.assertLessEqual(len(json.dumps(bounded_real, ensure_ascii=False).encode('utf-8')), jobs.MAX_RESULT_BYTES)
+
 
 if __name__ == '__main__':
     unittest.main()
