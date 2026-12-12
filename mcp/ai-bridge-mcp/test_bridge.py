@@ -507,7 +507,9 @@ class BridgeTests(unittest.TestCase):
                 self.assertEqual(len(specs), count)
                 status = next(t for t in specs if t['name'] == 'workspace_status')
                 self.assertTrue(status['annotations']['readOnlyHint'])
-                self.assertEqual(status['inputSchema']['properties'], {'repo_path': server.PATH_PROP})
+                self.assertEqual(set(status['inputSchema']['properties']), {'repo_path', 'lock_owner_token'})
+                self.assertEqual(status['inputSchema']['properties']['repo_path'], server.PATH_PROP)
+                self.assertEqual(status['inputSchema']['properties']['lock_owner_token']['type'], 'string')
                 self.assertEqual(status['inputSchema']['required'], ['repo_path'])
         for spec in server.TOOLS:
             p = spec['inputSchema']['properties']
@@ -1012,15 +1014,20 @@ class BridgeTests(unittest.TestCase):
             resp = json.loads(sink.getvalue())
             self.assertEqual(resp['id'], 10)
             self.assertEqual(resp['error']['code'], -32000)
-        # 2. Metadata failure during initialize returns JSON-RPC error instead of crashing.
+        # 2. Unsafe state directory (symlink) during initialize returns JSON-RPC error without creating state or crashing.
         sink2 = io.BytesIO()
         s2 = server.Server('codex', server.Transport(io.BytesIO(), sink2))
-        with mock.patch.object(runner, 'metadata', side_effect=runner.BridgeError('symlink state dir')):
+        outside = self.root / 'outside-state'
+        outside.mkdir()
+        bad_state = self.root / 'bad-state'
+        bad_state.symlink_to(outside)
+        with mock.patch.object(runner, 'STATE', bad_state):
             s2.dispatch({'jsonrpc': '2.0', 'id': 11, 'method': 'initialize', 'params': {'protocolVersion': '2025-11-25'}})
         resp2 = json.loads(sink2.getvalue())
         self.assertEqual(resp2['id'], 11)
         self.assertEqual(resp2['error']['code'], -32000)
         self.assertFalse(s2.initialized)
+        self.assertEqual(list(outside.iterdir()), [])
         # 3. Metadata failure inside call() still sends the tool reply so client never hangs.
         sink3 = io.BytesIO()
         s3 = server.Server('codex', server.Transport(io.BytesIO(), sink3))

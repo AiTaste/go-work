@@ -13,7 +13,7 @@ Avoid four common failures.
 3. Check business readiness after restart. PID liveness alone is insufficient.
 4. Set the outer wrapper timeout strictly above the inner SSH/HTTP `ConnectTimeout`, preferably by at least 5s.
 
-For a proven harness defect before any remote side effect, save the first failure, fix only the harness, rerun that gate **once** and record `harness_fixes`. Preserve candidates and tests. After side effects only the narrow exception in §3 applies.
+Apply the bounded one-time pre-side-effect harness fix in [host-local.md](./host-local.md) §1 (`harness_fixes`, preserving candidates and tests). After remote side effects only the narrow exception in §3 applies.
 
 ## 2. Smoke Before Scale & Real-Target Acceptance
 
@@ -32,9 +32,9 @@ Register cleanup in `trap`/`finally` **before** opening debug ports, changing qu
 
 **Bounded Post-Restore Read-Only Harness Fix** applies only if all remote side effects are already cleanly restored, all core health assertions pass (alive, zero crashes/restarts, version/config fingerprint, ports/FDs/quotas at baseline, auth/signature health), and evidence isolates the final read-only verification script as the sole defect. Save the original log, correct only that script once and rerun read-only verification with zero remote writes. Record `harness_fixes` and finish local cleanup and receipts. Preserve genuine rollback or failure outcomes. Never hide uncertain health or restoration and never edit tracked scripts in verify.
 
-## 4. Anti-Thrash Circuit Breaker
+## 4. Anti-Thrash Circuit Breaker (Tier-R Additions)
 
-After **2 consecutive landing runs** abort before business acceptance due to `env`, `harness` or scaffolding with **0 core output**, even with different causes, stop full landing attempts.
+Apply the universal Anti-Thrash Circuit Breaker in [host-local.md](./host-local.md) §5 after **2 consecutive landing runs** abort before business acceptance due to `env`, `harness` or scaffolding with **0 core output**, even with different causes:
 
 1. Run one read-only full-chain verify/diagnose and a full static harness audit.
 2. Batch all scaffold and readiness fixes. Keep tracked edits outside verify.

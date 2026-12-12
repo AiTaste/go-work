@@ -42,12 +42,12 @@ description: >-
 
 1. Merge `~/.config/go-work/config.json` and optional `local/go-work.json` per [setup.md](./references/setup.md) §1. Reuse choices. If absent run §2 plain-language onboarding (two questions).
 2. Discover root and actual target branch dynamically. Never assume `main`. For SVN use Mode B and [vcs-and-mode-b.md](./references/vcs-and-mode-b.md) §1. For Git run `git rev-parse --show-toplevel` and `git status -sb && git log -n 6 --oneline --decorate HEAD && git worktree list`.
-3. Before any `local/` write verify ignored and untracked via `git check-ignore -q local/ && [ -z "$(git ls-files local/)" ]` or SVN equivalent. Stop on failure.
+3. Before any `local/` write verify ignored and untracked via `git check-ignore -q local/ && tracked=$(git ls-files local/) && [ -z "$tracked" ]` or SVN equivalent. Stop on failure.
 
 ### Mode A — Git with ai-bridge-mcp v1.6.0
 
 - Require 9 loaded tools. Check `<engine>_ask`, `<engine>_task_start`, `<engine>_task_status`, `<engine>_task_cancel`, `<engine>_review`, `<engine>_review_start`, `candidate_inspect`, `worktree_cleanup` and `workspace_status`.
-- Require `serverInfo.version >= 1.6.0` when visible. Always verify `worktree_cleanup.merged_only` + `workspace_status` capabilities. If missing or old, report gaps per [setup.md](./references/setup.md) §3. Never download code, edit host MCP config or silently downgrade.
+- Require `serverInfo.version >= 1.6.0` whenever `initialize` metadata is exposed, and always verify `worktree_cleanup.merged_only` + `workspace_status` in tool schemas (if the host hides `initialize`, fail closed unless both capabilities and all 9 tools are present). If missing or old, report gaps per [setup.md](./references/setup.md) §3. Never download code, edit host MCP config or silently downgrade.
 - Leader reviews read-only outside the Direct-Edit Fast Lane. Delegate business edits to sandbox Workers and heavy builds, long remote work or large logs to Host. Workers denied Git index locks may leave reviewed uncommitted edits for landing.
 - A bounded Leader probe costs one call. Limit to ~2 minutes and ~50 filtered lines in a disposable copy outside the repo or read-only on a Table 5 test host. Apply trust and mutex gates. Never edit candidate or business code.
 
@@ -61,9 +61,9 @@ description: >-
 Before `call_cap`, Tables 1–5 or worktrees, check eligibility for `small_task_policy`. These guards also govern the in-flight Mode A **Direct-Edit Fast Lane**.
 
 1. Require a trusted repo, local write permissions and target-checkout ownership. Verify identity via `git worktree list`. NEVER inside a candidate worktree. Leader must NEVER edit candidate worktrees directly.
-2. Require `workspace_status(repo_path) == "idle"`, zero unmerged/pending candidates, zero running/unsettled Workers, reviews or Host (landing/verify) jobs and no Host mutex. Fail closed to the full pipeline on `busy`, `unknown`, missing status or error.
+2. Require `workspace_status(repo_path).state == "idle"`, zero unmerged/pending candidates, zero running/unsettled Workers, reviews or Host (landing/verify) jobs and no Host mutex. Fail closed to the full pipeline on `busy`, `unknown`, missing status or error.
 3. Allow only low-risk changes in 1–2 files and about 50 lines or fewer. Exclude security, auth, sandbox, lease, concurrency, protocol, persistence, cross-module and remote write risks. Untrusted repos, candidate checkouts, AFK or explicit full-pipeline requests bypass direct editing.
-4. If direct editing is selected, acquire the landing lock (HL §1), recheck every guard and hold through edit, full-surface diff, targeted checks and any user-authorized local commit. If any guard fails use the full isolated pipeline subject to all gates.
+4. If direct editing is selected, acquire the landing lock (HL §1) with a unique ownership token, recheck every guard under lock via `workspace_status(repo_path, lock_owner_token=<token>).state == "idle"`, and hold through edit, full-surface diff, targeted checks and any user-authorized local commit. If any guard fails use the full isolated pipeline subject to all gates.
 
 - `"ask"` (default) offers two choices via selector or text. (1) **Direct lightweight edit** (recommended) skips worktrees and tables. (2) **Full go-work isolated pipeline** proceeds to Step 1.
 - `"auto"` selects direct editing only with all guards. `"full"` always uses the full pipeline.
@@ -81,9 +81,9 @@ Read the five tables per [handoff-and-tables.md](./references/handoff-and-tables
 
 - Validate the goal against Tables 2–4. Clarify vague goals and product decisions before slicing. Keep security, review, anti-leak, criteria and code scope locked. Challenge inherited test setups and workarounds.
 - **2-Strike Premise Check** — After two consecutive identical peripheral blockers or rollbacks, stop before a third patch. Check physical limits and propose one or two ways to remove the dependency or change topology for user confirmation. Never silently weaken gates. AFK hands off alternatives.
-- Start with one or two targeted reads. For deep diagnosis confirm budget and delegate a read-only Worker or combine diagnosis and fix. Use one synchronous `*_ask` at a time with medium effort, `timeout_sec <= 150` and at most 25 lines of file locations.
+- Start with one or two targeted reads; stop prolonged Leader investigation and delegate deeper diagnosis with confirmed budget via a read-only Worker or combined diagnosis-and-fix slice. Use one synchronous `*_ask` at a time with medium effort, `timeout_sec <= 150` and at most 25 lines of file locations.
 - Resolve design decisions and specify vertical slices with blocking edges. For bugs reproduce first, then fix the root cause. For concurrency keep interfaces narrow and test contracts and performance.
-- Aim for 10–15 minute slices. Parallelize only independent files, protocols and runtime resources. Serialize dependencies from verified bases. Include affected UI, snapshot and API contract tests in scope upfront. Split shared test ownership and defer shared manifests to integration.
+- Aim for 10–15 minute slices. Parallelize only independent files, protocols and runtime resources. Serialize dependencies from verified bases. Include affected UI, snapshot and API contract tests in scope upfront. Split shared test ownership and defer shared manifests to integration. Never edit contract tests during post-merge Host integration so reviewed bytes match landed bytes; route required contract-test changes through scoped rework and renewed review before landing.
 
 ### Cumulative budget
 
@@ -96,7 +96,7 @@ Read the five tables per [handoff-and-tables.md](./references/handoff-and-tables
 Give every Worker the objective, base revision, allowed paths, contract tests and Table 1 Worker Environment.
 
 - Proceed directly when clear. Before changing shared behavior read package and downstream assertions. Report conflicts. Reproduce or run baseline tests before production edits, then prove the fix.
-- Use ephemeral ports and separate temp directories and databases. Reuse external caches. Redirect unwritable caches to sandbox temp first. Never weaken tests, build settings or lockfiles.
+- Use ephemeral ports and separate temp directories and databases. Reuse read-only external caches and never build or install dependency caches inside worktrees. Redirect unwritable caches to sandbox temp first. Never weaken tests, build settings or lockfiles.
 - Classify failures as `[real-regression]`, `[pre-existing]` or `[unclassified]`. Use `[sandbox-boundary]` only with denial evidence, never for a broken baseline. Require quantitative summaries of at most 15 lines including limits.
 - Use `*_task_start` for disjoint Mode A jobs with configured model, effort, `timeout_sec` from `worker_timeout_sec` (default 1680), `keep_worktree=true`, `branch_name="ai-bridge/<track>"` (optional topic prefix under `ai-bridge/`) and `allowed_paths`. Respect bridge concurrency limits.
 - Mode B uses owned worktrees, sibling `.owner.json` and shared locks per [vcs-and-mode-b.md](./references/vcs-and-mode-b.md) §3.
@@ -111,16 +111,16 @@ Give every Worker the objective, base revision, allowed paths, contract tests an
 - Require one independent second review for core protocols, concurrency/hot paths, security, accounting, cross-platform contracts, remote/process orchestration or major architecture/business logic. For low risk use Leader review and passing tests.
 - Mode B needs a fresh read-only reviewer. Mode A uses `*_review` (≤150s) or detached `*_review_start` at full effort, binding `expected_digest` to `candidate_digest`. Changed bytes invalidate review. Record both digests per HL §3. On reviewer outage use setup §4.
 - For docs >30 KB or >8 new files use async review or explicitly scope to production/P0–P1. Treat `review_truncated` as incomplete. Recover coverage or label Scoped/Partial Independent Review, list covered and uncovered files and Leader-review the rest.
-- Rework unmet criteria, P0 (security, data loss, crash, core contract) or P1 (defect, race, leak, boundary, missing critical test). Log P2 polish and escalate systemic clusters. Allow one rework per track, a second only for unresolved security/data-loss P0, then escalate. Zero-edit hesitation costs a call only.
+- Rework unmet criteria, P0 (security, data loss, crash, core contract) or P1 (defect, race, leak, boundary, missing critical test). Log P2 polish and escalate systemic clusters. Allow one rework per track, a second only for unresolved security/data-loss P0, then escalate. Pre-launch blocks and zero-edit hesitations consume a call only, not remediation.
 - Mode A micro-rework uses `resume_worktree` + `expected_digest` and delta review via `since_snapshot` per [vcs-and-mode-b.md](./references/vcs-and-mode-b.md) §2. Record explicit GO, conditional GO or escalation per track.
-- Preserve unmerged GO candidates. Discard only terminal superseded work after carry-over and ownership checks. For merged bridge cleanup follow [host-local.md](./references/host-local.md) §1.
+- Preserve unmerged GO candidates. Discard only terminal superseded work after carry-over and ownership checks (Mode A routes discard cleanup via `worktree_cleanup`). For merged bridge cleanup follow [host-local.md](./references/host-local.md) §1.
 
 ### Step 4.5 — Host-Integrator loop
 
 - With budget, clear follow-ups and healthy context, run 2–3 waves before landing. Dispatch one fresh Host under strict mutex per HL §§1–4. Respect user `host_integrator`. Use `mcp-full` only with opt-in and loaded `<engine>_land_full_access` via `AI_BRIDGE_ALLOW_FULL_ACCESS=1`. Otherwise default to native auto. Manual mode or unavailable delegation routes remaining operations to Block 2.
 - For 4.5a landing require GO and, with full access, `candidate_approve` per track. After `blocked` follow HL §3 re-approval. For 4.5b verify or harness-only retest require zero candidates and approvals and unchanged HEAD and tracked state. Check HL §4 receipts.
-- Use Tier-L canonical local checks or docs-only / retro / devtools fast landing per HL §2. For Tier-R also enforce HR §§1–4 including smoke before scale, zero retries on external failures and Anti-Thrash after two pre-business aborts.
-- Apply HL §5 accounting. Propose sign-off when criteria pass or are waived. Otherwise refresh Table 4 and continue within budget. At limits report spend and next cost, offer top-up or closeout (AFK closes). On closeout, drift or hard blockers go to Step 5.
+- Use Tier-L canonical local checks or docs-only / retro / devtools fast landing per HL §2, plus universal Anti-Thrash (HL §5) after two pre-business aborts. For Tier-R also enforce HR §§1–4 including smoke before scale and zero retries on external failures.
+- Apply HL §5 accounting. Propose sign-off when criteria pass or are waived. Otherwise refresh Table 4 and continue while budget remains and context is healthy; stop and hand off cleanly when approaching context compaction, at limits (report spend and next cost, offer top-up or closeout; AFK closes), or on drift or hard blockers (Step 5).
 
 ## Step 5 — Closeout and conditional handoff
 

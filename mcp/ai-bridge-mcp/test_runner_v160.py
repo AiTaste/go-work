@@ -91,6 +91,78 @@ sys.exit(1)
         self.assertEqual(result['answer'], '')
         self.assertEqual(result['error_kind'], 'model-unavailable')
 
+    def test_wrapped_truncated_and_json_prompt_echoes_never_self_poison(self):
+        prompt = server.CONTRACT + '\nExplain invalid credentials.\nSecond line.'
+        variations = (
+            ('wrapped', textwrap.fill(server.CONTRACT, width=80) + '\nExplain invalid credentials.\nSecond line.\nbackend fault', ''),
+            ('truncated', server.CONTRACT + '\nExplain invalid credentials\nbackend fault', ''),
+            ('json-user', '', json.dumps({'prompt': 'Explain invalid credentials.', 'error': 'backend fault'})),
+        )
+        for engine in runner.ENGINES:
+            for label, stderr, stdout in variations:
+                with self.subTest(engine=engine, variation=label), \
+                     mock.patch.object(runner, 'run_cli', return_value=({'ok': False}, {'stderr': stderr, 'stdout': stdout})):
+                    result = runner.run_engine(engine, prompt, str(self.root), 10)
+                    self.assertEqual(result['answer'], '')
+                    self.assertEqual(result['error_kind'], 'cli-error')
+
+    def test_json_truncated_contract_and_short_prompts_preserve_real_auth(self):
+        payload = '{"input":"Local isolated bridge task. Never git push","error":"401 Unauthorized"}'
+        for engine in runner.ENGINES:
+            with self.subTest(engine=engine), \
+                 mock.patch.object(runner, 'run_cli', return_value=({'ok': False}, {'stderr': '', 'stdout': payload})):
+                result = runner.run_engine(engine, 'Local isolated bridge task. Never git push', str(self.root), 10)
+                self.assertEqual(result['answer'], '')
+                self.assertEqual(result['error_kind'], 'auth')
+        for prompt, diag in (('credentials', 'invalid credentials'), ('login', 'login required'), ('401', 'HTTP 401')):
+            with self.subTest(prompt=prompt):
+                self.assertEqual(runner._failure_kind('codex', {}, {'stderr': diag}, prompt=prompt), 'auth')
+
+    def test_codex_progress_mode_retains_stdout_error_classification(self):
+        for msg, expected in (
+            ('401 unauthorized', 'auth'),
+            ("Model metadata for 'foo#high' not found", 'model-unavailable'),
+            ('failed to connect', 'network'),
+        ):
+            with self.subTest(msg=msg):
+                event = (json.dumps({'type': 'error', 'message': msg}) + '\n').encode()
+                received = []
+                def fake_exec(argv, *args, **kw):
+                    kw['progress'](event)
+                    return {'ok': False, 'exit_code': 1}, {'stdout': '', 'stderr': ''}
+                with mock.patch.object(runner, 'resolve_binary', return_value='/fixture/codex'), \
+                     mock.patch.object(runner, '_execute', side_effect=fake_exec):
+                    res = runner.codex_exec('question', str(self.root), 10, progress=received.append)
+                self.assertEqual(received, [event])
+                self.assertFalse(res['ok'])
+                self.assertEqual(res['answer'], '')
+                self.assertEqual(res['error_kind'], expected)
+
+    def test_structured_exit_zero_escaped_unicode_deepseek_case_and_recursion_error(self):
+        # JSON-escaped Chinese model-unavailable across structured engines.
+        escaped = json.dumps({'is_error': True, 'error': '模型不可用'}, ensure_ascii=True)
+        for engine in ('agy', 'claude', 'opencode', 'deepseek'):
+            with self.subTest(engine=engine, kind='escaped'), \
+                 mock.patch.object(runner, 'run_cli', return_value=({'ok': True}, {'stdout': escaped, 'stderr': ''})):
+                res = runner.run_engine(engine, 'q', str(self.root), 10)
+                self.assertFalse(res['ok'])
+                self.assertEqual(res['answer'], '')
+                self.assertEqual(res['error_kind'], 'model-unavailable')
+        # DeepSeek case-insensitive status FAILED on exit 0.
+        with mock.patch.object(runner, 'run_cli', return_value=(
+                {'ok': True}, {'stdout': json.dumps({'status': 'FAILED', 'result': 'PRIVATE_PARTIAL'}), 'stderr': ''})):
+            res = runner.deepseek_exec('q', str(self.root), 10)
+            self.assertFalse(res['ok'])
+            self.assertEqual(res['answer'], '')
+        # Deeply nested JSON arrays must never crash with uncaught RecursionError.
+        deep = ('[' * 1100) + (']' * 1100)
+        for engine in ('agy', 'claude', 'opencode', 'deepseek'):
+            with self.subTest(engine=engine, kind='recursion'), \
+                 mock.patch.object(runner, 'run_cli', return_value=({'ok': True}, {'stdout': deep, 'stderr': ''})):
+                res = runner.run_engine(engine, 'q', str(self.root), 10)
+                self.assertFalse(res['ok'])
+                self.assertEqual(res['answer'], '')
+
 
 class DiagnosticTests(unittest.TestCase):
     def test_contract_only_echoes_without_prompt_preserve_following_diagnostics(self):
@@ -122,15 +194,37 @@ class DiagnosticTests(unittest.TestCase):
         self.assertEqual(runner._failure_kind('codex', {}, output, prompt='q'), 'network')
 
     def test_individual_model_diagnostics_precede_auth(self):
-        diagnostics = ("Model metadata for 'p4-unknown-model' not found.",
-                       'model metadata for "vendor/a-1.0:beta" not found',
-                       'not in the list of supported models', 'model foo is currently not supported',
-                       '模型 p4-unknown-model 不在 Codex 支持列表中。', '模型不支持', '模型不存在',
-                       '模型暂时不可用', '模型 foo 未找到', '不支持的模型')
-        for diagnostic in diagnostics:
+        hard_diagnostics = (
+            'not in the list of supported models', 'model foo is currently not supported',
+            "model 'foo' is not currently supported",
+            '模型 p4-unknown-model 不在 Codex 支持列表中。', '模型不支持', '模型不存在',
+            '模型暂时不可用', '模型 foo 未找到', '不支持的模型',
+            '当前渠道不支持模型 foo', '该模型不受支持',
+        )
+        for diagnostic in hard_diagnostics:
             with self.subTest(diagnostic=diagnostic):
                 output = {'stderr': '403 unauthorized', 'stdout': diagnostic}
                 self.assertEqual(runner._failure_kind('codex', {}, output), 'model-unavailable')
+        # Soft metadata warnings classify as model-unavailable on their own, but yield to explicit auth/network errors.
+        for warn in ("Model metadata for 'p4-unknown-model' not found.",
+                     'model metadata for "vendor/a-1.0:beta#high" not found'):
+            with self.subTest(warn=warn):
+                self.assertEqual(runner._failure_kind('codex', {}, {'stderr': warn}), 'model-unavailable')
+                self.assertEqual(runner._failure_kind('codex', {}, {'stderr': warn + '\nHTTP 401 Unauthorized'}), 'auth')
+
+    def test_unrelated_not_supported_and_negated_credential_phrases(self):
+        for diag, expected in (
+            ('model foo: authentication scheme not supported (HTTP 403)', 'auth'),
+            ('model foo: TLS version not supported', 'network'),
+            ('model foo: 429 rate limit exceeded; retries not supported', 'cli-error'),
+            ('credentials are missing', 'auth'),
+            ('credentials have expired', 'auth'),
+            ('No valid credentials found', 'auth'),
+            ('No credential errors. Connection failed', 'network'),
+            ('backend fault id=14017', 'cli-error'),
+        ):
+            with self.subTest(diag=diag):
+                self.assertEqual(runner._failure_kind('codex', {}, {'stderr': diag}), expected)
 
     def test_mentions_of_credentials_are_not_errors(self):
         for text in ('Never read credentials', 'Keep secrets or credentials private', 'credentials'):

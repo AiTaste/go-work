@@ -1,0 +1,43 @@
+# AGENTS.md — `go-work` Repository Development Guide
+
+> **Scope**: Applies **only** to maintaining this repository (`AiTaste/go-work`). Do not copy into global user rules.
+
+## 1. Development Method (This Project Only)
+
+1. **Simple / localized tasks — edit directly**:
+   - Single-file fixes, small doc tweaks, targeted bug patches, and post-audit remediation loops are executed directly by the active agent without launching full `/go-work` multi-track ceremony.
+2. **Complex / multi-file / multi-module tasks — use `/go-work`**:
+   - New features, cross-module refactors (`worktree.py` + `jobs.py` + `server.py` + `runner.py` + `skills/go-work/`), or multi-wave release work use `/go-work` vertical slicing, isolated worktrees, and Host-Integrator landing.
+3. **Mandatory pre-release MCP GPT audit gate (most important rule)**:
+   - After completing **any** feature, refactor, or release work on this repository (whether done directly or via `/go-work`), **always** invoke the `ai-codex` MCP server (`codex_review_start`, split into focused passes when the diff spans both Python bridge code and Skill/docs so full reasoning depth finishes cleanly within the 900s review window) for a strict, adversarial independent GPT audit across the full release diff.
+   - Fix every confirmed **P0 and P1** finding directly (without re-invoking `/go-work`) and re-run the MCP GPT audit loop until **0 P0 / 0 P1** and explicit **`GATE: GO`** on all passes.
+   - **Never** tag, `git push`, sync `~/.agents/skills/go-work/`, or upgrade `~/.local/share/go-work` before achieving a clean `GATE: GO`.
+
+## 2. Canonical Verification Commands
+
+Run from repository root with `TMPDIR=/tmp` and `PYTHONDONTWRITEBYTECODE=1` (keep temporary logs strictly under `/tmp/` outside the repo so `test_wait.py` zero-mutation checks stay clean):
+
+```bash
+# Syntax & formatting check
+PYTHONDONTWRITEBYTECODE=1 python3 -m py_compile mcp/ai-bridge-mcp/*.py
+git diff --check
+
+# Full 7-suite discovery (clean env)
+env -u AI_BRIDGE_PROGRESS_FILE -u AI_BRIDGE_PAUSE_FILE TMPDIR=/tmp PYTHONDONTWRITEBYTECODE=1 \
+  python3 -m unittest discover -s mcp/ai-bridge-mcp -p 'test_*.py'
+
+# Full 7-suite discovery (synthetic heartbeat/pause env)
+AI_BRIDGE_PROGRESS_FILE=/tmp/dummy.p AI_BRIDGE_PAUSE_FILE=/tmp/dummy.q TMPDIR=/tmp PYTHONDONTWRITEBYTECODE=1 \
+  python3 -m unittest discover -s mcp/ai-bridge-mcp -p 'test_*.py'
+
+# Skill/doc consistency & interactive shell checks
+(cd mcp/ai-bridge-mcp && PYTHONDONTWRITEBYTECODE=1 python3 -m unittest -v test_skill_consistency)
+```
+
+## 3. Repository Redlines
+
+- Keep `gpt-6.1-sol` as the repository's built-in Codex default in `runner.py`, `setup.md`, and READMEs; personal model overrides live only in machine-local configs outside Git.
+- Keep `skills/go-work/SKILL.md` `<= 19,000` bytes and every Skill line `<= 650` characters.
+- Keep **zero** Snyk remote-execution triggers (`http://`, `https://`, `github.com`, `git clone`, `git fetch`, `mcp add`, `ln -sf`, `chmod`, `server.py`, `curl `, `wget `, `pip install`, `npm install`, `npx `) anywhere under `skills/go-work/`.
+- Keep `local/` VCS-ignored with zero tracked files; never commit secrets or personal machine state.
+- For releases, tag Commit 1 (`vX.Y.Z`) with `${GO_WORK_SHA:?...}` in README install/upgrade blocks, then create Commit 2 on `main` pinning Commit 1's exact 40-char hex SHA (keeping `skills/go-work/` and `mcp/ai-bridge-mcp/*.py` byte-identical between tag and `HEAD`).

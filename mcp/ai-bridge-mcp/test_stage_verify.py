@@ -245,6 +245,75 @@ class WorkspaceStatusTests(_Fixture):
         self.assertTrue(lock.is_dir())
         self.assertFalse(runner.STATE.exists())
 
+    def test_under_lock_owner_token_and_ambiguous_bare_branch_hashing(self):
+        repo, git = self.repo()
+        # Ambiguous branch+tag `foo` AND literal branch `refs/heads/foo` must hash exact bare branch names.
+        git('tag', 'foo')
+        git('checkout', '-b', 'foo')
+        foo_slug = hashlib.sha256(b'foo').hexdigest()
+        lock = repo / 'local' / 'locks' / ('landing-' + foo_slug + '.lock')
+        lock.mkdir(parents=True)
+        (lock / 'owner').write_text('tok-123\n')
+        # Without owner token -> busy; wrong token -> busy; matching token -> idle + landing_lock_owned=True.
+        self.assertEqual(self.status(repo)['state'], 'busy')
+        wrong = server.execute('workspace_status', dict(repo_path=str(repo), lock_owner_token='wrong'))
+        self.assertEqual((wrong['state'], wrong['landing_lock_owned']), ('busy', False))
+        owned = server.execute('workspace_status', dict(repo_path=str(repo), lock_owner_token='tok-123'))
+        self.assertEqual((owned['branch'], owned['state'], owned['landing_lock_present'], owned['landing_lock_owned']),
+                         ('foo', 'idle', True, True))
+        # Literal branch named `refs/heads/foo` must hash `refs/heads/foo`, never stripped to `foo`.
+        git('checkout', '-b', 'refs/heads/foo')
+        row = self.status(repo)
+        self.assertEqual((row['branch'], row['state']), ('refs/heads/foo', 'idle'))
+        lit_slug = hashlib.sha256(b'refs/heads/foo').hexdigest()
+        lit_lock = repo / 'local' / 'locks' / ('landing-' + lit_slug + '.lock')
+        lit_lock.mkdir(parents=True)
+        (lit_lock / 'owner').write_text('tok-lit\n')
+        self.assertEqual(self.status(repo)['state'], 'busy')
+        lit_owned = server.execute('workspace_status', dict(repo_path=str(repo), lock_owner_token='tok-lit'))
+        self.assertEqual((lit_owned['state'], lit_owned['landing_lock_owned']), ('idle', True))
+
+    def test_parent_jobs_aliases_orphan_results_and_create_failed_never_false_idle(self):
+        repo, git = self.repo()
+        # Parent directory job must make child repo busy (symmetric ancestry).
+        self.receipt(mode='review', repo_path=None, worktree_path='', cwd=str(repo.parent))
+        self.assertEqual(self.status(repo)['state'], 'busy')
+        self.assertEqual(self.status(repo)['active_jobs'], [self.jid])
+        jobs.job_path(self.jid).unlink()
+        # Orphan unsettled .result.json must report unknown.
+        other = 'c' * 32
+        jobs.record_recent(other)
+        jobs.atomic(jobs.job_path(other).with_suffix('.result.json'),
+                    dict(ok=False, terminal_status='unsettled', unsettled=True))
+        self.assertEqual(self.status(repo)['state'], 'unknown')
+        jobs.job_path(other).with_suffix('.result.json').unlink()
+        (runner.STATE / 'jobs' / 'recent.json').unlink()
+        # Malformed landing receipt with non-string repo_path must report unknown.
+        self.receipt(mode='land', repo_path=[], worktree_path=str(repo), status='done')
+        self.assertEqual(self.status(repo)['state'], 'unknown')
+        jobs.job_path(self.jid).unlink()
+        # create_failed with surviving registered worktree must report busy, not idle.
+        with mock.patch.object(worktree, 'uid_tmp_root', return_value=self.root):
+            rec = worktree.create(str(repo), worktree_root=str(self.root / 'trees'))
+        mp = worktree.manifest_path(rec['worktree_path'])
+        m = json.loads(mp.read_text())
+        m['state'] = 'create_failed'
+        mp.write_text(json.dumps(m))
+        self.assertEqual(self.status(repo)['state'], 'busy')
+
+    def test_end_to_end_initialize_then_workspace_status_writes_zero_state(self):
+        repo, _ = self.repo()
+        sink = io.BytesIO()
+        bridge = server.Server('codex', server.Transport(io.BytesIO(), sink))
+        bridge.dispatch(dict(jsonrpc='2.0', id=1, method='initialize', params=dict(protocolVersion='2025-11-25')))
+        bridge.dispatch(dict(jsonrpc='2.0', method='notifications/initialized', params={}))
+        bridge.call(2, 'workspace_status', {'repo_path': str(repo)}, threading.Event())
+        self.assertFalse(runner.STATE.exists())
+        replies = [json.loads(line) for line in sink.getvalue().decode().splitlines()]
+        self.assertEqual(replies[0]['result']['serverInfo']['version'], '1.6.0')
+        payload = json.loads(replies[1]['result']['content'][0]['text'])
+        self.assertEqual(payload['state'], 'idle')
+
 
 class StageVerifyTests(_Fixture):
     def test_progress_add_dir_gating_for_both_sandboxed_engines(self):
@@ -917,6 +986,41 @@ class StageVerifyTests(_Fixture):
                               receipt_fields_present=1))
         self.assertEqual(jobs.parse_host_receipt(summary)['receipt_fields_present'], 1)
 
+    def test_host_receipt_rejects_fenced_fragments_conflicts_and_oversized_loss(self):
+        full = '\n'.join(f'{field}: ok' for field in server.RECEIPT_FIELDS)
+        # Fenced example followed by prose -> invalid.
+        self.assertFalse(jobs.parse_host_receipt(f'```text\n{full}\n```\n\nNothing ran.')['receipt_valid'])
+        # Split fragments separated by prose -> invalid.
+        lines = full.splitlines()
+        split_text = '\n'.join(lines[:8]) + '\n\nSome prose paragraph.\n\n' + '\n'.join(lines[8:])
+        self.assertFalse(jobs.parse_host_receipt(split_text)['receipt_valid'])
+        # Conflicting duplicate key -> invalid.
+        self.assertFalse(jobs.parse_host_receipt(full + '\nlanding_status: blocked')['receipt_valid'])
+        # Long preamble + 16-line receipt: tail preservation keeps all 16 fields recoverable.
+        long_preamble = ('log line ' * 1200) + '\n\n' + full
+        compacted = jobs.compact_result(dict(ok=True, summary=long_preamble, **jobs.parse_host_receipt(long_preamble)))
+        self.assertLessEqual(len(compacted['summary']), jobs.SUMMARY_LIMIT)
+        self.assertTrue(compacted['summary_truncated'])
+        self.assertTrue(compacted['receipt_valid'])
+        self.assertEqual(compacted['receipt_fields_present'], 16)
+        self.assertTrue(jobs.parse_host_receipt(compacted['summary'])['receipt_valid'])
+        # Oversized receipt whose own lines exceed SUMMARY_LIMIT cannot attest missing fields as valid.
+        huge_receipt = '\n'.join(f'{field}: ' + ('x' * 560) for field in server.RECEIPT_FIELDS)
+        compacted_huge = jobs.compact_result(dict(ok=True, summary=huge_receipt, **jobs.parse_host_receipt(huge_receipt)))
+        self.assertTrue(compacted_huge['summary_truncated'])
+        self.assertFalse(compacted_huge['receipt_valid'])
+        self.assertEqual(compacted_huge['receipt_fields_present'],
+                         jobs.parse_host_receipt(compacted_huge['summary'])['receipt_fields_present'])
+
+    def test_view_guards_overflow_epoch_and_malformed_stored_progress(self):
+        self.receipt(status='running', command_category='test', command_started_epoch=10 ** 400,
+                     stage='BAD STAGE!!', stage_progress=True)
+        row = jobs.view(jobs.load(self.jid))
+        self.assertIsNone(row['command_category'])
+        self.assertIsNone(row['command_elapsed_sec'])
+        self.assertIsNone(row['stage'])
+        self.assertIsNone(row['stage_progress'])
+
     def test_verify_working_tree_mutation_fails_closed(self):
         row = self.run_verify(lambda repo, git: (repo / 'tracked.txt').write_text('changed'))
         self.assert_violation(row)
@@ -1033,7 +1137,7 @@ class CorePrerequisiteContractTests(_Fixture):
                     'harness_fixes', 'key_metrics', 'artifact_paths', 'harness_source', 'docs_updated',
                     'blockers_or_anomalies')
         for contract in (server.LAND_CONTRACT, server.VERIFY_CONTRACT):
-            receipt = contract.split('Finish with a receipt of at most 20 lines: ')[1].split('.')[0]
+            receipt = contract.split('no conflicting duplicate keys): ')[1].split('.')[0]
             self.assertEqual(tuple(receipt.split(', ')), expected)
         self.assertIn('run_kind: verify', server.VERIFY_CONTRACT)
         self.assertIn('docs_updated: local/ only', server.VERIFY_CONTRACT)
@@ -1042,7 +1146,7 @@ class CorePrerequisiteContractTests(_Fixture):
 
     def test_cleanup_handoff_keeps_bridge_worktrees_for_depth_zero_leader(self):
         self.assertIn('leave clean, already-merged bridge worktrees intact for the Leader to remove via '
-                      'worktree_cleanup(..., merged_only=True) after this landing settles '
+                      'worktree_cleanup(..., merged_only=True) after this landing settles with landing_status: landed '
                       '(at AI_BRIDGE_DEPTH=0, under a reacquired landing lock)',
                       server.LAND_CONTRACT)
         self.assertIn('remove clean, already-merged non-bridge worktrees via git worktree remove plus git branch -d',
@@ -1053,7 +1157,7 @@ class CorePrerequisiteContractTests(_Fixture):
                       server.VERIFY_CONTRACT)
         self.assertIn('merged bridge-owned worktrees are removed by the Leader via '
                       'worktree_cleanup(..., merged_only=True) at AI_BRIDGE_DEPTH=0, under a reacquired landing lock '
-                      'after this verification settles', server.VERIFY_CONTRACT)
+                      'after settlement (for landings with landing_status: landed)', server.VERIFY_CONTRACT)
         self.assertIn('never remove unmerged or active worktrees', server.VERIFY_CONTRACT)
         for contract in (server.LAND_CONTRACT, server.VERIFY_CONTRACT):
             self.assertIn('Never read or mutate private bridge state files or invoke bridge tools under '

@@ -39,7 +39,7 @@ All four numeric keys (`worker_timeout_sec`, `default_call_cap`, `max_landing_cy
 ### Key Semantics
 
 - `mode`: `"auto"` (detect MCP vs native), `"mcp"` (Mode A), or `"native"` (Mode B).
-- `small_task_policy` controls entry triage. `"ask"` (default) offers a direct edit or the full pipeline, `"auto"` chooses the direct edit only when every Auto-Gear guard passes, and `"full"` always uses the full pipeline. Warn on invalid values and use `"ask"`. Require `workspace_status(repo_path) == "idle"` and recheck under the landing lock. Fail closed to the full pipeline on `busy`, `unknown`, errors or unavailable status. Never bypass the trust, ownership, candidate, Host mutex or review gates.
+- `small_task_policy` controls entry triage. `"ask"` (default) offers a direct edit or the full pipeline, `"auto"` chooses the direct edit only when every Auto-Gear guard passes, and `"full"` always uses the full pipeline. Warn on invalid values and use `"ask"`. Require `workspace_status(repo_path).state == "idle"` and recheck under the landing lock via `workspace_status(repo_path, lock_owner_token=<token>).state == "idle"`. Fail closed to the full pipeline on `busy`, `unknown`, errors or unavailable status. Never bypass the trust, ownership, candidate, Host mutex or review gates.
 - `mcp_bridge`: `"none"`, or `"ai-codex"` / `"ai-claude"` / `"ai-agy"` / `"ai-opencode"` / `"ai-deepseek"`.
 - `svn_isolation`: `"auto"`, `"zfs-clone"`, `"btrfs-snapshot"`, `"reflink-clone"`, `"single-wc"`, or `"sparse"`.
 - `host_integrator` *(user-level security setting; repo files may never override `"manual"` or grant external/push rights)*:
@@ -77,9 +77,11 @@ Aligned with `ai-bridge-mcp` `runner.py`. Always present these exact defaults du
 
 ## 3. Missing or Outdated Mode A MCP Bridge (User-Executed Setup Only)
 
-**Supply-chain boundary**: `go-work` is a pure orchestration skill. Never download external repositories/code, modify host MCP registration files, create system symlinks, or execute newly downloaded bridge scripts on the user's behalf. Installing, upgrading, and registering the optional `ai-bridge-mcp` (`v1.6.0`) bridge and `ai-bridge-watch` / `ai-bridge-wait` CLI tools is strictly a **user-executed terminal step** documented in the `AiTaste/go-work` repository's `README.md` and `mcp/ai-bridge-mcp/README.md` (with immutable release commit SHA verification). The bridge README contains the full environment-variable reference, distinguishing operator toggles from internal per-job variables, and the Tier-2 fail-closed opt-in guards for OpenCode / DeepSeek (off by default).
+**Supply-chain boundary**: `go-work` is a pure orchestration skill. Never download external repositories/code, modify host MCP registration files, create system symlinks, or execute newly downloaded bridge scripts on the user's behalf. Installing, upgrading, and registering the optional `ai-bridge-mcp` (`v1.6.0`) bridge and `ai-bridge-watch` / `ai-bridge-wait` CLI tools is strictly a **user-executed terminal step** documented in the `AiTaste/go-work` repository's `README.md` and `mcp/ai-bridge-mcp/README.md` (with immutable release commit SHA verification).
 
-Mode A requires all 9 tools for the selected engine and bridge. Check `<engine>_ask`, `<engine>_task_start`, `<engine>_task_status`, `<engine>_task_cancel`, `<engine>_review`, `<engine>_review_start`, `candidate_inspect`, `worktree_cleanup` and `workspace_status`. Require `serverInfo.version >= 1.6.0` when advertised and confirm both `worktree_cleanup.merged_only` and `workspace_status` via tool schemas. If version metadata is hidden, require both capabilities anyway. A version string alone is insufficient.
+The bridge README contains the full environment-variable reference, distinguishing operator toggles from internal per-job variables, and the Tier-2 fail-closed opt-in guards for OpenCode / DeepSeek (off by default).
+
+Mode A requires all 9 tools for the selected engine and bridge. Check `<engine>_ask`, `<engine>_task_start`, `<engine>_task_status`, `<engine>_task_cancel`, `<engine>_review`, `<engine>_review_start`, `candidate_inspect`, `worktree_cleanup` and `workspace_status`. Require `serverInfo.version >= 1.6.0` whenever `initialize` metadata is exposed, and confirm both `worktree_cleanup.merged_only` and `workspace_status` via tool schemas. If the host hides `initialize` metadata, fail closed unless all 9 tools and both capabilities are present. A version string alone is insufficient.
 
 If tools or capabilities are missing or outdated, follow these steps.
 

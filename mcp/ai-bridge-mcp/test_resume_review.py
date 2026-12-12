@@ -1136,18 +1136,125 @@ class ResumeScopeTests(Fixture):
             with mock.patch.dict(os.environ, {'AI_BRIDGE_ALLOW_FULL_ACCESS': '1'}):
                 if outside:
                     error = 'candidate has out-of-scope edits from narrowed resume; fix or re-resume before approval'
+                    self.assertIs(result['resume_scope_ok'], False)
                     with self.assertRaisesRegex(runner.BridgeError, error):
                         jobs.approve_candidate(approval)
                     with self.assertRaisesRegex(runner.BridgeError, error):
                         jobs._verify_land_candidates(str(repo), [str(path)], [approval['expected_digest']])
+                    # Second resume (narrowed OR unrestricted) without restoring a.py MUST NOT erase the violation.
+                    self.resumed(rec, allowed_paths=['b.py'])
+                    self.assertFalse(jobs.inspect_candidate(candidate)['resume_scope_ok'])
+                    with self.assertRaisesRegex(runner.BridgeError, error):
+                        jobs.approve_candidate(approval)
                     self.resumed(rec)
-                    self.assertNotIn('resume_allowed_paths', jobs.inspect_candidate(candidate))
+                    inspected2 = jobs.inspect_candidate(candidate)
+                    self.assertNotIn('resume_allowed_paths', inspected2)
+                    self.assertFalse(inspected2['resume_scope_ok'])
+                    with self.assertRaisesRegex(runner.BridgeError, error):
+                        jobs.approve_candidate(approval)
+                    # Restoring a.py back to its pre-resume contents resolves the violation cleanly.
+                    (path / 'a.py').write_text('initial round')
+                    inspected3 = jobs.inspect_candidate(candidate)
+                    self.assertTrue(inspected3['resume_scope_ok'])
+                    approval['expected_digest'] = self.digest(rec)
+                else:
+                    self.assertIs(result['resume_scope_ok'], True)
                 self.assertTrue(jobs.approve_candidate(approval)['approved'])
         manifest = json.loads(worktree.manifest_path(path).read_text())
         self.assertEqual(manifest['allowed_paths'], ['a.py', 'b.py'])
         self.assertNotIn('resume_allowed_paths', manifest)
         with self.assertRaisesRegex(runner.BridgeError, 'cannot widen'):
             self.resumed(rec, allowed_paths=['c.py'])
+
+    def test_inconsistent_scope_metadata_fails_closed(self):
+        repo, _, rec, path = self.candidate(['a.py', 'b.py'])
+        self.resumed(rec, allowed_paths=['b.py'])
+        (path / 'a.py').write_text('outside narrowed scope')
+        mp = worktree.manifest_path(path)
+        original = json.loads(mp.read_text())
+        candidate = dict(repo_path=str(repo), worktree_path=str(path))
+        for mutated in (
+            {k: v for k, v in original.items() if k != 'resume_allowed_paths'},
+            dict(original, resume_allowed_paths=['.']),
+            dict(original, snapshot_scopes={}),
+            dict(original, snapshot_heads={}),
+        ):
+            mp.write_text(json.dumps(mutated))
+            with self.assertRaises(runner.BridgeError):
+                jobs.inspect_candidate(candidate)
+            with mock.patch.dict(os.environ, {'AI_BRIDGE_ALLOW_FULL_ACCESS': '1'}), self.assertRaises(runner.BridgeError):
+                jobs.approve_candidate(dict(candidate, expected_digest=self.digest(rec), note='GO'))
+        mp.write_text(json.dumps(original))
+
+    def test_async_post_prepare_failure_rolls_back_snapshot_and_manifest_dedups_scopes(self):
+        repo, git, rec, path = self.candidate(['a.py', 'b.py'])
+        first = self.resumed(rec, allowed_paths=['b.py'])
+        (path / 'a.py').write_text('violation')
+        with mock.patch.object(worktree, 'owned_worktree_paths', side_effect=runner.BridgeError('injected reread')):
+            with self.assertRaisesRegex(runner.BridgeError, 'injected reread'):
+                jobs.start('codex', dict(repo_path=str(repo), prompt='fix', resume_worktree=str(path),
+                                         expected_digest=self.digest(rec)), '')
+        manifest = json.loads(worktree.manifest_path(path).read_text())
+        self.assertEqual(manifest['snapshot_refs'], [first['snapshot_ref']])
+        self.assertFalse(jobs.inspect_candidate(dict(repo_path=str(repo), worktree_path=str(path)))['resume_scope_ok'])
+        # Repeated large scopes deduplicate into scope_table and stay well under MAX_STATE_BYTES.
+        with mock.patch.object(worktree, 'uid_tmp_root', return_value=self.root):
+            rec2 = worktree.create(str(repo), worktree_root=str(self.root / 'trees'))
+        path2 = Path(rec2['worktree_path'])
+        big_scope = [f'dir_{i}_' + ('ä' * 100) for i in range(64)]
+        for _ in range(6):
+            self.resumed(rec2, allowed_paths=big_scope)
+        raw = worktree.manifest_path(path2).read_bytes()
+        self.assertLess(len(raw), worktree.MAX_STATE_BYTES // 10)
+        self.assertEqual(len(json.loads(raw)['scope_table']), 1)
+
+    def test_committed_out_of_scope_change_and_missing_index_parent_fail_closed(self):
+        repo, git, rec, path = self.candidate(['a.py', 'b.py'])
+        (path / 'a.py').write_text('initial round')
+        snap = self.resumed(rec, allowed_paths=['b.py'])
+        # Commit out-of-scope change to a.py, then restore working tree & index to pre-resume state.
+        (path / 'a.py').write_text('committed outside')
+        subprocess.run(['git', '-C', str(path), 'add', 'a.py'], check=True, stdout=subprocess.DEVNULL)
+        subprocess.run(['git', '-C', str(path), '-c', 'user.name=T', '-c', 'user.email=t@t',
+                        'commit', '-m', 'oos'], check=True, stdout=subprocess.DEVNULL)
+        subprocess.run(['git', '-C', str(path), 'rm', '--cached', 'a.py'], check=True, stdout=subprocess.DEVNULL)
+        (path / 'a.py').write_text('initial round')
+        candidate = dict(repo_path=str(repo), worktree_path=str(path))
+        inspected = jobs.inspect_candidate(candidate)
+        self.assertFalse(inspected['resume_scope_ok'])
+        self.assertIn('a.py', inspected['delta_out_of_scope_files'])
+        # Missing index-snapshot parent must fail closed rather than silently skipping staged edits.
+        with mock.patch.object(worktree, '_snapshot_index_parent', side_effect=runner.BridgeError('missing parent')):
+            with self.assertRaises(runner.BridgeError):
+                worktree.delta_files(str(path), snap['snapshot_ref'], allowed_paths=['b.py'])
+
+    def test_foreign_snapshot_key_and_annotated_tag_peeling_rejected(self):
+        repo, git, rec_a, path_a = self.candidate()
+        with mock.patch.object(worktree, 'uid_tmp_root', return_value=self.root):
+            rec_b = worktree.create(str(repo), worktree_root=str(self.root / 'trees'))
+        path_b = Path(rec_b['worktree_path'])
+        snap_b = self.resumed(rec_b)
+        mp_a = worktree.manifest_path(path_a)
+        m_a = json.loads(mp_a.read_text())
+        m_b = json.loads(worktree.manifest_path(path_b).read_text())
+        m_a['snapshot_key'] = m_b['snapshot_key']
+        m_a['snapshot_refs'] = list(m_b['snapshot_refs'])
+        m_a['snapshot_oids'] = dict(m_b['snapshot_oids'])
+        m_a['snapshot_heads'] = dict(m_b['snapshot_heads'])
+        m_a['snapshot_scopes'] = dict(m_b['snapshot_scopes'])
+        m_a['latest_snapshot_ref'] = m_b['latest_snapshot_ref']
+        mp_a.write_text(json.dumps(m_a))
+        with self.assertRaisesRegex(runner.BridgeError, 'snapshot_key'):
+            worktree.cleanup(str(repo), str(path_a), rec_a['branch_name'])
+        self.assertEqual(git('rev-parse', snap_b['snapshot_ref']), snap_b['snapshot_sha'])
+        # Annotated tag peeling to snapshot commit must be rejected by direct OID verification.
+        tag_oid = git('-c', 'user.name=T', '-c', 'user.email=t@t', 'mktag', input=(
+            f'object {snap_b["snapshot_sha"]}\ntype commit\ntag fake\ntagger T <t@t> 0 +0000\n\nfake\n')) if False else None
+        git('-c', 'user.name=T', '-c', 'user.email=t@t', 'tag', '-a', 'snap-tag', '-m', 'ann', snap_b['snapshot_sha'])
+        tag_oid = git('rev-parse', 'refs/tags/snap-tag')
+        git('update-ref', snap_b['snapshot_ref'], tag_oid)
+        with self.assertRaises(runner.BridgeError):
+            jobs.prepare_review('codex', dict(cwd=str(path_b), since_snapshot=snap_b['snapshot_ref']))
 
     def test_sync_narrow_resume_keeps_candidate_scope_and_checks_delta(self):
         self.exercise_resume_scope(False)

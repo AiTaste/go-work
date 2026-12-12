@@ -28,13 +28,14 @@ RECEIPT_FIELDS = ('landing_status', 'acceptance_verdict', 'block_cause', 'remote
                   'new_base_sha', 'merged_tracks', 'candidates_restored', 'shared_manifest_sync', 'checks',
                   'harness_fixes', 'key_metrics', 'artifact_paths', 'harness_source', 'docs_updated',
                   'blockers_or_anomalies')
-RECEIPT_CONTRACT = 'Finish with a receipt of at most 20 lines: ' + ', '.join(RECEIPT_FIELDS) + '.'
+RECEIPT_CONTRACT = ('Finish with one final non-fenced receipt block of at most 20 lines (each `field: value`, '
+                    'no conflicting duplicate keys): ' + ', '.join(RECEIPT_FIELDS) + '.')
 LAND_CONTRACT = ('FULL-ACCESS HOST LANDING (NO SANDBOX, operator opt-in). Land exactly the reviewed candidate worktrees '
                  'listed below into the target branch: verify each candidate natively, merge, update any deferred shared '
                  'manifests, run post-merge joint verification, then leave clean, already-merged bridge worktrees intact '
-                 'for the Leader to remove via worktree_cleanup(..., merged_only=True) after this landing settles '
-                 '(at AI_BRIDGE_DEPTH=0, under a reacquired landing lock), or remove clean, already-merged '
-                 'non-bridge worktrees via git worktree remove '
+                 'for the Leader to remove via worktree_cleanup(..., merged_only=True) after this landing settles with '
+                 'landing_status: landed (at AI_BRIDGE_DEPTH=0, under a reacquired landing lock), or remove clean, '
+                 'already-merged non-bridge worktrees via git worktree remove '
                  'plus git branch -d. Never read or mutate private bridge state files or invoke bridge tools under '
                  'AI_BRIDGE_DEPTH=1. Do not edit candidates except to resolve merge conflicts, and report every '
                  'integration edit. Only perform external actions listed as authorized below; git push, remote SSH or '
@@ -53,7 +54,7 @@ VERIFY_CONTRACT = ('FULL-ACCESS HOST VERIFY-ONLY (NO SANDBOX, operator opt-in). 
                    'only ownership-checked cleanup of idle, already-merged worktrees under the landing lock is '
                    'permitted only for non-bridge worktrees inside verify (AI_BRIDGE_DEPTH=1); merged bridge-owned '
                    'worktrees are removed by the Leader via worktree_cleanup(..., merged_only=True) at AI_BRIDGE_DEPTH=0, '
-                   'under a reacquired landing lock after this verification settles. '
+                   'under a reacquired landing lock after settlement (for landings with landing_status: landed). '
                    'Never read or mutate private bridge state files or invoke bridge tools under AI_BRIDGE_DEPTH=1 '
                    '(never remove unmerged or active worktrees). Keep local verification artifacts '
                    'untracked or ignored. HEAD and tracked-tree mutations will be flagged as violations, '
@@ -102,7 +103,10 @@ def effort_key(engine):
 
 TOOLS = [
     tool('workspace_status', 'Check repository jobs, owned worktrees and the landing lock without changing state.',
-         {'repo_path': PATH_PROP}, ['repo_path'], readonly=True),
+         {'repo_path': PATH_PROP,
+          'lock_owner_token': prop('string', minLength=1, maxLength=256,
+                                   description='Optional owner token for verifying an already-held landing lock during under-lock recheck')},
+         ['repo_path'], readonly=True),
     tool('candidate_inspect', 'Inspect an owned, idle candidate without launching an engine.',
          {'repo_path': PATH_PROP, 'worktree_path': PATH_PROP},
          ['repo_path', 'worktree_path'], readonly=True),
@@ -116,8 +120,9 @@ TOOLS = [
          ['repo_path', 'worktree_path', 'branch_name']),
     tool('candidate_approve',
          'Record the Leader\'s explicit Step 4 GO for one exact candidate snapshot. Required before any '
-         '<engine>_land_full_access call; bound to repo, worktree, branch, base, HEAD, and candidate_digest; '
-         'expires after 24h and is consumed by one landing. Exposed only when AI_BRIDGE_ALLOW_FULL_ACCESS=1.',
+         '<engine>_land_full_access landing call (run_kind="landing"; verify requires zero approvals); bound to repo, '
+         'worktree, branch, base, HEAD, and candidate_digest; expires after 24h and is consumed by one landing. '
+         'Exposed only when AI_BRIDGE_ALLOW_FULL_ACCESS=1.',
          {'repo_path': PATH_PROP, 'worktree_path': PATH_PROP,
           'expected_digest': prop('string', minLength=71, maxLength=71, pattern=r'^sha256:[a-f0-9]{64}$'),
           'note': prop('string', minLength=1, maxLength=1000,
@@ -477,6 +482,7 @@ class Server:
         self.active = {}
         self.lock = threading.RLock()
         self.threads = []
+        self._pending_handshake = None
 
     def reply(self, rid, result=None, error=None):
         message = {'jsonrpc': '2.0', 'id': rid}
@@ -504,6 +510,14 @@ class Server:
             result = {'ok': False, 'error': 'internal bridge error (details suppressed for credential safety)'}
         try:
             if name != 'workspace_status':
+                with self.lock:
+                    handshake = self._pending_handshake
+                    self._pending_handshake = None
+                if handshake is not None:
+                    try:
+                        runner.metadata('handshake', handshake)
+                    except Exception:
+                        pass
                 try:
                     runner.metadata('mcp-call', {'tool': name, 'ok': result.get('ok'),
                         'duration_ms': round((time.monotonic() - started) * 1000), 'exit_code': result.get('exit_code'),
@@ -550,11 +564,13 @@ class Server:
                 return
             version = params['protocolVersion'] if params['protocolVersion'] in VERSIONS else VERSIONS[0]
             try:
-                runner.metadata('handshake', {'mode': self.mode, 'framing': self.transport.framing,
-                                              'offered': params['protocolVersion'], 'negotiated': version})
+                with jobs._workspace_state():
+                    pass
             except (runner.BridgeError, OSError) as exc:
                 self.error(rid, -32000, 'bridge state directory error: ' + str(exc))
                 return
+            self._pending_handshake = {'mode': self.mode, 'framing': self.transport.framing,
+                                       'offered': params['protocolVersion'], 'negotiated': version}
             self.initialized = True
             self.reply(rid, {'protocolVersion': version, 'capabilities': {'tools': {'listChanged': False}},
                              'serverInfo': {'name': 'ai-bridge-mcp', 'version': '1.6.0'},

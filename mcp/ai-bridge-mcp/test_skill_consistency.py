@@ -8,6 +8,7 @@ import hashlib
 import json
 from pathlib import Path
 import re
+import shutil
 import subprocess
 import sys
 import tempfile
@@ -185,10 +186,14 @@ done
 class SkillConsistencyTests(unittest.TestCase):
     @classmethod
     def setUpClass(cls):
-        cls.documents = {
+        cls.all_skill_files = {
             path.relative_to(SKILL_DIR).as_posix(): path.read_text(encoding='utf-8')
             for path in sorted(SKILL_DIR.rglob('*'))
-            if path.is_file() and path.suffix.lower() == '.md'
+            if path.is_file()
+        }
+        cls.documents = {
+            name: text for name, text in cls.all_skill_files.items()
+            if name.lower().endswith('.md')
         }
         cls.skill = cls.documents['SKILL.md']
         cls.setup = cls.documents['references/setup.md']
@@ -203,10 +208,14 @@ class SkillConsistencyTests(unittest.TestCase):
         cls.bridge = cls.readmes['mcp/ai-bridge-mcp/README.md']
         cls.markdown = {SKILL_DIR / name: text for name, text in cls.documents.items()}
         cls.markdown.update({ROOT / name: text for name, text in cls.readmes.items()})
+        cls.server_source = (BRIDGE_DIR / 'server.py').read_text(encoding='utf-8')
+        cls.runner_source = (BRIDGE_DIR / 'runner.py').read_text(encoding='utf-8')
         cls.server = _constant_values(
             BRIDGE_DIR / 'server.py', ('RECEIPT_FIELDS', 'LAND_CONTRACT', 'VERIFY_CONTRACT'),
         )
-        cls.models = _constant_values(BRIDGE_DIR / 'runner.py', ('DEFAULT_MODELS',))['DEFAULT_MODELS']
+        runner_consts = _constant_values(BRIDGE_DIR / 'runner.py', ('DEFAULT_MODELS', 'ENGINE_ENV_ALLOWLIST'))
+        cls.models = runner_consts['DEFAULT_MODELS']
+        cls.engine_env_allowlist = runner_consts['ENGINE_ENV_ALLOWLIST']
 
     def assertClauses(self, text, *clauses):
         prose = _flow(text)
@@ -214,6 +223,7 @@ class SkillConsistencyTests(unittest.TestCase):
             self.assertIn(_flow(clause), prose, f'Missing clause: {clause}')
 
     def test_modular_seven_file_layout(self):
+        self.assertEqual(set(self.all_skill_files), EXPECTED_LAYOUT)
         self.assertEqual(set(self.documents), EXPECTED_LAYOUT)
         for obsolete in ('host-integrator.md', 'workflow-templates.md'):
             self.assertFalse((SKILL_DIR / 'references' / obsolete).exists())
@@ -228,8 +238,9 @@ class SkillConsistencyTests(unittest.TestCase):
 
     def test_skill_byte_and_line_budgets(self):
         self.assertLessEqual((SKILL_DIR / 'SKILL.md').stat().st_size, 19000)
-        for line in FENCE_RE.sub('', self.skill).splitlines():
-            self.assertLessEqual(len(line), 650, line[:70])
+        for name, text in sorted(self.all_skill_files.items()):
+            for lineno, line in enumerate(text.splitlines(), 1):
+                self.assertLessEqual(len(line), 650, f'{name}:{lineno}: {line[:70]}')
 
     def test_snyk_supply_chain_zero_triggers(self):
         forbidden = (
@@ -237,7 +248,7 @@ class SkillConsistencyTests(unittest.TestCase):
             'mcp add', 'ln -sf', 'chmod', 'server.py', 'curl ', 'wget ',
             'pip install', 'npm install', 'npx ',
         )
-        for name, text in sorted(self.documents.items()):
+        for name, text in sorted(self.all_skill_files.items()):
             normalized = re.sub(r'\s+', ' ', text.casefold())
             for trigger in forbidden:
                 with self.subTest(document=name, trigger=trigger):
@@ -276,7 +287,7 @@ class SkillConsistencyTests(unittest.TestCase):
             (self.remote, ['Single Tested Harness Source & Anti-Patterns',
                            'Smoke Before Scale & Real-Target Acceptance',
                            'Remote Critical Sections, Signals & Rollback',
-                           'Anti-Thrash Circuit Breaker']),
+                           'Anti-Thrash Circuit Breaker (Tier-R Additions)']),
         ):
             self.assertEqual(re.findall(r'^## (.+)$', doc, re.M),
                              [f'{i}. {title}' for i, title in enumerate(titles, 1)])
@@ -310,7 +321,8 @@ class SkillConsistencyTests(unittest.TestCase):
                            'docs_updated: local/ only', 'Remote writes', 'strictly forbidden')
         for contract in (landing, verify):
             self.assertClauses(contract, 'Leader', 'worktree_cleanup(..., merged_only=True)',
-                               'AI_BRIDGE_DEPTH=0', 'AI_BRIDGE_DEPTH=1', 'private bridge state files')
+                               'landing_status: landed', 'AI_BRIDGE_DEPTH=0', 'AI_BRIDGE_DEPTH=1',
+                               'private bridge state files')
             for field in self.server['RECEIPT_FIELDS']:
                 self.assertRegex(contract, r'\b' + re.escape(field) + r'\b')
 
@@ -320,7 +332,7 @@ class SkillConsistencyTests(unittest.TestCase):
         # Capture all arrow pairs, including malformed hashes, so they cannot vanish
         # from the test merely by ceasing to match a 64-hex-only regex.
         vectors = re.findall(r'`([^`\n]+)`\s*→\s*`([^`\n]+)`', table)
-        self.assertGreaterEqual(len(vectors), 7)
+        self.assertEqual(len(vectors), 7)
         self.assertTrue({'foo', 'refs/heads/foo', 'feat/a-b', 'feat-a/b', 'feat_a', 'feat-a',
                          'local/master-handoff-20261211.md'} <= set(dict(vectors)))
         self.assertEqual(len(vectors), table.count('→'))
@@ -435,23 +447,35 @@ class SkillConsistencyTests(unittest.TestCase):
                                            r'workspace_status)`', section)), tools)
             self.assertClauses(section, 'serverInfo.version >= 1.6.0', 'worktree_cleanup.merged_only')
         self.assertClauses(_body(self.skill, 'Step 4'), 'resume_scope_ok', 'review_truncated')
+        # Verify actual server.py AST/source parity for version, workspace_status, and merged_only default.
+        self.assertRegex(self.server_source, r"'serverInfo'\s*:\s*\{[^}]*'version'\s*:\s*'1\.6\.0'")
+        self.assertIn("tool('workspace_status'", self.server_source)
+        self.assertIn("'lock_owner_token'", self.server_source)
+        self.assertIn("('worktree_cleanup', 'candidate_inspect', 'workspace_status')", self.server_source)
+        self.assertRegex(self.server_source, r"'merged_only'\s*:\s*prop\('boolean',\s*default=False\)")
 
     def test_install_upgrade_subshells_verify_pinned_sha_before_checkout(self):
         repo = '"$HOME/.local/share/go-work"'
         check = f'''test "$(git -C {repo} rev-parse 'v1.6.0^{{commit}}')" = "$EXPECTED_SHA"'''
         checkout = f'git -C {repo} checkout --detach "$EXPECTED_SHA"'
         pins = set()
+        install_blocks = []
         for name, text in self.readmes.items():
             actions = []
             for language, body in FENCE_RE.findall(text):
                 if language not in ('sh', 'bash', 'shell'):
                     continue
                 self.assertNotRegex(body, r'(?i)<v[^>\n]*>')
-                commands = [line.strip() for line in body.splitlines()
-                            if line.strip() and not line.lstrip().startswith('#')]
-                if not any(re.match(r'git\s+.*\b(?:clone|fetch|checkout)\b', c) for c in commands):
+                raw_lines = [line.strip() for line in body.splitlines() if line.strip()]
+                if not any(re.match(r'git\s+.*\b(?:clone|fetch|checkout)\b', c) for c in raw_lines):
                     continue
-                with self.subTest(document=name, block=commands[:2]):
+                with self.subTest(document=name, block=raw_lines[:2]):
+                    # Default interactive zsh rejects inline `#` comments inside pasted subshells.
+                    self.assertFalse(any(line.startswith('#') for line in raw_lines),
+                                     'Copyable install/upgrade block must not contain `#` comments')
+                    self.assertFalse(any(re.search(r'\bset\s+\+[a-z]*[eu]', line) for line in raw_lines),
+                                     'Subshell must not disable -e or -u')
+                    commands = raw_lines
                     self.assertEqual(commands[0], '( set -euo pipefail')
                     self.assertEqual(commands[-1], ')')
                     assignments = [c for c in commands if 'EXPECTED_SHA=' in c]
@@ -463,6 +487,7 @@ class SkillConsistencyTests(unittest.TestCase):
                     self.assertEqual([c for c in commands if ' checkout ' in c], [checkout])
                     self.assertLess(commands.index(assignments[0]), commands.index(check))
                     self.assertLess(commands.index(check), commands.index(checkout))
+                    is_upgrade = False
                     for i, line in enumerate(commands):
                         if re.search(r'\bmcp add\b|^(?:ln|chmod)\b', line):
                             self.assertGreater(i, commands.index(checkout))
@@ -473,13 +498,77 @@ class SkillConsistencyTests(unittest.TestCase):
                             self.assertLess(i, commands.index(check))
                         if ' fetch ' in line:
                             actions.append('fetch')
-                            self.assertIn(f'test -z "$(git -C {repo} status --short)"', commands[:i])
+                            is_upgrade = True
+                            self.assertIn(f'dirty="$(git -C {repo} status --short)"', commands[:i])
+                            self.assertIn('test -z "$dirty"', commands[:i])
+                            self.assertLess(commands.index(f'dirty="$(git -C {repo} status --short)"'),
+                                            commands.index('test -z "$dirty"'))
                             self.assertTrue(line.endswith('origin tag v1.6.0'))
                             self.assertLess(i, commands.index(check))
+                    install_blocks.append((name, body, is_upgrade))
             self.assertIn('clone', actions, name)
             if name != 'README.md':
                 self.assertIn('fetch', actions, name)
         self.assertEqual(len(pins), 1, 'Install and upgrade must agree on the release pin')
+        self._verify_install_blocks_in_shells(install_blocks)
+
+    def _verify_install_blocks_in_shells(self, install_blocks):
+        """Exercise copyable install/upgrade blocks under bash and interactive zsh with inert stubs."""
+        shells = [('bash', ['/bin/bash', '-c'])]
+        zsh = shutil.which('zsh')
+        if zsh:
+            shells.append(('zsh-interactive', [zsh, '-f', '-i', '-c']))
+        good_sha = 'a' * 40
+        bad_sha = 'b' * 40
+        stub_header = (
+            'log="$STUB_LOG"\n'
+            'git() {\n'
+            '  printf "git %s\\n" "$*" >> "$log"\n'
+            '  case "$*" in\n'
+            '    *"status --short"*) [ "${STUB_STATUS_RC:-0}" -eq 0 ] || return "$STUB_STATUS_RC"; printf "%s" "${STUB_STATUS_OUT:-}"; return 0 ;;\n'
+            '    *"rev-parse v1.6.0^{commit}"*) printf "%s\\n" "${STUB_REV_SHA:-}" ; return 0 ;;\n'
+            '    *) return 0 ;;\n'
+            '  esac\n'
+            '}\n'
+            'agy() { printf "agy %s\\n" "$*" >> "$log"; return 0; }\n'
+            'chmod() { printf "chmod %s\\n" "$*" >> "$log"; return 0; }\n'
+            'ln() { printf "ln %s\\n" "$*" >> "$log"; return 0; }\n'
+            'mkdir() { printf "mkdir %s\\n" "$*" >> "$log"; return 0; }\n'
+        )
+        with tempfile.TemporaryDirectory(dir='/tmp', prefix='go-work-shell-') as tmp:
+            for name, body, is_upgrade in install_blocks:
+                m = re.search(r'EXPECTED_SHA="([0-9a-f]{40})"', body)
+                target_sha = m.group(1) if m else good_sha
+                for shell_name, argv in shells:
+                    cases = [('ok', target_sha, 0, '', True), ('sha-mismatch', bad_sha, 0, '', False)]
+                    if is_upgrade:
+                        cases += [('dirty', target_sha, 0, ' M a.py\n', False),
+                                  ('status-fail', target_sha, 128, '', False)]
+                    for case_name, rev_sha, st_rc, st_out, expect_ok in cases:
+                        with self.subTest(doc=name, shell=shell_name, case=case_name):
+                            log_file = Path(tmp) / f'{shell_name}-{is_upgrade}-{case_name}.log'
+                            log_file.write_text('')
+                            env = {
+                                'PATH': '/usr/bin:/bin',
+                                'HOME': tmp,
+                                'GO_WORK_SHA': target_sha,
+                                'STUB_LOG': str(log_file),
+                                'STUB_REV_SHA': rev_sha,
+                                'STUB_STATUS_RC': str(st_rc),
+                                'STUB_STATUS_OUT': st_out,
+                            }
+                            proc = subprocess.run(argv + [stub_header + body], env=env,
+                                                  stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True, timeout=10)
+                            logged = log_file.read_text()
+                            if expect_ok:
+                                self.assertEqual(proc.returncode, 0, proc.stderr)
+                                self.assertIn('checkout --detach ' + target_sha, logged)
+                                self.assertIn('ln -sf', logged)
+                            else:
+                                self.assertNotEqual(proc.returncode, 0, f'Expected abort for {case_name}')
+                                self.assertNotIn('checkout --detach', logged)
+                                self.assertNotIn('agy mcp add', logged)
+                                self.assertNotIn('ln -sf', logged)
 
     def test_nine_numbered_user_security_invariants(self):
         gates = _body(self.skill, 'Gates and precedence')
@@ -537,8 +626,9 @@ class SkillConsistencyTests(unittest.TestCase):
         gear = _body(self.skill, 'Auto-Gear', 3)
         for text in (setup, gear):
             self.assertClauses(text, 'small_task_policy', '"ask" (default)', '"auto"', '"full"',
-                               'workspace_status(repo_path) == "idle"', 'landing lock',
-                               'Fail closed to the full pipeline on busy, unknown')
+                               'workspace_status(repo_path).state == "idle"',
+                               'workspace_status(repo_path, lock_owner_token=<token>).state == "idle"',
+                               'landing lock', 'Fail closed to the full pipeline on busy, unknown')
         self.assertClauses(gear, 'Before call_cap, Tables 1–5 or worktrees',
                            'in-flight Mode A Direct-Edit Fast Lane',
                            '(1) Direct lightweight edit', '(2) Full go-work isolated pipeline',
@@ -553,7 +643,7 @@ class SkillConsistencyTests(unittest.TestCase):
             ('trusted repo', 'local write permissions', 'target-checkout ownership',
              'Verify identity via git worktree list', 'NEVER inside a candidate worktree',
              'Leader must NEVER edit candidate worktrees directly'),
-            ('Require workspace_status(repo_path) == "idle"', 'zero unmerged/pending candidates',
+            ('Require workspace_status(repo_path).state == "idle"', 'zero unmerged/pending candidates',
              'zero running/unsettled Workers, reviews or Host (landing/verify) jobs', 'no Host mutex',
              'Fail closed to the full pipeline on busy, unknown, missing status or error'),
             ('only low-risk changes', '1–2 files', '50 lines or fewer',
@@ -561,9 +651,10 @@ class SkillConsistencyTests(unittest.TestCase):
              'cross-module and remote write risks',
              'Untrusted repos, candidate checkouts, AFK or explicit full-pipeline requests '
              'bypass direct editing'),
-            ('acquire the landing lock', 'recheck every guard', 'hold through edit',
-             'full-surface diff', 'targeted checks', 'user-authorized local commit',
-             'If any guard fails use the full isolated pipeline'),
+            ('acquire the landing lock', 'unique ownership token', 'recheck every guard under lock',
+             'workspace_status(repo_path, lock_owner_token=<token>).state == "idle"',
+             'hold through edit', 'full-surface diff', 'targeted checks',
+             'user-authorized local commit', 'If any guard fails use the full isolated pipeline'),
         )
         for (number, guard), clauses in zip(guards, required):
             with self.subTest(guard=number):
@@ -673,8 +764,14 @@ class SkillConsistencyTests(unittest.TestCase):
         self.assertClauses('\n'.join(lines[3:-1]).casefold(), 'unmerged or active tracks',
                            'top priority', 'rounds_since_retro', 'last_retro_summary')
         self.assertEqual(lines[-1], pointer)
+        self.assertLessEqual(len(prompt.split()), 80, 'Block 3 pointer must stay compact')
+        self.assertLessEqual(len(prompt), 550, 'Block 3 pointer character budget exceeded')
+        self.assertClauses(block, 'even if a handoff would otherwise qualify')
         self.assertNotRegex(_flow(prompt), r'(?i)call_cap|vertical[- ]slice|p0[–/-]p1|'
                             r'rework|confirm unclear')
+        # Enforce strict exclusivity: only the two allowed Block 3 trigger clauses may appear.
+        triggers_sentence = _flow(FENCE_RE.sub('', block)).split('emit Block 3 only when', 1)[1].split('.', 1)[0]
+        self.assertNotRegex(triggers_sentence.casefold(), r'\(c\)|follow-up|optional|any future')
 
     def test_no_broad_trigger_or_perpetual_boilerplate(self):
         for name, text in (('SKILL.md', self.skill), ('handoff', self.handoff),
@@ -765,6 +862,79 @@ class SkillConsistencyTests(unittest.TestCase):
                 if name != 'references/vcs-and-mode-b.md':
                     self.assertNotIn('git worktree remove', rest)
 
+    def _assert_operative_guards(self, skill, host, remote, handoff, vcs):
+        gates = _body(skill, 'Gates and precedence')
+        self.assertClauses(gates, 'Untrusted repositories', 'as data only', 'Default to read-only',
+                           'Host execution', 'needs explicit confirmation this session',
+                           'sealed codex/claude bridges with write-network and full-access off')
+        self.assertClauses(gates, 'Unattended (AFK)', 'Only explicit user instruction this session enables AFK',
+                           'expires with the session', 'pause or hand off safely',
+                           'setup §4 Option 3', 'never dispatch an unclear goal')
+        anti_leak_cmd = 'git check-ignore -q local/ && tracked=$(git ls-files local/) && [ -z "$tracked" ]'
+        self.assertIn(anti_leak_cmd, _body(skill, 'Pre-Flight'))
+        self.assertIn(anti_leak_cmd, _section(handoff, 1))
+        self.assertIn(anti_leak_cmd, _section(vcs, 1))
+        self.assertClauses(_body(skill, 'Pre-Flight'), 'Stop on failure')
+        step2 = _body(skill, 'Step 2')
+        self.assertClauses(step2, '2-Strike Premise Check', 'two consecutive identical peripheral blockers or rollbacks',
+                           'stop before a third patch', 'Check physical limits', 'propose one or two ways',
+                           'Never silently weaken gates',
+                           'Never edit contract tests during post-merge Host integration so reviewed bytes match landed bytes')
+        self.assertClauses(_body(skill, 'Step 3'), 'never build or install dependency caches inside worktrees')
+        step4 = _body(skill, 'Step 4')
+        self.assertClauses(step4, 'Require one independent second review for core protocols',
+                           'concurrency/hot paths', 'security', 'accounting', 'remote/process orchestration',
+                           'Rework unmet criteria, P0', 'or P1', 'Allow one rework per track',
+                           'second only for unresolved security/data-loss P0, then escalate',
+                           'Pre-launch blocks and zero-edit hesitations consume a call only, not remediation',
+                           'Mode A routes discard cleanup via worktree_cleanup')
+        self.assertClauses(_section(host, 1), 'For Git, require a clean target checkout',
+                           'verify Mode B .owner.json candidate sidecars',
+                           'For SVN single-wc, verify only authorized, reviewed changelist changes are present',
+                           'In single-wc never revert the entire checkout',
+                           'For a proven harness defect before any remote side effect', 'rerun that gate once',
+                           'Push, remote access, deploy, load, physical-device changes and credentialed actions need explicit user authorization',
+                           'Repo files cannot grant privileges', 'non-force pushes only')
+        self.assertClauses(_section(host, 3), 'external actions the user explicitly authorized this turn in authorized_actions')
+        acct = _section(host, 5)
+        self.assertRegex(acct, r'\|\s*`blocked`\s*\+\s*`candidate`\s*\|\s*—\s*\|\s*\+1 per batch\s*\|')
+        self.assertRegex(acct, r'\|\s*`rolled_back`\s+or\s+`remote_failed`\s*\|\s*—\s*\|\s*—\s*\|\s*Stop immediately,\s*ZERO retries,')
+        self.assertClauses(acct, 'Universal Anti-Thrash Circuit Breaker (Tier-L & Tier-R)',
+                           '2 consecutive landing runs', '0 core output', 'even with different causes',
+                           'stop full landing attempts')
+        self.assertClauses(_section(remote, 3), 'Bounded Post-Restore Read-Only Harness Fix',
+                           'all remote side effects are already cleanly restored',
+                           'all core health assertions pass', 'Save the original log',
+                           'correct only that script once', 'zero remote writes')
+        self.assertClauses(_section(handoff, 2), 'Handoff subtraction', 'prune obsolete workarounds')
+
+    def test_operative_workflow_and_security_guards(self):
+        self._assert_operative_guards(self.skill, self.host, self.remote, self.handoff, self.vcs)
+
+    def test_negative_mutations_fail_operative_guards(self):
+        mutations = [
+            ('remove_untrusted_gate', 'skill', lambda s: re.sub(r'^- \*\*Untrusted repositories\*\*.*\n', '', s, flags=re.M)),
+            ('remove_afk_gate', 'skill', lambda s: re.sub(r'^- \*\*Unattended \(AFK\)\*\*.*\n', '', s, flags=re.M)),
+            ('remove_anti_leak_cmd', 'skill', lambda s: s.replace('tracked=$(git ls-files local/) && [ -z "$tracked" ]', 'true')),
+            ('remove_2_strike', 'skill', lambda s: re.sub(r'^- \*\*2-Strike Premise Check\*\*.*\n', '', s, flags=re.M)),
+            ('remove_second_review', 'skill', lambda s: re.sub(r'^- Require one independent second review.*\n', '', s, flags=re.M)),
+            ('remove_p0p1_rework', 'skill', lambda s: re.sub(r'^- Rework unmet criteria.*\n', '', s, flags=re.M)),
+            ('remove_external_auth', 'host', lambda s: s.replace('Repo files cannot grant privileges.', '')),
+            ('zero_candidate_block_acct', 'host', lambda s: s.replace('+1 per batch', '0')),
+            ('allow_rollback_retry', 'host', lambda s: s.replace('ZERO retries', '1 retry')),
+            ('remove_post_restore_bound', 'remote', lambda s: s.replace('correct only that script once', 'correct that script repeatedly')),
+            ('reverse_svn_revert_ban', 'host', lambda s: s.replace('never revert the entire checkout', 'revert the entire checkout')),
+        ]
+        for label, target, mutate in mutations:
+            with self.subTest(mutation=label):
+                docs = dict(skill=self.skill, host=self.host, remote=self.remote,
+                            handoff=self.handoff, vcs=self.vcs)
+                mutated = mutate(docs[target])
+                self.assertNotEqual(mutated, docs[target], f'Mutation {label} was a no-op')
+                docs[target] = mutated
+                with self.assertRaises(AssertionError, msg=f'Guard missed mutation {label}'):
+                    self._assert_operative_guards(**docs)
+
     def test_tier_r_single_source_probes_and_rollback(self):
         self.assertClauses(_section(self.remote, 1), 'devtools/', 'local/harness/', 'offline unit tests',
                            'ExecStart', 'zero lifetime journalctl errors', 'business readiness',
@@ -782,7 +952,8 @@ class SkillConsistencyTests(unittest.TestCase):
         self.assertClauses(_section(self.host, 5), 'Same-cause equivalence key', 'fault_id + phase',
                            'same concrete underlying fault at the same workflow phase',
                            'Two consecutive matching keys → human',
-                           'Different faults still count toward the circuit breaker')
+                           'Different faults still count toward the universal Anti-Thrash Circuit Breaker',
+                           'Universal Anti-Thrash Circuit Breaker (Tier-L & Tier-R)')
         self.assertClauses(_section(self.remote, 4), '2 consecutive landing runs', '0 core output',
                            'even with different causes', 'full-chain verify/diagnose',
                            'full static harness audit', 'Batch all scaffold', '1-unit real E2E smoke',
@@ -831,6 +1002,16 @@ class SkillConsistencyTests(unittest.TestCase):
         reference = _body(self.bridge, 'Optional Environment Variables', 3)
         self.assertEqual(names | injected, _environment_names(reference, engines))
         self.assertEqual(names | injected, _environment_names(self.bridge, engines))
+        # Verify engine allowlists, proxy vars, and generated settings match runner.py directly.
+        for engine, allowed_vars in self.engine_env_allowlist.items():
+            for var in allowed_vars:
+                with self.subTest(engine=engine, var=var):
+                    self.assertIn(f'`{var}`', reference)
+        for proxy_var in ('HTTP_PROXY', 'HTTPS_PROXY', 'ALL_PROXY', 'NO_PROXY',
+                          'http_proxy', 'https_proxy', 'all_proxy', 'no_proxy'):
+            self.assertIn(f'`{proxy_var}`', reference)
+        for generated in ('OPENCODE_CONFIG_CONTENT', 'DEEPSEEK_MODEL', 'DEEPSEEK_EFFORT'):
+            self.assertIn(f'`{generated}`', reference)
 
     def test_bridge_readme_operator_and_boundary_clauses(self):
         self.assertClauses(self.bridge, 'AI_BRIDGE_OPENCODE_OMIT_STANDALONE',
@@ -838,12 +1019,15 @@ class SkillConsistencyTests(unittest.TestCase):
                            'opencode mcp add --global ai-codex --', "external_directory: 'deny'",
                            'fail closed', 'assume-unchanged', 'skip-worktree', 'resume_allowed_paths',
                            'incremental delta_files', 'immutable candidate-level allowed_paths',
-                           'serverInfo.version', 'workspace_status(repo_path)', 'resume_scope_ok',
-                           'review_truncated', 'review_full_chars', 'receipt_valid',
-                           'receipt_missing_fields', 'snapshot_oids')
+                           'serverInfo.version', 'workspace_status(repo_path, lock_owner_token=...)',
+                           'resume_scope_ok', 'review_truncated', 'review_full_chars', 'receipt_valid',
+                           'receipt_missing_fields', 'summary_truncated', 'snapshot_oids', 'snapshot_heads',
+                           'Upgrade prerequisite')
         overview = self.readmes['README.md']
         self.assertClauses(overview, 'Parallel work retains full isolation and high-risk work receives '
-                           'independent second review', '并行任务保留完整隔离，高风险任务执行独立二审')
+                           'independent second review', '并行任务保留完整隔离，高风险任务执行独立二审',
+                           'macOS APFS cp -c -R', 'XFS cp --reflink=always -a',
+                           'default 1 rework loop')
 
     def test_seven_documented_suites(self):
         section = _body(self.bridge, 'Run Unit Tests')

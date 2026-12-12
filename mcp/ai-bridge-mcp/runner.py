@@ -584,34 +584,207 @@ def run_cli(engine, args, cwd, timeout, stdin='', cancel=None, progress=None, ex
     return result, output
 
 
-# Allow line wrapping up to the end of the local contract or the shared host
-# receipt. If the echo is truncated, preserve diagnostics on subsequent lines.
-_CONTRACT_ECHO = re.compile(
-    r'\blocal\s+isolated\s+bridge\s+task\.(?:.{0,512}?start\s+listeners\.|[^\n]*)'
-    r'|\bfull-access\s+host\s+(?:landing|verify-only)\b(?:.{0,4096}?blockers_or_anomalies\.|[^\n]*)',
-    re.IGNORECASE | re.DOTALL)
+# Contract prefixes that CLIs may echo (including line-wrapped or truncated forms).
+_CONTRACT_STARTS = (
+    re.compile(r'\blocal\s+isolated\s+bridge\s+task\.', re.IGNORECASE),
+    re.compile(r'\bfull-access\s+host\s+(?:landing|verify-only)\b', re.IGNORECASE),
+)
+_CONTRACT_TAILS = (
+    re.compile(r'start\s+listeners\.', re.IGNORECASE),
+    re.compile(r'blockers_or_anomalies\.', re.IGNORECASE),
+)
+_JSON_PROMPT_KEYS = frozenset({'prompt', 'input', 'user_prompt', 'request', 'instructions', 'stdin', 'system_prompt', 'messages'})
+_JSON_DIAG_KEYS = frozenset({'error', 'message', 'detail', 'details', 'reason', 'stderr', 'status_message',
+                             'error_message', 'description', 'title', 'code', 'status'})
+_NEGATED_AUTH_RE = re.compile(
+    r'\bno\s+(?:auth(?:entication)?|credentials?|api[\s_-]?key|token)\s+'
+    r'(?:error|errors|issue|issues|failure|failures|problem|problems)\b', re.IGNORECASE)
+_HTTP_AUTH_STATUS_RE = re.compile(r'(?<!id=)(?<!id:)(?<![a-z0-9_/-])(?:401|403)(?!\d)', re.IGNORECASE)
+_CREDENTIAL_AUTH_RES = (
+    re.compile(r'\b(?:invalid|expired|missing|revoked|unauthorized|bad|incorrect|failed|corrupt)\s+'
+               r'(?:api\s+|auth\s+)?credentials?\b', re.IGNORECASE),
+    re.compile(r'\bcredentials?\s+(?:(?:are|is|were|was|have|has|appear\s+to\s+be)\s+)?'
+               r'(?:missing|expired|invalid|revoked|required|rejected|denied|not\s+found|unavailable|corrupt)\b',
+               re.IGNORECASE),
+    re.compile(r'\bno\s+(?:valid\s+)?credentials?\b', re.IGNORECASE),
+    re.compile(r'\b(?:failed|unable|could\s+not)\s+(?:to\s+)?(?:load|find|locate|read|verify|validate)\s+'
+               r'(?:valid\s+)?credentials?\b', re.IGNORECASE),
+    re.compile(r'\bcredential\s+(?:error|invalid|expired|missing|failure)\b', re.IGNORECASE),
+)
+_MODEL_IDENT = r'["\'`]?[a-z0-9._:/#-]{1,128}["\'`]?'
+_HARD_MODEL_UNAVAILABLE_RES = (
+    re.compile(r'\bmodel\b(?:\s+' + _MODEL_IDENT + r')?\s+(?:is\s+|was\s+)?(?:currently\s+)?'
+               r'(?:not\s+(?:currently\s+)?(?:found|available|supported)|unavailable|'
+               r'does\s+not\s+exist|unsupported|unknown)\b', re.IGNORECASE),
+    re.compile(r'(?:当前渠道|渠道|网关|接口)?不支持(?:该|此|当前)?模型|'
+               r'模型(?:\s*' + _MODEL_IDENT + r')?\s*(?:暂时|当前)?(?:不在[^\n，。;；]{0,24}支持列表|不受支持|不支持|不存在|不可用|未找到)',
+               re.IGNORECASE),
+)
+_SOFT_MODEL_METADATA_RE = re.compile(
+    r'\bmodel\s+metadata\s+for\s+' + _MODEL_IDENT + r'\s+not\s+found\b', re.IGNORECASE)
+
+
+def _strip_contract_spans(text):
+    """Remove wrapped or truncated bridge contract echoes without crossing JSON field boundaries."""
+    out = text
+    for start_re, tail_re in zip(_CONTRACT_STARTS, _CONTRACT_TAILS):
+        max_span = 768 if 'local' in start_re.pattern else 4608
+        parts = []
+        pos = 0
+        while True:
+            m = start_re.search(out, pos)
+            if not m:
+                parts.append(out[pos:])
+                break
+            parts.append(out[pos:m.start()])
+            window = out[m.start():m.start() + max_span]
+            tail = tail_re.search(window)
+            if tail:
+                pos = m.start() + tail.end()
+            else:
+                # Truncated contract echo: stop before JSON quote/brace delimiters or newline.
+                cut = len(window)
+                for delim in ('"', '}', '\n'):
+                    idx = window.find(delim)
+                    if idx != -1 and idx < cut:
+                        cut = idx
+                pos = m.start() + cut
+        out = ''.join(parts)
+    return out
+
+
+def _prompt_echo_candidates(prompt):
+    """Extract specific (>=3 words, >=20 chars) prompt/user-portion segments safe to strip on echo."""
+    if not isinstance(prompt, str) or not prompt.strip():
+        return []
+    norm = prompt.replace('\r\n', '\n').replace('\r', '\n').strip()
+    user_part = _strip_contract_spans(norm).strip()
+    raw_items = [norm]
+    if user_part and user_part != norm:
+        raw_items.append(user_part)
+    for line in user_part.splitlines():
+        s = line.strip()
+        if s:
+            raw_items.append(s)
+    candidates = []
+    seen = set()
+    for item in raw_items:
+        collapsed = ' '.join(item.split())
+        if len(collapsed) >= 20 and len(collapsed.split()) >= 3 and collapsed not in seen:
+            seen.add(collapsed)
+            candidates.append(collapsed)
+    return candidates
+
+
+def _strip_prompt_echo_spans(text, prompt=None):
+    """Remove wrapped, exact, or truncated (>=3-word, >=20-char) prompt echoes without harming short diagnostics."""
+    out = _strip_contract_spans(text.replace('\r\n', '\n').replace('\r', '\n'))
+    candidates = _prompt_echo_candidates(prompt)
+    if not candidates:
+        return out
+    # First remove exact or whitespace-normalized full candidates.
+    for cand in sorted(candidates, key=len, reverse=True):
+        words = cand.split()
+        # Full candidate match across arbitrary line wrapping.
+        pattern = r'\s+'.join(re.escape(w) for w in words)
+        out = re.sub(pattern, ' ', out)
+        # Also remove truncated prefix echoes of >= 3 words and >= 20 chars (e.g. CLI truncating long prompt).
+        for n in range(len(words) - 1, 2, -1):
+            prefix = ' '.join(words[:n])
+            if len(prefix) < 20:
+                break
+            pre_re = r'\s+'.join(re.escape(w) for w in words[:n])
+            if re.search(pre_re, out):
+                out = re.sub(pre_re + r'(?:\.\.\.|…)?', ' ', out)
+                break
+        # Handle truncated single-line candidate cut mid-last-word or after punctuation (strip trailing '.' variant).
+        stripped_end = cand.rstrip('.,;:!?')
+        if stripped_end != cand and len(stripped_end) >= 20 and len(stripped_end.split()) >= 3:
+            pre_re = r'\s+'.join(re.escape(w) for w in stripped_end.split())
+            out = re.sub(pre_re, ' ', out)
+    return out
+
+
+def _collect_json_diagnostics(obj, out, in_error=False):
+    """Extract decoded diagnostic strings from parsed JSON while skipping prompt/input echo fields."""
+    stack = [(obj, in_error)]
+    visited = 0
+    while stack and visited < 512:
+        cur, err_ctx = stack.pop()
+        visited += 1
+        if isinstance(cur, dict):
+            is_err_obj = err_ctx or bool(cur.get('is_error')) or str(cur.get('type', '')).lower() in (
+                'error', 'turn.failed', 'response.failed')
+            for k, v in cur.items():
+                kl = str(k).lower()
+                if kl in _JSON_PROMPT_KEYS:
+                    continue
+                if kl in _JSON_DIAG_KEYS or (is_err_obj and kl in ('result', 'response', 'answer', 'text')):
+                    if isinstance(v, str) and v.strip():
+                        out.append(v)
+                    elif isinstance(v, (dict, list)):
+                        stack.append((v, True))
+                elif isinstance(v, (dict, list)) and is_err_obj:
+                    stack.append((v, True))
+        elif isinstance(cur, list):
+            for item in cur[:64]:
+                if isinstance(item, str) and err_ctx and item.strip():
+                    out.append(item)
+                elif isinstance(item, (dict, list)):
+                    stack.append((item, err_ctx))
+
+
+def _extract_diagnostic_stream(raw, prompt=None):
+    """Parse structured JSON/NDJSON diagnostics before stripping plaintext echoes; decode JSON escapes."""
+    if not isinstance(raw, str) or not raw.strip():
+        return ''
+    raw = raw.replace('\r\n', '\n').replace('\r', '\n')
+    # Try whole-stream JSON object first.
+    stripped = raw.strip()
+    if stripped.startswith('{') and stripped.endswith('}'):
+        try:
+            obj = json.loads(stripped)
+            if isinstance(obj, dict):
+                diag = []
+                _collect_json_diagnostics(obj, diag)
+                return '\n'.join(_strip_prompt_echo_spans(item, prompt) for item in diag)
+        except (ValueError, TypeError, RecursionError):
+            pass
+    # Otherwise inspect line by line: parse JSON-lines cleanly, strip plaintext lines safely.
+    parts = []
+    plain_lines = []
+    for line in raw.splitlines():
+        s = line.strip()
+        if s.startswith('{') and s.endswith('}'):
+            try:
+                obj = json.loads(s)
+                if isinstance(obj, dict):
+                    if plain_lines:
+                        parts.append(_strip_prompt_echo_spans('\n'.join(plain_lines), prompt))
+                        plain_lines.clear()
+                    diag = []
+                    _collect_json_diagnostics(obj, diag)
+                    if diag:
+                        parts.extend(_strip_prompt_echo_spans(item, prompt) for item in diag)
+                    continue
+            except (ValueError, TypeError, RecursionError):
+                pass
+        plain_lines.append(line)
+    if plain_lines:
+        parts.append(_strip_prompt_echo_spans('\n'.join(plain_lines), prompt))
+    return '\n'.join(parts)
 
 
 def _strip_echoed_prompt(text, prompt=None):
     """Remove CLI echoes before interpreting diagnostic keywords."""
-    text = text.replace('\r\n', '\n').replace('\r', '\n')
-    if isinstance(prompt, str) and prompt.strip():
-        normalized = prompt.replace('\r\n', '\n').replace('\r', '\n').strip()
-        if normalized.isalnum():
-            # A short prompt such as "q" must not corrupt "request" or "required".
-            text = re.sub(r'\b' + re.escape(normalized) + r'\b', '', text)
-        else:
-            # CLIs can trim each line or include the prompt inside JSON errors.
-            echoes = (normalized, '\n'.join(line.strip() for line in normalized.split('\n')),
-                      json.dumps(prompt, ensure_ascii=False)[1:-1], json.dumps(prompt)[1:-1])
-            for echo in dict.fromkeys(echoes):
-                text = text.replace(echo, '')
-    return _CONTRACT_ECHO.sub('', text)
+    return _extract_diagnostic_stream(text, prompt)
 
 
 def _failure_kind(engine, result, output, prompt=None):
     """Classify transient CLI diagnostics in memory; return only a fixed vocabulary."""
-    text = _strip_echoed_prompt(output.get('stderr', '') + '\n' + output.get('stdout', ''), prompt).lower()
+    stderr_diag = _extract_diagnostic_stream(output.get('stderr', ''), prompt)
+    stdout_diag = _extract_diagnostic_stream(output.get('stdout', ''), prompt)
+    text = (stderr_diag + '\n' + stdout_diag).lower()
     if engine == 'codex' and (result.get('timed_out') or 'timed out' in text or 'timeout' in text):
         return 'timeout'
     if engine == 'claude' and (any(word in text for word in ('bwrap', 'bubblewrap', 'socat', 'sandbox'))
@@ -626,27 +799,26 @@ def _failure_kind(engine, result, output, prompt=None):
             'unavailable', 'not available', 'not found', 'unsupported', 'not supported', 'invalid', 'unknown')):
         return 'variant-unavailable'
     if (any(phrase in text for phrase in (
-            'model_not_found', 'unknown model', 'invalid model', 'unsupported model', 'no access to model',
-            'not in the list of supported models', '不支持的模型'))
-            or re.search(r'\bmodel\s+metadata\s+for\s+["\'`]?[a-z0-9._:/-]{1,128}["\'`]?\s+not\s+found\b', text)
-            or re.search(r'\bmodel\s+[^\n]{0,256}\bnot supported\b', text)
-            or re.search(r'模型[^\n]{0,120}(?:不在[^\n]{0,40}支持列表|不支持|不存在|不可用|未找到)', text)
-            or re.search(r'\bmodel\b(?:\s+["\'`]?[a-z0-9._:/-]{1,80}["\'`]?)?\s+(?:is\s+)?'
-                         r'(?:not found|unavailable|not available|does not exist|unsupported|not supported)\b', text)):
+            'model_not_found', 'unknown model', 'invalid model', 'unsupported model', 'unavailable model',
+            'no access to model', 'not in the list of supported models', '不支持的模型',
+            '不支持该模型', '不支持此模型', '不支持当前模型', '当前渠道不支持模型',
+            '该模型不受支持', '该模型不支持', '该模型不可用', '该模型不存在'))
+            or any(pat.search(text) for pat in _HARD_MODEL_UNAVAILABLE_RES)):
         return 'model-unavailable'
-    if any(word in text for word in ('authentication', 'unauthorized', 'api key', 'api_key',
+    auth_text = _NEGATED_AUTH_RE.sub(' ', text)
+    if (any(word in auth_text for word in ('authentication', 'unauthorized', 'api key', 'api_key',
             'authorization', 'oauth', 'access token', 'bearer token',
-            'invalid credentials', 'missing credentials', 'no credentials', 'expired credentials',
-            'credentials expired', 'credentials invalid', 'bad credentials', 'failed to load credentials',
-            'unable to locate credentials', 'could not load credentials', 'credentials not found',
-            'credential error', 'credential invalid',
             'invalid token', 'token expired', 'auth failed', 'not authenticated',
-            'login required', 'please log in', 'please login', 'not logged in', '401', '403')):
+            'login required', 'please log in', 'please login', 'not logged in'))
+            or any(pat.search(auth_text) for pat in _CREDENTIAL_AUTH_RES)
+            or _HTTP_AUTH_STATUS_RE.search(auth_text)):
         return 'auth'
     if engine == 'codex' and any(word in text for word in (
             'network', 'connection', 'dns', 'resolve host', 'name resolution', 'tls', 'socket',
             'error sending request', 'failed to connect', 'stream disconnected')):
         return 'network'
+    if _SOFT_MODEL_METADATA_RE.search(text):
+        return 'model-unavailable'
     return 'cli-error'
 
 
@@ -691,18 +863,52 @@ def _sandbox_config_line(line):
 
 
 class _SandboxObserver:
-    """Bounded stdout line observer that preserves the progress callback contract."""
+    """Bounded stdout line observer that preserves the progress callback contract and retains error diagnostics."""
     LIMIT = 65536
+    DIAG_LIMIT = 16384
 
-    def __init__(self, progress):
+    def __init__(self, progress, check_sandbox=True):
         self.progress = progress
+        self.check_sandbox = check_sandbox
         self.buffer = bytearray()
         self.skipping = False
         self.oversized_line = False
         self.header = bytearray()
         self.detected = False
+        self.diagnostics = []
+        self._diag_chars = 0
+
+    def _record_diag(self, text):
+        if not text or self._diag_chars >= self.DIAG_LIMIT:
+            return
+        room = self.DIAG_LIMIT - self._diag_chars
+        piece = text[:room]
+        self.diagnostics.append(piece)
+        self._diag_chars += len(piece)
+
+    def _inspect_line_diagnostics(self, line):
+        s = line.strip()
+        if not s:
+            return
+        if s.startswith('{') and s.endswith('}'):
+            try:
+                event = json.loads(s)
+            except (ValueError, TypeError, RecursionError):
+                return
+            if not isinstance(event, dict):
+                return
+            kind = str(event.get('type', '')).lower()
+            if kind in ('error', 'turn.failed', 'response.failed') or event.get('error') or event.get('is_error'):
+                items = []
+                _collect_json_diagnostics(event, items, in_error=True)
+                for item in items:
+                    self._record_diag(item)
+        else:
+            self._record_diag(s)
 
     def _inspect_tail(self, raw):
+        if not self.check_sandbox:
+            return
         # Keep the actual line start separate from the rolling tail, so a prose
         # suffix can never become an anchored sandbox banner after truncation.
         header = self.header.decode('utf-8', errors='replace')
@@ -727,8 +933,9 @@ class _SandboxObserver:
                 self.buffer.extend(part[:take])
                 offset = take
                 if take < len(part):
-                    self.detected |= _sandbox_config_line(self.buffer.decode('utf-8', errors='replace'))
-                    self._inspect_tail(self.buffer)
+                    if self.check_sandbox:
+                        self.detected |= _sandbox_config_line(self.buffer.decode('utf-8', errors='replace'))
+                        self._inspect_tail(self.buffer)
                     self.buffer[:] = self.buffer[-256:]
                     self.skipping = True
                     self.oversized_line = True
@@ -748,10 +955,16 @@ class _SandboxObserver:
             if self.skipping:
                 self._inspect_tail(self.buffer)
             else:
-                self.detected |= _sandbox_config_line(self.buffer.decode('utf-8', errors='replace'))
+                text = self.buffer.decode('utf-8', errors='replace')
+                if self.check_sandbox:
+                    self.detected |= _sandbox_config_line(text)
+                self._inspect_line_diagnostics(text)
         self.buffer.clear()
         self.header.clear()
         self.skipping = False
+
+    def diagnostic_text(self):
+        return '\n'.join(self.diagnostics)
 
 
 def _check_codex_sandbox(result, output, field, observed=False):
@@ -769,7 +982,7 @@ def codex_exec(prompt, cwd, timeout, model=None, reasoning_effort=None, write=Fa
     if full_access:
         require_full_access('codex', write)
     model, effort = selection('codex', model, reasoning_effort)
-    observer = _SandboxObserver(progress) if not full_access and progress is not None else None
+    observer = _SandboxObserver(progress, check_sandbox=not full_access) if progress is not None else None
     directory = private_dir(STATE / 'runtime')
     fd, output_path = tempfile.mkstemp(prefix='answer-', dir=str(directory))
     os.close(fd)
@@ -807,7 +1020,10 @@ def codex_exec(prompt, cwd, timeout, model=None, reasoning_effort=None, write=Fa
         if not full_access:
             _check_codex_sandbox(result, output, 'answer', observer.detected if observer is not None else False)
         if not result['ok'] and 'error' not in result:
-            _classify_failure('codex', result, output, prompt)
+            diag_output = output
+            if observer is not None and observer.diagnostics:
+                diag_output = dict(output, stdout=(output.get('stdout', '') + '\n' + observer.diagnostic_text()).strip())
+            _classify_failure('codex', result, diag_output, prompt)
         return result
     finally:
         os.unlink(output_path)
@@ -874,7 +1090,7 @@ def agy_exec(prompt, cwd, timeout, model=None, effort=None, write=False, cancel=
             result.update(ok=False, error='AGY reported an error')
         if result['ok'] and not result['answer']:
             result.update(ok=False, error='AGY JSON contained no answer')
-    except (ValueError, AttributeError):
+    except (ValueError, AttributeError, TypeError, RecursionError):
         result.update(ok=False, answer='', error='AGY returned no valid JSON result')
     if not result['ok']:
         _classify_failure('agy', result, output, prompt)
@@ -929,7 +1145,7 @@ def claude_exec(prompt, cwd, timeout, model=None, effort=None, write=False, canc
             result['answer'] = ''
         if result['ok'] and not result['answer']:
             result.update(ok=False, error='Claude Code JSON contained no result')
-    except (ValueError, AttributeError):
+    except (ValueError, AttributeError, TypeError, RecursionError):
         if not result['ok']:
             _classify_failure('claude', result, output, prompt)
             result['answer'] = ''
@@ -948,7 +1164,7 @@ def _parse_opencode_output(raw):
             continue
         try:
             event = json.loads(line)
-        except ValueError:
+        except (ValueError, TypeError, RecursionError):
             return '', 'OpenCode emitted malformed JSON event'
         if not isinstance(event, dict):
             return '', 'OpenCode emitted non-object JSON event'
@@ -1063,12 +1279,15 @@ def deepseek_exec(prompt, cwd, timeout, model=None, effort=None, write=False, ca
     try:
         value = json.loads(raw)
         if isinstance(value, dict):
-            if value.get('error') or value.get('is_error') or value.get('status') in ('error', 'failed'):
+            status_val = str(value.get('status') or '').strip().lower()
+            if value.get('error') or value.get('is_error') or status_val in ('error', 'failed', 'cancelled', 'timeout'):
                 result.update(ok=False, answer='', error='DeepSeek Harness reported an error')
             answer = value.get('result', value.get('response', value.get('answer', '')))
             result['answer'] = answer if isinstance(answer, str) else json.dumps(answer, ensure_ascii=False)
         else:
             result['answer'] = raw
+    except RecursionError:
+        result.update(ok=False, answer='', error='DeepSeek Harness returned invalid JSON result')
     except ValueError:
         result['answer'] = raw
     if result['ok'] and not result['answer']:

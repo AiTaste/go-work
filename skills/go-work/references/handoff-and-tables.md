@@ -22,7 +22,7 @@ Key local files by topic: `local/handoff-<topic>-YYYYMMDD.md`, `local/<topic>-<p
 
 ### Cold-Start Initializer
 
-1. **Anti-leak gate before any `local/` write**: verify `local/` is VCS-ignored and has zero tracked files (Git: `git check-ignore -q local/ && [ -z "$(git ls-files local/)" ]`; SVN: `svn propget svn:ignore <repo-root>` contains `local` and no versioned entries). Stop and fix if it fails.
+1. **Anti-leak gate before any `local/` write**: verify `local/` is VCS-ignored and has zero tracked files (Git: `git check-ignore -q local/ && tracked=$(git ls-files local/) && [ -z "$tracked" ]`; SVN: `svn propget svn:ignore <repo-root>` contains `local` and no versioned entries). Stop and fix if it fails.
 2. **One-off audit / evaluation**: keep notes strictly under `local/`; never scaffold Tables 1–3 into repository history.
 3. **Ongoing multi-round repo**:
    - Unborn Git repo without `HEAD` → create an initial baseline commit via an authorized writer before worktrees.
@@ -62,6 +62,7 @@ Before writing chat, put the machine audit trail in **Table 4** (`local/master-h
 - Save the baseline, commit SHAs, job IDs, `candidate_digest`, reviewed `content_digest`, per-track receipts, verification commands/results, scope and drift, outstanding checks and any Host or direct-edit receipts.
 - Record `round_metrics` (`calls_used / cap`, `elapsed`, `rework_count`, `review_p0p1_caught`, `split_conflicts`), before/after measurements, review verdicts and coverage, open P0/P1, logged P2 and proven sandbox limits. Keep unverified checks distinct from broken baselines.
 - Increment `rounds_since_retro` once per normal round. Reset to zero and record `last_retro_summary` only after completed [retro.md](./retro.md). A milestone sign-off, timeout, blocker, avoidable friction, major model upgrade or `rounds_since_retro >= 5` permits one short retro suggestion in Block 1.
+- **Handoff subtraction** — Before emitting handoff state, actively prune obsolete workarounds, superseded test patches and recurring friction notes from Table 4 so only valid goals, architectural facts and redlines carry forward into future rounds.
 
 ### Block 1 — Plain-Language Summary / 面向人类
 

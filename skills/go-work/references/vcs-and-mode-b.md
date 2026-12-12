@@ -9,7 +9,7 @@ Discover root (`git rev-parse --show-toplevel` / `svn info`) and actual target b
 | Operation | Git | SVN |
 |---|---|---|
 | **Baseline** | `git status -sb && git log -n 6 --oneline --decorate HEAD && git worktree list` | `svn info && svn status && svn log -l 6` |
-| **`local/` anti-leak** | `git check-ignore -q local/ && [ -z "$(git ls-files local/)" ]` | `svn propget svn:ignore <repo-root>` contains `local`, zero versioned entries |
+| **`local/` anti-leak** | `git check-ignore -q local/ && tracked=$(git ls-files local/) && [ -z "$tracked" ]` | `svn propget svn:ignore <repo-root>` contains `local`, zero versioned entries |
 | **Parallel isolation** | `git worktree` + disjoint dirs & semantic boundaries | Large-SVN strategies below |
 | **Full review surface** | `git status --short`, `git diff <base>` (committed + staged + unstaged), **+ all untracked files** | `svn status`, `svn diff`, **+ all unversioned/added files** |
 | **Base drift** | `git -C <repo_root> log --oneline <base_sha>..<target_ref>` | `svn log -r <base_rev>:HEAD` |
@@ -30,7 +30,8 @@ Never full-copy large repos; select by OS/FS:
   - Fallback when unavailable: `*_task_status(job_id, wait_sec=90..120)`. Never read/cat/grep raw undocumented files under `~/.local/state/ai-bridge-mcp/`.
   - Status exposes `stage`/`stage_progress`/`command_category`; use `*_task_cancel(..., graceful=True, drain_sec=N)` for cooperative drain. For Tier-R signals and rollback see [host-remote.md](./host-remote.md) §3.
 - **Micro-rework (`resume_worktree` + `since_snapshot`)**:
-  - Reuse an owned idle worktree: `*_task_start(repo_path=..., prompt=..., resume_worktree=..., expected_digest=...)`. Supply both `resume_worktree` and `expected_digest`; omit `base_ref`, `branch_name`, and `worktree_root`; keep `keep_worktree=true`; never widen manifest `allowed_paths`. A narrower `allowed_paths` becomes `resume_allowed_paths`, enforced on incremental `delta_files` via `delta_out_of_scope_files` / `delta_out_of_scope_count`. Require `resume_scope_ok` for narrowed rework. The immutable candidate-level `allowed_paths` still governs full `base_sha..worktree` inspection/approval, so valid initial-round edits outside the narrowed rework slice remain in scope.
+  - Reuse an owned idle worktree: `*_task_start(repo_path=..., prompt=..., resume_worktree=..., expected_digest=...)`. Supply both `resume_worktree` and `expected_digest`; omit `base_ref`, `branch_name`, and `worktree_root`; keep `keep_worktree=true`; never widen manifest `allowed_paths`.
+  - A narrower `allowed_paths` becomes `resume_allowed_paths`, enforced on incremental `delta_files` (working tree, index, and committed HEAD) via `delta_out_of_scope_files` / `delta_out_of_scope_count`. Require `resume_scope_ok` for narrowed rework; unresolved narrowed-scope violations persist across subsequent resumes (narrowed or unrestricted) until offending bytes are restored. The immutable candidate-level `allowed_paths` still governs full `base_sha..worktree` inspection/approval, so valid initial-round edits outside the narrowed rework slice remain in scope.
   - Save `prior_digest` and pre-resume `snapshot_ref`; final results report `delta_files` (up to 200) and `delta_files_count`.
   - Delta re-review: `*_review` or `*_review_start` with `cwd=...`, `since_snapshot=<snapshot_ref>`, `expected_digest=<new candidate_digest>`. `since_snapshot` excludes `base`, `commit`, and `uncommitted`.
   - Snapshot refs under `refs/ai-bridge-snap/` reject symbolic refs, use zero-OID creation guards, and bind to `snapshot_oids`. For merged bridge cleanup follow [host-local.md](./host-local.md) §1.
