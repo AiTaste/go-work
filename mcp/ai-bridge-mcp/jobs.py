@@ -2614,6 +2614,7 @@ def _parse_line_containers(line, list_stack):
         pos, col = save_pos, save_col
         break
     post_gt_pos, post_gt_col = pos, col
+    step1_gt, step1_pg_pos, step1_pg_col = gt, pos, col
     ind_pos, ind_col = _leading_indent_after(line, post_gt_pos, post_gt_col)
     blank_after_gt = ind_pos == n
     # Step 2: Retain only lists at the exact current blockquote depth (a top-level `>` terminates prior lists);
@@ -2674,7 +2675,7 @@ def _parse_line_containers(line, list_stack):
         pos, col = save_pos, save_col
         break
     eff_lcol = stack[-1][1] if (stack and stack[-1][0] == gt) else 0
-    return gt, post_gt_pos, post_gt_col, eff_lcol, pos, stack, blank_after_gt, ind_col, had_marker
+    return gt, post_gt_pos, post_gt_col, eff_lcol, pos, stack, blank_after_gt, ind_col, step1_gt, step1_pg_pos, step1_pg_col
 
 
 def _close_fence_line(open_fence):
@@ -2690,15 +2691,15 @@ def _scan_fences(text):
     list_stack = []  # [(gt_depth: int, abs_content_col: int), ...]
     tagged = []  # (raw_line_no_nl, start_off, end_off, is_fenced_or_delim)
     for raw_line, start_off, end_off in _split_ascii_lines(text):
-        gt, pg_pos, pg_col, eff_lcol, f_pos, new_stack, blank_after_gt, ind_col, had_marker = (
+        gt, pg_pos, pg_col, eff_lcol, f_pos, new_stack, blank_after_gt, ind_col, step1_gt, s1_pos, s1_col = (
             _parse_line_containers(raw_line, list_stack))
         # Enforce CommonMark container-exit termination BEFORE treating the line as fenced content.
         if open_fence is not None:
             o_gt, o_rel_lcol, _, _ = open_fence
-            if gt < o_gt:
+            if step1_gt < o_gt:
                 open_fence = None
                 open_abs_lcol = 0
-            elif open_abs_lcol > 0 and not blank_after_gt and ind_col < open_abs_lcol:
+            elif open_abs_lcol > 0 and (step1_gt != o_gt or (not blank_after_gt and ind_col < open_abs_lcol)):
                 open_fence = None
                 open_abs_lcol = 0
         if open_fence is None:
@@ -2717,15 +2718,15 @@ def _scan_fences(text):
         else:
             o_gt, o_rel_lcol, fchar, flen = open_fence
             closed = False
-            if gt == o_gt:
+            if step1_gt == o_gt:
                 if open_abs_lcol > 0:
                     if ind_col >= open_abs_lcol:
-                        s_pos, _ = _strip_cols(raw_line, open_abs_lcol, pg_pos, pg_col)
+                        s_pos, _ = _strip_cols(raw_line, open_abs_lcol, s1_pos, s1_col)
                         cand_close = raw_line[s_pos:]
                     else:
                         cand_close = ''
                 elif o_gt > 0:
-                    cand_close = raw_line[pg_pos:]
+                    cand_close = raw_line[s1_pos:]
                 else:
                     cand_close = raw_line
                 m_close = _TOP_FENCE_RE.match(cand_close)
