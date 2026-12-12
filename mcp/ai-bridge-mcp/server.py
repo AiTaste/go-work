@@ -33,7 +33,8 @@ LAND_CONTRACT = ('FULL-ACCESS HOST LANDING (NO SANDBOX, operator opt-in). Land e
                  'listed below into the target branch: verify each candidate natively, merge, update any deferred shared '
                  'manifests, run post-merge joint verification, then leave clean, already-merged bridge worktrees intact '
                  'for the Leader to remove via worktree_cleanup(..., merged_only=True) after this landing settles '
-                 '(at AI_BRIDGE_DEPTH=0), or remove clean, already-merged non-bridge worktrees via git worktree remove '
+                 '(at AI_BRIDGE_DEPTH=0, under a reacquired landing lock), or remove clean, already-merged '
+                 'non-bridge worktrees via git worktree remove '
                  'plus git branch -d. Never read or mutate private bridge state files or invoke bridge tools under '
                  'AI_BRIDGE_DEPTH=1. Do not edit candidates except to resolve merge conflicts, and report every '
                  'integration edit. Only perform external actions listed as authorized below; git push, remote SSH or '
@@ -51,7 +52,8 @@ VERIFY_CONTRACT = ('FULL-ACCESS HOST VERIFY-ONLY (NO SANDBOX, operator opt-in). 
                    'required. Do not merge, commit, change branches, or modify tracked files or index flags; '
                    'only ownership-checked cleanup of idle, already-merged worktrees under the landing lock is '
                    'permitted only for non-bridge worktrees inside verify (AI_BRIDGE_DEPTH=1); merged bridge-owned '
-                   'worktrees are removed by the Leader via worktree_cleanup(..., merged_only=True) at AI_BRIDGE_DEPTH=0. '
+                   'worktrees are removed by the Leader via worktree_cleanup(..., merged_only=True) at AI_BRIDGE_DEPTH=0, '
+                   'under a reacquired landing lock after this verification settles. '
                    'Never read or mutate private bridge state files or invoke bridge tools under AI_BRIDGE_DEPTH=1 '
                    '(never remove unmerged or active worktrees). Keep local verification artifacts '
                    'untracked or ignored. HEAD and tracked-tree mutations will be flagged as violations, '
@@ -99,6 +101,8 @@ def effort_key(engine):
 
 
 TOOLS = [
+    tool('workspace_status', 'Check repository jobs, owned worktrees and the landing lock without changing state.',
+         {'repo_path': PATH_PROP}, ['repo_path'], readonly=True),
     tool('candidate_inspect', 'Inspect an owned, idle candidate without launching an engine.',
          {'repo_path': PATH_PROP, 'worktree_path': PATH_PROP},
          ['repo_path', 'worktree_path'], readonly=True),
@@ -206,7 +210,7 @@ def _selected_tools(mode):
             if runner.full_access_enabled() and any(e in enabled for e in runner.FULL_ACCESS_ENGINES):
                 selected.append(spec)
             continue
-        if name in ('worktree_cleanup', 'candidate_inspect'):
+        if name in ('worktree_cleanup', 'candidate_inspect', 'workspace_status'):
             selected.append(spec)
         elif name == 'codex_worktree_cleanup':
             if 'codex' in enabled:
@@ -303,6 +307,8 @@ def execute(name, a, cancel=None):
         return jobs.approve_candidate(a)
     if name == 'candidate_inspect':
         return jobs.inspect_candidate(a)
+    if name == 'workspace_status':
+        return jobs.workspace_status(a)
     engine, action = name.split('_', 1)
     if action == 'land_full_access':
         # Defense in depth: refuse even if a caller bypasses tools/list filtering.
@@ -497,14 +503,15 @@ class Server:
         except Exception:
             result = {'ok': False, 'error': 'internal bridge error (details suppressed for credential safety)'}
         try:
-            try:
-                runner.metadata('mcp-call', {'tool': name, 'ok': result.get('ok'),
-                    'duration_ms': round((time.monotonic() - started) * 1000), 'exit_code': result.get('exit_code'),
-                    'log_path': result.get('log_path'), 'timed_out': result.get('timed_out'),
-                    'model': result.get('model'), 'reasoning_effort': result.get('reasoning_effort'),
-                    'effort': result.get('effort')})
-            except Exception:
-                pass
+            if name != 'workspace_status':
+                try:
+                    runner.metadata('mcp-call', {'tool': name, 'ok': result.get('ok'),
+                        'duration_ms': round((time.monotonic() - started) * 1000), 'exit_code': result.get('exit_code'),
+                        'log_path': result.get('log_path'), 'timed_out': result.get('timed_out'),
+                        'model': result.get('model'), 'reasoning_effort': result.get('reasoning_effort'),
+                        'effort': result.get('effort')})
+                except Exception:
+                    pass
             self.reply(rid, {'content': [{'type': 'text', 'text': json.dumps(result, ensure_ascii=False)}],
                              'isError': not result.get('ok', False)})
         finally:
@@ -550,7 +557,7 @@ class Server:
                 return
             self.initialized = True
             self.reply(rid, {'protocolVersion': version, 'capabilities': {'tools': {'listChanged': False}},
-                             'serverInfo': {'name': 'ai-bridge-mcp', 'version': '2.0.0'},
+                             'serverInfo': {'name': 'ai-bridge-mcp', 'version': '1.6.0'},
                              'instructions': 'Local isolated multi-agent bridge. Never invoke recursively.'})
         elif method == 'server/discover':
             self.error(rid, -32601, 'method not found')

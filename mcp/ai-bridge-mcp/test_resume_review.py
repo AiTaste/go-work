@@ -49,6 +49,8 @@ class ResumeTests(Fixture):
         before = idx.read_bytes(), worktree.git(path, 'rev-parse', 'HEAD')
         resumed = self.resumed(rec)
         self.assertTrue(resumed['resumed'])
+        self.assertEqual(json.loads(worktree.manifest_path(path).read_text())['snapshot_oids'],
+                         {resumed['snapshot_ref']: resumed['snapshot_sha']})
         self.assertEqual((idx.read_bytes(), worktree.git(path, 'rev-parse', 'HEAD')), before)
         self.assertEqual(worktree.git(repo, 'show', resumed['snapshot_ref'] + ':original.txt'), 'unstaged')
         self.assertEqual(worktree.delta_files(path, resumed['snapshot_ref'])['delta_files_count'], 0)
@@ -59,6 +61,7 @@ class ResumeTests(Fixture):
         self.assertTrue(path.exists())
         worktree.remove_snapshot_ref(str(repo), resumed['snapshot_ref'])
         self.assertFalse(json.loads(worktree.manifest_path(path).read_text())['snapshot_refs'])
+        self.assertEqual(json.loads(worktree.manifest_path(path).read_text())['snapshot_oids'], {})
 
     def test_resume_digest_mismatch_and_argument_pairs(self):
         repo, _, rec, path = self.candidate()
@@ -303,6 +306,61 @@ class ResumeTests(Fixture):
 
 
 class SnapshotSecurityTests(Fixture):
+    def test_cleanup_rejects_foreign_snapshot_before_removing_owned_ref(self):
+        repo, git, rec, path = self.candidate()
+        owned = self.resumed(rec)
+        foreign = worktree.capture_snapshot(str(repo), str(path), 'another-key', 1)
+        mp = worktree.manifest_path(path)
+        manifest = json.loads(mp.read_text())
+        manifest['snapshot_refs'].append(foreign['snapshot_ref'])
+        manifest['snapshot_oids'][foreign['snapshot_ref']] = foreign['snapshot_sha']
+        mp.write_text(json.dumps(manifest))
+        with self.assertRaises(runner.BridgeError):
+            worktree.cleanup(str(repo), str(path), rec['branch_name'])
+        for snap in (owned, foreign):
+            self.assertEqual(git('rev-parse', snap['snapshot_ref']), snap['snapshot_sha'])
+        self.assertTrue(path.is_dir())
+        self.assertTrue(git('branch', '--list', rec['branch_name']))
+
+    def test_cleanup_preflights_entire_snapshot_list_and_oids(self):
+        repo, git, rec, path = self.candidate()
+        first = self.resumed(rec)
+        second = self.resumed(rec)
+        mp = worktree.manifest_path(path)
+        manifest = json.loads(mp.read_text())
+        a, b = manifest['snapshot_refs']
+        zero = b.rsplit('/', 1)[0] + '/0'
+        git('update-ref', zero, second['snapshot_sha'])
+        for changes in (dict(snapshot_refs=None), dict(snapshot_refs=[a, {}]), dict(snapshot_refs=[a, a]),
+                        dict(snapshot_refs=[a, zero], snapshot_oids={a: first['snapshot_sha'], zero: second['snapshot_sha']}),
+                        dict(snapshot_oids=[]), dict(snapshot_oids={a: first['snapshot_sha']}),
+                        dict(snapshot_oids={a: first['snapshot_sha'], b: 'a' * 39}), dict(snapshot_oids=None), {}):
+            with self.subTest(changes=changes):
+                if not changes:
+                    git('update-ref', b, rec['base_sha'])
+                mp.write_text(json.dumps(dict(manifest, **changes)))
+                with self.assertRaises(runner.BridgeError):
+                    worktree.cleanup(str(repo), str(path), rec['branch_name'])
+                self.assertEqual(git('rev-parse', a), first['snapshot_sha'])
+                self.assertEqual(git('rev-parse', b), second['snapshot_sha'] if changes else rec['base_sha'])
+                self.assertTrue(path.is_dir())
+                self.assertTrue(git('branch', '--list', rec['branch_name']))
+
+    def test_cleanup_refuses_oid_swap_at_delete(self):
+        repo, git, rec, path = self.candidate()
+        snap = self.resumed(rec)
+        ref = snap['snapshot_ref']
+        original = worktree.git
+        def swap(root, *args):
+            if args[:4] == ('update-ref', '--no-deref', '-d', ref):
+                git('update-ref', ref, rec['base_sha'])
+            return original(root, *args)
+        with mock.patch.object(worktree, 'git', side_effect=swap), self.assertRaises(runner.BridgeError):
+            worktree.cleanup(str(repo), str(path), rec['branch_name'])
+        self.assertEqual(git('rev-parse', ref), rec['base_sha'])
+        self.assertTrue(path.is_dir())
+        self.assertTrue(git('branch', '--list', rec['branch_name']))
+
     def test_ref_validation(self):
         for ref in ('refs/heads/main', 'refs/ai-bridge-snap/-key/1', 'refs/ai-bridge-snap/a..b/1',
                     'refs/ai-bridge-snap/a/1234567', 'refs/ai-bridge-snap/a/1\n'):
@@ -581,7 +639,8 @@ class ReviewTests(Fixture):
 
     def test_review_worker_metadata_only_and_view(self):
         _, job_id, payload = self.review_job()
-        with mock.patch.object(runner, 'run_engine', return_value={'ok': True, 'answer': 'x' * 70000}), \
+        raw = 'x' * 70000 + '\nP0\nGATE: NO-GO'
+        with mock.patch.object(runner, 'run_engine', return_value={'ok': True, 'answer': raw}), \
                 mock.patch.object(jobs, 'cli_group_state', return_value='dead'):
             jobs.review_worker(job_id, payload, threading.Event())
         data = jobs.load(job_id)
@@ -592,7 +651,26 @@ class ReviewTests(Fixture):
             self.assertTrue(result[key])
             self.assertEqual(jobs.view(data)[key], result[key])
         self.assertLessEqual(len(result['review']), 65536)
+        self.assertTrue(result['review'].endswith('\nP0\nGATE: NO-GO'))
+        self.assertTrue(jobs.view(data)['review_truncated'])
+        self.assertEqual(jobs.view(data)['review_full_chars'], len(raw))
         self.assertNotIn('review', jobs.compact_result({'ok': True, 'summary': 'task'}))
+
+    def test_compact_review_preserves_boundaries_and_trailing_verdict(self):
+        for length in (0, 65536, 65537, 100000):
+            with self.subTest(length=length):
+                raw = ('START' + '测' * (length - 16) + 'GATE: NO-GO') if length else ''
+                result = jobs.compact_result({'review': raw})
+                self.assertEqual(result['review_full_chars'], length)
+                self.assertIs(result['review_truncated'], length > 65536)
+                self.assertLessEqual(len(result['review']), 65536)
+                if length <= 65536:
+                    self.assertEqual(result['review'], raw)
+                else:
+                    self.assertTrue(result['review'].startswith(raw[:56000]))
+                    self.assertIn('TRUNCATED %d CHARS' % (length - 64000), result['review'])
+                    self.assertTrue(result['review'].endswith(raw[-8000:]))
+        self.assertEqual(jobs.compact_result({'review': None})['review'], '')
 
     def test_review_worker_mutation_and_prelaunch_digest_guard(self):
         repo, job_id, payload = self.review_job()
@@ -1045,12 +1123,26 @@ class ResumeScopeTests(Fixture):
             manifest = json.loads(worktree.manifest_path(path).read_text())
             self.assertEqual(manifest['allowed_paths'], ['a.py', 'b.py'])
             self.assertEqual(manifest['resume_allowed_paths'], ['b.py'])
-            # Candidate review and approval retain the full task scope, including a.py.
-            self.assertTrue(jobs.inspect_candidate(dict(repo_path=str(repo), worktree_path=str(path)))['scope_ok'])
+            candidate = dict(repo_path=str(repo), worktree_path=str(path))
+            inspected = jobs.inspect_candidate(candidate)
+            self.assertTrue(inspected['scope_ok'])
+            self.assertEqual(inspected['out_of_scope_files'], [])
+            self.assertEqual(inspected['out_of_scope_count'], 0)
+            self.assertEqual(inspected['resume_allowed_paths'], ['b.py'])
+            self.assertEqual(inspected['resume_scope_ok'], not outside)
+            self.assertEqual(inspected['delta_out_of_scope_files'], ['a.py'] if outside else [])
+            self.assertEqual(inspected['delta_out_of_scope_count'], int(outside))
+            approval = dict(candidate, expected_digest=self.digest(rec), note='GO')
             with mock.patch.dict(os.environ, {'AI_BRIDGE_ALLOW_FULL_ACCESS': '1'}):
-                self.assertTrue(jobs.approve_candidate(dict(repo_path=str(repo), worktree_path=str(path),
-                    expected_digest=self.digest(rec), note='GO'))['approved'])
-        self.resumed(rec)
+                if outside:
+                    error = 'candidate has out-of-scope edits from narrowed resume; fix or re-resume before approval'
+                    with self.assertRaisesRegex(runner.BridgeError, error):
+                        jobs.approve_candidate(approval)
+                    with self.assertRaisesRegex(runner.BridgeError, error):
+                        jobs._verify_land_candidates(str(repo), [str(path)], [approval['expected_digest']])
+                    self.resumed(rec)
+                    self.assertNotIn('resume_allowed_paths', jobs.inspect_candidate(candidate))
+                self.assertTrue(jobs.approve_candidate(approval)['approved'])
         manifest = json.loads(worktree.manifest_path(path).read_text())
         self.assertEqual(manifest['allowed_paths'], ['a.py', 'b.py'])
         self.assertNotIn('resume_allowed_paths', manifest)
@@ -1062,6 +1154,29 @@ class ResumeScopeTests(Fixture):
 
     def test_async_narrow_resume_keeps_candidate_scope_and_checks_delta(self):
         self.exercise_resume_scope(True)
+
+    def test_rollback_of_unused_resume_restores_prior_scope(self):
+        repo, _, rec, path = self.candidate(['a.py', 'b.py'])
+        first = self.resumed(rec, allowed_paths=['b.py'])
+        (path / 'a.py').write_text('outside narrowed scope')
+        unused = self.resumed(rec)
+        worktree.rollback_resume_snapshot(str(repo), str(path), unused['snapshot_ref'])
+        manifest = json.loads(worktree.manifest_path(path).read_text())
+        self.assertEqual(manifest['snapshot_oids'], {first['snapshot_ref']: first['snapshot_sha']})
+        candidate = dict(repo_path=str(repo), worktree_path=str(path))
+        self.assertFalse(jobs.inspect_candidate(candidate)['resume_scope_ok'])
+        worktree.rollback_resume_snapshot(str(repo), str(path), first['snapshot_ref'])
+        self.assertNotIn('resume_allowed_paths', jobs.inspect_candidate(candidate))
+
+    def test_inspect_and_approve_reject_retargeted_resume_baseline(self):
+        repo, git, rec, path = self.candidate(['a.py', 'b.py'])
+        snap = self.resumed(rec, allowed_paths=['b.py'])
+        git('update-ref', snap['snapshot_ref'], rec['base_sha'])
+        candidate = dict(repo_path=str(repo), worktree_path=str(path))
+        with self.assertRaises(runner.BridgeError):
+            jobs.inspect_candidate(candidate)
+        with mock.patch.dict(os.environ, {'AI_BRIDGE_ALLOW_FULL_ACCESS': '1'}), self.assertRaises(runner.BridgeError):
+            jobs.approve_candidate(dict(candidate, expected_digest=self.digest(rec), note='GO'))
 
     def test_delta_scope_checks_raw_bytes_before_report_limit(self):
         _, _, rec, path = self.candidate()
@@ -1193,6 +1308,34 @@ class ReceiptAndManifestTests(Fixture):
 
 
 class OwnedSnapshotReviewTests(Fixture):
+    def test_review_never_adopts_a_retargeted_snapshot(self):
+        _, git, rec, path = self.candidate()
+        snap = self.resumed(rec)
+        ref = snap['snapshot_ref']
+        git('update-ref', ref, rec['base_sha'])
+        with self.assertRaises(runner.BridgeError):
+            jobs.prepare_review('claude', dict(cwd=str(path), since_snapshot=ref))
+
+    def test_review_requires_manifest_oid_at_prepare_and_launch(self):
+        _, _, rec, path = self.candidate()
+        snap = self.resumed(rec)
+        ref = snap['snapshot_ref']
+        args = dict(cwd=str(path), since_snapshot=ref)
+        context = jobs.prepare_review('claude', args)
+        mp = worktree.manifest_path(path)
+        manifest = json.loads(mp.read_text())
+        manifest.pop('snapshot_oids', None)
+        for extra in ({}, {'snapshot_oids': []}, {'snapshot_oids': {}},
+                      {'snapshot_oids': {ref: None}}, {'snapshot_oids': {ref: 'A' * 40}},
+                      {'snapshot_oids': {ref: rec['base_sha']}}):
+            mp.write_text(json.dumps(dict(manifest, **extra)))
+            with self.subTest(extra=extra), mock.patch.object(runner, 'run_engine') as run:
+                with self.assertRaises(runner.BridgeError):
+                    jobs.run_review(context, '')
+                run.assert_not_called()
+                with self.assertRaises(runner.BridgeError):
+                    jobs.prepare_review('claude', args)
+
     def test_snapshot_review_requires_own_ref_and_root_cwd(self):
         repo, _, rec, path = self.candidate()
         (path / 'original.txt').write_text('initial edits')

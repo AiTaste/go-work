@@ -61,6 +61,7 @@ COMMAND_CATEGORIES = {
 VERIFY_FIELDS = ('verify_mutation_detected', 'head_mutated', 'tracked_tree_mutated',
                  'pre_verify_head', 'post_verify_head')
 GRACEFUL_FIELDS = ('graceful_cancel', 'graceful_drained')
+HOST_RECEIPT_FIELDS = ('receipt_valid', 'receipt_missing_fields', 'receipt_fields_present')
 
 
 def max_concurrent_jobs():
@@ -694,8 +695,10 @@ def _snapshot_review_candidate(cwd, ref, exclude_job_id=None):
     if (not isinstance(record.get('base_sha'), str) or not record['base_sha']
             or not isinstance(record.get('snapshot_refs', []), list)):
         raise runner.BridgeError('invalid snapshot scope in ownership manifest')
-    if ref not in record.get('snapshot_refs', []):
-        raise runner.BridgeError('snapshot not owned by this worktree')
+    expected = worktree.snapshot_oid(record, ref)
+    worktree._assert_not_symbolic_ref(cwd, ref)
+    if worktree.git(cwd, 'rev-parse', '--verify', '--end-of-options', ref + '^{commit}') != expected:
+        raise runner.BridgeError('snapshot ref changed before review')
     if active_job_for_worktree(str(wt_root), exclude_job_id=exclude_job_id):
         raise runner.BridgeError('candidate worktree has an active or unsettled job')
     return record
@@ -718,9 +721,10 @@ def prepare_review(engine, args, exclude_job_id=None):
     if target == 'since_snapshot':
         ref = worktree.validate_snapshot_ref(args[target])
         record = _snapshot_review_candidate(cwd, ref, exclude_job_id)
-        worktree._assert_not_symbolic_ref(cwd, ref)
-        value = worktree.git(cwd, 'rev-parse', '--verify', '--end-of-options', ref + '^{commit}')
+        value = record['snapshot_oids'][ref]
         extra = dict(since_snapshot=ref, **worktree.delta_files(cwd, ref))
+        if extra['snapshot_sha'] != value:
+            raise runner.BridgeError('snapshot ref changed during review preparation')
         target = 'base'
     elif target in ('base', 'commit'):
         if target == 'commit' and not re.fullmatch(r'[a-fA-F0-9]{7,40}', args['commit']):
@@ -742,13 +746,11 @@ def run_review(context, contract, cancel=None, progress=None, on_spawn=None, rev
     extra = context['extra']
     if extra:
         ref = worktree.validate_snapshot_ref(extra['since_snapshot'])
-        worktree._assert_not_symbolic_ref(cwd, ref)
-        if worktree.git(cwd, 'rev-parse', '--verify', '--end-of-options', ref + '^{commit}') != extra['snapshot_sha']:
+        record = _snapshot_review_candidate(cwd, ref, exclude_job_id)
+        if record['snapshot_oids'][ref] != extra['snapshot_sha'] or context['value'] != extra['snapshot_sha']:
             raise runner.BridgeError('snapshot ref changed before review')
-        if revalidate:
-            record = _snapshot_review_candidate(cwd, ref, exclude_job_id)
-            if record['base_sha'] != context['digest_ref']:
-                raise runner.BridgeError('candidate base changed before review')
+        if record['base_sha'] != context['digest_ref']:
+            raise runner.BridgeError('candidate base changed before review')
     before = context['before']
     if revalidate and worktree.candidate_digest(cwd, context['digest_target'], context['digest_ref']) != before:
         raise runner.BridgeError('candidate_digest mismatch before review launch')
@@ -1008,6 +1010,207 @@ def _launch_worker(job_id, data, payload, engine):
         raise runner.BridgeError('background launch failed; owned worktree retained for recovery')
 
 
+_READ_DIR = os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW | os.O_CLOEXEC
+_STATE_ERRORS = (OSError, ValueError, TypeError, RecursionError, OverflowError, runner.BridgeError,
+                 subprocess.TimeoutExpired)
+
+
+def _check_state_dir(fd):
+    st = os.fstat(fd)
+    if st.st_uid != os.getuid() or st.st_mode & 0o022:
+        raise ValueError('unsafe bridge directory')
+
+
+@contextlib.contextmanager
+def _workspace_state():
+    """Pin the state root, accepting only the OS's top-level /tmp and /var aliases."""
+    path = Path(runner.STATE)
+    if not path.is_absolute() or '..' in path.parts or len(path.parts) < 2:
+        raise ValueError('invalid state path')
+    parts = path.parts[1:]
+    if parts[0] in ('tmp', 'var'):
+        parts = Path(os.path.realpath('/' + parts[0])).parts[1:] + parts[1:]
+    fd = os.open('/', _READ_DIR)
+    try:
+        for part in parts:
+            try:
+                child = os.open(part, _READ_DIR, dir_fd=fd)
+            except FileNotFoundError:
+                yield None
+                return
+            os.close(fd)
+            fd = child
+        _check_state_dir(fd)
+        yield fd
+    finally:
+        os.close(fd)
+
+
+def _workspace_records(state_fd, directory, errors):
+    """Never use directory(), job_path() or manifest_path() here. They create private state."""
+    try:
+        try:
+            fd = os.open(directory, _READ_DIR, dir_fd=state_fd)
+        except FileNotFoundError:
+            return
+        try:
+            _check_state_dir(fd)
+            for name in sorted(os.listdir(fd)):
+                if not name.endswith('.json'):
+                    continue
+                try:
+                    data = worktree.read_state_json(name, dir_fd=fd)
+                except _STATE_ERRORS:
+                    errors.add('unsafe_' + directory)
+                    continue
+                yield name, data
+        finally:
+            os.close(fd)
+    except OSError:
+        errors.add('unsafe_' + directory)
+
+
+def _workspace_path(value):
+    if not isinstance(value, str) or '\x00' in value or not os.path.isabs(value) or '..' in Path(value).parts:
+        raise ValueError('invalid workspace path')
+    return Path(value)
+
+
+def _workspace_worktrees(state_fd, repo, errors):
+    manifests = {}
+    owned = set()
+    for name, record in _workspace_records(state_fd, 'worktrees', errors):
+        try:
+            if not isinstance(record, dict):
+                raise ValueError
+            path = str(_workspace_path(record.get('worktree_path')))
+            root = str(_workspace_path(record.get('repo_path')))
+            if name != hashlib.sha256(path.encode()).hexdigest() + '.json':
+                raise ValueError
+            if record.get('state') in ('removed', 'cleaned', 'create_failed'):
+                continue
+            if record.get('state') not in ('creating', 'active', 'in_use', 'unsettled', 'removing'):
+                raise ValueError
+            worktree._snapshot_oids(record)
+            manifests[path] = record
+            if root == repo:
+                owned.add(path)
+        except _STATE_ERRORS:
+            errors.add('unsafe_worktrees')
+    try:
+        owned.update(str(p) for p in worktree.owned_worktree_paths(repo, manifests=manifests))
+    except _STATE_ERRORS:
+        errors.add('unsafe_worktrees')
+    return owned
+
+
+def _workspace_job_targets(data):
+    paths = [data[key] for key in ('repo_path', 'worktree_path', 'cwd', 'owned_worktree') if data.get(key)]
+    owned = data.get('owned_worktrees', [])
+    candidates = data.get('candidates', [])
+    if not isinstance(owned, list) or not isinstance(candidates, list):
+        raise ValueError
+    paths.extend(owned)
+    for candidate in candidates:
+        if not isinstance(candidate, dict):
+            raise ValueError
+        paths.append(candidate.get('worktree_path'))
+    return [_workspace_path(p) for p in paths]
+
+
+def _workspace_jobs(state_fd, repo, owned, reasons, errors):
+    targets = {Path(p) for p in owned | {repo}}
+    active = []
+    for name, data in _workspace_records(state_fd, 'jobs', errors):
+        try:
+            if name == 'recent.json':
+                if not isinstance(data, list) or any(not JOB_ID.fullmatch(jid) for jid in data):
+                    raise ValueError
+                continue
+            jid = name.partition('.')[0]
+            if not JOB_ID.fullmatch(jid) or not isinstance(data, dict):
+                raise ValueError
+            if name == jid + '.result.json':
+                if type(data.get('ok')) is not bool or ('terminal_status' in data and
+                        data['terminal_status'] not in TERMINAL | {'unsettled'}):
+                    raise ValueError
+                continue
+            if name != jid + '.json' or data.get('job_id') != jid:
+                raise ValueError
+            status = data.get('status')
+            if status in TERMINAL:
+                continue
+            if status not in ACTIVE_OR_UNSETTLED:
+                raise ValueError
+            if not _has_active_ownership(data):
+                reasons.add('needs_reconcile')
+                raise ValueError
+            paths = _workspace_job_targets(data)
+            if any(p in targets or not targets.isdisjoint(p.parents) for p in paths):
+                active.append(jid)
+                # Even a dead supervisor stays busy until an explicit reconcile settles the receipt.
+                if status == 'running' and not pid_alive(data.get('worker_pid')):
+                    reasons.add('needs_reconcile')
+        except _STATE_ERRORS:
+            errors.add('unsafe_jobs')
+    return active
+
+
+def _landing_lock_present(repo, branch):
+    first = worktree.git(repo, 'worktree', 'list', '--porcelain').partition('\n')[0]
+    if not first.startswith('worktree /'):
+        raise runner.BridgeError('cannot identify main worktree')
+    locks = Path(first[len('worktree '):]) / 'local' / 'locks'
+    worktree._reject_symlink_components(locks)
+    slug = hashlib.sha256(branch.encode('utf-8')).hexdigest()
+    lock = locks / ('landing-' + slug + '.lock')
+    if os.path.lexists(lock):
+        return True
+    # lexists also returns False for permission errors. Only absence is idle.
+    try:
+        os.lstat(lock)
+    except FileNotFoundError:
+        return False
+    return True
+
+
+def workspace_status(arguments):
+    """Observe workspace activity without creating directories, locks or receipts."""
+    runner.depth()
+    repo = worktree.repository(arguments['repo_path'])
+    reasons = set()
+    errors = set()
+    active = []
+    owned = set()
+    try:
+        with _workspace_state() as state_fd:
+            if state_fd is not None:
+                owned = _workspace_worktrees(state_fd, repo, errors)
+                active = _workspace_jobs(state_fd, repo, owned, reasons, errors)
+    except _STATE_ERRORS:
+        errors.add('unsafe_state')
+    if owned:
+        reasons.add('owned_worktree')
+    if active:
+        reasons.add('active_job')
+    branch = None
+    locked = True
+    try:
+        try:
+            branch = worktree.git(repo, 'symbolic-ref', '--short', '-q', 'HEAD')
+        except runner.BridgeError:
+            reasons.add('detached_head')
+        if branch:
+            locked = _landing_lock_present(repo, branch)
+    except (OSError, ValueError, runner.BridgeError, subprocess.TimeoutExpired):
+        errors.add('unsafe_landing_lock')
+    if locked:
+        reasons.add('landing_lock_present')
+    state = 'unknown' if errors else 'busy' if reasons else 'idle'
+    return dict(ok=True, repo_path=repo, branch=branch, state=state, active_jobs=active,
+                owned_worktrees=sorted(owned), landing_lock_present=locked, reasons=sorted(reasons | errors))
+
+
 def _approval_path(worktree_path):
     root = runner.private_dir(runner.STATE / 'approvals')
     return root / (hashlib.sha256(str(worktree_path).encode()).hexdigest() + '.json')
@@ -1022,6 +1225,23 @@ def _load_owned_candidate(repo, raw_path):
     return path, record
 
 
+def _resume_scope(path, record):
+    """Measure only the latest resume, independently of the candidate's original scope."""
+    if 'resume_allowed_paths' not in record:
+        return {}
+    allowed = worktree.normalize_allowed_paths(record['resume_allowed_paths'])
+    ref = record.get('latest_snapshot_ref')
+    expected = worktree.snapshot_oid(record, ref)
+    if allowed is None or ref != record['snapshot_refs'][-1]:
+        raise runner.BridgeError('invalid narrowed resume scope')
+    delta = worktree.delta_files(path, ref, allowed_paths=allowed)
+    if delta['snapshot_sha'] != expected:
+        raise runner.BridgeError('snapshot ref changed before resume scope check')
+    return dict(resume_allowed_paths=allowed, resume_scope_ok=delta['delta_out_of_scope_count'] == 0,
+                delta_out_of_scope_files=delta['delta_out_of_scope_files'],
+                delta_out_of_scope_count=delta['delta_out_of_scope_count'])
+
+
 def inspect_candidate(arguments):
     """Read a verified owned candidate's current content and scope without running an engine."""
     runner.depth()
@@ -1030,16 +1250,19 @@ def inspect_candidate(arguments):
     with worktree.hold_ancestor_leases(arguments['worktree_path'], exclusive=False):
         path, record = _load_owned_candidate(repo, arguments['worktree_path'])
         snapshot = worktree.stats(record)
+        resume = _resume_scope(path, record)
     fields = ('head_sha', 'candidate_digest', 'content_digest', 'changed_files',
               'changed_files_count', 'ignored_new_entries', 'ignored_new_count',
               'allowed_paths', 'out_of_scope_files', 'out_of_scope_count', 'scope_ok')
     return dict(ok=True, repo_path=repo, worktree_path=path,
                 branch_name=record['branch_name'], base_sha=record['base_sha'],
-                candidate_scope='base', **{key: snapshot[key] for key in fields if key in snapshot})
+                candidate_scope='base', **resume, **{key: snapshot[key] for key in fields if key in snapshot})
 
 
 def _candidate_snapshot(path, record):
     before = worktree.candidate_digest(path, target='base', ref=record['base_sha'])
+    if not _resume_scope(path, record).get('resume_scope_ok', True):
+        raise runner.BridgeError('candidate has out-of-scope edits from narrowed resume; fix or re-resume before approval')
     if record.get('allowed_paths') is not None:
         allowed = worktree.normalize_allowed_paths(record['allowed_paths'])
         outside = [worktree.encode_path_json(f) for f in worktree._changed_files_bytes(path, record['base_sha'])
@@ -1445,15 +1668,22 @@ def changed_count(record):
 
 def compact_result(result):
     limits = {'summary': SUMMARY_LIMIT, 'diff_stat': 4000, 'status_short': 4000}
-    if 'review' in result:
-        limits['review'] = 65536
     output = {key: result[key] for key in ('head_sha', 'log_path', 'cleaned', 'cleanup_error',
               'error', 'error_kind', 'exit_code', 'timed_out', 'unsettled', 'unsettled_pgid',
               'candidate_digest', 'content_digest', 'changed_files_count', 'ignored_new_count',
               'out_of_scope_count', 'delta_out_of_scope_count', 'scope_ok', 'ok', 'terminal_status') + RESUME_FIELDS + REVIEW_FIELDS + VERIFY_FIELDS
-              + GRACEFUL_FIELDS if key in result}
+              + GRACEFUL_FIELDS + HOST_RECEIPT_FIELDS if key in result}
     for key, limit in limits.items():
         output[key] = result.get(key, '')[:limit]
+    if 'review' in result:
+        raw = result.get('review', '')
+        if not isinstance(raw, str):
+            raw = ''
+        output.update(review_full_chars=len(raw), review_truncated=len(raw) > 65536)
+        if output['review_truncated']:
+            marker = '\n\n...[TRUNCATED %d CHARS; HEAD+TAIL PRESERVED]...\n\n' % (len(raw) - 64000)
+            raw = raw[:56000] + marker + raw[-8000:]
+        output['review'] = raw
     output['commits'] = [line[:200] for line in result.get('commits', [])[:20]]
     for list_key in ('changed_files', 'allowed_paths', 'out_of_scope_files', 'delta_files', 'delta_out_of_scope_files'):
         if list_key in result and isinstance(result[list_key], list):
@@ -1620,6 +1850,22 @@ def _finish(job_id, result, terminal, stop):
     return terminal
 
 
+def parse_host_receipt(summary, fields=None):
+    """Check field coverage independently of execution success and the host's verdict."""
+    if fields is None:
+        from server import RECEIPT_FIELDS  # server imports jobs to build its tool schemas
+        fields = RECEIPT_FIELDS
+    present = set()
+    if isinstance(summary, str):
+        for line in summary.splitlines():
+            key, _, value = line.strip().partition(':')
+            if value.startswith((' ', '\t')) and value.strip():
+                present.add(key)
+    missing = [field for field in fields if field not in present]
+    return dict(receipt_valid=not missing, receipt_missing_fields=missing,
+                receipt_fields_present=len(fields) - len(missing))
+
+
 def land_worker(job_id, payload, stop):
     """Detached supervisor for a NO-SANDBOX host landing job running in the repository root."""
     os.environ['AI_BRIDGE_JOB_ID'] = job_id
@@ -1714,6 +1960,7 @@ def land_worker(job_id, payload, stop):
                               error='verify-only run mutated target HEAD or tracked working tree; violation flagged')
                 if terminal not in ('cancelled', 'unsettled'):
                     terminal = 'failed'
+        result.update(parse_host_receipt(result.get('summary', '')))
         result['log_path'] = runner.metadata('full-access-verify' if verify else 'full-access-land', {
             'job_id': job_id, 'engine': engine, 'model': data.get('model'),
             'mode': data['mode'], 'run_kind': data.get('run_kind', 'landing'),
@@ -1785,7 +2032,8 @@ def view(data):
                   command_category=data.get('command_category'), command_elapsed_sec=None,
                   pause_requested=bool(data.get('pause_requested')))
     command_start = data.get('command_started_epoch')
-    if (data['status'] == 'running' and result['command_category'] in set(COMMAND_CATEGORIES.values()) | {'other'}
+    cat = result['command_category']
+    if (data['status'] == 'running' and isinstance(cat, str) and cat in set(COMMAND_CATEGORIES.values()) | {'other'}
             and type(command_start) in (int, float) and math.isfinite(command_start)):
         result['command_elapsed_sec'] = round(max(0, time.time() - command_start), 1)
     else:
