@@ -455,6 +455,10 @@ def stop_group(proc, grace=3):
 
 def _execute(argv, cwd, timeout, env, stdin='', cancel=None, progress=None, on_spawn=None):
     """Internal seam for tests; public callers execute only validated engine binaries."""
+    if cancel is not None and cancel.is_set():
+        return dict(ok=False, exit_code=None, timed_out=False, error='request cancelled'), {'stdout': '', 'stderr': ''}
+    if timeout <= 0:
+        return dict(ok=False, exit_code=None, timed_out=True, error='timed out before execution'), {'stdout': '', 'stderr': ''}
     start = time.monotonic()
     proc = subprocess.Popen(argv, cwd=cwd, env=env, stdin=subprocess.PIPE,
                             stdout=subprocess.PIPE, stderr=subprocess.PIPE, start_new_session=True)
@@ -609,9 +613,22 @@ _STRUCTURAL_EVENT_TYPES = frozenset({
     'item.completed', 'agent_message', 'text',
 })
 _JSON_PROMPT_KEYS = frozenset({'prompt', 'input', 'user_prompt', 'request', 'instructions', 'stdin', 'system_prompt', 'messages'})
-_JSON_DIAG_KEYS = frozenset({'error', 'message', 'detail', 'details', 'reason', 'stderr', 'status_message',
+_JSON_DIAG_KEYS = frozenset({'error', 'errors', 'message', 'detail', 'details', 'reason', 'stderr', 'status_message',
                              'error_message', 'description', 'title', 'code', 'status', 'status_code', 'http_status'})
 _HTTP_NUMERIC_KEYS = frozenset({'code', 'status', 'status_code', 'http_status'})
+_HEX_DIGITS = frozenset('0123456789abcdefABCDEF')
+_JSON_STR_STOP_RE = re.compile(r'["\\\x00-\x1f]')
+
+
+def _reject_json_constant(_value):
+    raise ValueError('non-finite JSON constant')
+
+
+def _strict_json_loads(text):
+    return json.loads(text, parse_constant=_reject_json_constant)
+
+
+_STRICT_JSON_DECODER = json.JSONDecoder(parse_constant=_reject_json_constant)
 _NEGATED_AUTH_RE = re.compile(
     r'\bno\s+(?:auth(?:entication)?|credentials?|api[\s_-]?key|token)\s+'
     r'(?:(?:are|is|were|was)\s+)?'
@@ -1010,11 +1027,17 @@ def _has_diagnostic_content(obj):
     kind = str(obj.get('type', '')).strip().lower()
     if kind.startswith('item.') or kind == 'agent_message':
         return False
+    if kind == 'turn.completed' or (kind == 'result' and not _is_failed_envelope(obj)):
+        return False
+    if kind in ('turn.started', 'thread.started', 'config') or kind.startswith(('session.', 'config.', 'thread.')):
+        return False
+    if not kind:
+        return _is_failed_envelope(obj) or any(str(k).lower() in _JSON_DIAG_KEYS for k in obj)
     return _is_failed_envelope(obj)
 
 
 def _collect_json_diagnostics_typed(obj, text_out, http_out, in_error=False):
-    """Extract diagnostic text strings and typed numeric HTTP codes separately, skipping prompt & structural labels."""
+    """Extract diagnostic text strings and typed numeric HTTP codes strictly along diagnostic key paths."""
     stack = [(obj, in_error)]
     visited = 0
     while stack and visited < 512:
@@ -1040,8 +1063,6 @@ def _collect_json_diagnostics_typed(obj, text_out, http_out, in_error=False):
                         text_out.append(v)
                     elif isinstance(v, (dict, list)):
                         stack.append((v, True))
-                elif isinstance(v, (dict, list)) and is_err_obj:
-                    stack.append((v, True))
         elif isinstance(cur, list):
             for item in cur[:64]:
                 if isinstance(item, str) and err_ctx and item.strip():
@@ -1092,7 +1113,7 @@ def _extract_diagnostic_stream_typed(raw, prompt=None, *, prompt_seqs=None):
     stripped = raw.strip()
     if stripped.startswith('{') and stripped.endswith('}'):
         try:
-            obj = json.loads(stripped)
+            obj = _strict_json_loads(stripped)
             if isinstance(obj, dict):
                 if not _has_diagnostic_content(obj):
                     return [], []
@@ -1119,7 +1140,7 @@ def _extract_diagnostic_stream_typed(raw, prompt=None, *, prompt_seqs=None):
         s = ln.strip()
         if s.startswith('{') and s.endswith('}'):
             try:
-                obj = json.loads(s)
+                obj = _strict_json_loads(s)
                 if isinstance(obj, dict):
                     parsed_json[idx] = obj
             except (ValueError, TypeError, RecursionError):
@@ -1178,6 +1199,30 @@ def _strip_echoed_prompt(text, prompt=None):
     return _extract_diagnostic_stream(text, prompt)
 
 
+_TIMEOUT_PHRASES = ('timed out', 'timeout', 'timed_out')
+_CLAUDE_SANDBOX_WORDS = ('bwrap', 'bubblewrap', 'socat', 'sandbox')
+_FLAG_CONFLICT_PHRASES = (
+    '--standalone', '2 occurrences', 'unknown flag', 'invalid flag', 'unknown option',
+    'invalid value for flag', 'unrecognized option', 'unknown argument',
+    'unrecognized argument', 'unexpected argument', 'cannot be used with',
+)
+_MODEL_UNAVAILABLE_PHRASES = (
+    'model_not_found', 'unknown model', 'invalid model', 'unsupported model', 'unavailable model',
+    'no access to model', 'not in the list of supported models', '不支持的模型',
+    '不支持该模型', '不支持此模型', '不支持当前模型', '当前渠道不支持模型',
+    '该模型不受支持', '该模型不可用', '该模型不存在',
+)
+_AUTH_PHRASES = (
+    'authentication', 'unauthorized', 'api key', 'api_key', 'authorization', 'oauth',
+    'access token', 'bearer token', 'invalid token', 'token expired', 'auth failed',
+    'not authenticated', 'login required', 'please log in', 'please login', 'not logged in',
+)
+_NETWORK_PHRASES = (
+    'network', 'connection', 'dns', 'resolve host', 'name resolution', 'tls', 'socket',
+    'error sending request', 'failed to connect', 'stream disconnected',
+)
+
+
 def _failure_kind(engine, result, output, prompt=None, observer=None, *, prompt_seqs=None):
     """Classify transient CLI diagnostics in memory; return only a fixed vocabulary."""
     seqs = _prompt_token_sequences(prompt) if prompt_seqs is None else prompt_seqs
@@ -1193,39 +1238,27 @@ def _failure_kind(engine, result, output, prompt=None, observer=None, *, prompt_
     has_soft_metadata = bool(_SOFT_MODEL_METADATA_RE.search(text))
     # Mask soft metadata warning spans so model identifiers like `tls-model` never trip unrelated network/auth checks.
     scan_text = _SOFT_MODEL_METADATA_RE.sub(' ', text)
-    if engine == 'codex' and (result.get('timed_out') or 'timed out' in scan_text or 'timeout' in scan_text):
+    if engine == 'codex' and (result.get('timed_out') or any(w in scan_text for w in _TIMEOUT_PHRASES)):
         return 'timeout'
-    if engine == 'claude' and (any(word in scan_text for word in ('bwrap', 'bubblewrap', 'socat', 'sandbox'))
+    if engine == 'claude' and (any(word in scan_text for word in _CLAUDE_SANDBOX_WORDS)
             and any(word in scan_text for word in ('unavailable', 'not found', 'required', 'failed'))):
         return 'sandbox-unavailable'
-    if engine in ('codex', 'opencode') and any(word in scan_text for word in (
-            '--standalone', '2 occurrences', 'unknown flag', 'invalid flag', 'unknown option',
-            'invalid value for flag', 'unrecognized option', 'unknown argument',
-            'unrecognized argument', 'unexpected argument', 'cannot be used with')):
+    if engine in ('codex', 'opencode') and any(word in scan_text for word in _FLAG_CONFLICT_PHRASES):
         return 'flag-conflict'
     if engine == 'opencode' and 'variant' in scan_text and any(word in scan_text for word in (
             'unavailable', 'not available', 'not found', 'unsupported', 'not supported', 'invalid', 'unknown')):
         return 'variant-unavailable'
-    if (any(phrase in scan_text for phrase in (
-            'model_not_found', 'unknown model', 'invalid model', 'unsupported model', 'unavailable model',
-            'no access to model', 'not in the list of supported models', '不支持的模型',
-            '不支持该模型', '不支持此模型', '不支持当前模型', '当前渠道不支持模型',
-            '该模型不受支持', '该模型不可用', '该模型不存在'))
+    if (any(phrase in scan_text for phrase in _MODEL_UNAVAILABLE_PHRASES)
             or any(pat.search(scan_text) for pat in _HARD_MODEL_UNAVAILABLE_RES)):
         return 'model-unavailable'
     if any(code in (401, 403) for code in all_http):
         return 'auth'
     auth_text = _NEGATED_AUTH_RE.sub(' ', scan_text)
-    if (any(word in auth_text for word in ('authentication', 'unauthorized', 'api key', 'api_key',
-            'authorization', 'oauth', 'access token', 'bearer token',
-            'invalid token', 'token expired', 'auth failed', 'not authenticated',
-            'login required', 'please log in', 'please login', 'not logged in'))
+    if (any(word in auth_text for word in _AUTH_PHRASES)
             or any(pat.search(auth_text) for pat in _CREDENTIAL_AUTH_RES)
             or _HTTP_AUTH_STATUS_RE.search(auth_text)):
         return 'auth'
-    if engine == 'codex' and any(word in scan_text for word in (
-            'network', 'connection', 'dns', 'resolve host', 'name resolution', 'tls', 'socket',
-            'error sending request', 'failed to connect', 'stream disconnected')):
+    if engine == 'codex' and any(word in scan_text for word in _NETWORK_PHRASES):
         return 'network'
     if has_soft_metadata:
         return 'model-unavailable'
@@ -1246,7 +1279,7 @@ def _sandbox_config_line(line):
     if _sandbox_banner(line):
         return True
     try:
-        event = json.loads(line)
+        event = _strict_json_loads(line)
     except (ValueError, RecursionError):
         return False
     if not isinstance(event, dict):
@@ -1273,23 +1306,17 @@ def _sandbox_config_line(line):
 
 
 _SANDBOX_FIELDS = frozenset({'sandbox', 'sandbox_mode', 'sandbox_policy'})
-_JSON_NUM_RE = re.compile(r'^-?(?:0|[1-9][0-9]*)(?:\.[0-9]+)?(?:[eE][+-]?[0-9]+)?$')
-# Exact superset of every diagnostic token/phrase checked by _failure_kind(), using _HTTP_AUTH_STATUS_RE boundaries.
+# Single-source-of-truth prefilter built directly from every phrase tuple and regex used by _failure_kind().
 _OVERSIZED_DIAG_HIT_RE = re.compile(
-    r'(?i)(?:' + _HTTP_AUTH_STATUS_RE.pattern + r'|'
-    r'timed?\s*out|timeout|bwrap|bubblewrap|socat|sandbox|'
-    r'--standalone|2\s+occurrences|unknown\s+(?:flag|option|argument)|invalid\s+(?:flag|value\s+for\s+flag)|'
-    r'unrecognized\s+(?:option|argument)|unexpected\s+argument|cannot\s+be\s+used\s+with|variant|'
-    r'model_not_found|unknown\s+model|invalid\s+model|unsupported\s+model|unavailable\s+model|'
-    r'no\s+access\s+to\s+model|not\s+in\s+the\s+list\s+of\s+supported\s+models|model\s+metadata|'
-    r'\bmodel\b[^\n]{0,140}?(?:not\s+found|unavailable|unsupported|unknown|does\s+not\s+exist)|'
-    r'authentication|unauthorized|api\s+key|api_key|authorization|oauth|access\s+token|bearer\s+token|'
-    r'invalid\s+token|token\s+expired|auth\s+failed|not\s+authenticated|login\s+required|'
-    r'please\s+log\s*in|not\s+logged\s+in|credentials?|'
-    r'network|connection|dns|resolve\s+host|name\s+resolution|tls|socket|'
-    r'error\s+sending\s+request|failed\s+to\s+connect|stream\s+disconnected|'
-    r'不支持的?模型|不支持该模型|不支持此模型|不支持当前模型|当前渠道不支持模型|'
-    r'该模型不受支持|该模型不可用|该模型不存在|模型[^\n]{0,60}?(?:不支持|不可用|不存在|未找到|支持列表))'
+    r'(?i)(?:' + '|'.join(
+        [_HTTP_AUTH_STATUS_RE.pattern, _SOFT_MODEL_METADATA_RE.pattern]
+        + [p.pattern for p in _HARD_MODEL_UNAVAILABLE_RES]
+        + [p.pattern for p in _CREDENTIAL_AUTH_RES]
+        + [re.escape(w) for w in (
+            _TIMEOUT_PHRASES + _CLAUDE_SANDBOX_WORDS + _FLAG_CONFLICT_PHRASES + ('variant',)
+            + _MODEL_UNAVAILABLE_PHRASES + _AUTH_PHRASES + _NETWORK_PHRASES
+        )]
+    ) + r')'
 )
 
 
@@ -1322,7 +1349,7 @@ class _CrBannerScanner:
             if st == 4:
                 continue
             if st == 0:
-                if ch in (' ', '\t'):
+                if ch.isspace() and ch != '\n':
                     continue
                 if ch.lower() == 's':
                     st = 1
@@ -1337,14 +1364,14 @@ class _CrBannerScanner:
                 else:
                     st = 4
             elif st == 2:
-                if ch in (' ', '\t'):
+                if ch.isspace() and ch != '\n':
                     continue
                 if ch in (':', '='):
                     st = 3
                 else:
                     st = 4
             elif st == 3:
-                if ch in (' ', '\t'):
+                if ch.isspace() and ch != '\n':
                     continue
                 if ch.lower() == 'd':
                     st = 5
@@ -1374,8 +1401,7 @@ class _CrBannerScanner:
 
 class _StreamingJsonMeta:
     """Chunk-boundary-invariant, RFC-8259-strict O(1)-memory streaming JSON metadata scanner for oversized lines."""
-    MAX_DEPTH = 64
-    MAX_EXTRA_DEPTH = 4096
+    MAX_DEPTH = 4096
     STR_CAP = 256
     MAX_SNIPPETS = 32
     HEAD_SNIPPETS = 8
@@ -1389,9 +1415,8 @@ class _StreamingJsonMeta:
         self.active = False
         self.closed_root = False
         self.broken = False
-        # stack entries: [kind ('{'|'['), state ('key_or_end'|'key'|'colon'|'val'|'val_or_end'|'comma_or_end'), key_name]
+        # stack entries: [kind ('{'|'['), state, key_name, diag_ok_bool]
         self.stack = []
-        self.extra_brackets = bytearray()
         self.in_str = False
         self.escape = False
         self.u_hex = None
@@ -1401,9 +1426,13 @@ class _StreamingJsonMeta:
         self.sandbox_roll = ''
         self.diag_win = ''
         self.diag_tail = ''
-        self.prim_buf = []
-        self.prim_overflow = False
-        self.in_prim = False
+        # Primitive state: either keyword ('kw') or unbounded O(1)-memory RFC-8259 number DFA ('num')
+        self.prim_mode = None  # None | 'kw' | 'num'
+        self.kw_buf = ''
+        self.num_state = ''  # sign|zero|int|dot|frac|exp_sign|exp_digit|exp
+        self.num_nonzero = False
+        self.num_int_buf = ''  # first 8 digits of pure unsigned integer for HTTP status_code detection
+        self.num_pure_int = True
         self.top_type = None
         self.top_status = None
         self.top_is_error = False
@@ -1411,18 +1440,13 @@ class _StreamingJsonMeta:
         self.top_error_container_depth = None
         self.http_codes = []
         self.diag_snippets = []
-        self.skip_diag_depth = None
-        self.diag_list_depth = None
         self.sandbox_top_depth = None
         self.sandbox_nested_depth = None
         self.top_sandbox_danger = False
         self.nested_sandbox_danger = False
 
-    def _current_depth(self):
-        return len(self.stack) + len(self.extra_brackets)
-
     def _in_direct_sandbox_val(self):
-        return (not self.extra_brackets and bool(self.stack) and self.stack[-1][0] == '{'
+        return (bool(self.stack) and self.stack[-1][0] == '{'
                 and self.stack[-1][1] == 'val' and (self.stack[-1][2] or '').lower() in _SANDBOX_FIELDS)
 
     def _in_sandbox_context(self):
@@ -1430,11 +1454,13 @@ class _StreamingJsonMeta:
                 or self._in_direct_sandbox_val())
 
     def _in_diag_context(self):
-        if self.skip_diag_depth is not None or self.extra_brackets or not self.stack:
+        if not self.stack:
             return False
         top = self.stack[-1]
+        if not top[3]:
+            return False
         if top[0] == '[':
-            return self.diag_list_depth is not None and len(self.stack) >= self.diag_list_depth
+            return True
         if top[0] == '{' and top[1] == 'val':
             key = (top[2] or '').lower()
             if key in _JSON_PROMPT_KEYS:
@@ -1456,7 +1482,7 @@ class _StreamingJsonMeta:
             self.diag_snippets.append(snip)
 
     def _mark_top_error_nonempty(self):
-        if self.top_error_container_depth is not None and self._current_depth() >= self.top_error_container_depth:
+        if self.top_error_container_depth is not None and len(self.stack) >= self.top_error_container_depth:
             self.top_is_error = True
 
     def _record_sandbox_danger(self):
@@ -1485,7 +1511,14 @@ class _StreamingJsonMeta:
             if m.end() > safe_end:
                 break
             lo = max(0, m.start() - 96)
-            hi = min(len(win), m.end() + 160)
+            if lo > 0:
+                while lo < m.start() and (win[lo - 1].isalnum() or win[lo - 1] in '._-'):
+                    lo += 1
+            # Never slice past safe_end or mid-token so unfinished/straddling tokens (e.g. `401ms`) never become `401`.
+            hi = min(safe_end, m.end() + 160)
+            if hi < len(win):
+                while hi > m.end() and (win[hi - 1].isalnum() or win[hi - 1] in '._-'):
+                    hi -= 1
             snip = _safe_utf8_text(win[lo:hi]).strip()
             self._push_diag_snippet(snip)
             last_consumed = m.end()
@@ -1515,29 +1548,105 @@ class _StreamingJsonMeta:
         else:
             self.str_truncated = True
 
+    def _step_number_dfa(self, ch):
+        st = self.num_state
+        if st == 'sign':
+            if ch == '0':
+                self.num_state = 'zero'
+                self.num_pure_int = False
+                return True
+            if '1' <= ch <= '9':
+                self.num_state = 'int'
+                self.num_nonzero = True
+                self.num_pure_int = False
+                return True
+            return False
+        if st == 'zero':
+            if ch == '.':
+                self.num_state = 'dot'
+                self.num_pure_int = False
+                return True
+            if ch in ('e', 'E'):
+                self.num_state = 'exp_sign'
+                self.num_pure_int = False
+                return True
+            return False
+        if st == 'int':
+            if '0' <= ch <= '9':
+                if self.num_pure_int:
+                    if len(self.num_int_buf) < 8:
+                        self.num_int_buf += ch
+                    else:
+                        self.num_pure_int = False
+                return True
+            if ch == '.':
+                self.num_state = 'dot'
+                self.num_pure_int = False
+                return True
+            if ch in ('e', 'E'):
+                self.num_state = 'exp_sign'
+                self.num_pure_int = False
+                return True
+            return False
+        if st == 'dot':
+            if '0' <= ch <= '9':
+                self.num_state = 'frac'
+                if ch != '0':
+                    self.num_nonzero = True
+                return True
+            return False
+        if st == 'frac':
+            if '0' <= ch <= '9':
+                if ch != '0':
+                    self.num_nonzero = True
+                return True
+            if ch in ('e', 'E'):
+                self.num_state = 'exp_sign'
+                return True
+            return False
+        if st == 'exp_sign':
+            if ch in ('+', '-'):
+                self.num_state = 'exp_digit'
+                return True
+            if '0' <= ch <= '9':
+                self.num_state = 'exp'
+                return True
+            return False
+        if st == 'exp_digit':
+            if '0' <= ch <= '9':
+                self.num_state = 'exp'
+                return True
+            return False
+        if st == 'exp':
+            return '0' <= ch <= '9'
+        return False
+
     def _finish_primitive(self):
-        if not self.in_prim:
+        if self.prim_mode is None:
             return
-        raw = ''.join(self.prim_buf)
-        overflow = self.prim_overflow
-        self.prim_buf.clear()
-        self.prim_overflow = False
-        self.in_prim = False
-        if overflow:
-            self.broken = True
-            return
-        if raw in ('true', 'false', 'null'):
+        mode = self.prim_mode
+        self.prim_mode = None
+        if mode == 'kw':
+            raw = self.kw_buf
+            self.kw_buf = ''
+            if raw not in ('true', 'false', 'null'):
+                self.broken = True
+                return
             prim_truthy = (raw == 'true')
-        elif _JSON_NUM_RE.fullmatch(raw):
-            try:
-                prim_truthy = (float(raw) != 0.0)
-            except (ValueError, OverflowError):
-                prim_truthy = True
+            pure_int_str = None
         else:
-            self.broken = True
-            return
+            st = self.num_state
+            self.num_state = ''
+            if st not in ('zero', 'int', 'frac', 'exp'):
+                self.broken = True
+                return
+            prim_truthy = self.num_nonzero
+            pure_int_str = self.num_int_buf if (self.num_pure_int and self.num_int_buf) else None
+            self.num_int_buf = ''
+            self.num_nonzero = False
+            self.num_pure_int = True
         self._mark_top_error_nonempty()
-        if not self.stack or self.extra_brackets:
+        if not self.stack:
             return
         top = self.stack[-1]
         if top[0] == '[':
@@ -1554,8 +1663,8 @@ class _StreamingJsonMeta:
             depth = len(self.stack)
             if depth == 1 and key in ('is_error', 'error') and prim_truthy:
                 self.top_is_error = True
-            elif (self.skip_diag_depth is None and key in _HTTP_NUMERIC_KEYS and raw.isdigit()):
-                code = int(raw)
+            elif top[3] and key in _HTTP_NUMERIC_KEYS and pure_int_str is not None:
+                code = int(pure_int_str)
                 is_err_code = code in (401, 403) or (key in ('status_code', 'http_status') and 400 <= code <= 599)
                 if is_err_code:
                     if depth == 1:
@@ -1570,6 +1679,13 @@ class _StreamingJsonMeta:
         if was_diag:
             self._scan_diag_chunk('', final=True)
         tail_snip = _safe_utf8_text(self.diag_tail).strip() if was_diag else ''
+        if self.str_truncated and len(self.diag_tail) == 256 and tail_snip:
+            # Drop any partial leading ASCII token sliced at the 256-char boundary so `123|401` cannot become `401`.
+            cut = 0
+            while cut < min(len(tail_snip), 64) and (tail_snip[cut].isascii() and (tail_snip[cut].isalnum() or tail_snip[cut] in '._-')):
+                cut += 1
+            if 0 < cut < len(tail_snip):
+                tail_snip = tail_snip[cut:].lstrip()
         val = ''.join(self.str_buf)
         trunc = self.str_truncated
         self.str_buf.clear()
@@ -1579,7 +1695,7 @@ class _StreamingJsonMeta:
         self.diag_win = ''
         self.diag_tail = ''
         self._mark_top_error_nonempty()
-        if not self.stack or self.extra_brackets:
+        if not self.stack:
             return
         top = self.stack[-1]
         if top[0] == '[':
@@ -1631,14 +1747,14 @@ class _StreamingJsonMeta:
                 if self.u_hex is not None:
                     need = 4 - len(self.u_hex)
                     take = text[i:i + need]
+                    for hch in take:
+                        if hch not in _HEX_DIGITS:
+                            self.broken = True
+                            return
                     self.u_hex += take
                     i += len(take)
                     if len(self.u_hex) == 4:
-                        try:
-                            decoded = chr(int(self.u_hex, 16))
-                        except ValueError:
-                            self.broken = True
-                            return
+                        decoded = chr(int(self.u_hex, 16))
                         self.u_hex = None
                         self._append_str_piece(_safe_utf8_text(decoded))
                     continue
@@ -1655,13 +1771,8 @@ class _StreamingJsonMeta:
                         self.broken = True
                         return
                     continue
-                nq = text.find('"', i)
-                nb = text.find('\\', i)
-                nxt = n
-                if nq != -1 and nq < nxt:
-                    nxt = nq
-                if nb != -1 and nb < nxt:
-                    nxt = nb
+                m = _JSON_STR_STOP_RE.search(text, i)
+                nxt = m.start() if m is not None else n
                 if nxt > i:
                     self._append_str_piece(text[i:nxt])
                 if nxt == n:
@@ -1670,11 +1781,15 @@ class _StreamingJsonMeta:
                 i = nxt + 1
                 if ch == '\\':
                     self.escape = True
-                else:
+                elif ch == '"':
                     self.in_str = False
                     self._on_string_complete()
                     if self.broken:
                         return
+                else:
+                    # RFC-8259 §7 forbids unescaped U+0000..U+001F control characters inside strings.
+                    self.broken = True
+                    return
                 continue
             ch = text[i]
             i += 1
@@ -1687,10 +1802,10 @@ class _StreamingJsonMeta:
                 self.broken = True
                 return
             if ch == '"':
-                if self.in_prim or not self.active:
+                if self.prim_mode is not None or not self.active:
                     self.broken = True
                     return
-                if self.stack and not self.extra_brackets:
+                if self.stack:
                     top = self.stack[-1]
                     if top[0] == '{' and top[1] not in ('key', 'key_or_end', 'val'):
                         self.broken = True
@@ -1709,7 +1824,7 @@ class _StreamingJsonMeta:
                 self.diag_tail = ''
                 continue
             if ch in ('{', '['):
-                if self.in_prim:
+                if self.prim_mode is not None:
                     self.broken = True
                     return
                 if not self.active:
@@ -1717,7 +1832,8 @@ class _StreamingJsonMeta:
                         self.broken = True
                         return
                     self.active = True
-                elif self.stack and not self.extra_brackets:
+                    child_diag_ok = True
+                else:
                     top = self.stack[-1]
                     if top[0] == '{' and top[1] != 'val':
                         self.broken = True
@@ -1731,108 +1847,119 @@ class _StreamingJsonMeta:
                         depth = len(self.stack)
                         if depth == 1 and key in ('error', 'is_error') and self.top_error_container_depth is None:
                             self.top_error_container_depth = depth + 1
-                        if key in _JSON_PROMPT_KEYS and self.skip_diag_depth is None:
-                            self.skip_diag_depth = depth + 1
-                        if (ch == '[' and self.skip_diag_depth is None and self.diag_list_depth is None
-                                and (key in _JSON_DIAG_KEYS or key in ('result', 'response', 'answer', 'text'))):
-                            self.diag_list_depth = depth + 1
+                        child_diag_ok = (top[3] and key not in _JSON_PROMPT_KEYS
+                                         and (key in _JSON_DIAG_KEYS or key in ('result', 'response', 'answer', 'text')))
                         if key in _SANDBOX_FIELDS:
                             if depth == 1 and self.sandbox_top_depth is None:
                                 self.sandbox_top_depth = depth + 1
                             elif depth >= 2 and self.sandbox_nested_depth is None:
                                 self.sandbox_nested_depth = depth + 1
-                if len(self.stack) < self.MAX_DEPTH and not self.extra_brackets:
-                    self.stack.append([ch, 'key_or_end' if ch == '{' else 'val_or_end', None])
-                elif len(self.extra_brackets) < self.MAX_EXTRA_DEPTH:
-                    self.extra_brackets.append(ord(ch))
-                else:
+                    else:
+                        child_diag_ok = top[3]
+                if len(self.stack) >= self.MAX_DEPTH:
                     self.broken = True
                     return
+                self.stack.append([ch, 'key_or_end' if ch == '{' else 'val_or_end', None, child_diag_ok])
                 continue
             if ch in ('}', ']'):
                 self._finish_primitive()
                 if self.broken:
                     return
                 expected_open = '{' if ch == '}' else '['
-                cur_d = self._current_depth()
+                cur_d = len(self.stack)
                 if self.sandbox_top_depth is not None and cur_d <= self.sandbox_top_depth:
                     self.sandbox_top_depth = None
                 if self.sandbox_nested_depth is not None and cur_d <= self.sandbox_nested_depth:
                     self.sandbox_nested_depth = None
-                if self.skip_diag_depth is not None and cur_d <= self.skip_diag_depth:
-                    self.skip_diag_depth = None
-                if self.diag_list_depth is not None and cur_d <= self.diag_list_depth:
-                    self.diag_list_depth = None
                 if self.top_error_container_depth is not None and cur_d <= self.top_error_container_depth:
                     self.top_error_container_depth = None
-                if self.extra_brackets:
-                    if self.extra_brackets.pop() != ord(expected_open):
-                        self.broken = True
-                        return
-                elif self.stack:
-                    frame = self.stack[-1]
-                    if frame[0] != expected_open or frame[1] not in ('key_or_end', 'val_or_end', 'comma_or_end'):
-                        self.broken = True
-                        return
-                    self.stack.pop()
-                    if not self.stack:
-                        self.closed_root = True
-                    else:
-                        parent = self.stack[-1]
-                        if parent[0] == '{' and parent[1] == 'val':
-                            parent[1] = 'comma_or_end'
-                            parent[2] = None
-                        elif parent[0] == '[' and parent[1] in ('val', 'val_or_end'):
-                            parent[1] = 'comma_or_end'
-                else:
+                if not self.stack:
                     self.broken = True
                     return
+                frame = self.stack[-1]
+                if frame[0] != expected_open or frame[1] not in ('key_or_end', 'val_or_end', 'comma_or_end'):
+                    self.broken = True
+                    return
+                self.stack.pop()
+                if not self.stack:
+                    self.closed_root = True
+                else:
+                    parent = self.stack[-1]
+                    if parent[0] == '{' and parent[1] == 'val':
+                        parent[1] = 'comma_or_end'
+                        parent[2] = None
+                    elif parent[0] == '[' and parent[1] in ('val', 'val_or_end'):
+                        parent[1] = 'comma_or_end'
                 continue
             if ch == ':':
-                if self.in_prim:
+                if self.prim_mode is not None or not self.stack or self.stack[-1][0] != '{' or self.stack[-1][1] != 'colon':
                     self.broken = True
                     return
-                if not self.extra_brackets:
-                    if not self.stack or self.stack[-1][0] != '{' or self.stack[-1][1] != 'colon':
-                        self.broken = True
-                        return
-                    self.stack[-1][1] = 'val'
+                self.stack[-1][1] = 'val'
                 continue
             if ch == ',':
                 self._finish_primitive()
                 if self.broken:
                     return
-                if not self.extra_brackets:
-                    if not self.stack or self.stack[-1][1] != 'comma_or_end':
-                        self.broken = True
-                        return
-                    if self.stack[-1][0] == '{':
-                        self.stack[-1][1] = 'key'
-                        self.stack[-1][2] = None
-                    else:
-                        self.stack[-1][1] = 'val'
+                if not self.stack or self.stack[-1][1] != 'comma_or_end':
+                    self.broken = True
+                    return
+                if self.stack[-1][0] == '{':
+                    self.stack[-1][1] = 'key'
+                    self.stack[-1][2] = None
+                else:
+                    self.stack[-1][1] = 'val'
                 continue
             if not self.active:
                 self.broken = True
                 return
-            if not self.in_prim and self.stack and not self.extra_brackets:
-                top = self.stack[-1]
-                if top[0] == '{' and top[1] != 'val':
+            if self.prim_mode is None:
+                if self.stack:
+                    top = self.stack[-1]
+                    if top[0] == '{' and top[1] != 'val':
+                        self.broken = True
+                        return
+                    if top[0] == '[' and top[1] not in ('val', 'val_or_end'):
+                        self.broken = True
+                        return
+                if ch in ('t', 'f', 'n'):
+                    self.prim_mode = 'kw'
+                    self.kw_buf = ch
+                elif ch == '-':
+                    self.prim_mode = 'num'
+                    self.num_state = 'sign'
+                    self.num_nonzero = False
+                    self.num_int_buf = ''
+                    self.num_pure_int = False
+                elif ch == '0':
+                    self.prim_mode = 'num'
+                    self.num_state = 'zero'
+                    self.num_nonzero = False
+                    self.num_int_buf = '0'
+                    self.num_pure_int = True
+                elif '1' <= ch <= '9':
+                    self.prim_mode = 'num'
+                    self.num_state = 'int'
+                    self.num_nonzero = True
+                    self.num_int_buf = ch
+                    self.num_pure_int = True
+                else:
                     self.broken = True
                     return
-                if top[0] == '[' and top[1] not in ('val', 'val_or_end'):
+            elif self.prim_mode == 'kw':
+                if len(self.kw_buf) >= 5:
                     self.broken = True
                     return
-            self.in_prim = True
-            if len(self.prim_buf) < 64:
-                self.prim_buf.append(ch)
+                self.kw_buf += ch
             else:
-                self.prim_overflow = True
+                if not self._step_number_dfa(ch):
+                    self.broken = True
+                    return
 
     def finalize(self):
         self._finish_primitive()
         complete = (self.active and self.closed_root and not self.broken
-                    and not self.in_str and not self.in_prim and self.u_hex is None)
+                    and not self.in_str and self.prim_mode is None and self.u_hex is None)
         t = (self.top_type or '').strip()
         tl = t.lower()
         sl = (self.top_status or '').strip().lower()
@@ -1853,8 +1980,8 @@ class _StreamingJsonMeta:
 
 
 class _StrippedLineHasher:
-    """O(1)-memory streaming blake2b digest matching _line_digest(line) for oversized lines."""
-    WS_CAP = 4096
+    """O(1)-memory RLE streaming blake2b digest matching _line_digest(line) for arbitrarily long whitespace runs."""
+    RUN_CAP = 4096
 
     def __init__(self):
         self.reset()
@@ -1862,9 +1989,30 @@ class _StrippedLineHasher:
     def reset(self):
         self._h = hashlib.blake2b(digest_size=16)
         self._started = False
-        self._pending_ws = []
-        self._pending_len = 0
+        self._pending_runs = []  # [[ch, count], ...]
         self._overflow = False
+
+    def _append_ws(self, ws_text):
+        for ch in ws_text:
+            if self._pending_runs and self._pending_runs[-1][0] == ch:
+                self._pending_runs[-1][1] += 1
+            elif len(self._pending_runs) < self.RUN_CAP:
+                self._pending_runs.append([ch, 1])
+            else:
+                self._overflow = True
+                self._pending_runs.clear()
+                return
+
+    def _flush_ws(self):
+        for ch, count in self._pending_runs:
+            b = ch.encode('utf-8', errors='replace')
+            block = b * min(count, 4096)
+            rem = count
+            while rem > 0:
+                take = min(rem, 4096)
+                self._h.update(block if take == 4096 else b * take)
+                rem -= take
+        self._pending_runs.clear()
 
     def feed(self, text):
         if self._overflow or not text:
@@ -1876,26 +2024,14 @@ class _StrippedLineHasher:
             self._started = True
         stripped_r = text.rstrip()
         if not stripped_r:
-            if self._pending_len + len(text) > self.WS_CAP:
-                self._overflow = True
-                self._pending_ws.clear()
-                return
-            self._pending_ws.append(text)
-            self._pending_len += len(text)
+            self._append_ws(text)
             return
-        if self._pending_ws:
-            for ws in self._pending_ws:
-                self._h.update(ws.encode('utf-8', errors='replace'))
-            self._pending_ws.clear()
-            self._pending_len = 0
+        if self._pending_runs:
+            self._flush_ws()
         self._h.update(stripped_r.encode('utf-8', errors='replace'))
         trail = text[len(stripped_r):]
         if trail:
-            if len(trail) > self.WS_CAP:
-                self._overflow = True
-            else:
-                self._pending_ws.append(trail)
-                self._pending_len = len(trail)
+            self._append_ws(trail)
 
     def digest(self):
         if self._overflow or not self._started:
@@ -1937,6 +2073,8 @@ class _SandboxObserver:
         self._online_echoed = set()  # bounded set of seqs echoed online (pruned to active min seq)
         self._prev_line = None  # (seq, 16-byte digest) for O(1)-memory online adjacent-pair echo tracking
         self._json_meta = _StreamingJsonMeta()
+        self._cr_json_meta = _StreamingJsonMeta()
+        self._cr_json_seen_cr = False
         self._utf8_decoder = codecs.getincrementaldecoder('utf-8')('replace')
         self._banner_scanner = _CrBannerScanner()
         self._line_hasher = _StrippedLineHasher()
@@ -2096,6 +2234,35 @@ class _SandboxObserver:
         if len(self._http_entries) > self.HTTP_CODE_LIMIT:
             del self._http_entries[:-self.HTTP_CODE_LIMIT]
 
+    def _record_stream_barrier(self, seq):
+        if not self._stream_lines or self._stream_lines[-1][1] is not None:
+            self._stream_lines.append((seq, None, 0))
+        while self._stream_bytes > self.STREAM_ECHO_LIMIT and len(self._stream_lines) > 1:
+            _, _, removed_len = self._stream_lines.pop(0)
+            if removed_len:
+                self._stream_bytes -= removed_len + 1
+
+    def _feed_cr_json_sandbox(self, text):
+        if not self.check_sandbox or self.detected or not text:
+            return
+        pos = 0
+        n = len(text)
+        while pos < n:
+            cr = text.find('\r', pos)
+            seg = text[pos:] if cr == -1 else text[pos:cr]
+            if self._cr_json_seen_cr and seg:
+                self._cr_json_meta.feed(seg)
+            if cr != -1:
+                if self._cr_json_seen_cr and self._cr_json_meta.active:
+                    if self._cr_json_meta.finalize()[0]:
+                        self.detected = True
+                        return
+                self._cr_json_meta.reset()
+                self._cr_json_seen_cr = True
+                pos = cr + 1
+            else:
+                break
+
     def _inspect_line_diagnostics(self, line):
         s = _safe_utf8_text(line).strip()
         if not s:
@@ -2106,7 +2273,7 @@ class _SandboxObserver:
         online_echoed = seq in self._online_echoed
         if s.startswith('{') and s.endswith('}'):
             try:
-                event = json.loads(s)
+                event = _strict_json_loads(s)
             except (ValueError, TypeError, RecursionError):
                 self._record_stream_line(seq, s)
                 self._record_diag(seq, s, structured=False, online_echoed=online_echoed)
@@ -2118,6 +2285,8 @@ class _SandboxObserver:
             kind = str(event.get('type', '')).strip().lower()
             if not kind.startswith('item.') and kind != 'agent_message':
                 self._record_stream_line(seq, s)
+            else:
+                self._record_stream_barrier(seq)
             if kind in _FAILED_TYPES or (kind in ('', 'result') and _is_failed_envelope(event)):
                 self._record_terminal(seq, True, online_echoed=online_echoed)
             elif kind == 'turn.completed' or (kind == 'result' and not _is_failed_envelope(event)):
@@ -2142,11 +2311,14 @@ class _SandboxObserver:
             self._line_hasher.feed(tail_dec)
             if self.check_sandbox:
                 self._banner_scanner.feed(tail_dec)
+                self._feed_cr_json_sandbox(tail_dec)
             if is_json:
                 self._json_meta.feed(tail_dec)
         if self.check_sandbox:
             self._banner_scanner.finish()
             self.detected |= self._banner_scanner.detected
+            if self._cr_json_seen_cr and self._cr_json_meta.active and self._cr_json_meta.finalize()[0]:
+                self.detected = True
         seq = self._seq
         self._seq += 1
         self._record_oversized_echo(seq, self._line_hasher.digest())
@@ -2193,6 +2365,7 @@ class _SandboxObserver:
                     is_json = header_text.lstrip().startswith('{')
                     if self.check_sandbox:
                         self._banner_scanner.feed(initial_text)
+                        self._feed_cr_json_sandbox(initial_text)
                         self.detected |= self._banner_scanner.detected
                     if is_json:
                         self._json_meta.feed(initial_text)
@@ -2208,6 +2381,7 @@ class _SandboxObserver:
                     self._line_hasher.feed(dec)
                     if self.check_sandbox:
                         self._banner_scanner.feed(dec)
+                        self._feed_cr_json_sandbox(dec)
                         self.detected |= self._banner_scanner.detected
                     if is_json:
                         self._json_meta.feed(dec)
@@ -2225,17 +2399,21 @@ class _SandboxObserver:
                 else:
                     text = self.buffer.decode('utf-8', errors='replace')
                     if self.check_sandbox:
-                        self._banner_scanner.feed(text.rstrip('\n'))
+                        line_body = text.rstrip('\n')
+                        self._banner_scanner.feed(line_body)
                         self._banner_scanner.finish()
                         self.detected |= self._banner_scanner.detected
-                        if text.lstrip().startswith('{'):
-                            self.detected |= _sandbox_config_line(text)
+                        for seg in line_body.split('\r'):
+                            if seg.lstrip().startswith('{'):
+                                self.detected |= _sandbox_config_line(seg)
                     self._inspect_line_diagnostics(text)
         finally:
             self.buffer.clear()
             self.header.clear()
             self.skipping = False
             self._json_meta.reset()
+            self._cr_json_meta.reset()
+            self._cr_json_seen_cr = False
             self._utf8_decoder.reset()
             self._banner_scanner.reset()
             self._line_hasher.reset()
@@ -2296,24 +2474,69 @@ def _stdout_has_terminal_failure(raw, prompt=None, *, prompt_seqs=None):
     if not isinstance(raw, str) or not raw.strip():
         return False
     seqs = _prompt_token_sequences(prompt) if prompt_seqs is None else prompt_seqs
-    stripped = raw.strip()
-    if stripped.startswith('{') and stripped.endswith('}'):
-        try:
-            obj = json.loads(stripped)
-            if isinstance(obj, dict):
-                kind = str(obj.get('type', '')).strip().lower()
-                if kind.startswith('item.') or kind == 'agent_message':
-                    return False
-                if seqs:
-                    raw_toks = tuple(_TOKEN_RE.findall(stripped))
-                    exact_toks = getattr(seqs, 'exact_tok_set', frozenset())
-                    if raw_toks and raw_toks in exact_toks:
-                        return False
-                return kind in _FAILED_TYPES or (kind in ('', 'result') and _is_failed_envelope(obj))
-        except (ValueError, TypeError, RecursionError):
-            pass
+    lines = _split_ndjson_lines(raw)
+    echoed_phys = _echoed_line_indices(lines, seqs)
+    adj_pairs = getattr(seqs, 'adj_line_pairs', frozenset())
+    if adj_pairs:
+        non_empty = [(idx, _line_digest(ln)) for idx, ln in enumerate(lines) if ln.strip()]
+        for pos in range(len(non_empty) - 1):
+            if (non_empty[pos][1], non_empty[pos + 1][1]) in adj_pairs:
+                echoed_phys.add(non_empty[pos][0])
+                echoed_phys.add(non_empty[pos + 1][0])
+    # Precompute cumulative line offsets on normalized LF-joined text so raw_decode finds embedded multiline JSON in O(N).
+    joined = '\n'.join(lines)
+    offsets = []
+    pos = 0
+    for ln in lines:
+        offsets.append(pos)
+        pos += len(ln) + 1
     obs = _SandboxObserver(lambda _b: None, check_sandbox=False, prompt_seqs=seqs)
-    obs(raw.encode('utf-8', errors='replace'))
+    idx = 0
+    n_lines = len(lines)
+    while idx < n_lines:
+        ln = lines[idx]
+        s = ln.strip()
+        if s.startswith('{'):
+            single_ok = False
+            if s.endswith('}'):
+                try:
+                    if isinstance(_strict_json_loads(s), dict):
+                        single_ok = True
+                except (ValueError, TypeError, RecursionError):
+                    pass
+            if not single_ok:
+                brace_off = offsets[idx] + ln.find('{')
+                try:
+                    obj, end_off = _STRICT_JSON_DECODER.raw_decode(joined, brace_off)
+                except (ValueError, TypeError, RecursionError):
+                    obj = None
+                if isinstance(obj, dict):
+                    span_lines = joined[brace_off:end_off].count('\n')
+                    end_idx = idx + span_lines
+                    tail_on_end_line = joined[end_off:offsets[end_idx] + len(lines[end_idx])]
+                    if not tail_on_end_line.strip():
+                        # Check whether this multiline JSON block was echoed verbatim from the prompt.
+                        block_nonempty = [j for j in range(idx, end_idx + 1) if lines[j].strip()]
+                        is_echoed_block = bool(block_nonempty) and all(j in echoed_phys for j in block_nonempty)
+                        if not is_echoed_block and seqs:
+                            raw_toks = tuple(_TOKEN_RE.findall(joined[brace_off:end_off]))
+                            if raw_toks and raw_toks in getattr(seqs, 'exact_tok_set', frozenset()):
+                                is_echoed_block = True
+                        seq = obs._seq
+                        obs._seq += 1
+                        obs._record_stream_barrier(seq)
+                        obs._prev_line = None
+                        if not is_echoed_block:
+                            kind = str(obj.get('type', '')).strip().lower()
+                            if not kind.startswith('item.') and kind != 'agent_message':
+                                if kind in _FAILED_TYPES or (kind in ('', 'result') and _is_failed_envelope(obj)):
+                                    obs._record_terminal(seq, True, online_echoed=False)
+                                elif kind == 'turn.completed' or (kind == 'result' and not _is_failed_envelope(obj)):
+                                    obs._record_terminal(seq, False, online_echoed=False)
+                        idx = end_idx + 1
+                        continue
+        obs((ln + '\n').encode('utf-8', errors='replace'))
+        idx += 1
     obs.finish_line()
     return obs.is_terminal_failed(prompt=prompt, prompt_seqs=seqs)
 

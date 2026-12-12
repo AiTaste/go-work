@@ -261,9 +261,13 @@ def validate(spec, values):
         kind = rule['type']
         if ((kind == 'string' and (not isinstance(value, str) or '\x00' in value)) or
             (kind == 'boolean' and not isinstance(value, bool)) or
+            (kind == 'integer' and (isinstance(value, bool) or not isinstance(value, int))) or
             (kind == 'number' and (isinstance(value, bool) or not isinstance(value, (int, float)))) or
             (kind == 'array' and not isinstance(value, list))):
             raise runner.BridgeError('invalid type for ' + key)
+        if kind == 'integer':
+            if ('minimum' in rule and value < rule['minimum']) or ('maximum' in rule and value > rule['maximum']):
+                raise runner.BridgeError(key + ' outside allowed range')
         if kind == 'string':
             if len(value) < rule.get('minLength', 0) or len(value) > rule.get('maxLength', 131072):
                 raise runner.BridgeError('invalid length for ' + key)
@@ -310,7 +314,7 @@ def review(engine, a, cancel):
                 res = jobs.run_review(ctx, CONTRACT, cancel=cancel)
                 tracker.finish(res)
                 return res
-        jobs._assert_no_conflicting_writer([runner.cwd_path(a['cwd'])])
+        jobs._assert_no_conflicting_writer(jobs._unowned_conflict_targets(a['cwd']))
         ctx = jobs.prepare_review(engine, a)
         res = jobs.run_review(ctx, CONTRACT, cancel=cancel)
         tracker.finish(res)

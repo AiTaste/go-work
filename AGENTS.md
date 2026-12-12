@@ -10,8 +10,8 @@
    - New features, cross-module refactors (`worktree.py` + `jobs.py` + `server.py` + `runner.py` + `skills/go-work/`), or multi-wave release work use `/go-work` vertical slicing, isolated worktrees, and Host-Integrator landing. Workers/micro-rework run only slice-targeted tests and fast static checks, leaving full dual-env discovery for verification/landing.
 3. **Mandatory pre-release MCP GPT audit gate (most important rule)**:
    - After completing **any** feature, refactor, or release work on this repository (whether done directly or via `/go-work`), **always** invoke the `ai-codex` MCP server (`codex_review_start`, `1200s` default / `1800s` max; split into focused passes when the diff spans both Python bridge code and Skill/docs so full reasoning depth finishes cleanly within the review window) for a strict, static, contract-aware adversarial independent GPT audit across the full release diff.
-   - Fix every confirmed **P0 and P1** finding directly (without re-invoking `/go-work`) and re-run the MCP GPT audit loop until **0 P0 / 0 P1** and explicit **`GATE: GO`** on all passes.
-   - **Never** tag, `git push`, sync `~/.agents/skills/go-work/`, or upgrade `~/.local/share/go-work` before achieving a clean `GATE: GO`.
+   - **Evaluate GPT findings rationally (anti-nitpick triage)**: GPT frequently nitpicks contrived, purely synthetic edge cases that virtually never occur in real CLI/Git/MCP usage (e.g., extreme synthetic fuzz inputs or microsecond mutations injected inside mock callbacks). Fix every **confirmed, practically triggerable P0 and P1** directly (security/sandbox holes, credential leaks, real races, contract regressions) and re-run the affected pass(es); do **not** blindly follow GPT down endless patch rabbit holes for theoretical scenarios that will not happen in practice — explicitly log them as dismissed/P2 Won't Fix with brief rationale.
+   - **Never** tag, `git push`, sync `~/.agents/skills/go-work/`, or upgrade `~/.local/share/go-work` before all passes have **0 real P0 / 0 real P1** and `GATE: GO` (with any dismissed theoretical nitpicks explicitly accounted for).
 
 ## 2. Canonical Verification Commands
 

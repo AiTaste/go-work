@@ -1,7 +1,10 @@
 """Offline Skill/code/release checks for Python 3.9+.
 
-Inspect source without importing the bridge. Only the lock test launches
-subprocesses, using an owned temporary directory and no repository state.
+Inspect source without importing the bridge into the test process. Subprocesses
+are launched only under owned temporary directories or inert shell/module probes
+(mkdir-lock mutual exclusion, copyable bash/zsh fence execution, and isolated
+child-process checks of runtime tool inventory and minimal_env forwarding), with
+no repository state mutations.
 """
 import ast
 import hashlib
@@ -1236,10 +1239,16 @@ class SkillConsistencyTests(unittest.TestCase):
                            'receipt_missing_fields', 'summary_truncated', 'receipt_truncated',
                            'snapshot_oids', 'snapshot_heads',
                            'no state directories, temp directories, disposable Git indexes',
+                           'Omitting both list_offset and list_limit returns the first 200 file paths and 20 ignored entries',
                            'passing list_offset (0-based, including 0) without list_limit defaults to 200 across both file and ignored inventories',
+                           'capped at 20 by default when unpaginated',
                            'from that snapshot to the current worktree state',
-                           'does not reconstruct earlier historical receipts')
+                           'does not reconstruct earlier historical receipts',
+                           'current candidate_digest matches expected_digests')
         self.assertNotIn('every current or historical inventory', _flow(text))
+        self.assertNotIn('collapsed ignored directories, capped at 20)', _flow(text))
+        self.assertNotIn('capped at 20 and neither digest', _flow(self.host))
+        self.assertClauses(self.host, 'defaults to 20 unpaginated entries')
         self.assertNotIn('and resume_worktree', _flow(_body(self.skill, 'Step 3')))
         agents_text = (ROOT / 'AGENTS.md').read_text(encoding='utf-8')
         self.assertClauses(agents_text, '1200s default / 1800s max', 'slice-targeted tests',

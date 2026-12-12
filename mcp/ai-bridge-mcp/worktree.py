@@ -858,7 +858,7 @@ def _base_tree_raw_drifts(root, base_sha, base_raw=None):
                 if blob_sha != oid_b:
                     drifts.add(rel)
             elif stat.S_ISREG(st.st_mode):
-                want_mode = b'100755' if (st.st_mode & 0o111) else b'100644'
+                want_mode = b'100755' if (st.st_mode & 0o100) else b'100644'
                 if mode_b != want_mode:
                     drifts.add(rel)
                     continue
@@ -962,7 +962,7 @@ def _compute_content_digest(root, base_sha, *, prechecked=False, untracked=None,
                     if fst.st_size > MAX_DIGEST_BYTES - budget:
                         raise BridgeError('candidate exceeds maximum digest size limit')
                     _hash_record(h, b'kind', b'file')
-                    _hash_record(h, b'executable', b'1' if fst.st_mode & 0o111 else b'0')
+                    _hash_record(h, b'executable', b'1' if fst.st_mode & 0o100 else b'0')
                     h.update(b'content\x00')
                     written = 0
                     while True:
@@ -1414,7 +1414,7 @@ def _raw_worktree_manifest(path):
                         if budget > MAX_RAW_MANIFEST_BYTES:
                             raise BridgeError('candidate exceeds maximum raw manifest size limit')
                         h.update(chunk)
-                    exec_bit = '1' if fst.st_mode & 0o111 else '0'
+                    exec_bit = '1' if fst.st_mode & 0o100 else '0'
                     manifest[rel] = 'file:' + exec_bit + ':' + h.hexdigest()
                 finally:
                     os.close(fd)

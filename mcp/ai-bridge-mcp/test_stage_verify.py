@@ -1637,22 +1637,26 @@ else:
         self.assertEqual(marked, [True])
         sr_dir = runner.STATE / 'sync-reviews'
         self.assertEqual(list(sr_dir.iterdir()) if sr_dir.exists() else [], [])
-        # R5-1A-P2-04, P2-05 & R6-1A-P2-05/06: Allowlisted compound field budget, malformed commits, & sticky review_truncated.
-        r_huge = {'ok': True, 'review': 'x' * 90000, 'changed_files': ['z' * 500000], 'commits': {'a': 'x'}}
+        # R5-1A-P2-04, P2-05 & R7-1A-P2-05: True >MAX_RESULT_BYTES aggregate budget, malformed commits, & sticky review_truncated.
+        huge_paths = [f'pkg/dir/file_{i:05d}_' + ('a' * 80) + '.py' for i in range(12000)]
+        r_huge = {'ok': True, 'review': 'x' * 90000, 'changed_files': huge_paths, 'commits': {'a': 'x'}}
+        self.assertGreater(len(json.dumps(r_huge).encode('utf-8')), jobs.MAX_RESULT_BYTES)
         c1 = jobs.compact_result(r_huge)
         self.assertTrue(c1['review_truncated'])
         self.assertEqual(c1['review_full_chars'], 90000)
+        self.assertTrue(c1.get('changed_files_truncated'))
         self.assertLessEqual(len(json.dumps(c1).encode('utf-8')), jobs.MAX_RESULT_BYTES)
         c2 = jobs.compact_result(c1)
         self.assertTrue(c2['review_truncated'])
         self.assertEqual(c2['review_full_chars'], 90000)
 
     def test_r6_fences_linear_time_sync_launch_pending_and_cross_file_receipts(self):
-        # R6-1A-P1-02: Indented list continuation fence & Unicode \u2028 cannot forge a valid receipt.
-        fields = '\n'.join(f'{k}: ok' for k in jobs.HOST_RECEIPT_FIELDS)
-        r_list = jobs.parse_host_receipt('- item\n\n  ~~~\n  example\n\n~~~\n' + fields + '\n')
+        # R6-1A-P1-02 & R7-1A-P2-04: Production 16-field receipts under indented list continuation & Unicode \u2028 fail closed.
+        fields = '\n'.join(f'{k}: ok' for k in server.RECEIPT_FIELDS)
+        self.assertTrue(jobs.parse_host_receipt(fields + '\n', server.RECEIPT_FIELDS)['receipt_valid'])
+        r_list = jobs.parse_host_receipt('- item\n\n  ~~~\n  example\n\n~~~\n' + fields + '\n', server.RECEIPT_FIELDS)
         self.assertIs(r_list['receipt_valid'], False)
-        r_u2028 = jobs.parse_host_receipt('~~~\nfoo\u2028~~~\n' + fields + '\n')
+        r_u2028 = jobs.parse_host_receipt('~~~\nfoo\u2028~~~\n' + fields + '\n', server.RECEIPT_FIELDS)
         self.assertIs(r_u2028['receipt_valid'], False)
         # R6-1A-P1-08: Linear runtime on repeated list-marker separator lines (no regex backtracking).
         t0 = time.monotonic()
@@ -1674,6 +1678,36 @@ else:
         bad_job_to = dict(good_job, timed_out=True, ok=True)
         self.assertFalse(jobs._job_meta_valid(bad_job_to))
         self.assertFalse(jobs._receipt_pair_valid(bad_job_to, {'ok': True, 'terminal_status': 'done'}))
+
+    def test_r7_list_indentation_compaction_receipt_invariants_and_unhashable(self):
+        fields = '\n'.join(f'{k}: ok' for k in server.RECEIPT_FIELDS)
+        # R7-1A-P1-01: Two-space list marker and nested list fence exit reject forged receipts.
+        for prefix in ('-  item\n\n  ~~~\n', '- a\n  - b\n\n  ~~~\n  ex\n\n~~~\n'):
+            r = jobs.parse_host_receipt(prefix + fields + '\n', server.RECEIPT_FIELDS)
+            self.assertIs(r['receipt_valid'], False, prefix)
+        # R7-1A-P2-03: Compaction preserves long quoted/list diagnostic preambles (>7000 chars) and receipt validity.
+        for prefix in (
+            '> ```\n' + ('> line of diagnostic text\n' * 600) + '> ```\n\n',
+            '- item\n\n  ~~~\n' + ('  line of diagnostic text\n' * 600) + '  ~~~\n\n',
+        ):
+            full = prefix + fields
+            pub, _, s0, s1 = jobs._parse_host_receipt_detail(full, server.RECEIPT_FIELDS)
+            self.assertTrue(pub['receipt_valid'])
+            deliv, trunc, rtrunc = jobs._compact_summary(full, preserve_tail=True, receipt_span=(s0, s1))
+            self.assertTrue(trunc and not rtrunc)
+            self.assertGreater(len(deliv), 7000)
+            self.assertTrue(jobs.parse_host_receipt(deliv, server.RECEIPT_FIELDS)['receipt_valid'])
+        # R7-1A-P1-02 & P2-02: Contradictory boolean markers across job/result and unhashable terminal_status fail closed.
+        good_job = {'job_id': 'a' * 32, 'status': 'done', 'ok': True, 'engine': 'codex', 'mode': 'task', 'pid': os.getpid()}
+        good_res = {'ok': True, 'terminal_status': 'done'}
+        self.assertFalse(jobs._receipt_pair_valid(dict(good_job, reconciled_crash=True), good_res))
+        self.assertFalse(jobs._receipt_pair_valid(good_job, dict(good_res, reconciled_crash=True)))
+        self.assertFalse(jobs._receipt_pair_valid(dict(good_job, settled_from_unsettled=True), good_res))
+        self.assertFalse(jobs._receipt_pair_valid(good_job, dict(good_res, settled_from_unsettled=True)))
+        self.assertFalse(jobs._receipt_pair_valid(dict(good_job, status='failed', ok=False), {'ok': False, 'launch_pending': True}))
+        self.assertFalse(jobs._receipt_pair_valid(dict(good_job, status='timed_out', ok=False),
+                                                  {'ok': False, 'terminal_status': 'timed_out', 'timed_out': False}))
+        self.assertFalse(jobs._result_self_consistent({'ok': True, 'terminal_status': ['done']}))
 
 
 if __name__ == '__main__':

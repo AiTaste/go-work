@@ -708,7 +708,7 @@ class DiagnosticTests(unittest.TestCase):
         self.assertEqual(seen_args[0][2], 30)
         # R5-1B-P1-13: Bounded http_codes & terminal_transitions under high event volume.
         m_cap = runner._StreamingJsonMeta()
-        m_cap.feed('{"type":"error","arr":[' + ','.join('{"status":401}' for _ in range(200)) + ']}')
+        m_cap.feed('{"type":"error","errors":[' + ','.join('{"status":401}' for _ in range(200)) + ']}')
         self.assertEqual(len(m_cap.http_codes), runner._StreamingJsonMeta.HTTP_CODE_LIMIT)
         obs_cap = runner._SandboxObserver(lambda _b: None)
         for _ in range(400):
@@ -855,10 +855,13 @@ class DiagnosticTests(unittest.TestCase):
             obs_w(out2.encode())
             obs_w.finish_line()
             self.assertEqual(_obs_kind(obs_w, p2, seqs_w), 'cli-error', tok)
-        p3 = C + '\nExample:\n' + F + '\nEnd.'
+        # R6-1B-P2-03 & R7-1B-16: Trigger real _online_echoed pruning (>4096 echoed seqs) and confirm inline flags survive.
+        p3 = C + '\nExample:\n' + F + '\nEnd.\npairA\npairB'
         obs_p3, seqs_p3 = _obs(p3)
-        obs_p3((p3 + '\n' + ('chunk1\nchunk2\n' * 2100) + '{"type":"turn.failed","message":"failed to connect"}\n').encode())
+        obs_p3((p3 + '\n' + ('pairA\npairB\n' * 2100) + '{"type":"turn.failed","message":"failed to connect"}\n').encode())
         obs_p3.finish_line()
+        self.assertLessEqual(len(obs_p3._online_echoed), runner._SandboxObserver.ECHO_RING_LIMIT)
+        self.assertNotIn(0, obs_p3._online_echoed)
         self.assertEqual(_obs_kind(obs_p3, p3, seqs_p3), 'network')
         obs_p4, seqs_p4 = _obs()
         obs_p4((('a' * 127 + '\n') * 70 + D + '\nfailed to connect\n{"type":"turn.failed"}\n').encode())
@@ -879,6 +882,132 @@ class DiagnosticTests(unittest.TestCase):
         obs_to.finish_line()
         self.assertEqual(_obs_kind(obs_to, 'do task', seqs_to), 'timeout')
         self.assertEqual(_buf_kind('{HTTP 401}\n{"type":"turn.failed"}\n'), 'auth')
+
+    def test_r7_rfc8259_strict_rle_cr_json_multiline_and_scoped_diagnostics(self):
+        X = 'x' * 70000
+        F = '{"type":"turn.failed","status_code":401}'
+        D = '{"type":"turn.completed"}'
+        C = server.CONTRACT
+
+        def _obs(prompt='do task'):
+            seqs = runner._prompt_token_sequences(prompt)
+            return runner._SandboxObserver(lambda _b: None, check_sandbox=True, prompt_seqs=seqs), seqs
+
+        def _obs_kind(obs, prompt='do task', seqs=None):
+            return runner._failure_kind('codex', {'ok': False, 'error': 'failed'},
+                                        {'stdout': '', 'stderr': ''}, prompt=prompt, observer=obs, prompt_seqs=seqs)
+
+        def _buf_kind(stdout, stderr='', prompt='do task'):
+            return runner._failure_kind('codex', {'ok': False, 'error': 'failed'},
+                                        {'stdout': stdout, 'stderr': stderr}, prompt=prompt)
+
+        # R7-1B-1 & 2: Malformed oversized strings (raw tab, \u+001, \u0_41) & 64-deep malformed arrays never clear F.
+        for bad_d in (
+            '{"type":"turn.completed","pad":"a\tb' + X + '"}',
+            '{"type":"turn.completed","pad":"\\u+001' + X + '"}',
+            '{"type":"turn.completed","pad":"\\u0_41' + X + '"}',
+            '{"type":"turn.completed","pad":"' + X + '","a":' + ('[' * 64) + '1,' + (']' * 64) + '}',
+            '{"type":"turn.completed","pad":"' + X + '","a":' + ('[' * 64) + '1 2' + (']' * 64) + '}',
+        ):
+            obs, seqs = _obs()
+            obs((F + '\n' + bad_d + '\n').encode())
+            obs.finish_line()
+            self.assertTrue(obs.is_terminal_failed(prompt='do task', prompt_seqs=seqs))
+
+        # R7-1B-3: Ordinary-sized NaN / Infinity / -Infinity completions rejected in both modes.
+        for bad_c in ('NaN', 'Infinity', '-Infinity'):
+            s = F + '\n{"type":"turn.completed","n":' + bad_c + '}\n'
+            obs, seqs = _obs()
+            obs(s.encode())
+            obs.finish_line()
+            self.assertTrue(obs.is_terminal_failed(prompt='do task', prompt_seqs=seqs))
+            self.assertTrue(runner._stdout_has_terminal_failure(s, prompt='do task'))
+
+        # R7-1B-4: Valid 65-digit integer before turn.failed preserves failure in both modes.
+        big_num = '{"n":' + ('9' * 65) + ',"pad":"' + X + '","type":"turn.failed","status_code":401}\n'
+        obs, seqs = _obs()
+        obs(big_num.encode())
+        obs.finish_line()
+        self.assertTrue(obs.is_terminal_failed(prompt='do task', prompt_seqs=seqs))
+        self.assertTrue(runner._stdout_has_terminal_failure(big_num, prompt='do task'))
+
+        # R7-1B-5: 4,096 trailing spaces on oversized echoed item still matches adjacent D.
+        big_item = '{"type":"item.completed","text":"' + X + '"}'
+        p_ws = C + '\n' + big_item + '\n' + D + '\nEnd.'
+        obs_ws, seqs_ws = _obs(p_ws)
+        obs_ws((F + '\n' + big_item + (' ' * 4096) + '\n' + D + '\n' + ('pad\n' * 5000)).encode())
+        obs_ws.finish_line()
+        self.assertTrue(obs_ws.is_terminal_failed(prompt=p_ws, prompt_seqs=seqs_ws))
+
+        # R7-1B-6: Ordinary item.* events insert stream barrier so non-adjacent prompt echoes never bridge.
+        p_item = C + '\nExample:\n' + F + '\nEnd.'
+        out_item = 'Example:\n{"type":"item.completed","text":"hello"}\n' + F + '\n'
+        obs_it, seqs_it = _obs(p_item)
+        obs_it(out_item.encode())
+        obs_it.finish_line()
+        self.assertTrue(obs_it.is_terminal_failed(prompt=p_item, prompt_seqs=seqs_it))
+        self.assertTrue(runner._stdout_has_terminal_failure(out_item, prompt=p_item))
+
+        # R7-1B-7 & 8: U+00A0 banner whitespace and CR-separated structured sandbox configs (normal & oversized).
+        for payload in (
+            'sandbox:\u00a0danger-full-access\n',
+            '{}\rsandbox:\u00a0danger-full-access\n',
+            'spinner\r{"type":"config","sandbox":"danger-full-access"}\n',
+            'spinner\r{"type":"config","sandbox":"danger-full-access","pad":"' + X + '"}\n',
+        ):
+            obs_sb, _ = _obs()
+            obs_sb(payload.encode('utf-8'))
+            obs_sb.finish_line()
+            self.assertTrue(obs_sb.detected, payload[:40])
+
+        # R7-1B-9: Buffered multiline failure JSON mixed with echoes, warnings, or prior completions.
+        pretty_f = json.dumps(json.loads(F), indent=2)
+        p9 = C + '\nPlease check this.'
+        self.assertTrue(runner._stdout_has_terminal_failure(p9 + '\n' + pretty_f + '\n', prompt=p9))
+        self.assertTrue(runner._stdout_has_terminal_failure('Warning: hi\n' + D + '\n' + pretty_f + '\n', prompt='do task'))
+        p9_echo = C + '\nExample:\n' + pretty_f + '\nEnd.'
+        self.assertFalse(runner._stdout_has_terminal_failure(p9_echo + '\nAll good\n', prompt=p9_echo))
+
+        # R7-1B-10: Oversized interior model-unavailable phrases match canonical classifier.
+        for phrase in ('model foo is currently not supported', 'model foo is not available', '模型不受支持。'):
+            msg = X + ' ' + phrase + ' ' + ('z' * 400)
+            obs_m, seqs_m = _obs()
+            obs_m((json.dumps({'type': 'turn.failed', 'message': msg}, ensure_ascii=False) + '\n').encode('utf-8'))
+            obs_m.finish_line()
+            self.assertEqual(_obs_kind(obs_m, 'do task', seqs_m), 'model-unavailable', phrase)
+
+        # R7-1B-11: Nested unrelated containers under error/errors never contaminate diagnostics.
+        for obj in (
+            {'type': 'turn.failed', 'error': {'message': 'HTTP 401', 'padding': {'text': 'timeout ' + X}}},
+            {'type': 'turn.failed', 'errors': [{'message': 'HTTP 401'}, {'padding': 'timeout ' + X}]},
+        ):
+            ln = json.dumps(obj) + '\n'
+            obs_u, seqs_u = _obs()
+            obs_u(ln.encode())
+            obs_u.finish_line()
+            self.assertEqual(_obs_kind(obs_u, 'do task', seqs_u), 'auth')
+            self.assertEqual(_buf_kind(ln), 'auth')
+
+        # R7-1B-12: Preceding match snippet clamps at safe_end/token boundary so split 401ms never becomes auth.
+        for tok in ('401ms', '401.2ms', '4030'):
+            ln = json.dumps({'type': 'turn.failed', 'message': X + ' connection ' + ('a' * 125) + ' ' + tok + ' done'}) + '\n'
+            cut = ln.index(tok) + 3
+            obs_cl, seqs_cl = _obs()
+            obs_cl(ln[:cut].encode())
+            obs_cl(ln[cut:].encode())
+            obs_cl.finish_line()
+            self.assertEqual(_obs_kind(obs_cl, 'do task', seqs_cl), 'network', tok)
+
+        # R7-1B-13, 14, 15: Untyped JSON stderr preserved, standalone turn.completed retired, TIMED_OUT -> timeout.
+        self.assertEqual(_buf_kind('', stderr='{"message":"HTTP 401 Unauthorized"}\n'), 'auth')
+        self.assertEqual(_buf_kind('', stderr='{"message":"error sending request"}\n'), 'network')
+        self.assertEqual(_buf_kind('', stderr='{"detail":"unknown model"}\n'), 'model-unavailable')
+        self.assertEqual(_buf_kind('{"type":"turn.completed","status_code":401}'), 'cli-error')
+        self.assertEqual(_buf_kind('{"type":"result","status":"TIMED_OUT"}'), 'timeout')
+        obs_to2, seqs_to2 = _obs()
+        obs_to2(b'{"type":"result","status":"TIMED_OUT"}\n')
+        obs_to2.finish_line()
+        self.assertEqual(_obs_kind(obs_to2, 'do task', seqs_to2), 'timeout')
 
 
 if __name__ == '__main__':
