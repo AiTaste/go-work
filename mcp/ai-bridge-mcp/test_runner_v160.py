@@ -690,15 +690,22 @@ class DiagnosticTests(unittest.TestCase):
         def count_pts(*a, **kw):
             tok_calls[0] += 1
             return orig_pts(*a, **kw)
-        def fake_prog_cli(*a, **kw):
+        seen_args = []
+        def fake_prog_cli(engine, args, cwd, timeout, *rest, **kw):
+            seen_args.append((cwd, list(args), timeout))
             if kw.get('progress'):
                 kw['progress'](b'{"type":"turn.failed","error":{"message":"timed out"}}\n')
             return ({'ok': False, 'exit_code': 1, 'timed_out': False}, {'stdout': '', 'stderr': ''})
-        with mock.patch.object(runner, '_prompt_token_sequences', side_effect=count_pts), \
+        with tempfile.TemporaryDirectory(dir='/tmp', prefix='ai-bridge-r5-') as td, \
+             mock.patch.object(runner, 'STATE', Path(td) / 'state'), \
+             mock.patch.object(runner, '_prompt_token_sequences', side_effect=count_pts), \
              mock.patch.object(runner, 'run_cli', side_effect=fake_prog_cli):
-            res_p = runner.codex_exec('/tmp', 'hello world', 'read-only', 'gpt-6.1-sol', 'high', 30, progress=lambda _b: None)
+            res_p = runner.codex_exec('hello world', td, 30, 'gpt-6.1-sol', 'high', write=False, progress=lambda _b: None)
             self.assertEqual(res_p['error_kind'], 'timeout')
+            self.assertEqual(seen_args[0][0], td)
         self.assertEqual(tok_calls[0], 1)
+        self.assertIn('read-only', seen_args[0][1])
+        self.assertEqual(seen_args[0][2], 30)
         # R5-1B-P1-13: Bounded http_codes & terminal_transitions under high event volume.
         m_cap = runner._StreamingJsonMeta()
         m_cap.feed('{"type":"error","arr":[' + ','.join('{"status":401}' for _ in range(200)) + ']}')
@@ -708,14 +715,170 @@ class DiagnosticTests(unittest.TestCase):
             obs_cap(b'{"type":"turn.failed"}\n{"type":"turn.completed"}\n')
         self.assertLessEqual(len(obs_cap._terminal_transitions), runner._SandboxObserver.TRANSITION_LIMIT)
         self.assertFalse(obs_cap.is_terminal_failed())
-        # R5-1B-P2-01: Buffered exit-zero Codex stdout with structured failure envelope fails closed.
-        with mock.patch.object(runner, 'run_cli', return_value=(
-            {'ok': True, 'exit_code': 0, 'timed_out': False},
-            {'stdout': '{"type":"turn.failed","error":{"message":"HTTP 401 unauthorized"}}\n', 'stderr': ''},
-        )):
-            res_buf = runner.codex_exec('/tmp', 'hi', 'read-only', 'gpt-6.1-sol', 'high', 30)
+        # R5-1B-P2-01 & R6-1B-P2-09: Buffered exit-zero Codex stdout with structured failure envelope fails closed (read-only branch).
+        buf_args = []
+        def fake_buf_cli(engine, args, cwd, timeout, *rest, **kw):
+            buf_args.append((cwd, list(args), timeout))
+            return ({'ok': True, 'exit_code': 0, 'timed_out': False},
+                    {'stdout': '{"type":"turn.failed","error":{"message":"HTTP 401 unauthorized"}}\n', 'stderr': ''})
+        with tempfile.TemporaryDirectory(dir='/tmp', prefix='ai-bridge-r5b-') as td2, \
+             mock.patch.object(runner, 'STATE', Path(td2) / 'state'), \
+             mock.patch.object(runner, 'run_cli', side_effect=fake_buf_cli):
+            res_buf = runner.codex_exec('hi', td2, 30, 'gpt-6.1-sol', 'high', write=False)
             self.assertIs(res_buf['ok'], False)
             self.assertEqual(res_buf['error_kind'], 'auth')
+            self.assertEqual(buf_args[0][0], td2)
+        self.assertIn('read-only', buf_args[0][1])
+
+    def test_r6_streaming_json_echo_cr_banner_and_diagnostics(self):
+        X = 'x' * 70000
+        F = '{"type":"turn.failed","status_code":401}'
+        D = '{"type":"turn.completed"}'
+        C = server.CONTRACT
+
+        def _obs(prompt='do task'):
+            seqs = runner._prompt_token_sequences(prompt)
+            return runner._SandboxObserver(lambda _b: None, check_sandbox=True, prompt_seqs=seqs), seqs
+
+        def _obs_kind(obs, prompt='do task', seqs=None):
+            return runner._failure_kind('codex', {'ok': False, 'error': 'failed'},
+                                        {'stdout': '', 'stderr': ''}, prompt=prompt, observer=obs, prompt_seqs=seqs)
+
+        def _buf_kind(stdout, prompt='do task'):
+            return runner._failure_kind('codex', {'ok': False, 'error': 'failed'},
+                                        {'stdout': stdout, 'stderr': ''}, prompt=prompt)
+
+        # R6-1B-P1-01: Malformed oversized completion must never clear a genuine prior failure.
+        for bad_d in (
+            '{"type":"turn.completed","pad":"' + X + '"]',
+            '{"type":"turn.completed","pad":"' + X + '",}',
+            '{"type":"turn.completed","pad":"' + X + '","a":}',
+            '{"type":"turn.completed","pad":"' + X + '","a":tru}',
+            '{"type":"turn.completed","pad":"' + X + '","a":[1,]}',
+            '{"type":"turn.completed","pad":"' + X + '","a":01}',
+        ):
+            obs, seqs = _obs()
+            obs((F + '\n' + bad_d + '\n').encode())
+            obs.finish_line()
+            self.assertTrue(obs.is_terminal_failed(prompt='do task', prompt_seqs=seqs), bad_d[:60])
+        obs_ok, seqs_ok = _obs()
+        obs_ok((F + '\n{"type":"turn.completed","pad":"' + X + '"}\n').encode())
+        obs_ok.finish_line()
+        self.assertFalse(obs_ok.is_terminal_failed(prompt='do task', prompt_seqs=seqs_ok))
+
+        # R6-1B-P1-02: Oversized lines neither bridge non-adjacent echoes nor break adjacent oversized echoes.
+        p_fwd = C + '\nPlease check this example\nExample:\n' + F + '\nEnd.'
+        obs_fwd, seqs_fwd = _obs(p_fwd)
+        obs_fwd(('Example:\n' + X + '\n' + F + '\n').encode())
+        obs_fwd.finish_line()
+        self.assertTrue(obs_fwd.is_terminal_failed(prompt=p_fwd, prompt_seqs=seqs_fwd))
+
+        big_item = '{"type":"item.completed","text":"' + X + '"}'
+        p_inv = C + '\n' + big_item + '\n' + D + '\nEnd.'
+        obs_inv, seqs_inv = _obs(p_inv)
+        obs_inv((F + '\n' + big_item + '\n' + D + '\n' + ('pad\n' * 5000)).encode())
+        obs_inv.finish_line()
+        self.assertTrue(obs_inv.is_terminal_failed(prompt=p_inv, prompt_seqs=seqs_inv))
+
+        # R6-1B-P1-03 & P1-04: CR-separated banners after JSON (normal/oversized/split) detected; mid-line prose unflagged.
+        for payload in (b'{}\rsandbox: danger-full-access\n',
+                        ('{"pad":"' + X + '"}\rsandbox: danger-full-access\n').encode()):
+            obs_cr, _ = _obs()
+            obs_cr(payload)
+            obs_cr.finish_line()
+            self.assertTrue(obs_cr.detected)
+        obs_split, _ = _obs()
+        obs_split(('{}\rsandbox:' + (' ' * 255)).encode())
+        obs_split(b'danger-full-access\n')
+        obs_split.finish_line()
+        self.assertTrue(obs_split.detected)
+        obs_fp, _ = _obs()
+        obs_fp(('x' * 65280 + 'sandbox: danger-full-access' + '.' * 230 + '\n').encode())
+        obs_fp.finish_line()
+        self.assertFalse(obs_fp.detected)
+
+        # R6-1B-P1-05 & P1-06: Buffered prompt-echo / multiline JSON terminal detection & codex_review_exec guard.
+        p5 = C + '\nPlease inspect this snippet:\n' + D + '\nEnd.'
+        self.assertTrue(runner._stdout_has_terminal_failure(F + '\n' + p5, prompt=p5))
+        self.assertTrue(runner._stdout_has_terminal_failure(json.dumps(json.loads(F), indent=2), prompt='do task'))
+        p5c = C + '\nPlease inspect:\n' + F + '\nEnd.'
+        self.assertFalse(runner._stdout_has_terminal_failure(p5c + '\nAll good', prompt=p5c))
+        with tempfile.TemporaryDirectory(dir='/tmp', prefix='ai-bridge-r6rev-') as td_rev, \
+             mock.patch.object(runner, 'STATE', Path(td_rev) / 'state'), \
+             mock.patch.object(runner, 'run_cli', return_value=(
+                 {'ok': True, 'engine': 'codex', 'duration_sec': 0.1},
+                 {'stdout': F + '\n', 'stderr': '', 'returncode': 0},
+             )):
+            rev = runner.codex_review_exec(td_rev, 30, 'uncommitted', None, 'gpt-6.1-sol', 'high')
+            self.assertIs(rev['ok'], False)
+            self.assertEqual(rev.get('error_kind'), 'auth')
+
+        # R6-1B-P1-07: Oversized diagnostic phrase parity across all _failure_kind categories.
+        for phrase, expected in (
+            ('error sending request', 'network'),
+            ('not logged in', 'auth'),
+            ('unexpected argument --bad', 'flag-conflict'),
+            ('unrecognized option --bad', 'flag-conflict'),
+        ):
+            obs_k, seqs_k = _obs()
+            obs_k((json.dumps({'type': 'turn.failed', 'message': X + ' ' + phrase}) + '\n').encode())
+            obs_k.finish_line()
+            self.assertEqual(_obs_kind(obs_k, 'do task', seqs_k), expected, phrase)
+
+        # R6-1B-P1-08: Unrelated nested metadata inside error dict never contaminates diagnostics.
+        obs_pad, seqs_pad = _obs()
+        obs_pad((json.dumps({'type': 'turn.failed', 'error': {'message': 'HTTP 401', 'padding': 'timeout ' + X}}) + '\n').encode())
+        obs_pad.finish_line()
+        self.assertEqual(_obs_kind(obs_pad, 'do task', seqs_pad), 'auth')
+
+        # R6-1B-P1-09: Chunk splits inside 401.2ms / 401ms / 4030 never manufacture auth errors.
+        for tok in ('401.2ms', '401ms', '4030'):
+            line = json.dumps({'type': 'turn.failed', 'message': X + ' backend fault after ' + tok}) + '\n'
+            cut = line.index(tok) + 3
+            obs_sp, seqs_sp = _obs()
+            obs_sp(line[:cut].encode())
+            obs_sp(line[cut:].encode())
+            obs_sp.finish_line()
+            self.assertEqual(_obs_kind(obs_sp, 'do task', seqs_sp), 'cli-error', tok)
+
+        # R6-1B-P2-01..P2-08 regressions.
+        self.assertEqual(
+            _buf_kind(json.dumps({'type': 'turn.failed', 'message': 'prompt: "invalid credentials"\ninvalid credentials'}),
+                      prompt='invalid credentials'),
+            'auth')
+        wrapped_c = '\n'.join(textwrap.wrap(C, width=82))
+        for tok in ('401', 'timeout'):
+            p2 = C + '\n' + tok
+            out2 = wrapped_c + '\n' + tok + '\nbackend failure\n'
+            self.assertEqual(_buf_kind(out2, prompt=p2), 'cli-error', tok)
+            obs_w, seqs_w = _obs(p2)
+            obs_w(out2.encode())
+            obs_w.finish_line()
+            self.assertEqual(_obs_kind(obs_w, p2, seqs_w), 'cli-error', tok)
+        p3 = C + '\nExample:\n' + F + '\nEnd.'
+        obs_p3, seqs_p3 = _obs(p3)
+        obs_p3((p3 + '\n' + ('chunk1\nchunk2\n' * 2100) + '{"type":"turn.failed","message":"failed to connect"}\n').encode())
+        obs_p3.finish_line()
+        self.assertEqual(_obs_kind(obs_p3, p3, seqs_p3), 'network')
+        obs_p4, seqs_p4 = _obs()
+        obs_p4((('a' * 127 + '\n') * 70 + D + '\nfailed to connect\n{"type":"turn.failed"}\n').encode())
+        obs_p4.finish_line()
+        self.assertEqual(_obs_kind(obs_p4, 'do task', seqs_p4), 'network')
+        self.assertEqual(_buf_kind('{"type":"turn.completed","message":"timeout"}\n'), 'cli-error')
+        obs_ic, seqs_ic = _obs()
+        obs_ic(b'{"type":"item.completed","item":{"text":"HTTP 401"}}\n{"type":"turn.failed"}\n')
+        obs_ic.finish_line()
+        self.assertEqual(_obs_kind(obs_ic, 'do task', seqs_ic), 'cli-error')
+        obs_z, seqs_z = _obs()
+        obs_z(('{"type":"result","is_error":0.0,"padding":"' + X + '"}\n').encode())
+        obs_z.finish_line()
+        self.assertFalse(obs_z.is_terminal_failed(prompt='do task', prompt_seqs=seqs_z))
+        self.assertEqual(_buf_kind('{"type":"result","status":"TIMEOUT"}\n'), 'timeout')
+        obs_to, seqs_to = _obs()
+        obs_to(b'{"type":"result","status":"TIMEOUT"}\n')
+        obs_to.finish_line()
+        self.assertEqual(_obs_kind(obs_to, 'do task', seqs_to), 'timeout')
+        self.assertEqual(_buf_kind('{HTTP 401}\n{"type":"turn.failed"}\n'), 'auth')
 
 
 if __name__ == '__main__':

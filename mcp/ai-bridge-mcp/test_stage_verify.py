@@ -1027,11 +1027,19 @@ class StageVerifyTests(_Fixture):
 
     def test_landing_reports_complete_host_receipt_without_altering_summary(self):
         repo, _ = self.repo()
-        self.receipt(repo_path=str(repo), worktree_path=str(repo), mode='land', run_kind='landing')
+        rec = worktree.create(str(repo), 'main', 'ai-bridge/receipt-cand')
+        self.addCleanup(worktree.cleanup, str(repo), rec['worktree_path'], rec['branch_name'])
+        st = worktree.stats(rec)
+        cands = [{'worktree_path': rec['worktree_path'], 'branch_name': rec['branch_name'],
+                  'base_sha': rec['base_sha'], 'candidate_digest': st['candidate_digest'],
+                  'content_digest': st['content_digest']}]
+        self.receipt(repo_path=str(repo), worktree_path=str(repo), branch_name='main',
+                     mode='land', run_kind='landing', candidates=cands)
         summary = '\n'.join(field + ': value' for field in server.RECEIPT_FIELDS)
         with mock.patch.object(runner, 'run_engine', return_value=dict(ok=True, answer=summary)), \
                 mock.patch.object(jobs, 'cli_group_state', return_value='dead'):
-            jobs.worker(self.jid, dict(mode='land', repo_path=str(repo), prompt='fixture'), threading.Event())
+            jobs.worker(self.jid, dict(mode='land', repo_path=str(repo), candidates=cands, prompt='fixture'),
+                        threading.Event())
         row = jobs.view(jobs.load(self.jid))
         self.assertTrue(row['ok'])
         self.assertEqual(row['summary'], summary)
@@ -1619,8 +1627,8 @@ else:
             marked.append(True)
             return orig_mlp(tr)
         with mock.patch.object(jobs._SyncReviewTracker, 'mark_launch_pending', spy_mlp):
-            with self.assertRaises(runner.BridgeError):
-                server.execute('codex_review', {'cwd': wt, 'instructions': 'review', 'expected_digest': '0' * 64})
+            with self.assertRaisesRegex(runner.BridgeError, 'candidate_digest mismatch'):
+                server.execute('codex_review', {'cwd': wt, 'instructions': 'review', 'expected_digest': 'sha256:' + '0' * 64})
         self.assertEqual(marked, [])
         with mock.patch.object(jobs._SyncReviewTracker, 'mark_launch_pending', spy_mlp), \
              mock.patch.object(runner, 'codex_exec', side_effect=runner.BridgeError('pre-spawn boom')):
@@ -1629,8 +1637,8 @@ else:
         self.assertEqual(marked, [True])
         sr_dir = runner.STATE / 'sync-reviews'
         self.assertEqual(list(sr_dir.iterdir()) if sr_dir.exists() else [], [])
-        # R5-1A-P2-04 & P2-05: Non-string field budget & sticky review_truncated/review_full_chars recompaction.
-        r_huge = {'ok': True, 'review': 'x' * 90000, 'bogus': ['z' * 500000]}
+        # R5-1A-P2-04, P2-05 & R6-1A-P2-05/06: Allowlisted compound field budget, malformed commits, & sticky review_truncated.
+        r_huge = {'ok': True, 'review': 'x' * 90000, 'changed_files': ['z' * 500000], 'commits': {'a': 'x'}}
         c1 = jobs.compact_result(r_huge)
         self.assertTrue(c1['review_truncated'])
         self.assertEqual(c1['review_full_chars'], 90000)
@@ -1638,6 +1646,34 @@ else:
         c2 = jobs.compact_result(c1)
         self.assertTrue(c2['review_truncated'])
         self.assertEqual(c2['review_full_chars'], 90000)
+
+    def test_r6_fences_linear_time_sync_launch_pending_and_cross_file_receipts(self):
+        # R6-1A-P1-02: Indented list continuation fence & Unicode \u2028 cannot forge a valid receipt.
+        fields = '\n'.join(f'{k}: ok' for k in jobs.HOST_RECEIPT_FIELDS)
+        r_list = jobs.parse_host_receipt('- item\n\n  ~~~\n  example\n\n~~~\n' + fields + '\n')
+        self.assertIs(r_list['receipt_valid'], False)
+        r_u2028 = jobs.parse_host_receipt('~~~\nfoo\u2028~~~\n' + fields + '\n')
+        self.assertIs(r_u2028['receipt_valid'], False)
+        # R6-1A-P1-08: Linear runtime on repeated list-marker separator lines (no regex backtracking).
+        t0 = time.monotonic()
+        jobs.parse_host_receipt('-  ' * 5000)
+        self.assertLess(time.monotonic() - t0, 0.25)
+        # R6-1A-P1-03: Malformed non-bool launch_pending in sync-review record fails closed (never false idle).
+        for bad_lp in (1, 'true'):
+            rec = {'review_id': 'a' * 32, 'cwd': str(self.repo), 'pid': 99999999, 'launch_pending': bad_lp}
+            self.assertTrue(jobs._sync_review_child_alive(rec))
+        # R6-1A-P1-04: Cross-file contradictory reconciliation/timeout markers rejected on both job and result files.
+        good_job = {'job_id': 'a' * 32, 'status': 'done', 'ok': True, 'engine': 'codex', 'mode': 'task', 'pid': os.getpid()}
+        for bad_res in (
+            {'ok': True, 'terminal_status': 'done', 'launch_pending': 1},
+            {'ok': True, 'terminal_status': 'done', 'reconciled_crash': 'no'},
+            {'ok': True, 'terminal_status': 'done', 'settled_from_unsettled': 1},
+        ):
+            self.assertFalse(jobs._result_self_consistent(bad_res))
+            self.assertFalse(jobs._receipt_pair_valid(good_job, bad_res))
+        bad_job_to = dict(good_job, timed_out=True, ok=True)
+        self.assertFalse(jobs._job_meta_valid(bad_job_to))
+        self.assertFalse(jobs._receipt_pair_valid(bad_job_to, {'ok': True, 'terminal_status': 'done'}))
 
 
 if __name__ == '__main__':

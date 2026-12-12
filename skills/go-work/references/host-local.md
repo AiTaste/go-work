@@ -100,4 +100,4 @@ Initialize `max_landing_cycles` from the confirmed startup budget per [setup.md]
 
 1. Run one read-only full-chain verify/diagnose and a full static harness audit.
 2. Batch all scaffold and readiness fixes (keeping tracked edits outside verify).
-3. Verify readiness before resuming full landing (Tier-R adds the 1-unit real E2E smoke gate per [host-remote.md](./host-remote.md) §4). Record consecutive aborts, phases and causes in receipts and Table 4. External failures still stop immediately with zero retries.
+3. Pass a **1-unit real E2E smoke** gate (run writeful smoke outside verify; escalate if unauthorized; Tier-R details in [host-remote.md](./host-remote.md) §4) before resuming full landing. Record consecutive aborts, phases, causes and smoke evidence in receipts and Table 4. External failures still stop immediately with zero retries.

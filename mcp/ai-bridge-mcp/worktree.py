@@ -277,7 +277,7 @@ def hold_lease(worktree_path, exclusive=False, nonblocking=False, readonly=False
             yield
             return
         try:
-            fd = os.open(str(lp), os.O_RDONLY | os.O_NOFOLLOW | os.O_CLOEXEC)
+            fd = os.open(str(lp), os.O_RDONLY | os.O_NOFOLLOW | getattr(os, 'O_NONBLOCK', 0) | os.O_CLOEXEC)
         except FileNotFoundError:
             mp = manifest_path(path, create=False)
             if mp is None or not mp.exists() or mp.is_symlink():
@@ -1347,6 +1347,11 @@ def _raw_worktree_manifest(path):
     root = Path(git(path, 'rev-parse', '--show-toplevel'))
     _assert_clean_index_flags(root)
     _assert_no_unsupported_gitlinks(root, 'HEAD')
+    for cur_root, dirs, files in os.walk(str(root), followlinks=False):
+        if Path(cur_root) == root:
+            dirs[:] = [d for d in dirs if d != '.git']
+        elif '.git' in dirs or '.git' in files:
+            raise BridgeError('nested .git directory/file is unsupported')
     tracked = {p for p in _git_bytes(root, ['ls-files', '-z']).split(b'\x00') if p}
     untracked = {p for p in _git_bytes(root, ['ls-files', '--others', '--exclude-standard', '-z']).split(b'\x00') if p}
     all_paths = sorted(tracked | untracked)
@@ -1776,14 +1781,11 @@ def _delta_files_bytes(worktree_path, snapshot_ref, expected_oid=None, pre_head=
     if git(worktree_path, 'cat-file', '-t', sha) != 'commit':
         raise BridgeError('snapshot ref does not point directly to a commit')
     idx_parent = _snapshot_index_parent(worktree_path, sha)
-    with _snapshot_tree_env(worktree_path, read_only=True) as (tree, tree_env):
-        work_raw = _git_bytes(worktree_path, ['diff-tree', '-r', '--name-only', '--no-commit-id', '-z', sha, tree, '--'],
-                              env=tree_env)
     idx_raw = _git_bytes(worktree_path, ['diff-index', '--cached', '--name-only', '-z', idx_parent, '--'])
     cur_head = git(worktree_path, 'rev-parse', '--verify', 'HEAD') if pre_head else None
     head_raw = _committed_delta_bytes(worktree_path, pre_head, cur_head) if pre_head else b''
     raw_changed = _diff_raw_manifests(_snapshot_raw_manifest(worktree_path, sha), _raw_worktree_manifest(worktree_path))
-    names = {p for p in (work_raw + b'\x00' + idx_raw + b'\x00' + head_raw).split(b'\x00') if p}
+    names = {p for p in (idx_raw + b'\x00' + head_raw).split(b'\x00') if p}
     names.update(raw_changed)
     return sha, sorted(names)
 
@@ -1875,10 +1877,10 @@ def create(repo_path, base_ref='HEAD', branch_name=None, worktree_root=None, che
     fd = os.open(str(mp), os.O_WRONLY | os.O_CREAT | os.O_EXCL | os.O_NOFOLLOW, 0o600)
     with os.fdopen(fd, 'w') as f:
         json.dump(record, f)
-    # Pre-create the lease lock alongside the manifest so read-only candidate_inspect can hold LOCK_SH via O_RDONLY.
-    lfd = os.open(str(mp.with_suffix('.lease.lock')), os.O_WRONLY | os.O_CREAT | os.O_NOFOLLOW, 0o600)
-    os.close(lfd)
     try:
+        # Pre-create the lease lock alongside the manifest inside the failure guard so any failure marks create_failed.
+        lfd = os.open(str(mp.with_suffix('.lease.lock')), os.O_WRONLY | os.O_CREAT | os.O_NOFOLLOW | os.O_CLOEXEC, 0o600)
+        os.close(lfd)
         # Always add with --no-checkout first so includeIf.onbranch / includeIf.gitdir rules
         # cannot execute filters before we inspect the new worktree's own config context.
         git(repo, 'worktree', 'add', '--no-checkout', '-b', name, str(path), base_sha)
@@ -1893,7 +1895,7 @@ def create(repo_path, base_ref='HEAD', branch_name=None, worktree_root=None, che
     return record
 
 
-def stats(record, list_offset=0, list_limit=None):
+def stats(record, list_offset=None, list_limit=None):
     path = record['worktree_path']
     base = record['base_sha']
     before = candidate_digest(path, target='base', ref=base)
@@ -1909,10 +1911,12 @@ def stats(record, list_offset=0, list_limit=None):
         raise BridgeError('worktree mutated while computing stats and digests; '
                           'content_digest_before=' + before['content_digest'] + '; '
                           'content_digest_after=' + after['content_digest'])
+    offset = 0 if list_offset is None else list_offset
+    paginated = (list_offset is not None) or (list_limit is not None)
     file_lim = MAX_REPORTED_FILES if list_limit is None else list_limit
-    ign_lim = (MAX_REPORTED_FILES if list_offset else MAX_IGNORED_REPORTED) if list_limit is None else list_limit
-    files_page = files[list_offset:list_offset + file_lim]
-    ign_page = ignored[list_offset:list_offset + ign_lim]
+    ign_lim = (MAX_REPORTED_FILES if paginated else MAX_IGNORED_REPORTED) if list_limit is None else list_limit
+    files_page = files[offset:offset + file_lim]
+    ign_page = ignored[offset:offset + ign_lim]
     result = {
         'head_sha': head, 'commits': commits, 'commits_since_base': commits,
         'diff_stat': diff_stat, 'status_short': status_short,
@@ -1930,7 +1934,7 @@ def stats(record, list_offset=0, list_limit=None):
     allowed = record.get('allowed_paths')
     if allowed:
         oos = [encode_path_json(f) for f in raw_files if not path_in_allowed_bytes(f, allowed)]
-        oos_page = oos[list_offset:list_offset + file_lim]
+        oos_page = oos[offset:offset + file_lim]
         result.update(
             allowed_paths=list(allowed),
             out_of_scope_files=oos_page,

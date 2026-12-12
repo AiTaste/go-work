@@ -1363,7 +1363,7 @@ class ResumeScopeTests(Fixture):
         snap = self.resumed(rec)
         real = worktree._git_bytes
         def names(root, args, **kw):
-            if 'diff-tree' in args:
+            if 'diff-index' in args and '--cached' in args:
                 return b'b.py\0bad-\xff\0'
             return real(root, args, **kw)
         with mock.patch.object(worktree, '_git_bytes', side_effect=names):
@@ -2146,27 +2146,48 @@ class AsyncReviewTests(Fixture):
                 server.execute('candidate_inspect', {'repo_path': str(repo), 'worktree_path': str(repo)})
         logs_after = set((runner.STATE / 'logs').iterdir()) if (runner.STATE / 'logs').exists() else set()
         self.assertEqual(logs_before, logs_after)
-        # R5-1A-P2-02: Offset-only pagination uses 200-entry default for ignored_new_entries too (no 20..199 gap).
-        for i in range(25):
-            (wt / f'ign-{i:02d}.tmp').write_text('x')
-        off_only = server.execute('candidate_inspect', {'repo_path': str(repo), 'worktree_path': str(wt), 'list_offset': 20})
-        self.assertEqual(off_only['list_limit'], worktree.MAX_REPORTED_FILES)
-        self.assertEqual(len(off_only['ignored_new_entries']), 5)
-        # R5-2-P2-01 & R5-2-P1-03: add_resume_delta clears stale truncated flag; historical since_snapshot pagination works.
-        resumed = worktree.prepare_resume(str(repo), str(wt), expected_digest=ro_ok['candidate_digest'])
-        snap_ref = resumed['snapshot_ref']
-        resumed['resume_allowed_paths'] = ['src']
+        # R5-1A-P2-02 & R6-2-P1-02: Default unpaginated ignored cap is 20; explicit list_offset=0 returns 200 (no 20..199 gap).
+        for i in range(250):
+            (wt / f'ign-{i:03d}.tmp').write_text('x')
+        unpaged = server.execute('candidate_inspect', {'repo_path': str(repo), 'worktree_path': str(wt)})
+        self.assertEqual(len(unpaged['ignored_new_entries']), 20)
+        self.assertEqual(unpaged['ignored_new_count'], 250)
+        page0 = server.execute('candidate_inspect', {'repo_path': str(repo), 'worktree_path': str(wt), 'list_offset': 0})
+        self.assertEqual(page0['list_offset'], 0)
+        self.assertEqual(page0['list_limit'], worktree.MAX_REPORTED_FILES)
+        self.assertEqual(len(page0['ignored_new_entries']), 200)
+        page1 = server.execute('candidate_inspect', {'repo_path': str(repo), 'worktree_path': str(wt), 'list_offset': 200})
+        self.assertEqual(page1['list_limit'], worktree.MAX_REPORTED_FILES)
+        self.assertEqual(len(page1['ignored_new_entries']), 50)
+        self.assertEqual(len(set(page0['ignored_new_entries']) | set(page1['ignored_new_entries'])), 250)
+        # R5-2-P2-01, R6-1A-P1-01 & R6-2-P1-01: Strictly zero-write inspection AFTER 2 resume snapshots (ordinary & since_snapshot).
+        resumed1 = worktree.prepare_resume(str(repo), str(wt), expected_digest=unpaged['candidate_digest'])
+        snap1 = resumed1['snapshot_ref']
+        resumed1['resume_allowed_paths'] = ['src']
         res_delta = {'ok': True, 'delta_out_of_scope_files_truncated': True}
-        jobs.add_resume_delta(res_delta, resumed)
+        jobs.add_resume_delta(res_delta, resumed1)
         self.assertTrue(res_delta.get('resume_scope_ok'))
         self.assertNotIn('delta_out_of_scope_files_truncated', res_delta)
         (wt / 'src' / 'a.py').write_bytes(b'x = 3\n')
-        hist = server.execute('candidate_inspect', {
-            'repo_path': str(repo), 'worktree_path': str(wt), 'since_snapshot': snap_ref,
-            'list_offset': 0, 'list_limit': 10,
-        })
-        self.assertEqual(hist['since_snapshot'], snap_ref)
-        self.assertIn('src/a.py', hist['delta_files'])
+        mid = server.execute('candidate_inspect', {'repo_path': str(repo), 'worktree_path': str(wt)})
+        resumed2 = worktree.prepare_resume(str(repo), str(wt), expected_digest=mid['candidate_digest'])
+        snap2 = resumed2['snapshot_ref']
+        self.assertNotEqual(snap1, snap2)
+        (wt / 'src' / 'a.py').write_bytes(b'x = 4\n')
+        with mock.patch('os.open', side_effect=forbid_write_open), \
+             mock.patch('os.mkdir', side_effect=AssertionError('mkdir forbidden')), \
+             mock.patch('os.makedirs', side_effect=AssertionError('makedirs forbidden')), \
+             mock.patch('os.chmod', side_effect=AssertionError('chmod forbidden')), \
+             mock.patch('tempfile.mkdtemp', side_effect=AssertionError('mkdtemp forbidden')):
+            ro_resumed = server.execute('candidate_inspect', {'repo_path': str(repo), 'worktree_path': str(wt)})
+            self.assertTrue(ro_resumed['ok'])
+            self.assertIn('src/a.py', ro_resumed['delta_files'])
+            hist = server.execute('candidate_inspect', {
+                'repo_path': str(repo), 'worktree_path': str(wt), 'since_snapshot': snap1,
+                'list_offset': 0, 'list_limit': 10,
+            })
+            self.assertEqual(hist['since_snapshot'], snap1)
+            self.assertIn('src/a.py', hist['delta_files'])
         # R5-1A-P1-06: start_land persists content_digest and land_worker blocks post-dispatch mutation before engine spawn.
         insp_land = server.execute('candidate_inspect', {'repo_path': str(repo), 'worktree_path': str(wt)})
         captured = {}
@@ -2189,7 +2210,7 @@ class AsyncReviewTests(Fixture):
                 }, server.LAND_CONTRACT)
             jid = launched['job_id']
             self.assertEqual(jobs.load(jid)['candidates'][0].get('content_digest'), insp_land['content_digest'])
-            (wt / 'src' / 'a.py').write_bytes(b'x = 4\n')
+            (wt / 'src' / 'a.py').write_bytes(b'x = 5\n')
             with mock.patch.object(runner, 'codex_exec', side_effect=AssertionError('engine must not run')):
                 jobs.land_worker(jid, captured['payload'], threading.Event())
             lstat = jobs.status(jid, wait_sec=0)
@@ -2213,6 +2234,175 @@ class AsyncReviewTests(Fixture):
         self.assertTrue(server.execute('candidate_inspect', {'repo_path': str(repo), 'worktree_path': wt_a['worktree_path']})['ok'])
         with self.assertRaises(runner.BridgeError):
             server.execute('candidate_inspect', {'repo_path': str(repo), 'worktree_path': wt_b['worktree_path']})
+
+    def test_r6_landing_concurrency_branch_cancel_lease_and_oserror_guards(self):
+        repo, git = self.repo()
+        (repo / 'src').mkdir(exist_ok=True)
+        (repo / 'src' / 'a.py').write_bytes(b'x = 1\n')
+        (repo / 'src' / 'b.py').write_bytes(b'y = 1\n')
+        git('add', 'src/a.py', 'src/b.py')
+        git('commit', '-m', 'add a and b')
+        rec_a = worktree.create(str(repo), 'main', 'ai-bridge/r6-cand-a', allowed_paths=['src/a.py'])
+        rec_b = worktree.create(str(repo), 'main', 'ai-bridge/r6-cand-b', allowed_paths=['src/b.py'])
+        self.addCleanup(worktree.cleanup, str(repo), rec_a['worktree_path'], rec_a['branch_name'])
+        self.addCleanup(worktree.cleanup, str(repo), rec_b['worktree_path'], rec_b['branch_name'])
+        wt_a, wt_b = Path(rec_a['worktree_path']), Path(rec_b['worktree_path'])
+        (wt_a / 'src' / 'a.py').write_bytes(b'x = 10\n')
+        (wt_b / 'src' / 'b.py').write_bytes(b'y = 20\n')
+        st_a = worktree.stats(rec_a)
+        st_b = worktree.stats(rec_b)
+
+        # R6-1A-P2-03: Read-only hold_lease uses O_NONBLOCK.
+        real_open = os.open
+        seen_flags = []
+        def spy_open(path, flags, *a, **kw):
+            if str(path).endswith('.lease.lock'):
+                seen_flags.append(flags)
+            return real_open(path, flags, *a, **kw)
+        with mock.patch('os.open', side_effect=spy_open):
+            with worktree.hold_lease(str(wt_a), exclusive=False, readonly=True):
+                pass
+        self.assertTrue(seen_flags and all(f & os.O_NONBLOCK for f in seen_flags))
+
+        # R6-1A-P2-04: Companion lease open failure during create cleans up creating manifest.
+        def fail_lease(path, flags, *a, **kw):
+            if str(path).endswith('.lease.lock'):
+                raise OSError('lease boom')
+            return real_open(path, flags, *a, **kw)
+        with mock.patch('os.open', side_effect=fail_lease):
+            with self.assertRaises(OSError):
+                worktree.create(str(repo), 'main', 'ai-bridge/r6-lease-fail')
+        creating = [p for p in (runner.STATE / 'worktrees').glob('*.json')
+                    if json.loads(p.read_text()).get('state') == 'creating']
+        self.assertEqual(creating, [])
+
+        # R6-1A-P2-01: Non-BridgeError pre-spawn OSError in sync review clears launch_pending.
+        with mock.patch.object(runner, 'codex_review_exec', side_effect=OSError('spawn failed')):
+            with self.assertRaises(OSError):
+                server.execute('codex_review', {'cwd': str(repo), 'uncommitted': True})
+        self.assertIsNone(jobs.active_job_for_worktree(str(repo)))
+        sr_dir = runner.STATE / 'sync-reviews'
+        self.assertEqual(list(sr_dir.iterdir()) if sr_dir.exists() else [], [])
+
+        cands = [
+            {'worktree_path': str(wt_a), 'branch_name': rec_a['branch_name'], 'base_sha': rec_a['base_sha'],
+             'candidate_digest': st_a['candidate_digest'], 'content_digest': st_a['content_digest']},
+            {'worktree_path': str(wt_b), 'branch_name': rec_b['branch_name'], 'base_sha': rec_b['base_sha'],
+             'candidate_digest': st_b['candidate_digest'], 'content_digest': st_b['content_digest']},
+        ]
+        def _seed_land(jid, clist, branch='main', timeout_sec=60):
+            jobs.atomic(jobs.job_path(jid), {
+                'job_id': jid, 'engine': 'codex', 'mode': 'land', 'run_kind': 'landing',
+                'status': 'running', 'phase': 'preparing', 'repo_path': str(repo), 'cwd': str(repo),
+                'worktree_path': '', 'branch_name': branch, 'changed_files_count': 0,
+                'worker_pid': os.getpid(), 'worker_identity': jobs.identity(os.getpid()),
+                'started_epoch': time.time(), 'started_at': '2026-12-12T00:00:00+00:00',
+                'updated_at': time.time(), 'timeout_sec': timeout_sec,
+                'model': 'gpt-6.1-sol', 'reasoning_effort': 'high',
+                'recent_events': [], 'candidates': clist,
+            })
+            return {'job_id': jid, 'engine': 'codex', 'mode': 'land', 'run_kind': 'landing',
+                    'repo_path': str(repo), 'prompt': 'land', 'timeout_sec': timeout_sec,
+                    'candidates': clist, 'authorized_actions': []}
+
+        # R6-1A-P1-06: Bidirectional overlap prevention between sync repo-root review and landing.
+        jid_act = '1' * 32
+        _seed_land(jid_act, cands)
+        try:
+            with mock.patch.object(runner, 'codex_review_exec', side_effect=AssertionError('review must not run')):
+                with self.assertRaisesRegex(runner.BridgeError, 'active or unsettled job'):
+                    server.execute('codex_review', {'cwd': str(repo), 'uncommitted': True})
+        finally:
+            jobs.job_path(jid_act).unlink()
+        jid_ov = '2' * 32
+        p_ov = _seed_land(jid_ov, cands)
+        with jobs.active_sync_review(str(repo), 'codex'), \
+             mock.patch.object(runner, 'run_engine', side_effect=AssertionError('engine must not run')):
+            jobs.land_worker(jid_ov, p_ov, threading.Event())
+        self.assertIn('conflicting active job', jobs.status(jid_ov, wait_sec=0).get('error', ''))
+
+        # R6-1A-P2-02: Empty candidates and missing content_digest fail before engine spawn.
+        for jid, clist, pat in (
+            ('3' * 32, [], 'missing landing candidate inventory'),
+            ('4' * 32, [{k: v for k, v in cands[0].items() if k != 'content_digest'}], 'missing candidate content_digest'),
+        ):
+            pl = _seed_land(jid, clist)
+            with mock.patch.object(runner, 'run_engine', side_effect=AssertionError('engine must not run')):
+                jobs.land_worker(jid, pl, threading.Event())
+            st = jobs.status(jid, wait_sec=0)
+            self.assertIs(st['ok'], False)
+            self.assertIn(pat, st.get('error', ''))
+
+        # R6-1A-P1-05: Mid-validation drift & branch switch on A during B's snapshot + target branch switch caught.
+        real_snap = jobs._candidate_snapshot
+        jid_d = '5' * 32
+        p_d = _seed_land(jid_d, cands)
+        mutated = []
+        def mutate_a(wt, rec, *a, **kw):
+            if str(Path(wt).resolve()) == str(wt_b.resolve()) and not mutated:
+                mutated.append(True)
+                (wt_a / 'src' / 'a.py').write_bytes(b'x = 999\n')
+            return real_snap(wt, rec, *a, **kw)
+        with mock.patch.object(jobs, '_candidate_snapshot', side_effect=mutate_a), \
+             mock.patch.object(runner, 'run_engine', side_effect=AssertionError('engine must not run')):
+            jobs.land_worker(jid_d, p_d, threading.Event())
+        self.assertTrue(mutated)
+        self.assertIn('drifted', jobs.status(jid_d, wait_sec=0).get('error', ''))
+        (wt_a / 'src' / 'a.py').write_bytes(b'x = 10\n')
+
+        jid_sw = '6' * 32
+        p_sw = _seed_land(jid_sw, cands)
+        switched = []
+        def switch_a(wt, rec, *a, **kw):
+            if str(Path(wt).resolve()) == str(wt_b.resolve()) and not switched:
+                switched.append(True)
+                subprocess.run(['git', 'checkout', '-b', 'r6-sneaky'], cwd=wt_a, check=True, stdout=subprocess.PIPE, stderr=subprocess.PIPE)
+            return real_snap(wt, rec, *a, **kw)
+        try:
+            with mock.patch.object(jobs, '_candidate_snapshot', side_effect=switch_a), \
+                 mock.patch.object(runner, 'run_engine', side_effect=AssertionError('engine must not run')):
+                jobs.land_worker(jid_sw, p_sw, threading.Event())
+            self.assertTrue(switched)
+            self.assertIs(jobs.status(jid_sw, wait_sec=0)['ok'], False)
+        finally:
+            subprocess.run(['git', 'checkout', rec_a['branch_name']], cwd=wt_a, check=True, stdout=subprocess.PIPE, stderr=subprocess.PIPE)
+            subprocess.run(['git', 'branch', '-D', 'r6-sneaky'], cwd=wt_a, stdout=subprocess.PIPE, stderr=subprocess.PIPE)
+
+        subprocess.run(['git', 'checkout', '-b', 'r6-other-target'], cwd=repo, check=True, stdout=subprocess.PIPE, stderr=subprocess.PIPE)
+        try:
+            jid_tb = '7' * 32
+            p_tb = _seed_land(jid_tb, cands, branch='main')
+            with mock.patch.object(runner, 'run_engine', side_effect=AssertionError('engine must not run')):
+                jobs.land_worker(jid_tb, p_tb, threading.Event())
+            self.assertIn('branch changed', jobs.status(jid_tb, wait_sec=0).get('error', ''))
+        finally:
+            subprocess.run(['git', 'checkout', 'main'], cwd=repo, check=True, stdout=subprocess.PIPE, stderr=subprocess.PIPE)
+            subprocess.run(['git', 'branch', '-D', 'r6-other-target'], cwd=repo, stdout=subprocess.PIPE, stderr=subprocess.PIPE)
+
+        # R6-1A-P1-07: Cancelled or expired landing job never spawns full-access engine.
+        jid_c = '8' * 32
+        p_c = _seed_land(jid_c, cands)
+        def mark_cancel(wt, rec, *a, **kw):
+            d = jobs.load(jid_c)
+            d['cancel_requested'] = True
+            jobs.atomic(jobs.job_path(jid_c), d)
+            return real_snap(wt, rec, *a, **kw)
+        with mock.patch.object(jobs, '_candidate_snapshot', side_effect=mark_cancel), \
+             mock.patch.object(runner, 'run_engine', side_effect=AssertionError('engine must not run')):
+            jobs.land_worker(jid_c, p_c, threading.Event())
+        self.assertEqual(jobs.status(jid_c, wait_sec=0)['status'], 'cancelled')
+
+        jid_e = '9' * 32
+        p_e = _seed_land(jid_e, cands, timeout_sec=1)
+        real_mono = time.monotonic
+        ticks = [0]
+        def fast_expire():
+            ticks[0] += 1
+            return real_mono() + (1000.0 if ticks[0] > 1 else 0.0)
+        with mock.patch('time.monotonic', side_effect=fast_expire), \
+             mock.patch.object(runner, 'run_engine', side_effect=AssertionError('engine must not run')):
+            jobs.land_worker(jid_e, p_e, threading.Event())
+        self.assertEqual(jobs.status(jid_e, wait_sec=0)['status'], 'timed_out')
 
 
 if __name__ == '__main__':

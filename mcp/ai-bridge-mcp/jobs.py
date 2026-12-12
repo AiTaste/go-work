@@ -797,7 +797,7 @@ def run_review(context, contract, cancel=None, progress=None, on_spawn=None, rev
                                        **({'progress': progress} if progress is not None else {}),
                                        **({'on_spawn': on_spawn} if on_spawn is not None else {}))
             result['review'] = result.pop('answer', '')
-    except runner.BridgeError:
+    except BaseException:
         if active_tracker is not None and not active_tracker.rec.get('cli_pid'):
             active_tracker.rec['launch_pending'] = False
         raise
@@ -847,6 +847,8 @@ def start_review(engine, args, contract):
         if owned:
             worktree._assert_owned_manifests_idle(owned)
             _assert_no_conflicting_writer(owned)
+        else:
+            _assert_no_conflicting_writer([Path(runner.cwd_path(args['cwd']))])
         context = prepare_review(engine, dict(args, timeout_sec=args.get('timeout_sec', 1200)), max_timeout=1800)
         data = dict(job_id=job_id, engine=engine, mode='review', cwd=context['cwd'], worktree_path='',
                     branch_name='review', changed_files_count=0, phase='preparing', status='running',
@@ -879,6 +881,11 @@ def review_worker(job_id, payload, stop):
             try:
                 worktree._assert_owned_manifests_idle(owned)
                 _assert_no_conflicting_writer(owned, exclude_job_id=job_id)
+            except runner.BridgeError as exc:
+                return _finish(job_id, dict(ok=False, error=str(exc)), 'failed', stop)
+        else:
+            try:
+                _assert_no_conflicting_writer([Path(data['cwd'])], exclude_job_id=job_id)
             except runner.BridgeError as exc:
                 return _finish(job_id, dict(ok=False, error=str(exc)), 'failed', stop)
         return _review_worker_leased(job_id, payload, stop)
@@ -917,15 +924,24 @@ def _review_worker_leased(job_id, payload, stop):
     try:
         if data.get('cancel_requested'):
             stop.set()
-        thread.start()
-        emit('thinking', 'starting review')
-        _set_launch_pending(job_id)
-        result = run_review(context, payload['contract'], cancel=stop,
-                            progress=Progress(emit, lambda **fields: update(job_id, **fields)),
-                            on_spawn=on_spawn, revalidate=True, exclude_job_id=job_id)
-        result['summary'] = result.get('review', '')
-        terminal = ('unsettled' if result.get('unsettled') else 'cancelled' if stop.is_set() else
-                    'timed_out' if result.get('timed_out') else 'done' if result.get('ok') else 'failed')
+        rem_timeout = data['timeout_sec'] - (time.time() - data['started_epoch'])
+        if stop.is_set():
+            result.update(ok=False, error='review job cancelled before execution')
+            terminal = 'cancelled'
+        elif rem_timeout <= 0:
+            result.update(ok=False, timed_out=True, error='review job timed out before execution')
+            terminal = 'timed_out'
+        else:
+            context['timeout_sec'] = max(.001, rem_timeout)
+            thread.start()
+            emit('thinking', 'starting review')
+            _set_launch_pending(job_id)
+            result = run_review(context, payload['contract'], cancel=stop,
+                                progress=Progress(emit, lambda **fields: update(job_id, **fields)),
+                                on_spawn=on_spawn, revalidate=True, exclude_job_id=job_id)
+            result['summary'] = result.get('review', '')
+            terminal = ('unsettled' if result.get('unsettled') else 'cancelled' if stop.is_set() else
+                        'timed_out' if result.get('timed_out') else 'done' if result.get('ok') else 'failed')
     except Exception:
         result.update(ok=False, error='background review failed; raw details suppressed')
     finally:
@@ -1311,6 +1327,8 @@ def active_sync_review(cwd, engine):
 
 
 def _sync_review_child_alive(data):
+    if 'launch_pending' in data and type(data['launch_pending']) is not bool:
+        return True
     if data.get('launch_pending') is True:
         return True
     pgid = data.get('cli_pid') or data.get('unsettled_pgid')
@@ -1376,7 +1394,8 @@ def _workspace_sync_reviews(state_fd, targets, errors):
                     rev_id = name[:-5]
                     if (not JOB_ID.fullmatch(rev_id) or not isinstance(data, dict)
                             or data.get('review_id') != rev_id or data.get('mode') != 'review'
-                            or type(data.get('pid')) is not int or data['pid'] <= 1):
+                            or type(data.get('pid')) is not int or data['pid'] <= 1
+                            or ('launch_pending' in data and type(data['launch_pending']) is not bool)):
                         raise ValueError
                     cwd = _workspace_path(data.get('cwd'))
                     if _sync_review_alive(sync_fd, rev_id, data):
@@ -1391,6 +1410,31 @@ def _workspace_sync_reviews(state_fd, targets, errors):
     return active
 
 
+_BOOL_RECEIPT_MARKERS = ('launch_pending', 'settled_from_unsettled', 'reconciled_crash',
+                         'timed_out', 'unsettled', 'ok')
+
+
+def _job_meta_valid(data):
+    """Validate boolean types and internal state invariants on job.json metadata."""
+    if not isinstance(data, dict):
+        return False
+    st = data.get('status')
+    if st not in TERMINAL | ACTIVE_OR_UNSETTLED:
+        return False
+    for key in _BOOL_RECEIPT_MARKERS:
+        if key in data and type(data[key]) is not bool:
+            return False
+    if st in TERMINAL and data.get('launch_pending') is True:
+        return False
+    if data.get('timed_out') is True and (st == 'done' or data.get('ok') is True):
+        return False
+    if st == 'done' and (data.get('ok') is False or data.get('unsettled') is True):
+        return False
+    if st in ('failed', 'timed_out', 'cancelled', 'unsettled') and data.get('ok') is True:
+        return False
+    return True
+
+
 def _result_self_consistent(result_data):
     """Validate internal consistency of a .result.json receipt independently of job.json presence."""
     if not isinstance(result_data, dict):
@@ -1398,8 +1442,13 @@ def _result_self_consistent(result_data):
     rok = result_data.get('ok')
     if type(rok) is not bool:
         return False
+    for key in ('launch_pending', 'settled_from_unsettled', 'reconciled_crash'):
+        if key in result_data and type(result_data[key]) is not bool:
+            return False
     term = result_data.get('terminal_status')
     if term is not None and term not in TERMINAL | {'unsettled'}:
+        return False
+    if result_data.get('launch_pending') is True and (rok is True or term in TERMINAL):
         return False
     res_unsettled = result_data.get('unsettled')
     if res_unsettled is not None and type(res_unsettled) is not bool:
@@ -1420,23 +1469,17 @@ def _result_self_consistent(result_data):
 
 def _receipt_pair_valid(job_data, result_data):
     """Single canonical validator for permitted (job.json, job.result.json) state pairs."""
-    if not isinstance(job_data, dict) or not _result_self_consistent(result_data):
+    if not _job_meta_valid(job_data) or not _result_self_consistent(result_data):
         return False
-    st = job_data.get('status')
-    if st not in TERMINAL | ACTIVE_OR_UNSETTLED:
-        return False
-    if 'launch_pending' in job_data and type(job_data['launch_pending']) is not bool:
-        return False
-    if st in TERMINAL and job_data.get('launch_pending') is True:
-        return False
-    for marker_key in ('settled_from_unsettled', 'reconciled_crash'):
-        if marker_key in job_data and type(job_data[marker_key]) is not bool:
-            return False
+    st = job_data['status']
     rok = result_data['ok']
     term = result_data.get('terminal_status')
     res_unsettled = result_data.get('unsettled')
     if st == 'done':
-        return rok is True and res_unsettled is not True and result_data.get('timed_out') is not True and term in (None, 'done')
+        return (rok is True and res_unsettled is not True
+                and result_data.get('timed_out') is not True
+                and result_data.get('launch_pending') is not True
+                and term in (None, 'done'))
     if st == 'running':
         return False
     if st == 'unsettled':
@@ -1594,14 +1637,9 @@ def _workspace_jobs(state_fd, repo, owned, reasons, errors, *, candidate_only=Fa
                 raise ValueError
             status = data.get('status')
             jobs_by_id[jid] = data
-            if 'launch_pending' in data and type(data['launch_pending']) is not bool:
+            if not _job_meta_valid(data):
                 raise ValueError
-            for mk in ('settled_from_unsettled', 'reconciled_crash'):
-                if mk in data and type(data[mk]) is not bool:
-                    raise ValueError
             if status in TERMINAL:
-                if data.get('launch_pending') is True:
-                    raise ValueError
                 _workspace_job_targets(data)
                 continue
             if status not in ACTIVE_OR_UNSETTLED:
@@ -1922,6 +1960,7 @@ def _resume_scope(path, record, list_offset=0, list_limit=None, include_latest_d
 def inspect_candidate(arguments):
     """Read a verified owned candidate's current content and scope without running an engine or mutating state."""
     runner.depth()
+    has_offset = 'list_offset' in arguments
     list_offset = arguments.get('list_offset', 0)
     list_limit = arguments.get('list_limit')
     since_snapshot = arguments.get('since_snapshot')
@@ -1931,6 +1970,7 @@ def inspect_candidate(arguments):
         raise runner.BridgeError('list_limit must be an integer between 1 and 1000')
     if since_snapshot is not None:
         since_snapshot = worktree.validate_snapshot_ref(since_snapshot)
+    paginated = has_offset or (list_limit is not None)
     repo = worktree.repository(arguments['repo_path'])
     worktree._reject_symlink_components(arguments['worktree_path'])
     # Validate ownership strictly read-only BEFORE acquiring any shared lease so rejected paths never touch state.
@@ -1938,7 +1978,7 @@ def inspect_candidate(arguments):
     with worktree.hold_ancestor_leases(arguments['worktree_path'], exclusive=False, readonly=True):
         path, record = _load_owned_candidate(repo, arguments['worktree_path'], readonly=True)
         snapshot = (worktree.stats(record, list_offset=list_offset, list_limit=list_limit)
-                    if (list_offset or list_limit is not None) else worktree.stats(record))
+                    if paginated else worktree.stats(record))
         resume = _resume_scope(path, record, list_offset=list_offset, list_limit=list_limit,
                                include_latest_delta=(since_snapshot is None))
         if since_snapshot is not None:
@@ -1968,7 +2008,7 @@ def inspect_candidate(arguments):
     out = dict(ok=True, repo_path=repo, worktree_path=path,
                branch_name=record['branch_name'], base_sha=record['base_sha'],
                candidate_scope='base', **resume, **{key: snapshot[key] for key in fields if key in snapshot})
-    if list_offset or list_limit is not None:
+    if paginated:
         out['list_offset'] = list_offset
         out['list_limit'] = list_limit if list_limit is not None else worktree.MAX_REPORTED_FILES
     return out
@@ -2387,110 +2427,188 @@ def changed_count(record):
 
 _RECEIPT_LINE_RE = re.compile(r'^([a-z][a-z0-9_]*):[ \t]+(\S(?:.*?\S)?)[ \t]*$')
 _TOP_FENCE_RE = re.compile(r'^[ ]{0,3}(`{3,}|~{3,})(.*)$')
-_CONTAINER_FENCE_RE = re.compile(
-    r'^([ \t]*(?:(?:>|(?:[-*+]|\d{1,9}[.)])[ \t]+)[ \t]*)+)([ ]{0,3})(`{3,}|~{3,})(.*)$')
-_INDENTED_LIST_FENCE_CLOSE_RE = re.compile(r'^([ \t]*>(?:[ \t]*>)*|[ \t]+)[ \t]*(`{3,}|~{3,})[ \t]*$')
 MAX_RESULT_BYTES = worktree.MAX_STATE_BYTES - 16384
 MAX_PATH_LIST_BYTES = 32768
 
 
-def _leading_gt_count(line):
-    """Count CommonMark blockquote `>` markers before non-container content."""
+def _split_ascii_lines(text):
+    """Yield (raw_line, start_off, end_off) splitting strictly on ASCII CRLF/LF/CR (never U+2028/U+2029/U+0085)."""
+    n = len(text)
     pos = 0
-    n = len(line)
-    gt = 0
     while pos < n:
+        start = pos
+        while pos < n and text[pos] not in ('\n', '\r'):
+            pos += 1
+        end = pos
+        if pos < n:
+            if text[pos] == '\r' and pos + 1 < n and text[pos + 1] == '\n':
+                pos += 2
+            else:
+                pos += 1
+        yield text[start:end], start, end
+
+
+def _leading_indent_after(line, start=0, base_col=0):
+    col = base_col
+    pos = start
+    n = len(line)
+    while pos < n:
+        ch = line[pos]
+        if ch == ' ':
+            col += 1
+            pos += 1
+        elif ch == '\t':
+            col += 4 - (col % 4)
+            pos += 1
+        else:
+            break
+    return pos, col
+
+
+def _strip_cols(line, target_cols, start=0, base_col=0):
+    """Advance line from start by at least target_cols of leading ASCII spaces/tabs; return (pos, col)."""
+    pos = start
+    col = base_col
+    n = len(line)
+    while pos < n and col < target_cols:
+        ch = line[pos]
+        if ch == ' ':
+            col += 1
+            pos += 1
+        elif ch == '\t':
+            col += 4 - (col % 4)
+            pos += 1
+        else:
+            break
+    return pos, col
+
+
+def _parse_container_markers(line):
+    """Strictly linear O(N) CommonMark container scanner (blockquotes and list markers, zero backtracking).
+
+    Returns (gt_count, post_gt_pos, post_gt_col, list_content_col_or_None, final_pos, final_col).
+    """
+    n = len(line)
+    pos = 0
+    col = 0
+    gt = 0
+    post_gt_pos = 0
+    post_gt_col = 0
+    list_col = None
+    while pos < n:
+        save_pos, save_col = pos, col
         spaces = 0
         while pos < n and line[pos] == ' ' and spaces < 3:
             pos += 1
+            col += 1
             spaces += 1
         if pos < n and line[pos] == '>':
             gt += 1
             pos += 1
-            if pos < n and line[pos] in (' ', '\t'):
-                pos += 1
-        else:
-            break
-    return gt
-
-
-def _leading_indent(line):
-    col = 0
-    for ch in line:
-        if ch == ' ':
             col += 1
-        elif ch == '\t':
-            col += 4 - (col % 4)
-        else:
-            break
-    return col
+            if pos < n and line[pos] == ' ':
+                pos += 1
+                col += 1
+            elif pos < n and line[pos] == '\t':
+                pos += 1
+                col += 4 - (col % 4)
+            post_gt_pos, post_gt_col = pos, col
+            list_col = None
+            continue
+        if pos < n and line[pos] in ('-', '*', '+') and (pos + 1 == n or line[pos + 1] in (' ', '\t')):
+            pos += 1
+            col += 1
+            if pos < n and line[pos] == ' ':
+                pos += 1
+                col += 1
+            elif pos < n and line[pos] == '\t':
+                pos += 1
+                col += 4 - (col % 4)
+            list_col = col
+            continue
+        d_start = pos
+        while pos < n and '0' <= line[pos] <= '9' and pos - d_start < 9:
+            pos += 1
+        if pos > d_start and pos < n and line[pos] in ('.', ')') and (pos + 1 == n or line[pos + 1] in (' ', '\t')):
+            col += (pos - d_start) + 1
+            pos += 1
+            if pos < n and line[pos] == ' ':
+                pos += 1
+                col += 1
+            elif pos < n and line[pos] == '\t':
+                pos += 1
+                col += 4 - (col % 4)
+            list_col = col
+            continue
+        pos, col = save_pos, save_col
+        break
+    return gt, post_gt_pos, post_gt_col, list_col, pos, col
 
 
 def _scan_fences(text):
-    """Scan lines with exact character offsets and track CommonMark top-level vs container fences."""
-    open_fence = None  # None or (kind: 'top'|'blockquote'|'list', depth: int, char: str, length: int)
+    """Scan lines in strict O(N) time with ASCII line endings and CommonMark top-level/blockquote/list fences."""
+    open_fence = None  # None or (gt_depth: int, list_col: int, char: str, length: int)
+    active_list = None  # None or (gt_depth: int, list_col: int)
     tagged = []  # (raw_line_no_nl, start_off, end_off, is_fenced_or_delim)
-    pos = 0
-    for chunk in text.splitlines(keepends=True):
-        raw_line = chunk.rstrip('\r\n')
-        start_off = pos
-        end_off = pos + len(raw_line)
-        pos += len(chunk)
-        # Enforce container-exit termination BEFORE handling the line as fenced content.
-        if open_fence is not None and open_fence[0] != 'top':
-            kind, depth, _, _ = open_fence
-            if kind == 'blockquote' and _leading_gt_count(raw_line) < depth:
+    for raw_line, start_off, end_off in _split_ascii_lines(text):
+        gt, pg_pos, pg_col, marker_list_col, f_pos, f_col = _parse_container_markers(raw_line)
+        rest_after_gt = raw_line[pg_pos:]
+        blank_after_gt = not rest_after_gt.strip(' \t')
+        _, ind_col = _leading_indent_after(raw_line, pg_pos, pg_col)
+        # Enforce container-exit termination BEFORE treating the line as fenced content.
+        if open_fence is not None:
+            o_gt, o_lcol, _, _ = open_fence
+            if gt < o_gt:
                 open_fence = None
-            elif kind == 'list' and raw_line.strip(' \t') and _leading_indent(raw_line) < depth:
+            elif o_lcol > 0 and not blank_after_gt and ind_col < o_lcol and marker_list_col is None:
                 open_fence = None
+        if active_list is not None:
+            al_gt, al_col = active_list
+            if gt < al_gt or (not blank_after_gt and marker_list_col is None and ind_col < al_col):
+                active_list = None
+        if marker_list_col is not None and open_fence is None:
+            active_list = (gt, marker_list_col)
         if open_fence is None:
-            m_top = _TOP_FENCE_RE.match(raw_line)
-            if m_top:
-                seq, rest = m_top.group(1), m_top.group(2)
+            # Determine candidate fence slice after any active blockquote / list container prefix.
+            eff_gt = gt
+            eff_lcol = 0
+            cand = raw_line
+            if marker_list_col is not None:
+                eff_lcol = marker_list_col
+                cand = raw_line[f_pos:]
+            elif active_list is not None and gt == active_list[0] and not blank_after_gt and ind_col >= active_list[1]:
+                eff_lcol = active_list[1]
+                s_pos, _ = _strip_cols(raw_line, eff_lcol, pg_pos, pg_col)
+                cand = raw_line[s_pos:]
+            elif gt > 0:
+                cand = rest_after_gt
+            m_open = _TOP_FENCE_RE.match(cand)
+            if m_open:
+                seq, rest = m_open.group(1), m_open.group(2)
                 if not (seq[0] == '`' and '`' in rest):
-                    open_fence = ('top', 0, seq[0], len(seq))
+                    open_fence = (eff_gt, eff_lcol, seq[0], len(seq))
                     tagged.append((raw_line, start_off, end_off, True))
                     continue
-            else:
-                m_cont = _CONTAINER_FENCE_RE.match(raw_line)
-                if m_cont:
-                    prefix, _, seq, rest = m_cont.groups()
-                    if not (seq[0] == '`' and '`' in rest):
-                        gt = prefix.count('>')
-                        if gt > 0:
-                            open_fence = ('blockquote', gt, seq[0], len(seq))
-                        else:
-                            open_fence = ('list', len(prefix.expandtabs(4)), seq[0], len(seq))
-                        tagged.append((raw_line, start_off, end_off, True))
-                        continue
             tagged.append((raw_line, start_off, end_off, False))
         else:
-            kind, depth, fchar, flen = open_fence
+            o_gt, o_lcol, fchar, flen = open_fence
             closed = False
-            if kind == 'top':
-                m_close = _TOP_FENCE_RE.match(raw_line)
+            if gt == o_gt:
+                if o_lcol > 0:
+                    if marker_list_col is not None and marker_list_col >= o_lcol:
+                        cand_close = raw_line[f_pos:]
+                    elif ind_col >= o_lcol:
+                        s_pos, _ = _strip_cols(raw_line, o_lcol, pg_pos, pg_col)
+                        cand_close = raw_line[s_pos:]
+                    else:
+                        cand_close = ''
+                elif o_gt > 0:
+                    cand_close = rest_after_gt
+                else:
+                    cand_close = raw_line
+                m_close = _TOP_FENCE_RE.match(cand_close)
                 if m_close and m_close.group(1)[0] == fchar and len(m_close.group(1)) >= flen and not m_close.group(2).strip(' \t'):
                     closed = True
-            elif kind == 'blockquote':
-                m_close = _CONTAINER_FENCE_RE.match(raw_line)
-                if m_close:
-                    prefix, _, seq, rest = m_close.groups()
-                    if prefix.count('>') == depth and seq[0] == fchar and len(seq) >= flen and not rest.strip(' \t'):
-                        closed = True
-                else:
-                    m_ind = _INDENTED_LIST_FENCE_CLOSE_RE.match(raw_line)
-                    if m_ind and m_ind.group(1).count('>') == depth and m_ind.group(2)[0] == fchar and len(m_ind.group(2)) >= flen:
-                        closed = True
-            else:  # list
-                m_close = _CONTAINER_FENCE_RE.match(raw_line)
-                if m_close:
-                    prefix, _, seq, rest = m_close.groups()
-                    if prefix.count('>') == 0 and seq[0] == fchar and len(seq) >= flen and not rest.strip(' \t'):
-                        closed = True
-                else:
-                    m_ind = _INDENTED_LIST_FENCE_CLOSE_RE.match(raw_line)
-                    if m_ind and m_ind.group(1).count('>') == 0 and m_ind.group(2)[0] == fchar and len(m_ind.group(2)) >= flen:
-                        closed = True
             if closed:
                 open_fence = None
                 tagged.append((raw_line, start_off, end_off, True))
@@ -2750,7 +2868,8 @@ def compact_result(result):
             marker = '\n\n...[TRUNCATED %d CHARS; HEAD+TAIL PRESERVED]...\n\n' % (len(raw) - 64000)
             raw = raw[:56000] + marker + raw[-8000:]
         output['review'] = raw
-    output['commits'] = [line[:200] for line in result.get('commits', [])[:20]]
+    raw_commits = result.get('commits')
+    output['commits'] = [str(line)[:200] for line in raw_commits[:20]] if isinstance(raw_commits, list) else []
     list_count_map = (
         ('changed_files', 'changed_files_count', worktree.MAX_REPORTED_FILES),
         ('allowed_paths', None, worktree.MAX_REPORTED_FILES),
@@ -3014,33 +3133,80 @@ def land_worker(job_id, payload, stop):
         if verify and before is None:
             before = tracked_tree_snapshot(repo)
         if not verify:
-            for cand in payload.get('candidates') or data.get('candidates') or ():
-                c_path = cand['worktree_path']
-                c_rec = worktree.owned_manifest(repo, c_path)
-                if (c_rec.get('branch_name') != cand.get('branch_name')
-                        or c_rec.get('base_sha') != cand.get('base_sha')):
-                    raise runner.BridgeError('candidate identity changed before landing execution')
-                c_snap = _candidate_snapshot(c_path, c_rec)
-                if (c_snap['candidate_digest'] != cand.get('candidate_digest')
-                        or (cand.get('content_digest') is not None
-                            and c_snap.get('content_digest') != cand.get('content_digest'))):
-                    raise runner.BridgeError('candidate snapshot drifted before landing execution; re-review and re-approve')
-        if data.get('cancel_requested'):
-            stop.set()
-        thread.start()
-        emit('thinking', 'starting full-access verification' if verify else 'starting full-access landing')
-        _set_launch_pending(job_id)
-        result = runner.run_engine(
-            engine, payload['prompt'], repo, max(.001, deadline - time.monotonic()),
-            model=data.get('model'), effort=data['reasoning_effort'], write=True, full_access=True,
-            cancel=stop, progress=Progress(emit, lambda **fields: update(job_id, **fields))
-            if engine == 'codex' else None, on_spawn=record_cli_pid)
-        result['summary'] = result.pop('answer', '')
-        if result.get('unsettled'):
-            terminal = 'unsettled'
+            cands = payload.get('candidates') if isinstance(payload.get('candidates'), list) and payload['candidates'] else data.get('candidates')
+            if not isinstance(cands, list) or not cands or any(not isinstance(c, dict) or not isinstance(c.get('worktree_path'), str) for c in cands):
+                raise runner.BridgeError('missing landing candidate inventory before execution')
+            if (_exact_bare_branch(repo) or 'HEAD') != data.get('branch_name'):
+                raise runner.BridgeError('target repository branch changed before landing execution')
+            lease_paths = [c['worktree_path'] for c in cands]
+            lease_deadline = min(deadline, time.monotonic() + 5.0)
+            while True:
+                try:
+                    cand_leases = _lease_candidates(repo, lease_paths)
+                    break
+                except runner.BridgeError as exc:
+                    if 'currently leased' not in str(exc):
+                        raise
+                    if load(job_id).get('cancel_requested'):
+                        stop.set()
+                    if stop.is_set() or time.monotonic() >= lease_deadline:
+                        raise
+                    time.sleep(0.02)
+            try:
+                def _recheck_candidate(cand):
+                    c_path = cand['worktree_path']
+                    if not isinstance(cand.get('content_digest'), str) or not worktree.DIGEST_PATTERN.fullmatch(cand['content_digest']):
+                        raise runner.BridgeError('missing candidate content_digest before landing execution')
+                    c_rec = worktree.owned_manifest(repo, c_path)
+                    if (c_rec.get('branch_name') != cand.get('branch_name')
+                            or c_rec.get('base_sha') != cand.get('base_sha')):
+                        raise runner.BridgeError('candidate identity changed before landing execution')
+                    c_snap = _candidate_snapshot(c_path, c_rec)
+                    if (c_snap['candidate_digest'] != cand.get('candidate_digest')
+                            or c_snap.get('content_digest') != cand['content_digest']):
+                        raise runner.BridgeError('candidate snapshot drifted before landing execution; re-review and re-approve')
+
+                for cand in cands:
+                    _recheck_candidate(cand)
+                # Re-verify earlier candidates after later validations complete so drift during multi-candidate checks cannot slip through.
+                if len(cands) > 1:
+                    for cand in cands[:-1]:
+                        _recheck_candidate(cand)
+                if (_exact_bare_branch(repo) or 'HEAD') != data.get('branch_name'):
+                    raise runner.BridgeError('target repository branch changed before landing execution')
+                overlap = active_job_for_worktree(repo, exclude_job_id=job_id)
+                if overlap:
+                    raise runner.BridgeError('repository has conflicting active job ' + overlap + ' before landing execution')
+            finally:
+                for lstream in cand_leases:
+                    worktree.release_lease(lstream)
         else:
-            terminal = ('cancelled' if stop.is_set() else 'timed_out' if result.get('timed_out') else
-                        'done' if result.get('ok') and result.get('summary') else 'failed')
+            overlap = active_job_for_worktree(repo, exclude_job_id=job_id)
+            if overlap:
+                raise runner.BridgeError('repository has conflicting active job ' + overlap + ' before verify execution')
+        if load(job_id).get('cancel_requested'):
+            stop.set()
+        if stop.is_set():
+            result.update(ok=False, error='landing job cancelled before execution')
+            terminal = 'cancelled'
+        elif deadline - time.monotonic() <= 0:
+            result.update(ok=False, timed_out=True, error='landing job timed out before execution')
+            terminal = 'timed_out'
+        else:
+            thread.start()
+            emit('thinking', 'starting full-access verification' if verify else 'starting full-access landing')
+            _set_launch_pending(job_id)
+            result = runner.run_engine(
+                engine, payload['prompt'], repo, max(.001, deadline - time.monotonic()),
+                model=data.get('model'), effort=data['reasoning_effort'], write=True, full_access=True,
+                cancel=stop, progress=Progress(emit, lambda **fields: update(job_id, **fields))
+                if engine == 'codex' else None, on_spawn=record_cli_pid)
+            result['summary'] = result.pop('answer', '')
+            if result.get('unsettled'):
+                terminal = 'unsettled'
+            else:
+                terminal = ('cancelled' if stop.is_set() else 'timed_out' if result.get('timed_out') else
+                            'done' if result.get('ok') and result.get('summary') else 'failed')
     except runner.BridgeError as exc:
         result.update(ok=False, error=str(exc))
         terminal = 'unsettled' if result.get('unsettled') else ('cancelled' if stop.is_set() else 'failed')
@@ -3223,8 +3389,7 @@ def view(data):
         pass
     except (OSError, ValueError, RecursionError):
         receipt_unreadable = True
-    meta_valid = (not any(k in data and type(data[k]) is not bool for k in ('launch_pending', 'settled_from_unsettled', 'reconciled_crash'))
-                  and not (data.get('status') in TERMINAL and data.get('launch_pending') is True))
+    meta_valid = _job_meta_valid(data)
     pair_ok = (_receipt_pair_valid(data, receipt) if has_receipt else (data['status'] != 'done' and not receipt_unreadable)) and meta_valid
     if has_receipt and data['status'] != 'running':
         result.update(receipt)

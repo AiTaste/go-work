@@ -572,34 +572,59 @@ class SkillConsistencyTests(unittest.TestCase):
             if name != 'README.md':
                 self.assertIn('fetch', actions, name)
         self.assertEqual(len(pins), 1, 'Install and upgrade must agree on the release pin')
-        # Also verify dashboard/wait, registration, and AGENTS.md shell blocks contain zero `#` comments or `<...>` redirects.
+        # Verify ALL shell blocks across README.md, mcp/ai-bridge-mcp/README.md, and AGENTS.md
+        # contain zero `#` comments or `<...>` redirects, and execute cleanly under bash.
+        copyable_shell_blocks = self._collect_all_copyable_shell_blocks()
+        self._verify_install_blocks_in_shells(install_blocks, copyable_shell_blocks,
+                                              shells=[('bash', ['/bin/bash', '-s'])])
+
+    def _collect_all_copyable_shell_blocks(self):
         agents_text = (ROOT / 'AGENTS.md').read_text(encoding='utf-8')
         copyable_shell_blocks = []
-        for doc_label, sec_text in (
-            ('bridge:Zero-Token Waiting', _body(self.bridge, 'Zero-Token Waiting & Live Dashboard')),
-            ('bridge:Register', _body(self.bridge, 'Register as an MCP Server', 3)),
-            ('bridge:Optional Full-Access', _body(self.bridge, 'Optional Full-Access Host Landing (Dangerous, Off by Default)')),
-            ('bridge:Run Unit Tests', _body(self.bridge, 'Run Unit Tests')),
-            ('AGENTS.md:Canonical Verification', _body(agents_text, '2. Canonical Verification Commands')),
+        for doc_label, doc_text in (
+            ('README.md', self.readmes['README.md']),
+            ('mcp/ai-bridge-mcp/README.md', self.bridge),
+            ('AGENTS.md', agents_text),
         ):
-            for lang, body in FENCE_RE.findall(sec_text):
-                if lang in ('sh', 'bash', 'shell'):
-                    for line in body.splitlines():
-                        self.assertFalse(line.lstrip().startswith('#'),
-                                         f'{doc_label} block must not contain `#` comment: {line}')
-                        self.assertNotIn(' #', line, f'{doc_label} block must not contain inline `#` comment: {line}')
-                    self.assertNotRegex(body, r'<[a-zA-Z0-9_.-]+>',
-                                        f'{doc_label} block must not contain angle-bracket redirection placeholders')
-                    if not any(re.match(r'\s*git\s+.*\b(?:clone|fetch)\b', ln) for ln in body.splitlines()):
-                        copyable_shell_blocks.append((doc_label, body))
-        self._verify_install_blocks_in_shells(install_blocks, copyable_shell_blocks)
+            for lang, body in FENCE_RE.findall(doc_text):
+                if lang not in ('sh', 'bash', 'shell'):
+                    continue
+                for line in body.splitlines():
+                    self.assertFalse(line.lstrip().startswith('#'),
+                                     f'{doc_label} block must not contain `#` comment: {line}')
+                    self.assertNotIn(' #', line, f'{doc_label} block must not contain inline `#` comment: {line}')
+                self.assertNotRegex(body, r'<[a-zA-Z0-9_.-]+>',
+                                    f'{doc_label} block must not contain angle-bracket redirection placeholders')
+                if not any(re.match(r'\s*git\s+.*\b(?:clone|fetch)\b', ln) for ln in body.splitlines()):
+                    copyable_shell_blocks.append((doc_label, body))
+        self.assertGreaterEqual(len(copyable_shell_blocks), 20)
+        return copyable_shell_blocks
 
-    def _verify_install_blocks_in_shells(self, install_blocks, copyable_shell_blocks=()):
-        """Exercise copyable shell blocks under bash and genuine interactive zsh stdin with inert stubs."""
-        shells = [('bash', ['/bin/bash', '-s'])]
+    def test_all_shell_blocks_in_interactive_zsh(self):
         zsh = '/bin/zsh' if Path('/bin/zsh').exists() else shutil.which('zsh')
-        if zsh:
-            shells.append(('zsh-interactive-stdin', [zsh, '-f', '-i', '-s']))
+        if not zsh:
+            if sys.platform == 'darwin':
+                self.fail('Expected /bin/zsh on macOS for interactive zsh fence verification')
+            self.skipTest('zsh is not installed on this platform')
+        install_blocks = []
+        for name, text in self.readmes.items():
+            for lang, body in FENCE_RE.findall(text):
+                if lang not in ('sh', 'bash', 'shell'):
+                    continue
+                raw_lines = [line.strip() for line in body.splitlines() if line.strip()]
+                if any(re.match(r'git\s+.*\b(?:clone|fetch)\b', c) for c in raw_lines):
+                    is_upgrade = any(' fetch ' in c for c in raw_lines)
+                    install_blocks.append((name, body, is_upgrade))
+        self.assertEqual(len(install_blocks), 3)
+        copyable_shell_blocks = self._collect_all_copyable_shell_blocks()
+        self._verify_install_blocks_in_shells(
+            install_blocks, copyable_shell_blocks,
+            shells=[('zsh-interactive-stdin', [zsh, '-f', '-i', '-s'])])
+
+    def _verify_install_blocks_in_shells(self, install_blocks, copyable_shell_blocks=(), shells=None):
+        """Exercise copyable shell blocks under bash and genuine interactive zsh stdin with inert stubs."""
+        if shells is None:
+            shells = [('bash', ['/bin/bash', '-s'])]
         good_sha = 'a' * 40
         bad_sha = 'b' * 40
         stub_header = (
@@ -616,6 +641,7 @@ class SkillConsistencyTests(unittest.TestCase):
             'codex() { printf "codex %s\\n" "$*" >> "$log"; return 0; }\n'
             'claude() { printf "claude %s\\n" "$*" >> "$log"; return 0; }\n'
             'opencode() { printf "opencode %s\\n" "$*" >> "$log"; return 0; }\n'
+            'npx() { printf "npx %s\\n" "$*" >> "$log"; return 0; }\n'
             'python3() { printf "python3 %s\\n" "$*" >> "$log"; return 0; }\n'
             'ai-bridge-wait() { printf "wait %s\\n" "$*" >> "$log"; return 0; }\n'
             'ai-bridge-watch() { printf "watch %s\\n" "$*" >> "$log"; return 0; }\n'
@@ -1106,7 +1132,9 @@ class SkillConsistencyTests(unittest.TestCase):
                            'same concrete underlying fault at the same workflow phase',
                            'Two consecutive matching keys → human',
                            'Different faults still count toward the universal Anti-Thrash Circuit Breaker',
-                           'Universal Anti-Thrash Circuit Breaker (Tier-L & Tier-R)')
+                           'Universal Anti-Thrash Circuit Breaker (Tier-L & Tier-R)',
+                           '1-unit real E2E smoke', 'run writeful smoke outside verify',
+                           'before resuming full landing')
         self.assertClauses(_section(self.remote, 4), '2 consecutive landing runs', '0 core output',
                            'even with different causes', 'full-chain verify/diagnose',
                            'full static harness audit', 'Batch all scaffold', '1-unit real E2E smoke',
@@ -1206,7 +1234,16 @@ class SkillConsistencyTests(unittest.TestCase):
                            '[A-Za-z0-9._:@/+-]{1,256}', 'list_offset', 'list_limit',
                            'resume_scope_ok', 'review_truncated', 'review_full_chars', 'receipt_valid',
                            'receipt_missing_fields', 'summary_truncated', 'receipt_truncated',
-                           'snapshot_oids', 'snapshot_heads')
+                           'snapshot_oids', 'snapshot_heads',
+                           'no state directories, temp directories, disposable Git indexes',
+                           'passing list_offset (0-based, including 0) without list_limit defaults to 200 across both file and ignored inventories',
+                           'from that snapshot to the current worktree state',
+                           'does not reconstruct earlier historical receipts')
+        self.assertNotIn('every current or historical inventory', _flow(text))
+        self.assertNotIn('and resume_worktree', _flow(_body(self.skill, 'Step 3')))
+        agents_text = (ROOT / 'AGENTS.md').read_text(encoding='utf-8')
+        self.assertClauses(agents_text, '1200s default / 1800s max', 'slice-targeted tests',
+                           'static, contract-aware')
         # Scope legacy recovery assertions strictly to the Upgrade prerequisite paragraph.
         m_upg = re.search(r'\*\*Upgrade prerequisite.*?(?:\n\n|\Z)', text, flags=re.S)
         self.assertIsNotNone(m_upg, 'Missing Upgrade prerequisite paragraph')

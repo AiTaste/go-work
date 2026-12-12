@@ -310,6 +310,7 @@ def review(engine, a, cancel):
                 res = jobs.run_review(ctx, CONTRACT, cancel=cancel)
                 tracker.finish(res)
                 return res
+        jobs._assert_no_conflicting_writer([runner.cwd_path(a['cwd'])])
         ctx = jobs.prepare_review(engine, a)
         res = jobs.run_review(ctx, CONTRACT, cancel=cancel)
         tracker.finish(res)

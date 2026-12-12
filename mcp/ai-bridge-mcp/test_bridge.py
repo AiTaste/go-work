@@ -142,7 +142,7 @@ class BridgeTests(unittest.TestCase):
                 return b'\0'.join((*names, names[0])) + b'\0'
             if '--others' in args:
                 return b'ignored-\xff\0ignored-\xfe\0' if '--ignored' in args else b''
-            if 'diff-tree' in args and snap['snapshot_sha'] in args:
+            if 'diff-index' in args and '--cached' in args:
                 return b'delta-\xff\0delta-\xff\0'
             return read(root, args, **kwargs)
         with mock.patch.object(worktree, '_git_bytes', side_effect=raw_paths), \
