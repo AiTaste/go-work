@@ -92,9 +92,9 @@ sys.exit(1)
         self.assertEqual(result['error_kind'], 'model-unavailable')
 
     def test_wrapped_truncated_and_json_prompt_echoes_never_self_poison(self):
-        prompt = server.CONTRACT + '\nExplain invalid credentials.\nSecond line.'
+        prompt = server.CONTRACT + '\nExplain invalid credentials. Then retry.\nSecond line.'
         variations = (
-            ('wrapped', textwrap.fill(server.CONTRACT, width=80) + '\nExplain invalid credentials.\nSecond line.\nbackend fault', ''),
+            ('wrapped', textwrap.fill(server.CONTRACT, width=80) + '\nExplain invalid credentials. Then retry.\nSecond line.\nbackend fault', ''),
             ('truncated', server.CONTRACT + '\nExplain invalid credentials\nbackend fault', ''),
             ('json-user', '', json.dumps({'prompt': 'Explain invalid credentials.', 'error': 'backend fault'})),
         )
@@ -105,6 +105,21 @@ sys.exit(1)
                     result = runner.run_engine(engine, prompt, str(self.root), 10)
                     self.assertEqual(result['answer'], '')
                     self.assertEqual(result['error_kind'], 'cli-error')
+        # Embedded JSON inside an echoed multiline prompt must not be parsed as an independent auth error.
+        json_prompt = server.CONTRACT + '\nCheck fixture:\n{"error":"401 Unauthorized"}\nEnd.'
+        for engine in runner.ENGINES:
+            with self.subTest(engine=engine, variation='embedded-json-echo'), \
+                 mock.patch.object(runner, 'run_cli', return_value=({'ok': False}, {'stderr': json_prompt + '\nbackend fault', 'stdout': ''})):
+                result = runner.run_engine(engine, json_prompt, str(self.root), 10)
+                self.assertEqual(result['error_kind'], 'cli-error')
+        # Standalone matching line inside user prompt must NOT erase a genuine JSON error field.
+        auth_prompt = 'Please inspect:\nNo valid credentials found\nDone.'
+        auth_json = json.dumps({'is_error': True, 'error': 'No valid credentials found'})
+        for engine in runner.ENGINES:
+            with self.subTest(engine=engine, variation='preserve-json-error'), \
+                 mock.patch.object(runner, 'run_cli', return_value=({'ok': False}, {'stderr': '', 'stdout': auth_json})):
+                result = runner.run_engine(engine, auth_prompt, str(self.root), 10)
+                self.assertEqual(result['error_kind'], 'auth')
 
     def test_json_truncated_contract_and_short_prompts_preserve_real_auth(self):
         payload = '{"input":"Local isolated bridge task. Never git push","error":"401 Unauthorized"}'
@@ -137,6 +152,17 @@ sys.exit(1)
                 self.assertFalse(res['ok'])
                 self.assertEqual(res['answer'], '')
                 self.assertEqual(res['error_kind'], expected)
+        # 16 KiB plaintext stdout must NOT starve a subsequent structured turn.failed numeric 401 event.
+        noise = (b'x' * 16384) + b'\n'
+        late_err = (json.dumps({'type': 'turn.failed', 'error': {'code': 401}}) + '\n').encode()
+        def fake_exec_late(argv, *args, **kw):
+            kw['progress'](noise)
+            kw['progress'](late_err)
+            return {'ok': False, 'exit_code': 1}, {'stdout': '', 'stderr': ''}
+        with mock.patch.object(runner, 'resolve_binary', return_value='/fixture/codex'), \
+             mock.patch.object(runner, '_execute', side_effect=fake_exec_late):
+            res = runner.codex_exec('question', str(self.root), 10, progress=lambda _: None)
+        self.assertEqual(res['error_kind'], 'auth')
 
     def test_structured_exit_zero_escaped_unicode_deepseek_case_and_recursion_error(self):
         # JSON-escaped Chinese model-unavailable across structured engines.
@@ -217,14 +243,36 @@ class DiagnosticTests(unittest.TestCase):
             ('model foo: authentication scheme not supported (HTTP 403)', 'auth'),
             ('model foo: TLS version not supported', 'network'),
             ('model foo: 429 rate limit exceeded; retries not supported', 'cli-error'),
+            ('该模型不支持该认证方式 (HTTP 403)', 'auth'),
+            ('模型 foo 不支持 TLS 1.3', 'network'),
+            ("Model metadata for 'tls-model' not found.", 'model-unavailable'),
             ('credentials are missing', 'auth'),
             ('credentials have expired', 'auth'),
             ('No valid credentials found', 'auth'),
             ('No credential errors. Connection failed', 'network'),
+            ('No credentials required. Connection failed', 'network'),
             ('backend fault id=14017', 'cli-error'),
+            ('backend fault after 401ms', 'cli-error'),
         ):
             with self.subTest(diag=diag):
                 self.assertEqual(runner._failure_kind('codex', {}, {'stderr': diag}), expected)
+        # Structured numeric status, error.type, and failed status envelope diagnostics.
+        for payload, expected in (
+            ({'error': {'code': 401}}, 'auth'),
+            ({'error': {'status': 403}}, 'auth'),
+            ({'error': {'type': 'model_not_found'}}, 'model-unavailable'),
+            ({'status': 'FAILED', 'result': '模型不可用'}, 'model-unavailable'),
+        ):
+            with self.subTest(payload=payload):
+                self.assertEqual(runner._failure_kind('codex', {}, {'stdout': json.dumps(payload)}), expected)
+        # Linear-time classification on large 800-word prompt must finish well under 0.1s.
+        import time
+        big_prompt = ' '.join(f'word{i}' for i in range(800))
+        t0 = time.monotonic()
+        kind = runner._failure_kind('codex', {}, {'stderr': 'HTTP 401 Unauthorized'}, prompt=big_prompt)
+        elapsed = time.monotonic() - t0
+        self.assertEqual(kind, 'auth')
+        self.assertLess(elapsed, 0.2, f'Classification too slow on 800-word prompt: {elapsed:.3f}s')
 
     def test_mentions_of_credentials_are_not_errors(self):
         for text in ('Never read credentials', 'Keep secrets or credentials private', 'credentials'):

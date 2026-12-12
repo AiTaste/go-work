@@ -99,8 +99,8 @@ Give every Worker the objective, base revision, allowed paths, contract tests an
 - Use ephemeral ports and separate temp directories and databases. Reuse read-only external caches and never build or install dependency caches inside worktrees. Redirect unwritable caches to sandbox temp first. Never weaken tests, build settings or lockfiles.
 - Classify failures as `[real-regression]`, `[pre-existing]` or `[unclassified]`. Use `[sandbox-boundary]` only with denial evidence, never for a broken baseline. Require quantitative summaries of at most 15 lines including limits.
 - Use `*_task_start` for disjoint Mode A jobs with configured model, effort, `timeout_sec` from `worker_timeout_sec` (default 1680), `keep_worktree=true`, `branch_name="ai-bridge/<track>"` (optional topic prefix under `ai-bridge/`) and `allowed_paths`. Respect bridge concurrency limits.
-- Mode B uses owned worktrees, sibling `.owner.json` and shared locks per [vcs-and-mode-b.md](./references/vcs-and-mode-b.md) §3.
-- Checkpoint each dispatch immediately in Table 4 with job ID, branch, worktree, base, scope and dependencies. For Workers, reviews and Host use background `ai-bridge-wait`, reconcile each completed ID once via `*_task_status(job_id, wait_sec=0)`, fallback `wait_sec=90..120` per [vcs-and-mode-b.md](./references/vcs-and-mode-b.md) §2. Never read private bridge state files.
+- Mode B Git uses owned worktrees, `.owner.json` sidecars and shared locks ([vcs-and-mode-b.md](./references/vcs-and-mode-b.md) §3); SVN uses §1 isolation.
+- Checkpoint each dispatch in Table 4 with job ID, branch, workspace, base, scope and deps. In Mode A, wait via background `ai-bridge-wait`, reconcile each completed ID once via `*_task_status(job_id, wait_sec=0)`, fallback `wait_sec=90..120` ([vcs-and-mode-b.md](./references/vcs-and-mode-b.md) §2). Never read private bridge state files.
 - Inspect unknown states before acting. Never invent completion or blindly redispatch. Confirm terminal settlement after timeout or cancellation and salvage edits. Proceed to Step 4 or escalate.
 
 ## Step 4 — Full-surface review and candidate gate

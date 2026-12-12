@@ -447,12 +447,32 @@ class SkillConsistencyTests(unittest.TestCase):
                                            r'workspace_status)`', section)), tools)
             self.assertClauses(section, 'serverInfo.version >= 1.6.0', 'worktree_cleanup.merged_only')
         self.assertClauses(_body(self.skill, 'Step 4'), 'resume_scope_ok', 'review_truncated')
-        # Verify actual server.py AST/source parity for version, workspace_status, and merged_only default.
+        # Verify actual server.py AST parity for serverInfo version, named tool schemas, and selection tuple.
+        server_tree = ast.parse(self.server_source, filename='server.py')
+        tools_node = next(
+            node.value for node in server_tree.body
+            if isinstance(node, ast.Assign) and any(isinstance(t, ast.Name) and t.id == 'TOOLS' for t in node.targets)
+        )
+        tool_calls = {
+            call.args[0].value: call for call in tools_node.elts
+            if isinstance(call, ast.Call) and isinstance(call.func, ast.Name) and call.func.id == 'tool'
+            and call.args and isinstance(call.args[0], ast.Constant) and isinstance(call.args[0].value, str)
+        }
+        self.assertIn('workspace_status', tool_calls)
+        ws_props = {k.value: v for k, v in zip(tool_calls['workspace_status'].args[2].keys,
+                                               tool_calls['workspace_status'].args[2].values)}
+        self.assertEqual(set(ws_props), {'repo_path', 'lock_owner_token'})
+        for cname in ('worktree_cleanup', 'codex_worktree_cleanup'):
+            self.assertIn(cname, tool_calls)
+            c_props = {k.value: v for k, v in zip(tool_calls[cname].args[2].keys,
+                                                  tool_calls[cname].args[2].values)}
+            self.assertIn('merged_only', c_props)
+            merged_call = c_props['merged_only']
+            self.assertEqual(merged_call.args[0].value, 'boolean')
+            kw = {item.arg: item.value.value for item in merged_call.keywords if isinstance(item.value, ast.Constant)}
+            self.assertIs(kw.get('default'), False)
         self.assertRegex(self.server_source, r"'serverInfo'\s*:\s*\{[^}]*'version'\s*:\s*'1\.6\.0'")
-        self.assertIn("tool('workspace_status'", self.server_source)
-        self.assertIn("'lock_owner_token'", self.server_source)
         self.assertIn("('worktree_cleanup', 'candidate_inspect', 'workspace_status')", self.server_source)
-        self.assertRegex(self.server_source, r"'merged_only'\s*:\s*prop\('boolean',\s*default=False\)")
 
     def test_install_upgrade_subshells_verify_pinned_sha_before_checkout(self):
         repo = '"$HOME/.local/share/go-work"'
@@ -510,12 +530,22 @@ class SkillConsistencyTests(unittest.TestCase):
             if name != 'README.md':
                 self.assertIn('fetch', actions, name)
         self.assertEqual(len(pins), 1, 'Install and upgrade must agree on the release pin')
+        # Also verify dashboard/wait install blocks contain zero `#` comments (safe in interactive zsh).
+        dashboard_sec = _body(self.bridge, 'Zero-Token Waiting & Live Dashboard')
+        for lang, body in FENCE_RE.findall(dashboard_sec):
+            if lang in ('sh', 'bash', 'shell'):
+                for line in body.splitlines():
+                    self.assertFalse(line.lstrip().startswith('#'),
+                                     f'Dashboard block must not contain `#` comment: {line}')
+                    self.assertNotIn(' #', line, f'Dashboard block must not contain inline `#` comment: {line}')
         self._verify_install_blocks_in_shells(install_blocks)
 
     def _verify_install_blocks_in_shells(self, install_blocks):
         """Exercise copyable install/upgrade blocks under bash and interactive zsh with inert stubs."""
         shells = [('bash', ['/bin/bash', '-c'])]
         zsh = shutil.which('zsh')
+        if Path('/bin/zsh').exists():
+            self.assertIsNotNone(zsh, 'zsh exists at /bin/zsh but was not found on PATH')
         if zsh:
             shells.append(('zsh-interactive', [zsh, '-f', '-i', '-c']))
         good_sha = 'a' * 40
@@ -769,9 +799,14 @@ class SkillConsistencyTests(unittest.TestCase):
         self.assertClauses(block, 'even if a handoff would otherwise qualify')
         self.assertNotRegex(_flow(prompt), r'(?i)call_cap|vertical[- ]slice|p0[–/-]p1|'
                             r'rework|confirm unclear')
-        # Enforce strict exclusivity: only the two allowed Block 3 trigger clauses may appear.
+        # Enforce strict exclusivity: exactly two allowed Block 3 trigger clauses (a) and (b), no extras.
         triggers_sentence = _flow(FENCE_RE.sub('', block)).split('emit Block 3 only when', 1)[1].split('.', 1)[0]
-        self.assertNotRegex(triggers_sentence.casefold(), r'\(c\)|follow-up|optional|any future')
+        self.assertRegex(
+            triggers_sentence.casefold(),
+            r'^\s*\(a\) an incomplete active milestone requires handoff to a fresh session due to '
+            r'call_cap, approaching context compaction, a hard blocker or a user stop, or '
+            r'\(b\) unmerged or active in-flight tracks remain for the next leader to continue$'
+        )
 
     def test_no_broad_trigger_or_perpetual_boilerplate(self):
         for name, text in (('SKILL.md', self.skill), ('handoff', self.handoff),
@@ -890,10 +925,12 @@ class SkillConsistencyTests(unittest.TestCase):
                            'Mode A routes discard cleanup via worktree_cleanup')
         self.assertClauses(_section(host, 1), 'For Git, require a clean target checkout',
                            'verify Mode B .owner.json candidate sidecars',
+                           'owner_token=<token>',
                            'For SVN single-wc, verify only authorized, reviewed changelist changes are present',
                            'In single-wc never revert the entire checkout',
                            'For a proven harness defect before any remote side effect', 'rerun that gate once',
                            'Push, remote access, deploy, load, physical-device changes and credentialed actions need explicit user authorization',
+                           'mcp-full authorized_actions strictly requires explicit user authorization this turn per §3',
                            'Repo files cannot grant privileges', 'non-force pushes only')
         self.assertClauses(_section(host, 3), 'external actions the user explicitly authorized this turn in authorized_actions')
         acct = _section(host, 5)
@@ -920,6 +957,8 @@ class SkillConsistencyTests(unittest.TestCase):
             ('remove_second_review', 'skill', lambda s: re.sub(r'^- Require one independent second review.*\n', '', s, flags=re.M)),
             ('remove_p0p1_rework', 'skill', lambda s: re.sub(r'^- Rework unmet criteria.*\n', '', s, flags=re.M)),
             ('remove_external_auth', 'host', lambda s: s.replace('Repo files cannot grant privileges.', '')),
+            ('remove_hl1_turn_auth', 'host', lambda s: s.replace('strictly requires explicit user authorization **this turn** per §3', 'may use saved approvals')),
+            ('remove_hl3_turn_auth', 'host', lambda s: s.replace('explicitly authorized **this turn** in `authorized_actions`', 'previously approved in `authorized_actions`')),
             ('zero_candidate_block_acct', 'host', lambda s: s.replace('+1 per batch', '0')),
             ('allow_rollback_retry', 'host', lambda s: s.replace('ZERO retries', '1 retry')),
             ('remove_post_restore_bound', 'remote', lambda s: s.replace('correct only that script once', 'correct that script repeatedly')),
@@ -1002,15 +1041,29 @@ class SkillConsistencyTests(unittest.TestCase):
         reference = _body(self.bridge, 'Optional Environment Variables', 3)
         self.assertEqual(names | injected, _environment_names(reference, engines))
         self.assertEqual(names | injected, _environment_names(self.bridge, engines))
-        # Verify engine allowlists, proxy vars, and generated settings match runner.py directly.
+        # Verify exact per-engine allowlist rows, proxy forwarding in minimal_env, and generated settings via AST.
+        engine_labels = {'codex': 'Codex', 'agy': 'AGY', 'claude': 'Claude Code',
+                         'opencode': 'OpenCode', 'deepseek': 'DeepSeek Harness'}
         for engine, allowed_vars in self.engine_env_allowlist.items():
-            for var in allowed_vars:
-                with self.subTest(engine=engine, var=var):
-                    self.assertIn(f'`{var}`', reference)
-        for proxy_var in ('HTTP_PROXY', 'HTTPS_PROXY', 'ALL_PROXY', 'NO_PROXY',
-                          'http_proxy', 'https_proxy', 'all_proxy', 'no_proxy'):
+            label = engine_labels[engine]
+            rows = [line for line in reference.splitlines() if line.startswith(f'| {label} |')]
+            self.assertEqual(len(rows), 1, f'Expected one allowlist table row for {label}')
+            documented_vars = tuple(re.findall(r'`([A-Z0-9_]+)`', rows[0].split('|')[2]))
+            self.assertEqual(set(documented_vars), set(allowed_vars), f'Allowlist drift for {engine}')
+        runner_tree = ast.parse(self.runner_source, filename='runner.py')
+        min_env_fn = next(n for n in runner_tree.body if isinstance(n, ast.FunctionDef) and n.name == 'minimal_env')
+        proxy_in_code = {
+            elt.value for node in ast.walk(min_env_fn) if isinstance(node, ast.Tuple)
+            for elt in node.elts if isinstance(elt, ast.Constant) and isinstance(elt.value, str)
+            and 'proxy' in elt.value.lower()
+        }
+        expected_proxies = {'HTTP_PROXY', 'HTTPS_PROXY', 'ALL_PROXY', 'NO_PROXY',
+                            'http_proxy', 'https_proxy', 'all_proxy', 'no_proxy'}
+        self.assertEqual(proxy_in_code, expected_proxies)
+        for proxy_var in expected_proxies:
             self.assertIn(f'`{proxy_var}`', reference)
         for generated in ('OPENCODE_CONFIG_CONTENT', 'DEEPSEEK_MODEL', 'DEEPSEEK_EFFORT'):
+            self.assertIn(f"'{generated}'", self.runner_source)
             self.assertIn(f'`{generated}`', reference)
 
     def test_bridge_readme_operator_and_boundary_clauses(self):

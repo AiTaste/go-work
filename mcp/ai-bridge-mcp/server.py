@@ -566,7 +566,7 @@ class Server:
             try:
                 with jobs._workspace_state():
                     pass
-            except (runner.BridgeError, OSError) as exc:
+            except (runner.BridgeError, OSError, ValueError) as exc:
                 self.error(rid, -32000, 'bridge state directory error: ' + str(exc))
                 return
             self._pending_handshake = {'mode': self.mode, 'framing': self.transport.framing,

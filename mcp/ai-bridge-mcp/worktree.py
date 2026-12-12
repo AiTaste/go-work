@@ -116,6 +116,8 @@ def manifest_path(path):
 
 
 MAX_STATE_BYTES = 1024 * 1024
+MANIFEST_HEADROOM_BYTES = 4096
+MAX_RESUME_MANIFEST_BYTES = MAX_STATE_BYTES - MANIFEST_HEADROOM_BYTES
 
 
 def read_state_json(path, *, dir_fd=None):
@@ -614,6 +616,7 @@ def _changed_files_at_root(root, base_sha, timeout=15):
     diff_cmds = (
         ['-c', 'core.fileMode=true', 'diff', '--ignore-submodules=none', '--no-ext-diff', '--no-textconv', '--no-renames', '--name-only', '-z', base_sha, '--'],
         ['-c', 'core.fileMode=true', 'diff', '--cached', '--ignore-submodules=none', '--no-ext-diff', '--no-textconv', '--no-renames', '--name-only', '-z', base_sha, '--'],
+        ['-c', 'core.fileMode=true', 'diff-tree', '-r', '--no-commit-id', '--ignore-submodules=none', '--no-renames', '--name-only', '-z', base_sha, 'HEAD', '--'],
     )
     for cmd in diff_cmds:
         out = _git_bytes(root, cmd, timeout=timeout)
@@ -919,11 +922,15 @@ def _snapshot_key(record):
 
 
 def _scope_id(allowed):
-    return hashlib.sha256(json.dumps(allowed, ensure_ascii=False, separators=(',', ':')).encode('utf-8')).hexdigest()[:16]
+    try:
+        raw = json.dumps(allowed, ensure_ascii=False, separators=(',', ':')).encode('utf-8')
+    except UnicodeEncodeError as exc:
+        raise BridgeError('allowed_paths must contain valid UTF-8 strings') from exc
+    return hashlib.sha256(raw).hexdigest()[:16]
 
 
 def validate_snapshot_metadata(record):
-    """Validate snapshot ownership, OIDs, pre-resume HEADs, and authoritative scope history."""
+    """Validate snapshot ownership, chronological refs, OIDs, HEADs, canonical scope IDs, and scope history."""
     refs = record.get('snapshot_refs', [])
     oids = record.get('snapshot_oids', {})
     heads = record.get('snapshot_heads', {})
@@ -939,11 +946,19 @@ def validate_snapshot_metadata(record):
             raise BridgeError('inconsistent snapshot scope metadata')
         if 'snapshot_key' in record:
             _snapshot_key(record)
-        return dict(refs=[], oids={}, heads={}, scopes={})
+        return dict(refs=[], oids={}, heads={}, scopes={}, scope_ids={})
     prefix = SNAPSHOT_REF_PREFIX + _snapshot_key(record) + '/'
+    prev_seq = 0
     for ref in refs:
         if not validate_snapshot_ref(ref).startswith(prefix):
             raise BridgeError('snapshot not owned by this worktree')
+        seq_str = ref[len(prefix):]
+        if not seq_str.isascii() or not seq_str.isdecimal():
+            raise BridgeError('invalid snapshot sequence number')
+        seq_num = int(seq_str)
+        if seq_num <= prev_seq:
+            raise BridgeError('snapshot refs must be strictly chronological')
+        prev_seq = seq_num
         oid = oids.get(ref)
         if not isinstance(oid, str) or not re.fullmatch('[0-9a-f]{40}', oid):
             raise BridgeError('missing or invalid snapshot OID in ownership manifest')
@@ -960,6 +975,8 @@ def validate_snapshot_metadata(record):
         norm = normalize_allowed_paths(entry)
         if not norm:
             raise BridgeError('invalid snapshot scope table')
+        if _scope_id(norm) != sid:
+            raise BridgeError('tampered snapshot scope table entry')
         if prior_allowed and any(not path_in_allowed(p, prior_allowed) for p in norm):
             raise BridgeError('snapshot scope widens candidate allowed_paths')
         table[sid] = norm
@@ -968,14 +985,19 @@ def validate_snapshot_metadata(record):
     if set(scopes_raw) != set(refs):
         raise BridgeError('inconsistent snapshot_scopes in ownership manifest')
     resolved_scopes = {}
+    resolved_ids = {}
+    referenced_sids = set()
     for ref in refs:
         val = scopes_raw[ref]
         if val is None:
             resolved_scopes[ref] = None
+            resolved_ids[ref] = None
         elif isinstance(val, str):
             if val not in table:
                 raise BridgeError('missing scope_table entry in ownership manifest')
             resolved_scopes[ref] = list(table[val])
+            resolved_ids[ref] = val
+            referenced_sids.add(val)
         elif isinstance(val, list):
             norm = normalize_allowed_paths(val)
             if not norm:
@@ -983,8 +1005,11 @@ def validate_snapshot_metadata(record):
             if prior_allowed and any(not path_in_allowed(p, prior_allowed) for p in norm):
                 raise BridgeError('snapshot scope widens candidate allowed_paths')
             resolved_scopes[ref] = norm
+            resolved_ids[ref] = _scope_id(norm)
         else:
             raise BridgeError('invalid snapshot scope entry')
+    if set(table) != referenced_sids:
+        raise BridgeError('unused or inconsistent scope_table entries in ownership manifest')
     latest_scope = resolved_scopes[refs[-1]]
     if latest_scope is None:
         if 'resume_allowed_paths' in record:
@@ -995,7 +1020,7 @@ def validate_snapshot_metadata(record):
         cur_resume = normalize_allowed_paths(record['resume_allowed_paths'])
         if cur_resume != latest_scope:
             raise BridgeError('resume_allowed_paths does not match authoritative snapshot scope')
-    return dict(refs=list(refs), oids=dict(oids), heads=dict(heads), scopes=resolved_scopes)
+    return dict(refs=list(refs), oids=dict(oids), heads=dict(heads), scopes=resolved_scopes, scope_ids=resolved_ids)
 
 
 def _snapshot_oids(record):
@@ -1010,8 +1035,8 @@ def snapshot_oid(record, ref):
     return oids[ref]
 
 
-def verify_snapshot_ref_oid(repo_or_wt, ref, expected_oid):
-    """Verify exact direct (unpeeled, non-symbolic) snapshot ref OID and commit object type."""
+def verify_snapshot_ref_oid(repo_or_wt, ref, expected_oid, expected_head=None, expected_scope_id=None, check_binding=False):
+    """Verify exact direct (unpeeled, non-symbolic) snapshot ref OID, commit type, and optional commit-message binding."""
     validate_snapshot_ref(ref)
     _assert_not_symbolic_ref(repo_or_wt, ref)
     raw_oid = git(repo_or_wt, 'rev-parse', '--verify', '--end-of-options', ref)
@@ -1019,6 +1044,18 @@ def verify_snapshot_ref_oid(repo_or_wt, ref, expected_oid):
         raise BridgeError('snapshot ref changed')
     if git(repo_or_wt, 'cat-file', '-t', raw_oid) != 'commit':
         raise BridgeError('snapshot ref does not point directly to a commit')
+    if check_binding:
+        body = git(repo_or_wt, 'show', '-s', '--format=%B', raw_oid)
+        bound = {}
+        for line in body.splitlines():
+            if line.startswith(('head: ', 'scope: ')):
+                k, _, v = line.partition(': ')
+                bound[k] = v.strip()
+        if expected_head is not None and bound.get('head') != expected_head:
+            raise BridgeError('snapshot HEAD binding mismatch')
+        want_scope = expected_scope_id if expected_scope_id is not None else 'none'
+        if bound.get('scope') != want_scope:
+            raise BridgeError('snapshot scope binding mismatch')
     return raw_oid
 
 
@@ -1036,6 +1073,8 @@ def _cleanup_snapshots(repo, record):
             continue
         if proc.returncode or proc.stdout.strip() != oids[ref].encode('ascii'):
             raise BridgeError('snapshot ref changed before cleanup')
+        if git(repo, 'cat-file', '-t', oids[ref]) != 'commit':
+            raise BridgeError('snapshot ref does not point directly to a commit')
         pending.append(ref)
     for ref in pending:
         remove_snapshot_ref(repo, ref, oids[ref])
@@ -1106,7 +1145,7 @@ def _index_tree(worktree_path):
         return proc.stdout.strip()
 
 
-def capture_snapshot(repo_root, worktree_path, snap_key, seq):
+def capture_snapshot(repo_root, worktree_path, snap_key, seq, scope_id=None):
     ref = validate_snapshot_ref(SNAPSHOT_REF_PREFIX + str(snap_key) + '/' + str(seq))
     _assert_not_symbolic_ref(repo_root, ref)
     head_sha = git(worktree_path, 'rev-parse', '--verify', 'HEAD')
@@ -1120,10 +1159,11 @@ def capture_snapshot(repo_root, worktree_path, snap_key, seq):
     if idx_proc.returncode:
         raise BridgeError('snapshot index commit failed')
     idx_oid = idx_proc.stdout.strip()
+    snap_msg = f'AI Bridge snapshot\nhead: {head_sha}\nscope: {scope_id if scope_id is not None else "none"}'
     with _snapshot_tree(worktree_path) as tree:
         proc = subprocess.run(['git', *git_config_args(worktree_path), '-C', str(worktree_path),
                                '-c', 'commit.gpgsign=false', 'commit-tree', tree, '-p', idx_oid,
-                               '-m', 'AI Bridge snapshot'],
+                               '-m', snap_msg],
                               env=env, stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True, timeout=30)
         if proc.returncode:
             raise BridgeError('snapshot commit failed')
@@ -1178,30 +1218,32 @@ def prepare_resume(repo_path, worktree_path, expected_digest, allowed_paths=None
     if prior_allowed:
         if allowed is not None and any(not path_in_allowed(p, prior_allowed) for p in allowed):
             raise BridgeError('allowed_paths cannot widen on resume')
+    sid = _scope_id(allowed) if allowed is not None else None
     meta = validate_snapshot_metadata(record)
     table = dict(record.get('scope_table', {}))
     scopes = dict(record.get('snapshot_scopes', {}))
     seq = record.get('resume_count', 0) + 1
     key = _snapshot_key(record)
-    snap = capture_snapshot(repo, path, key, seq)
+    snap = capture_snapshot(repo, path, key, seq, scope_id=sid)
     ref = snap['snapshot_ref']
-    if allowed is not None:
-        sid = _scope_id(allowed)
-        table[sid] = allowed
-        scopes[ref] = sid
-    else:
-        scopes[ref] = None
-    record.update(snapshot_key=key, snapshot_refs=meta['refs'] + [ref],
-                  snapshot_oids={**meta['oids'], ref: snap['snapshot_sha']},
-                  snapshot_heads={**meta['heads'], ref: snap['snapshot_head']},
-                  scope_table=table, snapshot_scopes=scopes,
-                  latest_snapshot_ref=ref, resume_count=seq, status='idle')
-    if allowed is not None:
-        record['resume_allowed_paths'] = allowed
-    else:
-        record.pop('resume_allowed_paths', None)
     try:
+        if allowed is not None:
+            table[sid] = allowed
+            scopes[ref] = sid
+        else:
+            scopes[ref] = None
+        record.update(snapshot_key=key, snapshot_refs=meta['refs'] + [ref],
+                      snapshot_oids={**meta['oids'], ref: snap['snapshot_sha']},
+                      snapshot_heads={**meta['heads'], ref: snap['snapshot_head']},
+                      scope_table=table, snapshot_scopes=scopes,
+                      latest_snapshot_ref=ref, resume_count=seq, status='idle')
+        if allowed is not None:
+            record['resume_allowed_paths'] = allowed
+        else:
+            record.pop('resume_allowed_paths', None)
         validate_snapshot_metadata(record)
+        if len(_encode_manifest(record)) > MAX_RESUME_MANIFEST_BYTES:
+            raise BridgeError('ownership manifest exceeds resume headroom limit')
         after = candidate_digest(path, target='base', ref=record['base_sha'])
         if after != before:
             raise BridgeError('candidate mutated while preparing resume')
@@ -1220,6 +1262,7 @@ def rollback_resume_snapshot(repo_root, worktree_path, snapshot_ref):
     if snapshot_ref not in meta['oids']:
         raise BridgeError('snapshot not owned by this worktree')
     expected = meta['oids'][snapshot_ref]
+    verify_snapshot_ref_oid(repo_root, snapshot_ref, expected)
     remove_snapshot_ref(repo_root, snapshot_ref, expected)
     new_refs = [r for r in meta['refs'] if r != snapshot_ref]
     new_oids = {r: meta['oids'][r] for r in new_refs}
@@ -1258,14 +1301,8 @@ def _snapshot_index_parent(repo_or_wt, commit_sha):
 def _committed_delta_bytes(repo_or_wt, pre_head, cur_head):
     if not pre_head or pre_head == cur_head:
         return b''
-    parts = [_git_bytes(repo_or_wt, ['diff-tree', '-r', '--name-only', '--no-commit-id', '-z', pre_head, cur_head, '--'])]
-    anc = subprocess.run(['git', *git_config_args(repo_or_wt), '-C', str(repo_or_wt),
-                          'merge-base', '--is-ancestor', pre_head, cur_head],
-                         env=safe_git_env(), stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, timeout=30)
-    if anc.returncode == 0:
-        parts.append(_git_bytes(repo_or_wt, ['log', '--format=', '--name-only', '-z', '--no-renames',
-                                             pre_head + '..' + cur_head, '--']))
-    return b'\x00'.join(parts)
+    return _git_bytes(repo_or_wt, ['diff-tree', '-r', '--name-only', '--no-commit-id', '--no-renames', '-z',
+                                   pre_head, cur_head, '--'])
 
 
 def delta_between_snapshots_bytes(repo_or_wt, sha_a, head_a, sha_b, head_b):
@@ -1480,7 +1517,7 @@ def record_run_pgid(worktree_path, pgid):
         if record.get('state') in ('in_use', 'unsettled'):
             record['unsettled_pgid'] = pgid
             _write_manifest(mp, record)
-    except OSError:
+    except (OSError, BridgeError, ValueError):
         pass
 
 
@@ -1585,6 +1622,8 @@ def cleanup(repo_path, worktree_path, branch_name, allow_active_job=False, exclu
                     git(repo, 'merge-base', '--is-ancestor', 'refs/heads/' + name, 'HEAD')
                 except BridgeError as exc:
                     raise BridgeError('candidate branch is not merged into repo HEAD') from exc
+        # Preflight manifest serialization BEFORE deleting any snapshot refs so near-limit manifests never drop refs mid-cleanup.
+        _encode_manifest(dict(record, state='removing', status='removing'))
         removed_refs = _cleanup_snapshots(repo, record)
         record['state'] = 'removing'
         record['status'] = 'removing'

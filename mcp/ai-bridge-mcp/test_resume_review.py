@@ -1187,13 +1187,31 @@ class ResumeScopeTests(Fixture):
         mp.write_text(json.dumps(original))
 
     def test_async_post_prepare_failure_rolls_back_snapshot_and_manifest_dedups_scopes(self):
+        # Real post-prepare failure: inject failure on the post-prepare owned_worktree_paths lookup inside jobs.start().
         repo, git, rec, path = self.candidate(['a.py', 'b.py'])
         first = self.resumed(rec, allowed_paths=['b.py'])
         (path / 'a.py').write_text('violation')
-        with mock.patch.object(worktree, 'owned_worktree_paths', side_effect=runner.BridgeError('injected reread')):
+        real_prepare = worktree.prepare_resume
+        real_rollback = jobs._rollback_unused_resume
+        real_owned = worktree.owned_worktree_paths
+        events = []
+        def track_prepare(*a, **kw):
+            events.append('prepare')
+            return real_prepare(*a, **kw)
+        def track_rollback(*a, **kw):
+            events.append('rollback')
+            return real_rollback(*a, **kw)
+        def fail_after_prepare(*a, **kw):
+            if 'prepare' in events:
+                raise runner.BridgeError('injected reread')
+            return real_owned(*a, **kw)
+        with mock.patch.object(worktree, 'prepare_resume', side_effect=track_prepare), \
+             mock.patch.object(jobs, '_rollback_unused_resume', side_effect=track_rollback), \
+             mock.patch.object(worktree, 'owned_worktree_paths', side_effect=fail_after_prepare):
             with self.assertRaisesRegex(runner.BridgeError, 'injected reread'):
                 jobs.start('codex', dict(repo_path=str(repo), prompt='fix', resume_worktree=str(path),
                                          expected_digest=self.digest(rec)), '')
+        self.assertEqual(events, ['prepare', 'rollback'])
         manifest = json.loads(worktree.manifest_path(path).read_text())
         self.assertEqual(manifest['snapshot_refs'], [first['snapshot_ref']])
         self.assertFalse(jobs.inspect_candidate(dict(repo_path=str(repo), worktree_path=str(path)))['resume_scope_ok'])
@@ -1207,6 +1225,58 @@ class ResumeScopeTests(Fixture):
         raw = worktree.manifest_path(path2).read_bytes()
         self.assertLess(len(raw), worktree.MAX_STATE_BYTES // 10)
         self.assertEqual(len(json.loads(raw)['scope_table']), 1)
+
+    def test_chronological_multi_resume_scope_replay_and_commit_bindings(self):
+        # Case 1: Narrow -> Narrow (restored) -> Unrestricted (no further change) => ACCEPT.
+        repo, git, rec, path = self.candidate(['a.py', 'b.py'])
+        (path / 'a.py').write_text('A')
+        self.resumed(rec, allowed_paths=['b.py'])
+        (path / 'a.py').write_text('B')
+        self.resumed(rec, allowed_paths=['b.py'])
+        (path / 'a.py').write_text('A')
+        self.resumed(rec)
+        candidate = dict(repo_path=str(repo), worktree_path=str(path))
+        self.assertTrue(jobs.inspect_candidate(candidate)['resume_scope_ok'])
+        # Case 2: Narrow (A->B) -> Unrestricted (B->A) -> Unrestricted (A->C) -> Narrow (C->A) => REJECT!
+        with mock.patch.object(worktree, 'uid_tmp_root', return_value=self.root):
+            rec2 = worktree.create(str(repo), worktree_root=str(self.root / 'trees'), allowed_paths=['a.py', 'b.py'])
+        path2 = Path(rec2['worktree_path'])
+        (path2 / 'a.py').write_text('A')
+        self.resumed(rec2, allowed_paths=['b.py'])
+        (path2 / 'a.py').write_text('B')
+        self.resumed(rec2)
+        (path2 / 'a.py').write_text('A')
+        self.resumed(rec2)
+        (path2 / 'a.py').write_text('C')
+        self.resumed(rec2, allowed_paths=['b.py'])
+        (path2 / 'a.py').write_text('A')
+        cand2 = dict(repo_path=str(repo), worktree_path=str(path2))
+        self.assertFalse(jobs.inspect_candidate(cand2)['resume_scope_ok'])
+        with mock.patch.dict(os.environ, {'AI_BRIDGE_ALLOW_FULL_ACCESS': '1'}), self.assertRaises(runner.BridgeError):
+            jobs.approve_candidate(dict(cand2, expected_digest=self.digest(rec2), note='GO'))
+        # Tampering with scope_table value or snapshot_heads fails closed via canonical ID & commit binding.
+        mp2 = worktree.manifest_path(path2)
+        orig = json.loads(mp2.read_text())
+        sid = next(iter(orig['scope_table']))
+        tampered_table = dict(orig, scope_table={sid: ['a.py', 'b.py']})
+        mp2.write_text(json.dumps(tampered_table))
+        with self.assertRaisesRegex(runner.BridgeError, 'tampered snapshot scope table'):
+            jobs.inspect_candidate(cand2)
+        # Committed-only out-of-scope file c.py caught at candidate level even after inherited unrestricted resume.
+        mp2.write_text(json.dumps(orig))
+        (path2 / 'c.py').write_text('outside candidate scope')
+        subprocess.run(['git', '-C', str(path2), 'add', 'c.py'], check=True, stdout=subprocess.DEVNULL)
+        subprocess.run(['git', '-C', str(path2), '-c', 'user.name=T', '-c', 'user.email=t@t',
+                        'commit', '-m', 'oos-c'], check=True, stdout=subprocess.DEVNULL)
+        subprocess.run(['git', '-C', str(path2), 'rm', '-f', 'c.py'], check=True, stdout=subprocess.DEVNULL)
+        self.assertIn('c.py', worktree.changed_files(str(path2), rec2['base_sha']))
+        # Mutating snapshot_heads to current HEAD must fail commit-message binding verification.
+        cur_head = worktree.git(path2, 'rev-parse', 'HEAD')
+        tampered_head = dict(orig, snapshot_heads={k: cur_head for k in orig['snapshot_heads']})
+        mp2.write_text(json.dumps(tampered_head))
+        with self.assertRaisesRegex(runner.BridgeError, 'HEAD binding mismatch'):
+            jobs.inspect_candidate(cand2)
+        mp2.write_text(json.dumps(orig))
 
     def test_committed_out_of_scope_change_and_missing_index_parent_fail_closed(self):
         repo, git, rec, path = self.candidate(['a.py', 'b.py'])

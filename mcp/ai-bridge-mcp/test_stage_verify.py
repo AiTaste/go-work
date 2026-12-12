@@ -251,9 +251,15 @@ class WorkspaceStatusTests(_Fixture):
         git('tag', 'foo')
         git('checkout', '-b', 'foo')
         foo_slug = hashlib.sha256(b'foo').hexdigest()
+        # Missing lock when lock_owner_token is supplied MUST fail closed to busy (never idle!).
+        missing = server.execute('workspace_status', dict(repo_path=str(repo), lock_owner_token='tok-123'))
+        self.assertEqual((missing['state'], missing['landing_lock_present'], missing['landing_lock_owned']),
+                         ('busy', False, False))
+        self.assertIn('landing_lock_missing', missing['reasons'])
         lock = repo / 'local' / 'locks' / ('landing-' + foo_slug + '.lock')
         lock.mkdir(parents=True)
-        (lock / 'owner').write_text('tok-123\n')
+        # Canonical metadata-bearing owner format with `owner_token=<token>` must verify cleanly.
+        (lock / 'owner').write_text('session=s1\npid=123\nowner_token=tok-123\n')
         # Without owner token -> busy; wrong token -> busy; matching token -> idle + landing_lock_owned=True.
         self.assertEqual(self.status(repo)['state'], 'busy')
         wrong = server.execute('workspace_status', dict(repo_path=str(repo), lock_owner_token='wrong'))
@@ -292,6 +298,15 @@ class WorkspaceStatusTests(_Fixture):
         self.receipt(mode='land', repo_path=[], worktree_path=str(repo), status='done')
         self.assertEqual(self.status(repo)['state'], 'unknown')
         jobs.job_path(self.jid).unlink()
+        # Pathless terminal receipt AND contradictory done + unsettled result pair must report unknown.
+        jobs.atomic(jobs.job_path(self.jid), dict(job_id=self.jid, status='done', mode='land'))
+        self.assertEqual(self.status(repo)['state'], 'unknown')
+        self.receipt(repo_path=str(repo), worktree_path=str(repo), status='done')
+        jobs.atomic(jobs.job_path(self.jid).with_suffix('.result.json'),
+                    dict(ok=False, terminal_status='unsettled', unsettled=True))
+        self.assertEqual(self.status(repo)['state'], 'unknown')
+        jobs.job_path(self.jid).unlink()
+        jobs.job_path(self.jid).with_suffix('.result.json').unlink()
         # create_failed with surviving registered worktree must report busy, not idle.
         with mock.patch.object(worktree, 'uid_tmp_root', return_value=self.root):
             rec = worktree.create(str(repo), worktree_root=str(self.root / 'trees'))
@@ -990,8 +1005,25 @@ class StageVerifyTests(_Fixture):
         full = '\n'.join(f'{field}: ok' for field in server.RECEIPT_FIELDS)
         # Fenced example followed by prose -> invalid.
         self.assertFalse(jobs.parse_host_receipt(f'```text\n{full}\n```\n\nNothing ran.')['receipt_valid'])
-        # Split fragments separated by prose -> invalid.
+        # Nested fences (4 backticks wrapping 3 backticks) -> invalid.
+        self.assertFalse(jobs.parse_host_receipt(f'````markdown\n```\n{full}\n```\n````')['receipt_valid'])
+        # Two fragments separated by a fenced block -> invalid (no splicing across fences).
         lines = full.splitlines()
+        fenced_split = '\n'.join(lines[:8]) + '\n```\nignored\n```\n' + '\n'.join(lines[8:])
+        self.assertFalse(jobs.parse_host_receipt(fenced_split)['receipt_valid'])
+        # 21-line block with conflicting first field -> invalid (never silently drop line 1).
+        self.assertFalse(jobs.parse_host_receipt('landing_status: blocked\n' + 'extra: 1\n' * 4 + full)['receipt_valid'])
+        # Oversized fenced block whose opening fence would be clipped by compaction MUST stay invalid.
+        fenced_long = '```text\n' + ('log ' * 2500) + '\n' + full
+        comp_fenced = jobs.compact_result(dict(ok=True, summary=fenced_long, **jobs.parse_host_receipt(fenced_long)))
+        self.assertFalse(comp_fenced['receipt_valid'])
+        # Valid 5,000-char receipt after long preamble preserves full receipt inside SUMMARY_LIMIT.
+        med_receipt = '\n'.join(f'{field}: ' + ('v' * 280) for field in server.RECEIPT_FIELDS)
+        comp_med = jobs.compact_result(dict(ok=True, summary=('pre ' * 2000) + '\n\n' + med_receipt,
+                                            **jobs.parse_host_receipt(med_receipt)))
+        self.assertTrue(comp_med['receipt_valid'])
+        self.assertEqual(comp_med['receipt_fields_present'], 16)
+        # Split fragments separated by prose -> invalid.
         split_text = '\n'.join(lines[:8]) + '\n\nSome prose paragraph.\n\n' + '\n'.join(lines[8:])
         self.assertFalse(jobs.parse_host_receipt(split_text)['receipt_valid'])
         # Conflicting duplicate key -> invalid.
@@ -1013,13 +1045,20 @@ class StageVerifyTests(_Fixture):
                          jobs.parse_host_receipt(compacted_huge['summary'])['receipt_fields_present'])
 
     def test_view_guards_overflow_epoch_and_malformed_stored_progress(self):
-        self.receipt(status='running', command_category='test', command_started_epoch=10 ** 400,
-                     stage='BAD STAGE!!', stage_progress=True)
+        self.receipt(status='running', started_epoch=10 ** 400, command_category='test',
+                     command_started_epoch=10 ** 400, stage='BAD STAGE!!', stage_progress=True)
         row = jobs.view(jobs.load(self.jid))
+        self.assertEqual(row['elapsed_sec'], 0.0)
         self.assertIsNone(row['command_category'])
         self.assertIsNone(row['command_elapsed_sec'])
         self.assertIsNone(row['stage'])
         self.assertIsNone(row['stage_progress'])
+        # Progress callback must survive 1,100-level nested JSON RecursionError and continue processing valid events.
+        seen = []
+        prog = jobs.Progress(lambda phase, label: seen.append((phase, label)))
+        prog((('[' * 1100) + (']' * 1100) + '\n').encode())
+        prog((json.dumps({'type': 'turn.started'}) + '\n').encode())
+        self.assertEqual(seen, [('thinking', 'thinking')])
 
     def test_verify_working_tree_mutation_fails_closed(self):
         row = self.run_verify(lambda repo, git: (repo / 'tracked.txt').write_text('changed'))

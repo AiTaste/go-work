@@ -6,7 +6,7 @@ Read for Step 4.5 and Block 2. Include applicable §1 rules verbatim in the Host
 
 1. **Mutex** — During landing or verify the Leader touches neither candidates nor the target branch. No parallel cleanup or reset.
 2. **Landing lock & checkout ownership** — For Mode A and Mode B, locate the shared main root with `git worktree list --porcelain` (SVN uses the shared integration root). Check that `local/` is ignored and untracked. Use the canonical SHA-256 slug rule in [vcs-and-mode-b.md](./vcs-and-mode-b.md) §3.
-   - Acquire `<main-repo-root>/local/locks/landing-<target-branch-slug>.lock` by atomic `mkdir` across topics and sessions. Never mix `flock` and `mkdir` on the same resource. Publish an `owner` file by temp file + rename inside the lock with session, topic/track, job/PID, target checkout, timestamp and unique ownership token.
+   - Acquire `<main-repo-root>/local/locks/landing-<target-branch-slug>.lock` by atomic `mkdir` across topics and sessions. Never mix `flock` and `mkdir` on the same resource. Publish an `owner` file by temp file + rename inside the lock containing `owner_token=<token>` (unique ownership token) alongside session, topic/track, job/PID, target checkout and timestamp lines (or a single bare `<token>` line).
    - Under lock, recheck HEAD/revision, drift and checkout identity. For Git, require a clean target checkout owned by or explicitly handed to this session and verify Mode B `.owner.json` candidate sidecars; never switch or reset another session's checkout. For SVN `single-wc`, verify only authorized, reviewed changelist changes are present (retain serialized metadata operations and never revert the entire checkout). On contention wait or return `blocked` + `block_cause: env`. Break stale locks only with proof of inactivity or human confirmation.
    - Hold through joint verification, table updates and owned cleanup. Release in trap/finally only after verifying the `owner` token still matches this acquisition.
 3. **Candidates stay pristine until merge** — Pre-check from an integration copy or target. On a pre-side-effect block restore the target and candidates. Report `candidates_restored: yes` only after verification.
@@ -72,7 +72,7 @@ merged_tracks: <track list + cleanup confirmed | cleanup deferred to depth-0 Lea
 candidates_restored: yes | no | n/a
 shared_manifest_sync: <updated & verified | n/a>
 checks: <id=pass|fail|skipped_env with counts, incl. former [sandbox-boundary]>
-harness_fixes: <0 | n + one line each>
+harness_fixes: <0 | n; single-line summary each>
 key_metrics: <before -> after throughput/latency/memory highlights>
 artifact_paths: <pprof / load-log / report paths if any>
 harness_source: <canonical path + version/hash>

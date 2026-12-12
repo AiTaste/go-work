@@ -34,7 +34,7 @@ OpenCode read-only permissions enforce `external_directory: 'deny'` fail closed;
 
 Step 1 — Export `GO_WORK_SHA` with the full 40-character `v1.6.0` commit SHA from GitHub Releases or the pinned README on `main`. Choose either fresh install or upgrade below. Both subshells stop before checkout if the tag resolves to a different commit, and contain no inline `#` comments so they paste cleanly into default interactive `zsh` as well as `bash`.
 
-**Upgrade prerequisite (pre-`v1.6.0` → `v1.6.0`)**: before upgrading an existing installation, settle and clean any active pre-`v1.6.0` resumed candidate worktrees with your previous bridge (older manifests saved `snapshot_refs` without `snapshot_oids`, which `v1.6.0` rejects fail-closed and reports as `workspace_status.state == "unknown"`). If you upgraded before settling a legacy resumed candidate, temporarily check out your previous pre-`v1.6.0` release tag to finish `worktree_cleanup` on those candidates, then switch back to `v1.6.0`.
+**Upgrade prerequisite (pre-`v1.6.0` → `v1.6.0`)**: before upgrading an existing installation, settle any active pre-`v1.6.0` resumed candidate worktrees with your previous bridge (older manifests saved `snapshot_refs` without `snapshot_oids`, which `v1.6.0` rejects fail-closed and reports as `workspace_status.state == "unknown"`): either land and verify retained unmerged work and follow [merged worktree cleanup](#merged-worktree-cleanup), or obtain explicit user authorization before discarding unmerged work. If you upgraded before settling a legacy resumed candidate, preserve unmerged work first, check out your verified previous pre-`v1.6.0` release commit, **restart** the bridge server process so it reloads the previous code, finish landing or authorized cleanup (using merged-only mode for landed candidates), then switch back to `v1.6.0` and restart once.
 
 Fresh install:
 
@@ -94,7 +94,7 @@ python3 "$HOME/.local/share/go-work/mcp/ai-bridge-mcp/server.py" --mode all
 
 For v1.6.0 Mode A, check `serverInfo.version >= 1.6.0` in the `initialize` result whenever the host exposes initialization metadata. Always confirm all nine required tools via `tools/list` (the six engine tools for ask, async tasks and review plus inspection, cleanup and workspace status), and verify both `worktree_cleanup.merged_only` and `workspace_status` in tool schemas. If the host hides `initialize` metadata, fail closed unless all nine tools and both capabilities are present; a version string alone is insufficient.
 
-- **Workspace check** — `workspace_status(repo_path, lock_owner_token=...)` returns a structured object whose `state` field is `"idle"`, `"busy"`, or `"unknown"` (alongside `branch`, `active_jobs`, `owned_worktrees`, `landing_lock_present`, optional `landing_lock_owned`, and `reasons`) without starting an engine or creating bridge state directories. Only `state == "idle"` permits further direct-edit checks; fail closed on `busy`, `unknown`, missing, or error results. Before editing, verify target ownership and absence of pending candidates/jobs/Host mutex, acquire the landing lock with a unique ownership token, and recheck under lock via `workspace_status(repo_path, lock_owner_token=<token>).state == "idle"` (which validates the exact `owner` token file while continuing to enforce every other busy/unknown guard).
+- **Workspace check** — `workspace_status(repo_path, lock_owner_token=...)` returns a structured object whose `state` field is `"idle"`, `"busy"`, or `"unknown"` (alongside `branch`, `active_jobs`, `owned_worktrees`, `landing_lock_present`, optional `landing_lock_owned`, and `reasons`) without starting an engine or creating bridge state directories. Only `state == "idle"` permits further direct-edit checks; fail closed on `busy`, `unknown`, missing, or error results. Before editing, verify target ownership and absence of pending candidates/jobs/Host mutex, acquire the landing lock with an atomic `owner` file containing `owner_token=<token>` (with optional metadata lines, or a single bare `<token>` line), and recheck under lock via `workspace_status(repo_path, lock_owner_token=<token>).state == "idle"`. Supplying `lock_owner_token` requires the landing lock to exist and match `<token>` (failing closed to `busy` if the lock is missing or mismatched) while continuing to enforce every other busy/unknown guard.
 
 - **Async detached tasks (preferred)**: `<e>_task_start` (supports optional `allowed_paths` for automatic out-of-scope edit detection), `<e>_task_status` (`wait_sec=0..120`, returns `candidate_digest`, `changed_files`, and `scope_ok`/`out_of_scope_files`), `<e>_task_cancel`
 - **Independent read-only review**: `<e>_review` and detached `<e>_review_start` (`uncommitted`, `base`, `commit`, or `since_snapshot` + optional `instructions` and optional `expected_digest`; binds review receipts to `candidate_digest` and invalidates on mid-review mutation)
@@ -207,20 +207,25 @@ CLI failure diagnostics are classified in memory into fixed `error_kind` values,
 
 ## Zero-Token Waiting & Live Dashboard
 
+Install both commands once and ensure `~/.local/bin` is on `PATH`:
+
 ```bash
-# Install both commands once; ensure ~/.local/bin is on PATH:
 mkdir -p "$HOME/.local/bin"
 chmod +x "$HOME/.local/share/go-work/mcp/ai-bridge-mcp/watch.py" "$HOME/.local/share/go-work/mcp/ai-bridge-mcp/wait.py"
 ln -sf "$HOME/.local/share/go-work/mcp/ai-bridge-mcp/watch.py" "$HOME/.local/bin/ai-bridge-watch"
 ln -sf "$HOME/.local/share/go-work/mcp/ai-bridge-mcp/wait.py" "$HOME/.local/bin/ai-bridge-wait"
+```
 
+Common read-only wait and dashboard invocations (help, strictly zero-write snapshot, default snapshot, live brief 20 jobs, detail 6 jobs, custom count 30, and full-history brief snapshot):
+
+```bash
 ai-bridge-wait --help
-ai-bridge-watch --read-only --once --color never # strictly zero-write snapshot
+ai-bridge-watch --read-only --once --color never
 ai-bridge-watch --once --color never
-ai-bridge-watch                  # brief: latest 20 jobs, one line each
-ai-bridge-watch -d               # detail: latest 6 jobs, four lines each
+ai-bridge-watch
+ai-bridge-watch -d
 ai-bridge-watch -n 30
-ai-bridge-watch -a -b --once      # full history, brief snapshot
+ai-bridge-watch -a -b --once
 ```
 
 **Primary wait (Step 3 Workers, async reviews, and Step 4.5 Host-Integrators)**: run `ai-bridge-wait --job-id <id...> --mode any|all --timeout-sec ...` as a background shell command (choose `any` or `all`); the shell wakes without model/token calls, with <1s polling latency under normal conditions. Then call `<e>_task_status(job_id, wait_sec=0)` once per completed ID to reconcile and read compact results. Fallback when the command is unavailable: `<e>_task_status(job_id, wait_sec=90..120)`. NEVER read/cat/grep raw undocumented state files under `~/.local/state/ai-bridge-mcp/` directly.
@@ -261,7 +266,7 @@ Enable it only on a machine and repositories you trust, by registering the MCP s
 agy mcp add --env AI_BRIDGE_ALLOW_FULL_ACCESS=1 ai-codex -- python3 "$HOME/.local/share/go-work/mcp/ai-bridge-mcp/server.py" --mode codex
 ```
 
-Check `receipt_valid`, `receipt_missing_fields`, and `summary_truncated` on landing and verify results. The bridge compacts oversized Host summaries while preserving the trailing receipt tail and validates the final non-fenced receipt block (up to 20 lines, no conflicting duplicate keys) against the exact delivered `summary` for all [16 Host receipt fields](../../skills/go-work/references/host-local.md#4-receipt). Require evidence for the reported outcomes even if all fields are present.
+Check `receipt_valid`, `receipt_missing_fields`, and `summary_truncated` on landing and verify results. The bridge validates the original full summary and compacts oversized Host summaries while preserving the trailing receipt boundary, then re-validates the final contiguous non-fenced receipt block (up to 20 single-line `field: value` entries, no conflicting duplicate keys) against the exact delivered `summary` for all [16 Host receipt fields](../../skills/go-work/references/host-local.md#4-receipt); truncation can never turn an invalid original receipt into a valid one. Require evidence for the reported outcomes even if all fields are present.
 
 **What the bridge enforces in code**
 - Hidden from `tools/list` and refused by `execute` unless `AI_BRIDGE_ALLOW_FULL_ACCESS=1`; repository files, `config.json`, and tool arguments cannot enable it. The server prints a warning on startup.

@@ -18,9 +18,10 @@
 Run from repository root with `TMPDIR=/tmp` and `PYTHONDONTWRITEBYTECODE=1` (keep temporary logs strictly under `/tmp/` outside the repo so `test_wait.py` zero-mutation checks stay clean):
 
 ```bash
-# Syntax & formatting check
-PYTHONDONTWRITEBYTECODE=1 python3 -m py_compile mcp/ai-bridge-mcp/*.py
+# Zero-write syntax check & formatting / release-range diff check
+python3 -c 'import glob, pathlib; [compile(pathlib.Path(p).read_text(encoding="utf-8"), p, "exec") for p in sorted(glob.glob("mcp/ai-bridge-mcp/*.py"))]'
 git diff --check
+git diff --check <prev-release-tag>..HEAD
 
 # Full 7-suite discovery (clean env)
 env -u AI_BRIDGE_PROGRESS_FILE -u AI_BRIDGE_PAUSE_FILE TMPDIR=/tmp PYTHONDONTWRITEBYTECODE=1 \

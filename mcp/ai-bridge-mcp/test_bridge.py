@@ -134,17 +134,17 @@ class BridgeTests(unittest.TestCase):
         # APFS rejects non-UTF-8 filenames. Model Git's exact NUL-delimited byte
         # output at the I/O boundary so these regressions also run on macOS.
         read = worktree._git_bytes
+        record = dict(worktree_path=str(repo), base_sha=base, allowed_paths=['bad-\ufffd'])
+        digest = worktree.candidate_digest(repo, 'base', base)
+        snap = worktree.capture_snapshot(str(repo), str(repo), 'encoding', 1)
         def raw_paths(root, args, **kwargs):
             if 'diff' in args and '--name-only' in args:
                 return b'\0'.join((*names, names[0])) + b'\0'
             if '--others' in args:
                 return b'ignored-\xff\0ignored-\xfe\0' if '--ignored' in args else b''
-            if 'diff-tree' in args:
+            if 'diff-tree' in args and snap['snapshot_sha'] in args:
                 return b'delta-\xff\0delta-\xff\0'
             return read(root, args, **kwargs)
-        record = dict(worktree_path=str(repo), base_sha=base, allowed_paths=['bad-\ufffd'])
-        digest = worktree.candidate_digest(repo, 'base', base)
-        snap = worktree.capture_snapshot(str(repo), str(repo), 'encoding', 1)
         with mock.patch.object(worktree, '_git_bytes', side_effect=raw_paths), \
                 mock.patch.object(worktree, 'candidate_digest', return_value=digest):
             self.assertEqual(worktree.changed_files(repo, base), encoded)

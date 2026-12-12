@@ -696,7 +696,11 @@ def _snapshot_review_candidate(cwd, ref, exclude_job_id=None):
             or not isinstance(record.get('snapshot_refs', []), list)):
         raise runner.BridgeError('invalid snapshot scope in ownership manifest')
     expected = worktree.snapshot_oid(record, ref)
-    worktree.verify_snapshot_ref_oid(cwd, ref, expected)
+    meta = worktree.validate_snapshot_metadata(record)
+    worktree.verify_snapshot_ref_oid(cwd, ref, expected,
+                                     expected_head=meta['heads'].get(ref),
+                                     expected_scope_id=meta['scope_ids'].get(ref),
+                                     check_binding=True)
     if active_job_for_worktree(str(wt_root), exclude_job_id=exclude_job_id):
         raise runner.BridgeError('candidate worktree has an active or unsettled job')
     return record
@@ -1108,7 +1112,7 @@ def _workspace_worktrees(state_fd, repo, errors):
     manifests = {}
     owned = set()
     repo_norm = _workspace_path(repo)
-    registered = None
+    registered_cache = {}
     for name, record in _workspace_records(state_fd, 'worktrees', errors):
         try:
             if not isinstance(record, dict):
@@ -1125,13 +1129,18 @@ def _workspace_worktrees(state_fd, repo, errors):
             if state in ('removed', 'cleaned'):
                 continue
             if state == 'create_failed':
+                bname = worktree.branch(record.get('branch_name'))
                 if _paths_overlap(Path(root), repo_norm) or _paths_overlap(Path(path), repo_norm):
-                    if registered is None:
-                        registered = _registered_worktrees(repo)
-                    bname = record.get('branch_name')
-                    has_branch = (isinstance(bname, str) and bool(bname)
-                                  and bool(worktree.git(repo, 'branch', '--list', '--', bname)))
-                    if path in registered or os.path.lexists(path) or has_branch:
+                    try:
+                        os.lstat(path)
+                        path_exists = True
+                    except FileNotFoundError:
+                        path_exists = False
+                    owner_repo = root
+                    if owner_repo not in registered_cache:
+                        registered_cache[owner_repo] = _registered_worktrees(owner_repo)
+                    has_branch = bool(worktree.git(owner_repo, 'branch', '--list', '--', bname))
+                    if path in registered_cache[owner_repo] or path_exists or has_branch:
                         owned.add(path)
                 continue
             if state not in ('creating', 'active', 'in_use', 'unsettled', 'removing'):
@@ -1142,7 +1151,7 @@ def _workspace_worktrees(state_fd, repo, errors):
                 raise ValueError
             worktree.validate_snapshot_metadata(record)
             manifests[path] = record
-            if _paths_overlap(Path(root), repo_norm):
+            if _paths_overlap(Path(root), repo_norm) or _paths_overlap(Path(path), repo_norm):
                 owned.add(path)
         except _STATE_ERRORS:
             errors.add('unsafe_worktrees')
@@ -1153,7 +1162,7 @@ def _workspace_worktrees(state_fd, repo, errors):
     return owned
 
 
-def _workspace_job_targets(data, *, active=True):
+def _workspace_job_targets(data):
     mode = data.get('mode')
     paths = []
     for key in ('repo_path', 'worktree_path', 'cwd', 'owned_worktree'):
@@ -1182,22 +1191,21 @@ def _workspace_job_targets(data, *, active=True):
             if not isinstance(candidate, dict):
                 raise ValueError
             paths.append(_workspace_path(candidate.get('worktree_path')))
-    if active:
-        if mode == 'review' and 'cwd' not in data:
-            raise ValueError
-        if mode in ('land', 'verify') and ('repo_path' not in data or 'worktree_path' not in data):
-            raise ValueError
-        if mode not in ('review', 'land', 'verify') and ('repo_path' not in data or 'worktree_path' not in data):
-            raise ValueError
-        if not paths:
-            raise ValueError
+    if mode == 'review' and 'cwd' not in data:
+        raise ValueError
+    if mode in ('land', 'verify') and ('repo_path' not in data or 'worktree_path' not in data):
+        raise ValueError
+    if mode not in ('review', 'land', 'verify') and ('repo_path' not in data or 'worktree_path' not in data):
+        raise ValueError
+    if not paths:
+        raise ValueError
     return paths
 
 
 def _workspace_jobs(state_fd, repo, owned, reasons, errors):
     targets = {_workspace_path(p) for p in owned | {repo}}
     active = []
-    job_ids = set()
+    job_statuses = {}
     results = {}
     recent_ids = set()
     for name, data in _workspace_records(state_fd, 'jobs', errors):
@@ -1218,17 +1226,17 @@ def _workspace_jobs(state_fd, repo, owned, reasons, errors):
                 continue
             if name != jid + '.json' or data.get('job_id') != jid:
                 raise ValueError
-            job_ids.add(jid)
             status = data.get('status')
+            job_statuses[jid] = status
             if status in TERMINAL:
-                _workspace_job_targets(data, active=False)
+                _workspace_job_targets(data)
                 continue
             if status not in ACTIVE_OR_UNSETTLED:
                 raise ValueError
             if not _has_active_ownership(data):
                 reasons.add('needs_reconcile')
                 raise ValueError
-            paths = _workspace_job_targets(data, active=True)
+            paths = _workspace_job_targets(data)
             if any(_paths_overlap(p, t) for p in paths for t in targets):
                 active.append(jid)
                 # Even a dead supervisor stays busy until an explicit reconcile settles the receipt.
@@ -1237,9 +1245,16 @@ def _workspace_jobs(state_fd, repo, owned, reasons, errors):
         except _STATE_ERRORS:
             errors.add('unsafe_jobs')
     for jid, rdata in results.items():
-        if jid not in job_ids:
+        if jid not in job_statuses:
             if (rdata.get('unsettled') or rdata.get('terminal_status') == 'unsettled'
                     or jid in recent_ids or rdata.get('ok') is False):
+                errors.add('unsafe_jobs')
+        else:
+            st = job_statuses[jid]
+            if st == 'done' and (rdata.get('unsettled') or rdata.get('terminal_status') == 'unsettled'
+                                 or rdata.get('ok') is False):
+                errors.add('unsafe_jobs')
+            elif st == 'running' and (rdata.get('unsettled') or rdata.get('terminal_status') == 'unsettled'):
                 errors.add('unsafe_jobs')
     return active
 
@@ -1265,7 +1280,7 @@ def _exact_bare_branch(repo):
 
 
 def _read_lock_owner(lock_dir):
-    """Read lock_dir/owner safely with O_NOFOLLOW; return stripped text or None if absent/unsafe."""
+    """Read lock_dir/owner safely with O_NOFOLLOW; parse canonical `owner_token=<token>` or single bare token line."""
     st = os.lstat(lock_dir)
     if not stat.S_ISDIR(st.st_mode) or stat.S_ISLNK(st.st_mode) or st.st_uid != os.getuid():
         return None
@@ -1287,9 +1302,19 @@ def _read_lock_owner(lock_dir):
     if len(raw) > 4096:
         return None
     try:
-        return raw.decode('utf-8').strip()
+        lines = [line.strip() for line in raw.decode('utf-8').splitlines() if line.strip()]
     except UnicodeDecodeError:
         return None
+    if not lines:
+        return None
+    tokens = [line[len('owner_token='):].strip() for line in lines if line.startswith('owner_token=')]
+    if tokens:
+        if len(tokens) != 1 or not tokens[0]:
+            return None
+        return tokens[0]
+    if len(lines) == 1 and '=' not in lines[0] and not any(ch.isspace() for ch in lines[0]):
+        return lines[0]
+    return None
 
 
 def _landing_lock_status(repo, branch, owner_token=None):
@@ -1356,7 +1381,12 @@ def workspace_status(arguments):
             locked, lock_owned = _landing_lock_status(repo, branch, owner_token=owner_token)
     except (OSError, ValueError, runner.BridgeError, subprocess.TimeoutExpired):
         errors.add('unsafe_landing_lock')
-    if locked and not lock_owned:
+    if owner_token is not None:
+        if not locked:
+            reasons.add('landing_lock_missing')
+        elif not lock_owned:
+            reasons.add('landing_lock_present')
+    elif locked:
         reasons.add('landing_lock_present')
     state = 'unknown' if errors else 'busy' if reasons else 'idle'
     result = dict(ok=True, repo_path=repo, branch=branch, state=state, active_jobs=active,
@@ -1381,42 +1411,59 @@ def _load_owned_candidate(repo, raw_path):
 
 
 def _resume_scope(path, record):
-    """Validate authoritative snapshot scope history and retain unresolved violations across resumes."""
+    """Chronologically replay snapshot scope history, tracking per-path violation origins and restorations."""
     meta = worktree.validate_snapshot_metadata(record)
     refs = meta['refs']
     if not refs:
         return {}
-    oids, heads, scopes = meta['oids'], meta['heads'], meta['scopes']
+    oids, heads, scopes, scope_ids = meta['oids'], meta['heads'], meta['scopes'], meta['scope_ids']
     for ref in refs:
-        worktree.verify_snapshot_ref_oid(path, ref, oids[ref])
-    all_oos = set()
-    reverted_prior_oos = set()
+        worktree.verify_snapshot_ref_oid(path, ref, oids[ref],
+                                         expected_head=heads[ref],
+                                         expected_scope_id=scope_ids[ref],
+                                         check_binding=True)
+    unresolved = {}  # path_bytes -> snapshot index whose state was the clean baseline before the violation
     any_narrowed = False
     for idx, ref in enumerate(refs):
         scope = scopes[ref]
-        if scope is None:
-            continue
-        any_narrowed = True
-        if idx < len(refs) - 1:
-            next_ref = refs[idx + 1]
-            seg_files = worktree.delta_between_snapshots_bytes(
-                path, oids[ref], heads[ref], oids[next_ref], heads[next_ref])
-            seg_oos = {f for f in seg_files if not worktree.path_in_allowed_bytes(f, scope)}
-            if seg_oos:
-                _, cur_from_i = worktree._delta_files_bytes(path, ref, expected_oid=oids[ref], pre_head=heads[ref])
-                cur_set = set(cur_from_i)
-                still = seg_oos & cur_set
-                all_oos.update(still)
-                reverted_prior_oos.update(seg_oos - cur_set)
+        if scope is not None:
+            any_narrowed = True
+        is_last = (idx == len(refs) - 1)
+        if is_last:
+            _, seg_changed = worktree._delta_files_bytes(path, ref, expected_oid=oids[ref], pre_head=heads[ref])
         else:
-            _, cur_latest = worktree._delta_files_bytes(path, ref, expected_oid=oids[ref], pre_head=heads[ref])
-            for f in cur_latest:
-                if not worktree.path_in_allowed_bytes(f, scope) and f not in reverted_prior_oos:
-                    all_oos.add(f)
-    if not any_narrowed and not all_oos:
+            next_ref = refs[idx + 1]
+            seg_changed = worktree.delta_between_snapshots_bytes(
+                path, oids[ref], heads[ref], oids[next_ref], heads[next_ref])
+        # Step A: resolve only those existing violations restored back to their origin snapshot by the end of this segment.
+        restored_this_segment = set()
+        if unresolved:
+            by_origin = {}
+            for p_bytes, origin_idx in unresolved.items():
+                by_origin.setdefault(origin_idx, []).append(p_bytes)
+            for origin_idx, paths_for_origin in by_origin.items():
+                origin_ref = refs[origin_idx]
+                if is_last:
+                    _, diff_origin = worktree._delta_files_bytes(
+                        path, origin_ref, expected_oid=oids[origin_ref], pre_head=heads[origin_ref])
+                else:
+                    next_ref = refs[idx + 1]
+                    diff_origin = worktree.delta_between_snapshots_bytes(
+                        path, oids[origin_ref], heads[origin_ref], oids[next_ref], heads[next_ref])
+                still_changed = set(diff_origin)
+                for p_bytes in paths_for_origin:
+                    if p_bytes not in still_changed:
+                        del unresolved[p_bytes]
+                        restored_this_segment.add(p_bytes)
+        # Step B: evaluate this segment's changes against this segment's narrowed scope.
+        if scope is not None:
+            for f in seg_changed:
+                if not worktree.path_in_allowed_bytes(f, scope) and f not in restored_this_segment and f not in unresolved:
+                    unresolved[f] = idx
+    if not any_narrowed and not unresolved:
         return {}
     latest_scope = scopes[refs[-1]]
-    oos_list = sorted(worktree.encode_path_json(f) for f in all_oos)
+    oos_list = sorted(worktree.encode_path_json(f) for f in unresolved)
     out = dict(resume_scope_ok=len(oos_list) == 0,
                delta_out_of_scope_files=oos_list[:worktree.MAX_REPORTED_FILES],
                delta_out_of_scope_count=len(oos_list))
@@ -1819,7 +1866,7 @@ class Progress:
                 if not self.discarding:
                     try:
                         self.event(json.loads(self.buffer))
-                    except (ValueError, TypeError, AttributeError):
+                    except (ValueError, TypeError, AttributeError, RecursionError):
                         pass
                 self.buffer.clear()
                 self.discarding = False
@@ -1853,17 +1900,63 @@ def changed_count(record):
     return len(worktree.changed_files(record['worktree_path'], record['base_sha'], timeout=2))
 
 
-def _compact_summary(raw, preserve_tail=False):
+def _trailing_receipt_block(summary):
+    """Locate the trailing contiguous non-fenced key:value block on original lines (no splicing across fences)."""
+    if not isinstance(summary, str):
+        return [], 0, False
+    lines = summary.splitlines()
+    # Track CommonMark fence state (character + minimum closing length) without dropping fence lines.
+    in_fence = False
+    fence_char = ''
+    fence_len = 0
+    tagged = []  # (raw_line, is_fenced_or_fence_delim)
+    for raw_line in lines:
+        m = re.match(r'^[ ]{0,3}(`{3,}|~{3,})(.*)$', raw_line)
+        if m:
+            seq, rest = m.group(1), m.group(2)
+            if not in_fence:
+                if not (seq[0] == '`' and '`' in rest):
+                    in_fence = True
+                    fence_char = seq[0]
+                    fence_len = len(seq)
+                    tagged.append((raw_line, True))
+                    continue
+            elif seq[0] == fence_char and len(seq) >= fence_len and not rest.strip():
+                in_fence = False
+                tagged.append((raw_line, True))
+                continue
+        tagged.append((raw_line, in_fence))
+    idx = len(tagged) - 1
+    while idx >= 0 and not tagged[idx][0].strip() and not tagged[idx][1]:
+        idx -= 1
+    if idx < 0 or tagged[idx][1]:
+        return [], 0, False
+    block = []
+    while idx >= 0:
+        raw_line, fenced = tagged[idx]
+        if fenced:
+            break
+        s = raw_line.strip()
+        if not s or ':' not in s:
+            break
+        block.append(s)
+        idx -= 1
+    block.reverse()
+    oversized = len(block) > 20
+    char_len = sum(len(line) + 1 for line in block)
+    return block, char_len, oversized
+
+
+def _compact_summary(raw, preserve_tail=False, tail_min=4000):
     if not isinstance(raw, str):
         return '', False
     if len(raw) <= SUMMARY_LIMIT:
         return raw, False
     if preserve_tail:
-        tail_budget = min(4000, SUMMARY_LIMIT - 200)
-        head_budget = SUMMARY_LIMIT - tail_budget
+        tail_budget = min(SUMMARY_LIMIT - 160, max(4000, tail_min))
         omitted = len(raw) - SUMMARY_LIMIT
         marker = '\n\n...[TRUNCATED %d CHARS; TAIL RECEIPT PRESERVED]...\n\n' % omitted
-        head_len = max(0, head_budget - len(marker))
+        head_len = max(0, SUMMARY_LIMIT - tail_budget - len(marker))
         omitted = len(raw) - head_len - tail_budget
         marker = '\n\n...[TRUNCATED %d CHARS; TAIL RECEIPT PRESERVED]...\n\n' % omitted
         head_len = max(0, SUMMARY_LIMIT - tail_budget - len(marker))
@@ -1880,11 +1973,21 @@ def compact_result(result):
               + RESUME_FIELDS + REVIEW_FIELDS + VERIFY_FIELDS
               + GRACEFUL_FIELDS + HOST_RECEIPT_FIELDS if key in result}
     is_host_receipt = 'receipt_valid' in result
-    summary, summary_truncated = _compact_summary(result.get('summary', ''), preserve_tail=is_host_receipt)
-    output['summary'] = summary
+    raw_summary = result.get('summary', '')
     if is_host_receipt:
+        orig_valid_hint = result.get('receipt_valid') is not False
+        orig_parsed = parse_host_receipt(raw_summary)
+        _, receipt_chars, _ = _trailing_receipt_block(raw_summary)
+        summary, summary_truncated = _compact_summary(raw_summary, preserve_tail=True, tail_min=receipt_chars + 128)
+        output['summary'] = summary
         output['summary_truncated'] = bool(result.get('summary_truncated')) or summary_truncated
-        output.update(parse_host_receipt(summary))
+        delivered_parsed = parse_host_receipt(summary)
+        delivered_parsed['receipt_valid'] = bool(orig_valid_hint and orig_parsed['receipt_valid']
+                                                 and delivered_parsed['receipt_valid'])
+        output.update(delivered_parsed)
+    else:
+        summary, _ = _compact_summary(raw_summary, preserve_tail=False)
+        output['summary'] = summary
     for key, limit in limits.items():
         val = result.get(key, '')
         output[key] = val[:limit] if isinstance(val, str) else ''
@@ -1934,8 +2037,8 @@ def worker(job_id, payload, stop):
     def record_cli_pid(pid):
         nonlocal spawned
         spawned = True
-        worktree.record_run_pgid(record['worktree_path'], pid)
         update(job_id, cli_pid=pid, cli_identity=identity(pid))
+        worktree.record_run_pgid(record['worktree_path'], pid)
 
     def monitor():
         while not monitor_stop.wait(1):
@@ -2065,51 +2168,25 @@ def _finish(job_id, result, terminal, stop):
 
 
 def parse_host_receipt(summary, fields=None):
-    """Validate one bounded final non-fenced receipt block (at most 20 lines) with no conflicting duplicates."""
+    """Validate one contiguous final non-fenced receipt block (at most 20 lines) with no conflicting duplicates."""
     if fields is None:
         from server import RECEIPT_FIELDS  # server imports jobs to build its tool schemas
         fields = RECEIPT_FIELDS
     field_set = set(fields)
     seen = {}
     has_conflict = False
-    if isinstance(summary, str):
-        in_fence = False
-        fence_char = ''
-        non_fenced = []
-        for raw_line in summary.splitlines():
-            stripped = raw_line.lstrip()
-            if stripped.startswith(('```', '~~~')):
-                ch = stripped[0]
-                if not in_fence:
-                    in_fence = True
-                    fence_char = ch
-                elif ch == fence_char:
-                    in_fence = False
-                continue
-            if not in_fence:
-                non_fenced.append(raw_line)
-        # Extract the trailing contiguous key:value block at the end of the non-fenced output (max 20 lines).
-        idx = len(non_fenced) - 1
-        while idx >= 0 and not non_fenced[idx].strip():
-            idx -= 1
-        block = []
-        while idx >= 0 and len(block) < 20:
-            line = non_fenced[idx].strip()
-            if not line or ':' not in line:
-                break
-            block.append(line)
-            idx -= 1
-        block.reverse()
-        for line in block:
-            key, _, value = line.partition(':')
-            if key in field_set and value.startswith((' ', '\t')) and value.strip():
-                val = value.strip()
-                if key in seen and seen[key] != val:
-                    has_conflict = True
-                else:
-                    seen[key] = val
+    block, _, oversized = _trailing_receipt_block(summary)
+    for line in block:
+        key, _, value = line.partition(':')
+        if key in field_set and value.startswith((' ', '\t')) and value.strip():
+            val = value.strip()
+            if key in seen and seen[key] != val:
+                has_conflict = True
+            else:
+                seen[key] = val
     missing = [field for field in fields if field not in seen]
-    return dict(receipt_valid=not missing and not has_conflict, receipt_missing_fields=missing,
+    return dict(receipt_valid=not missing and not has_conflict and not oversized,
+                receipt_missing_fields=missing,
                 receipt_fields_present=len(fields) - len(missing))
 
 
@@ -2207,10 +2284,16 @@ def land_worker(job_id, payload, stop):
                               error='verify-only run mutated target HEAD or tracked working tree; violation flagged')
                 if terminal not in ('cancelled', 'unsettled'):
                     terminal = 'failed'
-        delivered_summary, summary_truncated = _compact_summary(result.get('summary', ''), preserve_tail=True)
+        raw_summary = result.get('summary', '')
+        orig_parsed = parse_host_receipt(raw_summary)
+        _, receipt_chars, _ = _trailing_receipt_block(raw_summary)
+        delivered_summary, summary_truncated = _compact_summary(raw_summary, preserve_tail=True,
+                                                                tail_min=receipt_chars + 128)
         result['summary'] = delivered_summary
         result['summary_truncated'] = summary_truncated
-        result.update(parse_host_receipt(delivered_summary))
+        delivered_parsed = parse_host_receipt(delivered_summary)
+        delivered_parsed['receipt_valid'] = bool(orig_parsed['receipt_valid'] and delivered_parsed['receipt_valid'])
+        result.update(delivered_parsed)
         result['log_path'] = runner.metadata('full-access-verify' if verify else 'full-access-land', {
             'job_id': job_id, 'engine': engine, 'model': data.get('model'),
             'mode': data['mode'], 'run_kind': data.get('run_kind', 'landing'),
@@ -2270,10 +2353,22 @@ def _reconcile_locked(job_id, engine=None):
     return data
 
 
+def _finite_number(value):
+    try:
+        return type(value) in (int, float) and math.isfinite(value)
+    except (OverflowError, TypeError, ValueError):
+        return False
+
+
 def view(data):
     result = dict(ok=data['status'] in ('running', 'done'), **{key: data[key] for key in
         ('job_id', 'status', 'phase', 'changed_files_count', 'worktree_path', 'branch_name')})
-    result['elapsed_sec'] = round(max(0, data.get('finished_epoch', time.time()) - data['started_epoch']), 1)
+    started_epoch = data.get('started_epoch')
+    finished_epoch = data.get('finished_epoch', time.time())
+    if _finite_number(started_epoch) and _finite_number(finished_epoch):
+        result['elapsed_sec'] = round(max(0, finished_epoch - started_epoch), 1)
+    else:
+        result['elapsed_sec'] = 0.0
     result['recent_events'] = data['recent_events'][-5:]
     result.update({key: data[key] for key in RESUME_FIELDS if key in data})
     progress = read_progress_file(data['job_id']) if data['status'] == 'running' else {}
