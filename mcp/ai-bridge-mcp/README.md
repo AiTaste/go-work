@@ -32,7 +32,7 @@ OpenCode read-only permissions enforce `external_directory: 'deny'` fail closed;
 
 ### Register as an MCP Server
 
-Step 1 — Export `GO_WORK_SHA` with the full 40-character `v1.6.0` commit SHA from GitHub Releases or the pinned README on `main`. Choose either fresh install or upgrade below. Both subshells stop before checkout if the tag resolves to a different commit, and contain no inline `#` comments so they paste cleanly into default interactive `zsh` as well as `bash`.
+Step 1 — Choose either fresh install or upgrade below. Both subshells verify the pinned immutable `v1.6.0` release commit SHA (`b1a785e369681e8ceb557f3373bbb9e2ff299af0`), stop before checkout if the tag resolves to a different commit, and contain no inline `#` comments so they paste cleanly into default interactive `zsh` as well as `bash`.
 
 **Upgrade prerequisite (pre-`v1.6.0` → `v1.6.0`)**: before upgrading an existing installation, settle any active pre-`v1.6.0` resumed candidate worktrees with your previous bridge (older manifests saved `snapshot_refs` without `snapshot_oids`, which `v1.6.0` rejects fail-closed and reports as `workspace_status.state == "unknown"`): land and verify retained unmerged work first. Because pre-`v1.6.0` bridges do not store `snapshot_oids` or verify expected OIDs before ref deletion, even if your previous bridge's `tools/list` schema exposes `merged_only`, you must first independently verify every `refs/ai-bridge-snap/*` ref is non-symbolic (`git symbolic-ref --quiet <ref>` exits 1) and resolves (`git rev-parse --verify --end-of-options <ref>`) to the saved `snapshot_sha` receipt in Table 4, stopping and preserving any mismatched, symbolic, or unverifiable ref before invoking legacy [merged worktree cleanup](#merged-worktree-cleanup). If your previous pre-`v1.6.0` release lacks `merged_only` (for example the initial 1.5 release, whose cleanup rejects `merged_only` and uses forced removal), preserve all work and stop before destructive removal, cleaning up only after verifying commits are safely on the target branch or obtaining explicit user authorization to discard unmerged work. If you upgraded before settling a legacy resumed candidate, preserve unmerged work first, check out your verified previous pre-`v1.6.0` release commit, **restart** the bridge server process so it reloads that previous code, check `tools/list` for `merged_only` support and complete the independent `snapshot_sha` verification above before finishing landing or authorized cleanup (stopping to preserve work whenever `merged_only` or snapshot verification is unavailable until verified/authorized), then switch back to `v1.6.0` and restart once.
 
@@ -40,7 +40,7 @@ Fresh install:
 
 ```bash
 ( set -euo pipefail
-  EXPECTED_SHA="${GO_WORK_SHA:?Set GO_WORK_SHA to the v1.6.0 release commit SHA from GitHub Releases or main README}"
+  EXPECTED_SHA="b1a785e369681e8ceb557f3373bbb9e2ff299af0"
   git clone --no-checkout --branch v1.6.0 --depth 1 https://github.com/AiTaste/go-work.git "$HOME/.local/share/go-work"
   test "$(git -C "$HOME/.local/share/go-work" rev-parse 'v1.6.0^{commit}')" = "$EXPECTED_SHA"
   git -C "$HOME/.local/share/go-work" checkout --detach "$EXPECTED_SHA"
@@ -55,7 +55,7 @@ Upgrade an existing clean checkout to `v1.6.0`:
 
 ```bash
 ( set -euo pipefail
-  EXPECTED_SHA="${GO_WORK_SHA:?Set GO_WORK_SHA to the v1.6.0 release commit SHA from GitHub Releases or main README}"
+  EXPECTED_SHA="b1a785e369681e8ceb557f3373bbb9e2ff299af0"
   dirty="$(git -C "$HOME/.local/share/go-work" status --short)"
   test -z "$dirty"
   git -C "$HOME/.local/share/go-work" fetch --tags --depth 1 origin tag v1.6.0

@@ -48,11 +48,11 @@
 
 ### 2. (Optional) Enable Cross-Model Pairing with `ai-bridge-mcp` + Live Dashboard
 
-`npx skills add` installs only the `skills/go-work/` orchestration skill (sufficient for single-tool native mode; by design, the skill never downloads external code or modifies your host MCP config). To enable optional cross-model pairing (e.g., Antigravity planning + Codex coding/reviewing), first export `GO_WORK_SHA` in your terminal with the full 40-character `v1.6.0` commit SHA from GitHub Releases or the pinned README on `main`. Run the block below (which verifies the release commit SHA, registers `ai-codex`, and links `ai-bridge-watch` + `ai-bridge-wait` into `~/.local/bin` — ensure `~/.local/bin` is on `PATH`), then restart your AI session once after it succeeds.
+`npx skills add` installs only the `skills/go-work/` orchestration skill (sufficient for single-tool native mode; by design, the skill never downloads external code or modifies your host MCP config). To enable optional cross-model pairing (e.g., Antigravity planning + Codex coding/reviewing), run the block below (which verifies the pinned immutable `v1.6.0` release commit SHA `b1a785e369681e8ceb557f3373bbb9e2ff299af0` before checkout, registers `ai-codex`, and links `ai-bridge-watch` + `ai-bridge-wait` into `~/.local/bin` — ensure `~/.local/bin` is on `PATH`), then restart your AI session once after it succeeds.
 
 ```bash
 ( set -euo pipefail
-  EXPECTED_SHA="${GO_WORK_SHA:?Set GO_WORK_SHA to the v1.6.0 release commit SHA from GitHub Releases or main README}"
+  EXPECTED_SHA="b1a785e369681e8ceb557f3373bbb9e2ff299af0"
   git clone --no-checkout --branch v1.6.0 --depth 1 https://github.com/AiTaste/go-work.git "$HOME/.local/share/go-work"
   test "$(git -C "$HOME/.local/share/go-work" rev-parse 'v1.6.0^{commit}')" = "$EXPECTED_SHA"
   git -C "$HOME/.local/share/go-work" checkout --detach "$EXPECTED_SHA"
@@ -88,7 +88,7 @@ Invoke `/go-work` in any Git or SVN repository. On the very first run, `go-work`
 - **收尾用你的语言**。审计明细留在第 4 表。任务完成或 `/go-work retro` 验证通过后，只看简短总结。只剩里程碑签收时，在当前会话回复即可签收归档。只有未完成的里程碑必须换会话，或下一任总控要继续处理进行中或未合入的任务时，才会给出 5–10 行接力提示。首行 `/go-work` 自动加载工作流程。
 - **快速合入**。仅修改文档、`AGENTS.md` 或 `devtools/` 下的独立辅助脚本，且业务运行代码和已有测试套件均无改动时，只运行新增或修改脚本的 `--self-test`，并检查受影响的文档、链接和契约。
 
-安装前，请从 GitHub Releases 或 `main` 分支的 README 获取 `v1.6.0` 的完整 40 位提交 SHA，导出为 `GO_WORK_SHA`。上方命令会在检出前核对它。
+上方安装命令已锁定并校验不可变 `v1.6.0` 发布提交 SHA `b1a785e369681e8ceb557f3373bbb9e2ff299af0`，检出前核对失败会自动中止。
 
 ## License
 
