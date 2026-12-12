@@ -304,6 +304,128 @@ class DiagnosticTests(unittest.TestCase):
                 self.assertEqual(runner._failure_kind(engine, {}, output), expected)
         self.assertEqual(runner._failure_kind('codex', {'timed_out': True}, {}), 'timeout')
 
+    def test_r3_kmp_linear_scaling_typed_codes_unicode_ndjson_oversized_and_envelopes(self):
+        import time
+        # P1-1: Repeated-prefix structured error must stay strictly linear O(N).
+        for n in (800, 3200):
+            prompt = server.CONTRACT + '\n' + 'x ' * n + 'z'
+            stdout = json.dumps({'error': 'x ' * n + 'y'})
+            t0 = time.monotonic()
+            self.assertEqual(runner._failure_kind('codex', {}, {'stdout': stdout}, prompt=prompt), 'cli-error')
+            self.assertLess(time.monotonic() - t0, 0.2)
+        # P1-2: Prompt tokenization executes once across 300 NDJSON records.
+        calls = [0]
+        orig_tok = runner._prompt_token_sequences
+        def count_tok(*a, **kw):
+            calls[0] += 1
+            return orig_tok(*a, **kw)
+        with mock.patch.object(runner, '_prompt_token_sequences', side_effect=count_tok):
+            nd = '\n'.join(json.dumps({'message': 'ok'}) for _ in range(300))
+            runner._failure_kind('codex', {}, {'stdout': nd, 'stderr': nd}, prompt='x ' * 800)
+        self.assertEqual(calls[0], 1)
+        # P1-3: Progress mode discards embedded JSON inside echoed multiline prompt.
+        json_prompt = server.CONTRACT + '\nCheck fixture:\n{"error":"401 Unauthorized"}\nEnd.'
+        for tail_err, expected in (('backend fault', 'cli-error'), ('failed to connect', 'network')):
+            obs = runner._SandboxObserver(lambda _: None)
+            obs((json_prompt + '\n' + tail_err + '\n').encode())
+            obs.finish_line()
+            self.assertEqual(runner._failure_kind('codex', {}, {'stdout': '', 'stderr': ''},
+                                                  prompt=json_prompt, observer=obs), expected)
+        # P1-4: Genuine structured auth preserved in progress, NDJSON, and prompt='http 401' cases.
+        p2 = 'No valid credentials found\nSecond instruction line.'
+        obs = runner._SandboxObserver(lambda _: None)
+        obs((json.dumps({'type': 'turn.failed', 'message': 'No valid credentials found'}) + '\n').encode())
+        obs.finish_line()
+        self.assertEqual(runner._failure_kind('codex', {}, {'stdout': '', 'stderr': ''}, prompt=p2, observer=obs), 'auth')
+        self.assertEqual(runner._failure_kind('codex', {}, {
+            'stdout': json.dumps({'type': 'error', 'message': 'backend: No valid credentials found today'}) + '\n'},
+            prompt=p2), 'auth')
+        self.assertEqual(runner._failure_kind('codex', {}, {
+            'stdout': json.dumps({'error': {'status_code': 401}})}, prompt='http 401'), 'auth')
+        # P1-5: Exit-zero failed envelopes discard partial output across all engines + Codex progress mode.
+        with tempfile.TemporaryDirectory() as td:
+            payload = json.dumps({'type': 'result', 'status': 'FAILED', 'result': 'PRIVATE_PARTIAL 401'})
+            for eng in ('claude', 'opencode', 'agy', 'deepseek'):
+                env = {'AI_BRIDGE_ALLOW_OPENCODE_APP_POLICY': '1', 'AI_BRIDGE_DEEPSEEK_READONLY_PROFILE': 'fx'}
+                with mock.patch.dict(os.environ, env), \
+                     mock.patch.object(runner, 'run_cli', return_value=({'ok': True, 'exit_code': 0},
+                                                                        {'stdout': payload, 'stderr': ''})):
+                    res = runner.run_engine(eng, 'q', td, 10)
+                    self.assertFalse(res['ok'], eng)
+                    self.assertEqual(res['answer'], '', eng)
+            def fake_exec(argv, *a, **kw):
+                Path(argv[argv.index('-o') + 1]).write_text('PRIVATE_PARTIAL')
+                kw['progress']((json.dumps({'type': 'turn.failed', 'error': {'code': 401}}) + '\n').encode())
+                return {'ok': True, 'exit_code': 0}, {'stdout': '', 'stderr': ''}
+            with mock.patch.object(runner, 'resolve_binary', return_value='/bin/true'), \
+                 mock.patch.object(runner, '_execute', side_effect=fake_exec):
+                res = runner.codex_exec('q', td, 10, progress=lambda _: None)
+                self.assertFalse(res['ok'])
+                self.assertEqual(res['answer'], '')
+                self.assertEqual(res['error_kind'], 'auth')
+        # P1-6: Bare numeric HTTP keys + field-order independence under 8 KiB messages.
+        for key in ('code', 'status', 'status_code', 'http_status'):
+            obs = runner._SandboxObserver(lambda _: None)
+            obs((json.dumps({key: 403}) + '\n').encode())
+            obs.finish_line()
+            self.assertEqual(runner._failure_kind('codex', {}, {'stdout': '', 'stderr': ''}, observer=obs), 'auth')
+        for ev in ({'type': 'turn.failed', 'code': 401, 'message': 'm' * 8192},
+                   {'type': 'turn.failed', 'message': 'm' * 8192, 'code': 401}):
+            obs = runner._SandboxObserver(lambda _: None)
+            obs((json.dumps(ev) + '\n').encode())
+            obs.finish_line()
+            self.assertEqual(runner._failure_kind('codex', {}, {'stdout': '', 'stderr': ''}, observer=obs), 'auth')
+        # P1-7: Chinese model-unavailable across newlines and JSON key order.
+        for inp, exp in (
+            ({'stderr': '模型不可用\nHTTP 403'}, 'model-unavailable'),
+            ({'stderr': '模型不可用\ntrace'}, 'model-unavailable'),
+            ({'stdout': '{"status":"FAILED","result":"模型不可用"}'}, 'model-unavailable'),
+            ({'stdout': '{"result":"模型不可用","status":"FAILED"}'}, 'model-unavailable'),
+        ):
+            self.assertEqual(runner._failure_kind('codex', {}, inp), exp)
+        # P1-8: Unicode U+2028/U+2029/U+0085 preserved inside JSON strings.
+        for sep in ('\u2028', '\u2029', '\u0085'):
+            raw = json.dumps({'type': 'text', 'text': f'a{sep}b'}, ensure_ascii=False)
+            txt, err = runner._parse_opencode_output(raw)
+            self.assertIsNone(err)
+            self.assertEqual(txt, f'a{sep}b')
+            nd = (json.dumps({'prompt': f'x{sep}401 Unauthorized', 'error': 'backend fault'}, ensure_ascii=False)
+                  + '\n' + json.dumps({'type': 'ping'}))
+            self.assertEqual(runner._failure_kind('codex', {}, {'stdout': nd}), 'cli-error')
+        # P1-9: Oversized (>64 KiB) nested / reordered / untyped sandbox_policy downgrade caught; item text safe.
+        pad = 'x' * 70000
+        for ev in (
+            {'padding': pad, 'sandbox_policy': {'type': 'danger-full-access'}, 'type': 'session.configured'},
+            {'sandbox_policy': {'type': 'danger-full-access'}, 'padding': pad},
+            {'type': 'session.configured', 'config': {'sandbox_policy': {'mode': 'danger-full-access'}}, 'padding': pad},
+        ):
+            obs = runner._SandboxObserver(lambda _: None)
+            raw = (json.dumps(ev) + '\n').encode()
+            for off in range(0, len(raw), 1009):
+                obs(raw[off:off + 1009])
+            obs.finish_line()
+            self.assertTrue(obs.detected)
+        safe_ev = {'type': 'item.completed', 'item': {'type': 'agent_message',
+                                                      'text': pad + ' "sandbox_policy": "danger-full-access"'}}
+        obs = runner._SandboxObserver(lambda _: None)
+        obs((json.dumps(safe_ev) + '\n').encode())
+        obs.finish_line()
+        self.assertFalse(obs.detected)
+        # P1-10: Benign negations, decimal duration, quoted echo, wrapped truncated contract.
+        self.assertEqual(runner._failure_kind('codex', {}, {'stderr': 'No credentials are required. Connection failed'}), 'network')
+        self.assertEqual(runner._failure_kind('codex', {}, {'stderr': 'backend fault after 401.2ms'}), 'cli-error')
+        self.assertEqual(runner._failure_kind('codex', {}, {'stderr': 'prompt: "Explain invalid credentials."\nbackend failure'},
+                                              prompt='Explain invalid credentials.'), 'cli-error')
+        self.assertEqual(runner._failure_kind('codex', {}, {'stderr': textwrap.fill(server.CONTRACT[:180], width=60) + '\nbackend failure'}),
+                         'cli-error')
+        # P2-1: UTF-8 encoded-byte budgets strictly respected on CJK inputs.
+        obs = runner._SandboxObserver(lambda _: None)
+        obs((json.dumps({'type': 'turn.failed', 'message': '中' * 8192}) + '\n').encode())
+        obs(('中' * 8192 + '\n').encode())
+        obs.finish_line()
+        self.assertLessEqual(len(obs.diagnostic_text().encode('utf-8')),
+                             obs.STRUCT_DIAG_LIMIT + obs.PLAIN_DIAG_LIMIT + 1)
+
 
 if __name__ == '__main__':
     unittest.main()

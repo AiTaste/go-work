@@ -462,6 +462,8 @@ class SkillConsistencyTests(unittest.TestCase):
         ws_props = {k.value: v for k, v in zip(tool_calls['workspace_status'].args[2].keys,
                                                tool_calls['workspace_status'].args[2].values)}
         self.assertEqual(set(ws_props), {'repo_path', 'lock_owner_token'})
+        ws_req = [elt.value for elt in tool_calls['workspace_status'].args[3].elts if isinstance(elt, ast.Constant)]
+        self.assertEqual(ws_req, ['repo_path'], 'lock_owner_token must remain optional on workspace_status')
         for cname in ('worktree_cleanup', 'codex_worktree_cleanup'):
             self.assertIn(cname, tool_calls)
             c_props = {k.value: v for k, v in zip(tool_calls[cname].args[2].keys,
@@ -471,6 +473,21 @@ class SkillConsistencyTests(unittest.TestCase):
             self.assertEqual(merged_call.args[0].value, 'boolean')
             kw = {item.arg: item.value.value for item in merged_call.keywords if isinstance(item.value, ast.Constant)}
             self.assertIs(kw.get('default'), False)
+        # Verify per-engine tool generation loop exposes all 7 standard engine tools (including review_start) for every engine.
+        engine_loop = next(
+            node for node in server_tree.body
+            if isinstance(node, ast.For) and isinstance(node.target, ast.Name) and node.target.id == '_engine'
+        )
+        self.assertIsInstance(engine_loop.iter, ast.Attribute)
+        self.assertEqual(engine_loop.iter.attr, 'ENGINES')
+        generated_suffixes = set()
+        for sub in ast.walk(engine_loop):
+            if (isinstance(sub, ast.Call) and isinstance(sub.func, ast.Name) and sub.func.id == 'tool'
+                    and sub.args and isinstance(sub.args[0], ast.BinOp) and isinstance(sub.args[0].op, ast.Add)
+                    and isinstance(sub.args[0].right, ast.Constant) and isinstance(sub.args[0].right.value, str)):
+                generated_suffixes.add(sub.args[0].right.value)
+        for suffix in ('_ask', '_review', '_review_start', '_task', '_task_start', '_task_status', '_task_cancel'):
+            self.assertIn(suffix, generated_suffixes, f'Missing generated engine tool suffix {suffix}')
         self.assertRegex(self.server_source, r"'serverInfo'\s*:\s*\{[^}]*'version'\s*:\s*'1\.6\.0'")
         self.assertIn("('worktree_cleanup', 'candidate_inspect', 'workspace_status')", self.server_source)
 
@@ -543,9 +560,7 @@ class SkillConsistencyTests(unittest.TestCase):
     def _verify_install_blocks_in_shells(self, install_blocks):
         """Exercise copyable install/upgrade blocks under bash and interactive zsh with inert stubs."""
         shells = [('bash', ['/bin/bash', '-c'])]
-        zsh = shutil.which('zsh')
-        if Path('/bin/zsh').exists():
-            self.assertIsNotNone(zsh, 'zsh exists at /bin/zsh but was not found on PATH')
+        zsh = '/bin/zsh' if Path('/bin/zsh').exists() else shutil.which('zsh')
         if zsh:
             shells.append(('zsh-interactive', [zsh, '-f', '-i', '-c']))
         good_sha = 'a' * 40
@@ -743,25 +758,47 @@ class SkillConsistencyTests(unittest.TestCase):
                            'human-only operations', "Above the prompt, give a one-line note in the user's language",
                            'why and where to paste it in a privileged session')
 
+    def _assert_exclusive_handoff_triggers(self, text):
+        rules = _flow(FENCE_RE.sub('', text)).casefold()
+        omit, marker, triggers = rules.partition('emit block 3 only when')
+        self.assertTrue(marker, 'Missing exclusive handoff conditions')
+        self.assertClauses(omit, 'silently omit block 3',
+                           'no active milestone — awaiting new goal',
+                           'a single-round task or /go-work retro completed cleanly',
+                           'only human milestone sign-off remains',
+                           'waiting for an external event',
+                           'save state to table 4', 'end block 1', 'completion note')
+        sentence = triggers.split('.', 1)[0]
+        self.assertRegex(
+            sentence,
+            r'^\s*(?:\(a\) )?an incomplete active milestone requires handoff to a fresh session '
+            r'\(call_cap, approaching context compaction, hard blocker or user stop\)|'
+            r'^\s*\(a\) an incomplete active milestone requires handoff to a fresh session due to '
+            r'call_cap, approaching context compaction, a hard blocker or a user stop, or '
+            r'\(b\) unmerged or active in-flight tracks remain for the next leader to continue$'
+        )
+        # Ensure exact two-clause exclusivity on BOTH SKILL.md and handoff-and-tables.md.
+        self.assertRegex(
+            sentence,
+            r'^(?:\s*an incomplete active milestone requires handoff to a fresh session '
+            r'\(call_cap, approaching context compaction, hard blocker or user stop\) or '
+            r'unmerged or active in-flight tracks remain for the next leader to continue|'
+            r'\s*\(a\) an incomplete active milestone requires handoff to a fresh session due to '
+            r'call_cap, approaching context compaction, a hard blocker or a user stop, or '
+            r'\(b\) unmerged or active in-flight tracks remain for the next leader to continue)$'
+        )
+
     def test_next_leader_handoff_boundaries(self):
         step = dict(_numbered(_body(self.skill, 'Step 5')))[3]
-        for name, text in (('Step 5', step),
-                           ('Block 3', _body(self.handoff, 'Block 3', 3))):
+        block = _body(self.handoff, 'Block 3', 3)
+        for name, text in (('Step 5', step), ('Block 3', block)):
             with self.subTest(document=name):
-                rules = _flow(FENCE_RE.sub('', text)).casefold()
-                omit, marker, triggers = rules.partition('emit block 3 only when')
-                self.assertTrue(marker, 'Missing exclusive handoff conditions')
-                self.assertClauses(omit, 'silently omit block 3',
-                                   'no active milestone — awaiting new goal',
-                                   'a single-round task or /go-work retro completed cleanly',
-                                   'only human milestone sign-off remains',
-                                   'waiting for an external event',
-                                   'save state to table 4', 'end block 1', 'completion note')
-                self.assertClauses(triggers, 'incomplete active milestone requires handoff',
-                                   'to a fresh session', 'call_cap', 'approaching context compaction',
-                                   'hard blocker', 'user stop', 'unmerged or active in-flight tracks',
-                                   'for the next leader to continue')
-                self.assertRegex(triggers, r'fresh session.*?\bor (?:\(b\) )?unmerged')
+                self._assert_exclusive_handoff_triggers(text)
+                mutated = text.replace('for the next Leader to continue.',
+                                       'for the next Leader to continue, or future follow-up ideas exist.')
+                self.assertNotEqual(mutated, text)
+                with self.assertRaises(AssertionError):
+                    self._assert_exclusive_handoff_triggers(mutated)
 
     def test_compact_delta_handoff_prompt(self):
         block = _body(self.handoff, 'Block 3', 3)
@@ -1062,20 +1099,46 @@ class SkillConsistencyTests(unittest.TestCase):
         self.assertEqual(proxy_in_code, expected_proxies)
         for proxy_var in expected_proxies:
             self.assertIn(f'`{proxy_var}`', reference)
+        # Behaviorally verify minimal_env forwards all 8 proxy variables without importing bridge into this process.
+        synth_env = {'PATH': '/usr/bin:/bin', 'HOME': str(Path.home()), 'PYTHONDONTWRITEBYTECODE': '1',
+                     'UNRELATED_SECRET': 'do-not-forward'}
+        for proxy_var in expected_proxies:
+            synth_env[proxy_var] = f'http://{proxy_var.lower()}.invalid:8080'
+        probe = subprocess.run(
+            [sys.executable, '-c',
+             'import json, sys; sys.path.insert(0, sys.argv[1]); import runner; '
+             'print(json.dumps(runner.minimal_env(0, engine="codex")))', str(BRIDGE_DIR)],
+            env=synth_env, stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True, timeout=15, check=True)
+        forwarded = json.loads(probe.stdout)
+        for proxy_var in expected_proxies:
+            self.assertEqual(forwarded.get(proxy_var), synth_env[proxy_var])
+        self.assertNotIn('UNRELATED_SECRET', forwarded)
         for generated in ('OPENCODE_CONFIG_CONTENT', 'DEEPSEEK_MODEL', 'DEEPSEEK_EFFORT'):
             self.assertIn(f"'{generated}'", self.runner_source)
             self.assertIn(f'`{generated}`', reference)
 
-    def test_bridge_readme_operator_and_boundary_clauses(self):
-        self.assertClauses(self.bridge, 'AI_BRIDGE_OPENCODE_OMIT_STANDALONE',
+    def _assert_bridge_operator_clauses(self, text):
+        self.assertClauses(text, 'AI_BRIDGE_OPENCODE_OMIT_STANDALONE',
                            'ai-bridge-watch --read-only', 'strictly zero-write',
+                           'Strictly zero-write / read-only inspection',
+                           'Default reconciling dashboard',
                            'opencode mcp add --global ai-codex --', "external_directory: 'deny'",
                            'fail closed', 'assume-unchanged', 'skip-worktree', 'resume_allowed_paths',
                            'incremental delta_files', 'immutable candidate-level allowed_paths',
                            'serverInfo.version', 'workspace_status(repo_path, lock_owner_token=...)',
                            'resume_scope_ok', 'review_truncated', 'review_full_chars', 'receipt_valid',
-                           'receipt_missing_fields', 'summary_truncated', 'snapshot_oids', 'snapshot_heads',
-                           'Upgrade prerequisite')
+                           'receipt_missing_fields', 'summary_truncated', 'receipt_truncated',
+                           'snapshot_oids', 'snapshot_heads',
+                           'Upgrade prerequisite', 'initial 1.5 release', 'lacks merged_only',
+                           'preserve unmerged work', 'restart')
+
+    def test_bridge_readme_operator_and_boundary_clauses(self):
+        self._assert_bridge_operator_clauses(self.bridge)
+        # Negative mutation: removing legacy upgrade recovery paragraph must fail the check.
+        stripped = re.sub(r'\*\*Upgrade prerequisite.*?\n\n', '\n\n', self.bridge, count=1, flags=re.S)
+        self.assertNotEqual(stripped, self.bridge)
+        with self.assertRaises(AssertionError):
+            self._assert_bridge_operator_clauses(stripped)
         overview = self.readmes['README.md']
         self.assertClauses(overview, 'Parallel work retains full isolation and high-risk work receives '
                            'independent second review', '并行任务保留完整隔离，高风险任务执行独立二审',

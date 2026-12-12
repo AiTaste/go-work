@@ -51,6 +51,7 @@ def safe_git_env():
         'GIT_CONFIG_GLOBAL': '/dev/null',
         'GIT_ATTR_NOSYSTEM': '1',
         'GIT_ALLOW_PROTOCOL': '',
+        'GIT_NO_REPLACE_OBJECTS': '1',
     }
     if 'TMPDIR' in os.environ:
         env['TMPDIR'] = os.environ['TMPDIR']
@@ -436,10 +437,10 @@ def path_in_allowed(rel_path, allowed_paths):
     return any(norm == rule or norm.startswith(rule + '/') for rule in allowed_paths)
 
 
-def _git_bytes(repo, args, timeout=30):
+def _git_bytes(repo, args, timeout=30, env=None):
     result = subprocess.run(['git', *git_config_args(repo), '-C', str(repo)] + list(args),
                             stdout=subprocess.PIPE, stderr=subprocess.PIPE,
-                            env=safe_git_env(), timeout=timeout)
+                            env=env if env is not None else safe_git_env(), timeout=timeout)
     if result.returncode:
         raise BridgeError('git ' + args[0] + ' failed (exit ' + str(result.returncode) + ')')
     return result.stdout
@@ -930,7 +931,7 @@ def _scope_id(allowed):
 
 
 def validate_snapshot_metadata(record):
-    """Validate snapshot ownership, chronological refs, OIDs, HEADs, canonical scope IDs, and scope history."""
+    """Validate snapshot ownership, contiguous chronological refs, OIDs, HEADs, canonical scope IDs, and resume_count."""
     refs = record.get('snapshot_refs', [])
     oids = record.get('snapshot_oids', {})
     heads = record.get('snapshot_heads', {})
@@ -940,6 +941,13 @@ def validate_snapshot_metadata(record):
             or not isinstance(heads, dict) or not isinstance(scopes_raw, dict)
             or not isinstance(table_raw, dict)):
         raise BridgeError('invalid snapshot metadata')
+    if 'snapshot_key' in record:
+        _snapshot_key(record)
+    resume_count = record.get('resume_count', 0)
+    if type(resume_count) is not int or resume_count < 0:
+        raise BridgeError('invalid resume_count in ownership manifest')
+    if resume_count != len(refs):
+        raise BridgeError('resume_count does not match snapshot history length')
     latest = record.get('latest_snapshot_ref')
     if not refs:
         if oids or heads or scopes_raw or table_raw or latest is not None or 'resume_allowed_paths' in record:
@@ -948,17 +956,15 @@ def validate_snapshot_metadata(record):
             _snapshot_key(record)
         return dict(refs=[], oids={}, heads={}, scopes={}, scope_ids={})
     prefix = SNAPSHOT_REF_PREFIX + _snapshot_key(record) + '/'
-    prev_seq = 0
-    for ref in refs:
+    for idx, ref in enumerate(refs, start=1):
         if not validate_snapshot_ref(ref).startswith(prefix):
             raise BridgeError('snapshot not owned by this worktree')
         seq_str = ref[len(prefix):]
         if not seq_str.isascii() or not seq_str.isdecimal():
             raise BridgeError('invalid snapshot sequence number')
         seq_num = int(seq_str)
-        if seq_num <= prev_seq:
-            raise BridgeError('snapshot refs must be strictly chronological')
-        prev_seq = seq_num
+        if seq_num != idx:
+            raise BridgeError('snapshot refs must form a contiguous chronological sequence starting at 1')
         oid = oids.get(ref)
         if not isinstance(oid, str) or not re.fullmatch('[0-9a-f]{40}', oid):
             raise BridgeError('missing or invalid snapshot OID in ownership manifest')
@@ -1035,8 +1041,22 @@ def snapshot_oid(record, ref):
     return oids[ref]
 
 
-def verify_snapshot_ref_oid(repo_or_wt, ref, expected_oid, expected_head=None, expected_scope_id=None, check_binding=False):
-    """Verify exact direct (unpeeled, non-symbolic) snapshot ref OID, commit type, and optional commit-message binding."""
+def _parse_snapshot_headers(body):
+    bound = {}
+    for line in body.splitlines():
+        if ': ' in line:
+            k, _, v = line.partition(': ')
+            if k in ('key', 'seq', 'prev', 'head', 'base', 'candidate-scope', 'scope', 'raw-manifest'):
+                if k in bound:
+                    raise BridgeError('duplicate snapshot metadata header')
+                bound[k] = v.strip()
+    return bound
+
+
+def verify_snapshot_ref_oid(repo_or_wt, ref, expected_oid, expected_head=None, expected_scope_id=None,
+                            check_binding=False, *, expected_key=None, expected_seq=None, expected_prev=None,
+                            expected_base=None, expected_candidate_scope_id=None):
+    """Verify exact direct (unpeeled, non-symbolic) snapshot ref OID, commit type, and immutable commit-message bindings."""
     validate_snapshot_ref(ref)
     _assert_not_symbolic_ref(repo_or_wt, ref)
     raw_oid = git(repo_or_wt, 'rev-parse', '--verify', '--end-of-options', ref)
@@ -1046,17 +1066,75 @@ def verify_snapshot_ref_oid(repo_or_wt, ref, expected_oid, expected_head=None, e
         raise BridgeError('snapshot ref does not point directly to a commit')
     if check_binding:
         body = git(repo_or_wt, 'show', '-s', '--format=%B', raw_oid)
-        bound = {}
-        for line in body.splitlines():
-            if line.startswith(('head: ', 'scope: ')):
-                k, _, v = line.partition(': ')
-                bound[k] = v.strip()
+        bound = _parse_snapshot_headers(body)
         if expected_head is not None and bound.get('head') != expected_head:
             raise BridgeError('snapshot HEAD binding mismatch')
         want_scope = expected_scope_id if expected_scope_id is not None else 'none'
         if bound.get('scope') != want_scope:
             raise BridgeError('snapshot scope binding mismatch')
+        if expected_key is not None and bound.get('key') != str(expected_key):
+            raise BridgeError('snapshot key binding mismatch')
+        if expected_seq is not None and bound.get('seq') != str(expected_seq):
+            raise BridgeError('snapshot sequence binding mismatch')
+        if expected_prev is not None:
+            if bound.get('prev') != expected_prev:
+                raise BridgeError('snapshot predecessor chain mismatch')
+        if expected_base is not None and bound.get('base') != expected_base:
+            raise BridgeError('snapshot base SHA binding mismatch')
+        if expected_candidate_scope_id is not None:
+            if bound.get('candidate-scope') != expected_candidate_scope_id:
+                raise BridgeError('snapshot candidate scope binding mismatch')
+        raw_blob = bound.get('raw-manifest')
+        if not raw_blob or not re.fullmatch('[0-9a-f]{40}', raw_blob):
+            raise BridgeError('snapshot missing raw-manifest binding')
+        if git(repo_or_wt, 'cat-file', '-t', raw_blob) != 'blob':
+            raise BridgeError('snapshot raw-manifest is not a blob')
+        tree_blob = git(repo_or_wt, 'rev-parse', '--verify', '--end-of-options', raw_oid + '^2:raw-manifest')
+        if tree_blob != raw_blob:
+            raise BridgeError('snapshot raw-manifest parent binding mismatch')
     return raw_oid
+
+
+def _owned_snapshot_refs_in_git(repo_or_wt, snap_key):
+    prefix = SNAPSHOT_REF_PREFIX + str(snap_key)
+    out = git(repo_or_wt, 'for-each-ref', '--format=%(refname)', prefix)
+    return [line for line in out.splitlines() if line]
+
+
+def verify_snapshot_history(repo_or_wt, record):
+    """Verify full snapshot ref inventory, predecessor chain, base/candidate-scope bindings, and raw manifests."""
+    meta = validate_snapshot_metadata(record)
+    if 'worktree_path' not in record and not meta['refs'] and 'snapshot_key' not in record:
+        key = _snapshot_key(dict(record, worktree_path=str(Path(repo_or_wt).resolve())))
+    else:
+        key = _snapshot_key(record)
+    actual_refs = _owned_snapshot_refs_in_git(repo_or_wt, key)
+    for actual_ref in actual_refs:
+        _assert_not_symbolic_ref(repo_or_wt, actual_ref)
+    if set(actual_refs) != set(meta['refs']):
+        raise BridgeError('snapshot ref inventory mismatch (omitted or unexpected snapshot ref)')
+    refs = meta['refs']
+    if not refs:
+        return meta
+    prior_allowed = normalize_allowed_paths(record.get('allowed_paths'))
+    cand_sid = _scope_id(prior_allowed) if prior_allowed is not None else 'none'
+    base_sha = record.get('base_sha')
+    oids, heads, scope_ids = meta['oids'], meta['heads'], meta['scope_ids']
+    prev_oid = 'none'
+    for idx, ref in enumerate(refs, start=1):
+        verify_snapshot_ref_oid(
+            repo_or_wt, ref, oids[ref],
+            expected_head=heads[ref],
+            expected_scope_id=scope_ids[ref],
+            expected_key=key,
+            expected_seq=idx,
+            expected_prev=prev_oid,
+            expected_base=base_sha,
+            expected_candidate_scope_id=cand_sid,
+            check_binding=True,
+        )
+        prev_oid = oids[ref]
+    return meta
 
 
 def _cleanup_snapshots(repo, record):
@@ -1088,9 +1166,141 @@ def remove_snapshot_ref(repo_root, ref, expected_oid=None):
     git(repo_root, 'update-ref', '--no-deref', '-d', ref, *([expected_oid] if expected_oid else []))
 
 
+def _raw_worktree_manifest(path):
+    """Compute exact raw working-file fingerprints independent of Git CRLF/text/filter normalization."""
+    root = Path(git(path, 'rev-parse', '--show-toplevel'))
+    _assert_clean_index_flags(root)
+    _assert_no_unsupported_gitlinks(root, 'HEAD')
+    tracked = {p for p in _git_bytes(root, ['ls-files', '-z']).split(b'\x00') if p}
+    untracked = {p for p in _git_bytes(root, ['ls-files', '--others', '--exclude-standard', '-z']).split(b'\x00') if p}
+    all_paths = sorted(tracked | untracked)
+    manifest = {}
+    budget = 0
+    for rel in all_paths:
+        rel_str = os.fsdecode(rel)
+        if rel_str.startswith('/') or '\x00' in rel_str:
+            raise BridgeError('invalid path returned by git during raw manifest scan')
+        parts = [p for p in rel_str.split('/') if p]
+        if not parts or any(p in ('.', '..') for p in parts):
+            raise BridgeError('unsafe path traversal during raw manifest scan')
+        dfd = _open_untracked_parent_dir(root, parts[:-1], allow_missing=(rel in tracked))
+        if dfd is None:
+            manifest[rel] = 'missing'
+            continue
+        try:
+            leaf = parts[-1]
+            try:
+                st = os.lstat(leaf, dir_fd=dfd)
+            except (FileNotFoundError, NotADirectoryError):
+                manifest[rel] = 'missing'
+                continue
+            if stat.S_ISDIR(st.st_mode):
+                flags = os.O_RDONLY | getattr(os, 'O_DIRECTORY', 0) | os.O_NOFOLLOW
+                sub_fd = os.open(leaf, flags, dir_fd=dfd)
+                try:
+                    try:
+                        os.lstat(b'.git', dir_fd=sub_fd)
+                    except FileNotFoundError:
+                        pass
+                    else:
+                        raise BridgeError('nested git repository unsupported')
+                finally:
+                    os.close(sub_fd)
+                manifest[rel] = 'dir'
+            elif stat.S_ISLNK(st.st_mode):
+                target = os.fsencode(os.readlink(leaf, dir_fd=dfd))
+                budget += len(target)
+                if budget > MAX_DIGEST_BYTES:
+                    raise BridgeError('candidate exceeds maximum digest size limit')
+                manifest[rel] = 'symlink:' + hashlib.sha256(target).hexdigest()
+            elif stat.S_ISREG(st.st_mode):
+                fd = os.open(leaf, os.O_RDONLY | os.O_NOFOLLOW | getattr(os, 'O_NONBLOCK', 0), dir_fd=dfd)
+                try:
+                    fst = os.fstat(fd)
+                    if not stat.S_ISREG(fst.st_mode):
+                        manifest[rel] = 'special:' + oct(fst.st_mode)
+                        continue
+                    if fst.st_size > MAX_DIGEST_BYTES - budget:
+                        raise BridgeError('candidate exceeds maximum digest size limit')
+                    h = hashlib.sha256()
+                    while True:
+                        chunk = os.read(fd, 65536)
+                        if not chunk:
+                            break
+                        budget += len(chunk)
+                        if budget > MAX_DIGEST_BYTES:
+                            raise BridgeError('candidate exceeds maximum digest size limit')
+                        h.update(chunk)
+                    exec_bit = '1' if fst.st_mode & 0o111 else '0'
+                    manifest[rel] = 'file:' + exec_bit + ':' + h.hexdigest()
+                finally:
+                    os.close(fd)
+            else:
+                manifest[rel] = 'special:' + oct(st.st_mode)
+        except OSError as exc:
+            raise BridgeError('path changed or inaccessible during raw manifest scan') from exc
+        finally:
+            os.close(dfd)
+    return manifest
+
+
+def _serialize_raw_manifest(manifest):
+    return ('\n'.join(f'{p.hex()} {fp}' for p, fp in sorted(manifest.items())) + ('\n' if manifest else '')).encode('ascii')
+
+
+def _parse_raw_manifest(raw_bytes):
+    manifest = {}
+    for line in raw_bytes.decode('ascii').splitlines():
+        if not line:
+            continue
+        hex_p, sep, fp = line.partition(' ')
+        if not sep or not hex_p or not fp:
+            raise BridgeError('corrupt raw snapshot manifest')
+        try:
+            rel = bytes.fromhex(hex_p)
+        except ValueError as exc:
+            raise BridgeError('corrupt raw snapshot manifest path') from exc
+        manifest[rel] = fp
+    return manifest
+
+
+def _snapshot_raw_manifest(repo_or_wt, commit_sha):
+    body = git(repo_or_wt, 'show', '-s', '--format=%B', commit_sha)
+    bound = _parse_snapshot_headers(body)
+    raw_blob = bound.get('raw-manifest')
+    if not raw_blob or not re.fullmatch('[0-9a-f]{40}', raw_blob):
+        raise BridgeError('snapshot missing raw-manifest binding')
+    tree_blob = git(repo_or_wt, 'rev-parse', '--verify', '--end-of-options', commit_sha + '^2:raw-manifest')
+    if tree_blob != raw_blob:
+        raise BridgeError('snapshot raw-manifest parent binding mismatch')
+    raw_bytes = _git_bytes(repo_or_wt, ['cat-file', 'blob', raw_blob])
+    return _parse_raw_manifest(raw_bytes)
+
+
+def _diff_raw_manifests(a, b):
+    changed = set()
+    for rel in set(a) | set(b):
+        if a.get(rel) != b.get(rel):
+            changed.add(rel)
+    return changed
+
+
+def _repo_objects_dir(path):
+    common = Path(git(path, 'rev-parse', '--git-common-dir'))
+    if not common.is_absolute():
+        common = (Path(path) / common).resolve()
+    obj = common / 'objects'
+    if obj.is_dir():
+        return obj
+    fallback = Path(git(path, 'rev-parse', '--git-path', 'objects'))
+    if not fallback.is_absolute():
+        fallback = (Path(path) / fallback).resolve()
+    return fallback
+
+
 @contextlib.contextmanager
-def _snapshot_tree(path):
-    """Snapshot working bytes with a disposable index; never modify HEAD or the real index."""
+def _snapshot_tree_env(path, *, read_only=False):
+    """Snapshot working tree with a disposable index (and disposable object DB when read_only=True)."""
     path = Path(git(path, 'rev-parse', '--show-toplevel'))
     _assert_clean_index_flags(path)
     _assert_no_unsupported_gitlinks(path, 'HEAD')
@@ -1100,8 +1310,14 @@ def _snapshot_tree(path):
         elif '.git' in dirs or '.git' in files:
             raise BridgeError('nested .git directory/file is unsupported')
     tracked = _git_bytes(path, ['ls-files', '-z']).split(b'\x00')
+    real_obj = _repo_objects_dir(path) if read_only else None
     with tempfile.TemporaryDirectory(prefix='ai-bridge-index-') as tmp:
         env = dict(safe_git_env(), GIT_INDEX_FILE=str(Path(tmp) / 'index'), GIT_LITERAL_PATHSPECS='1')
+        if read_only:
+            tmp_obj = Path(tmp) / 'objects'
+            tmp_obj.mkdir(mode=0o700)
+            env['GIT_OBJECT_DIRECTORY'] = str(tmp_obj)
+            env['GIT_ALTERNATE_OBJECT_DIRECTORIES'] = str(real_obj)
 
         def index_git(*args):
             proc = subprocess.run(['git', *git_config_args(path), '-C', str(path), *args],
@@ -1111,15 +1327,23 @@ def _snapshot_tree(path):
             return proc.stdout.decode('ascii').strip()
 
         index_git('read-tree', 'HEAD')
-        index_git('-c', 'core.fileMode=true', 'add', '-A', '--', '.')
+        index_git('-c', 'core.fileMode=true', '-c', 'core.autocrlf=false', '-c', 'core.safecrlf=false', 'add', '-A', '--', '.')
         # Include staged additions that are ignored by the ordinary add -A above.
         # Bound argv size while preserving arbitrary filesystem path bytes.
         for offset in range(0, len(tracked), 100):
             paths = [os.fsdecode(p) for p in tracked[offset:offset + 100]
                      if p and os.path.lexists(os.path.join(str(path), os.fsdecode(p)))]
             if paths:
-                index_git('-c', 'core.fileMode=true', 'add', '-f', '--', *paths)
-        yield index_git('write-tree')
+                index_git('-c', 'core.fileMode=true', '-c', 'core.autocrlf=false', '-c', 'core.safecrlf=false',
+                          'add', '-f', '--', *paths)
+        yield index_git('write-tree'), env
+
+
+@contextlib.contextmanager
+def _snapshot_tree(path):
+    """Snapshot working bytes with a disposable index; never modify HEAD or the real index."""
+    with _snapshot_tree_env(path, read_only=False) as (tree, _):
+        yield tree
 
 
 def _index_tree(worktree_path):
@@ -1145,7 +1369,8 @@ def _index_tree(worktree_path):
         return proc.stdout.strip()
 
 
-def capture_snapshot(repo_root, worktree_path, snap_key, seq, scope_id=None):
+def capture_snapshot(repo_root, worktree_path, snap_key, seq, scope_id=None, *,
+                     prev_oid=None, base_sha=None, candidate_scope_id=None):
     ref = validate_snapshot_ref(SNAPSHOT_REF_PREFIX + str(snap_key) + '/' + str(seq))
     _assert_not_symbolic_ref(repo_root, ref)
     head_sha = git(worktree_path, 'rev-parse', '--verify', 'HEAD')
@@ -1159,11 +1384,41 @@ def capture_snapshot(repo_root, worktree_path, snap_key, seq, scope_id=None):
     if idx_proc.returncode:
         raise BridgeError('snapshot index commit failed')
     idx_oid = idx_proc.stdout.strip()
-    snap_msg = f'AI Bridge snapshot\nhead: {head_sha}\nscope: {scope_id if scope_id is not None else "none"}'
+    raw_bytes = _serialize_raw_manifest(_raw_worktree_manifest(worktree_path))
+    blob_proc = subprocess.run(['git', *git_config_args(worktree_path), '-C', str(worktree_path),
+                                'hash-object', '-w', '--stdin'],
+                               input=raw_bytes, env=env, stdout=subprocess.PIPE, stderr=subprocess.PIPE, timeout=30)
+    if blob_proc.returncode:
+        raise BridgeError('snapshot raw manifest blob failed')
+    raw_blob_oid = blob_proc.stdout.decode('ascii').strip()
+    mktree_proc = subprocess.run(['git', *git_config_args(worktree_path), '-C', str(worktree_path), 'mktree'],
+                                 input=f'100644 blob {raw_blob_oid}\traw-manifest\n'.encode('ascii'),
+                                 env=env, stdout=subprocess.PIPE, stderr=subprocess.PIPE, timeout=30)
+    if mktree_proc.returncode:
+        raise BridgeError('snapshot raw manifest tree failed')
+    raw_tree_oid = mktree_proc.stdout.decode('ascii').strip()
+    raw_commit_proc = subprocess.run(['git', *git_config_args(worktree_path), '-C', str(worktree_path),
+                                      '-c', 'commit.gpgsign=false', 'commit-tree', raw_tree_oid,
+                                      '-m', 'AI Bridge raw manifest snapshot'],
+                                     env=env, stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True, timeout=30)
+    if raw_commit_proc.returncode:
+        raise BridgeError('snapshot raw manifest commit failed')
+    raw_commit_oid = raw_commit_proc.stdout.strip()
+    snap_msg = '\n'.join([
+        'AI Bridge snapshot',
+        f'key: {snap_key}',
+        f'seq: {seq}',
+        f'prev: {prev_oid if prev_oid is not None else "none"}',
+        f'head: {head_sha}',
+        f'base: {base_sha if base_sha is not None else "none"}',
+        f'candidate-scope: {candidate_scope_id if candidate_scope_id is not None else "none"}',
+        f'scope: {scope_id if scope_id is not None else "none"}',
+        f'raw-manifest: {raw_blob_oid}',
+    ])
     with _snapshot_tree(worktree_path) as tree:
         proc = subprocess.run(['git', *git_config_args(worktree_path), '-C', str(worktree_path),
                                '-c', 'commit.gpgsign=false', 'commit-tree', tree, '-p', idx_oid,
-                               '-m', snap_msg],
+                               '-p', raw_commit_oid, '-m', snap_msg],
                               env=env, stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True, timeout=30)
         if proc.returncode:
             raise BridgeError('snapshot commit failed')
@@ -1219,12 +1474,16 @@ def prepare_resume(repo_path, worktree_path, expected_digest, allowed_paths=None
         if allowed is not None and any(not path_in_allowed(p, prior_allowed) for p in allowed):
             raise BridgeError('allowed_paths cannot widen on resume')
     sid = _scope_id(allowed) if allowed is not None else None
-    meta = validate_snapshot_metadata(record)
+    cand_sid = _scope_id(prior_allowed) if prior_allowed is not None else None
+    meta = verify_snapshot_history(repo, record)
     table = dict(record.get('scope_table', {}))
     scopes = dict(record.get('snapshot_scopes', {}))
-    seq = record.get('resume_count', 0) + 1
+    seq = len(meta['refs']) + 1
+    prev_oid = meta['oids'][meta['refs'][-1]] if meta['refs'] else None
     key = _snapshot_key(record)
-    snap = capture_snapshot(repo, path, key, seq, scope_id=sid)
+    snap = capture_snapshot(repo, path, key, seq, scope_id=sid,
+                            prev_oid=prev_oid, base_sha=record['base_sha'],
+                            candidate_scope_id=cand_sid)
     ref = snap['snapshot_ref']
     try:
         if allowed is not None:
@@ -1261,6 +1520,8 @@ def rollback_resume_snapshot(repo_root, worktree_path, snapshot_ref):
     meta = validate_snapshot_metadata(record)
     if snapshot_ref not in meta['oids']:
         raise BridgeError('snapshot not owned by this worktree')
+    if not meta['refs'] or meta['refs'][-1] != snapshot_ref:
+        raise BridgeError('only the latest unstarted snapshot may be rolled back')
     expected = meta['oids'][snapshot_ref]
     verify_snapshot_ref_oid(repo_root, snapshot_ref, expected)
     remove_snapshot_ref(repo_root, snapshot_ref, expected)
@@ -1279,6 +1540,7 @@ def rollback_resume_snapshot(repo_root, worktree_path, snapshot_ref):
     record['snapshot_scopes'] = new_scopes
     record['scope_table'] = new_table
     record['latest_snapshot_ref'] = new_refs[-1] if new_refs else None
+    record['resume_count'] = len(new_refs)
     record.pop('resume_allowed_paths', None)
     if new_refs:
         latest_scope = meta['scopes'][new_refs[-1]]
@@ -1306,13 +1568,16 @@ def _committed_delta_bytes(repo_or_wt, pre_head, cur_head):
 
 
 def delta_between_snapshots_bytes(repo_or_wt, sha_a, head_a, sha_b, head_b):
-    """Exact changed path bytes between two snapshots across working tree, index, and committed HEAD."""
+    """Exact changed path bytes between two snapshots across Git trees, index, HEAD, and raw working bytes."""
     idx_a = _snapshot_index_parent(repo_or_wt, sha_a)
     idx_b = _snapshot_index_parent(repo_or_wt, sha_b)
     work_raw = _git_bytes(repo_or_wt, ['diff-tree', '-r', '--name-only', '--no-commit-id', '-z', sha_a, sha_b, '--'])
     idx_raw = _git_bytes(repo_or_wt, ['diff-tree', '-r', '--name-only', '--no-commit-id', '-z', idx_a, idx_b, '--'])
     head_raw = _committed_delta_bytes(repo_or_wt, head_a, head_b)
-    return sorted({p for p in (work_raw + b'\x00' + idx_raw + b'\x00' + head_raw).split(b'\x00') if p})
+    raw_changed = _diff_raw_manifests(_snapshot_raw_manifest(repo_or_wt, sha_a), _snapshot_raw_manifest(repo_or_wt, sha_b))
+    changed = {p for p in (work_raw + b'\x00' + idx_raw + b'\x00' + head_raw).split(b'\x00') if p}
+    changed.update(raw_changed)
+    return sorted(changed)
 
 
 def _delta_files_bytes(worktree_path, snapshot_ref, expected_oid=None, pre_head=None):
@@ -1325,13 +1590,16 @@ def _delta_files_bytes(worktree_path, snapshot_ref, expected_oid=None, pre_head=
     if git(worktree_path, 'cat-file', '-t', sha) != 'commit':
         raise BridgeError('snapshot ref does not point directly to a commit')
     idx_parent = _snapshot_index_parent(worktree_path, sha)
-    with _snapshot_tree(worktree_path) as tree:
-        work_raw = _git_bytes(worktree_path, ['diff-tree', '-r', '--name-only', '--no-commit-id', '-z', sha, tree, '--'])
+    with _snapshot_tree_env(worktree_path, read_only=True) as (tree, tree_env):
+        work_raw = _git_bytes(worktree_path, ['diff-tree', '-r', '--name-only', '--no-commit-id', '-z', sha, tree, '--'],
+                              env=tree_env)
     idx_raw = _git_bytes(worktree_path, ['diff-index', '--cached', '--name-only', '-z', idx_parent, '--'])
     cur_head = git(worktree_path, 'rev-parse', '--verify', 'HEAD') if pre_head else None
     head_raw = _committed_delta_bytes(worktree_path, pre_head, cur_head) if pre_head else b''
-    names = sorted({p for p in (work_raw + b'\x00' + idx_raw + b'\x00' + head_raw).split(b'\x00') if p})
-    return sha, names
+    raw_changed = _diff_raw_manifests(_snapshot_raw_manifest(worktree_path, sha), _raw_worktree_manifest(worktree_path))
+    names = {p for p in (work_raw + b'\x00' + idx_raw + b'\x00' + head_raw).split(b'\x00') if p}
+    names.update(raw_changed)
+    return sha, sorted(names)
 
 
 def delta_files(worktree_path, snapshot_ref, limit=200, allowed_paths=None, expected_oid=None, pre_head=None):
@@ -1502,6 +1770,18 @@ def begin_run(worktree_path):
     record['status'] = 'running'
     record.pop('unsettled_pgid', None)
     _write_manifest(mp, record)
+
+
+def clear_run_pgid(worktree_path):
+    """Invalidate any prior process-group ID before spawning a new child while keeping manifest 'in_use'."""
+    path = Path(worktree_path).resolve()
+    mp = manifest_path(path)
+    if not mp.exists() or mp.is_symlink():
+        raise BridgeError('no ownership manifest; refusing to spawn subprocess')
+    record = json.loads(mp.read_text())
+    if record.get('state') in ('in_use', 'unsettled'):
+        record.pop('unsettled_pgid', None)
+        _write_manifest(mp, record)
 
 
 def record_run_pgid(worktree_path, pgid):

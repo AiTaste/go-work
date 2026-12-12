@@ -105,6 +105,7 @@ TOOLS = [
     tool('workspace_status', 'Check repository jobs, owned worktrees and the landing lock without changing state.',
          {'repo_path': PATH_PROP,
           'lock_owner_token': prop('string', minLength=1, maxLength=256,
+                                   pattern=r'^[A-Za-z0-9._:@/+=-]{1,256}$',
                                    description='Optional owner token for verifying an already-held landing lock during under-lock recheck')},
          ['repo_path'], readonly=True),
     tool('candidate_inspect', 'Inspect an owned, idle candidate without launching an engine.',
@@ -289,17 +290,18 @@ def validate(spec, values):
 
 
 def review(engine, a, cancel):
-    owned = worktree.owned_worktree_paths(a['cwd'])
-    if owned:
-        with contextlib.ExitStack() as leases:
-            for wt in owned:
-                leases.enter_context(worktree.hold_lease(wt, exclusive=False, nonblocking=True))
-            if worktree.owned_worktree_paths(a['cwd']) != owned:
-                raise runner.BridgeError('worktree ownership changed before review')
-            worktree._assert_owned_manifests_idle(owned)
-            jobs._assert_no_conflicting_writer(owned)
-            return jobs.run_review(jobs.prepare_review(engine, a), CONTRACT, cancel=cancel)
-    return jobs.run_review(jobs.prepare_review(engine, a), CONTRACT, cancel=cancel)
+    with jobs.active_sync_review(a['cwd'], engine):
+        owned = worktree.owned_worktree_paths(a['cwd'])
+        if owned:
+            with contextlib.ExitStack() as leases:
+                for wt in owned:
+                    leases.enter_context(worktree.hold_lease(wt, exclusive=False, nonblocking=True))
+                if worktree.owned_worktree_paths(a['cwd']) != owned:
+                    raise runner.BridgeError('worktree ownership changed before review')
+                worktree._assert_owned_manifests_idle(owned)
+                jobs._assert_no_conflicting_writer(owned)
+                return jobs.run_review(jobs.prepare_review(engine, a), CONTRACT, cancel=cancel)
+        return jobs.run_review(jobs.prepare_review(engine, a), CONTRACT, cancel=cancel)
 
 
 def execute(name, a, cancel=None):

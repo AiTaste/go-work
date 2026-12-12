@@ -1412,6 +1412,62 @@ class ResumeScopeTests(Fixture):
         self.assertIn('original.txt', rebuilt['delta_out_of_scope_files'])
         self.assertGreaterEqual(rebuilt['delta_out_of_scope_count'], 1)
 
+    def test_r3_snapshot_history_raw_bytes_replace_objects_and_readonly_inspect(self):
+        repo, git, rec, path = self.candidate(['a.py', 'b.py'])
+        (path / 'a.py').write_bytes(b'edit\n')
+        (path / 'b.py').write_bytes(b'ok\n')
+        git('config', 'core.autocrlf', 'true')
+        snap1 = self.resumed(rec, allowed_paths=['b.py'])
+        # Changing raw CRLF bytes on out-of-scope file under core.autocrlf=true MUST be caught.
+        (path / 'a.py').write_bytes(b'edit\r\n')
+        insp = jobs.inspect_candidate(dict(repo_path=str(repo), worktree_path=str(path)))
+        self.assertFalse(insp['resume_scope_ok'])
+        self.assertIn('a.py', insp['delta_out_of_scope_files'])
+        # Read-only candidate_inspect and delta_files MUST write zero objects into .git/objects.
+        obj_dir = repo / '.git' / 'objects'
+        def object_inventory():
+            return sorted(str(p.relative_to(obj_dir)) for p in obj_dir.rglob('*') if p.is_file())
+        (path / 'untracked_inspect_probe.txt').write_text('do not persist object\n')
+        before_objs = object_inventory()
+        jobs.inspect_candidate(dict(repo_path=str(repo), worktree_path=str(path)))
+        worktree.delta_files(path, snap1['snapshot_ref'])
+        self.assertEqual(object_inventory(), before_objs)
+        (path / 'untracked_inspect_probe.txt').unlink()
+        # Git replace objects must be ignored via GIT_NO_REPLACE_OBJECTS=1.
+        fake_oid = subprocess.run(
+            ['git', '-C', str(repo), 'commit-tree', git('rev-parse', snap1['snapshot_sha'] + '^{tree}'),
+             '-m', 'AI Bridge snapshot\nhead: ' + '0' * 40 + '\nscope: none'],
+            check=True, stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True).stdout.strip()
+        git('update-ref', 'refs/replace/' + snap1['snapshot_sha'], fake_oid)
+        self.addCleanup(lambda: subprocess.run(['git', '-C', str(repo), 'update-ref', '-d',
+                                                'refs/replace/' + snap1['snapshot_sha']],
+                                               stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL))
+        worktree.verify_snapshot_history(str(path), json.loads(worktree.manifest_path(path).read_text()))
+        git('update-ref', '-d', 'refs/replace/' + snap1['snapshot_sha'])
+        # Restore a.py, perform unrestricted resume 2, then verify omitted history & stripped allowed_paths fail closed.
+        (path / 'a.py').write_bytes(b'edit\n')
+        snap2 = self.resumed(rec)
+        orig_m = json.loads(worktree.manifest_path(path).read_text())
+        omit_first = dict(orig_m, snapshot_refs=[snap2['snapshot_ref']],
+                          snapshot_oids={snap2['snapshot_ref']: snap2['snapshot_sha']},
+                          snapshot_heads={snap2['snapshot_ref']: snap2['snapshot_head']},
+                          snapshot_scopes={snap2['snapshot_ref']: None}, scope_table={}, resume_count=1)
+        omit_first.pop('resume_allowed_paths', None)
+        empty_pos = dict(orig_m, snapshot_refs=[], snapshot_oids={}, snapshot_heads={},
+                         snapshot_scopes={}, scope_table={}, latest_snapshot_ref=None, resume_count=1)
+        empty_pos.pop('resume_allowed_paths', None)
+        stripped_allowed = {k: v for k, v in orig_m.items() if k != 'allowed_paths'}
+        for label, bad_m in (('omit-first', omit_first), ('empty-positive', empty_pos), ('strip-allowed', stripped_allowed)):
+            with self.subTest(case=label), self.assertRaises(runner.BridgeError):
+                worktree.verify_snapshot_history(str(path), bad_m)
+        # Tampering prior snapshot binding must also block prepare_resume before capturing any new ref.
+        worktree._write_manifest(worktree.manifest_path(path), stripped_allowed)
+        with mock.patch.object(worktree, 'capture_snapshot', side_effect=AssertionError('must verify before capture')):
+            with self.assertRaises(runner.BridgeError):
+                worktree.prepare_resume(str(repo), str(path),
+                                        worktree.candidate_digest(path, 'base', rec['base_sha'])['candidate_digest'])
+        worktree._write_manifest(worktree.manifest_path(path), orig_m)
+
 
 class ReceiptAndManifestTests(Fixture):
     def test_status_and_finish_read_receipt_pair_under_one_lock(self):

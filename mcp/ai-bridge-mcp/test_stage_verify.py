@@ -329,6 +329,52 @@ class WorkspaceStatusTests(_Fixture):
         payload = json.loads(replies[1]['result']['content'][0]['text'])
         self.assertEqual(payload['state'], 'idle')
 
+    def test_r3_workspace_aliases_sync_review_receipt_pairs_and_strict_tokens(self):
+        repo, _ = self.repo()
+        # Case-insensitive filesystem alias check (when OS treats repo and REPO as samefile).
+        alt_case = repo.parent / repo.name.upper()
+        if alt_case != repo and alt_case.exists() and os.path.samefile(repo, alt_case):
+            self.receipt(mode='review', repo_path=None, worktree_path='', cwd=str(alt_case))
+            ws = self.status(repo)
+            self.assertEqual(ws['state'], 'busy')
+            self.assertIn(self.jid, ws['active_jobs'])
+            jobs.job_path(self.jid).unlink()
+        # Synchronous review must be visible to workspace_status while executing.
+        observed = []
+        def fake_run_review(ctx, contract, **kw):
+            observed.append(self.status(repo))
+            return dict(ok=True, review='GO')
+        with mock.patch.object(jobs, 'run_review', side_effect=fake_run_review):
+            server.review('codex', dict(cwd=str(repo)), None)
+        self.assertEqual(len(observed), 1)
+        self.assertEqual(observed[0]['state'], 'busy')
+        self.assertTrue(observed[0]['active_jobs'])
+        self.assertEqual(self.status(repo)['state'], 'idle')
+        # Contradictory terminal receipt pairs and dangling recent.json must report unknown (and unverified in view).
+        for jst, term, okv in (('done', 'failed', True), ('done', 'cancelled', True), ('timed_out', 'unsettled', False)):
+            with self.subTest(job=jst, term=term, ok=okv):
+                self.receipt(repo_path=str(repo), worktree_path=str(repo), status=jst, phase=jst)
+                jobs.atomic(jobs.job_path(self.jid).with_suffix('.result.json'),
+                            dict(ok=okv, terminal_status=term))
+                self.assertEqual(self.status(repo)['state'], 'unknown')
+                if jst == 'done':
+                    v = jobs.view(jobs.load(self.jid))
+                    self.assertFalse(v['ok'])
+                    self.assertTrue(v.get('result_unverified'))
+                jobs.job_path(self.jid).unlink()
+                jobs.job_path(self.jid).with_suffix('.result.json').unlink()
+        jobs.record_recent('d' * 32)
+        self.assertEqual(self.status(repo)['state'], 'unknown')
+        (runner.STATE / 'jobs' / 'recent.json').unlink()
+        # Lock token grammar must reject leading/trailing whitespace at both request and owner-file boundaries.
+        slug = hashlib.sha256(b'main').hexdigest()
+        lock = repo / 'local' / 'locks' / ('landing-' + slug + '.lock')
+        lock.mkdir(parents=True)
+        (lock / 'owner').write_text('owner_token= session-A\n')
+        self.assertEqual(server.execute('workspace_status', dict(repo_path=str(repo), lock_owner_token='session-A'))['state'], 'busy')
+        with self.assertRaises(runner.BridgeError):
+            server.execute('workspace_status', dict(repo_path=str(repo), lock_owner_token=' session-A'))
+
 
 class StageVerifyTests(_Fixture):
     def test_progress_add_dir_gating_for_both_sandboxed_engines(self):
@@ -1041,8 +1087,76 @@ class StageVerifyTests(_Fixture):
         compacted_huge = jobs.compact_result(dict(ok=True, summary=huge_receipt, **jobs.parse_host_receipt(huge_receipt)))
         self.assertTrue(compacted_huge['summary_truncated'])
         self.assertFalse(compacted_huge['receipt_valid'])
+        self.assertTrue(compacted_huge.get('receipt_truncated'))
         self.assertEqual(compacted_huge['receipt_fields_present'],
                          jobs.parse_host_receipt(compacted_huge['summary'])['receipt_fields_present'])
+        # R3-1A-P1-01 & R3-2-P1-02/03: compaction cannot flip blocked->landed; 7900-char & fenced preamble stay valid.
+        blocked_lines = ['landing_status: blocked', 'notes: previous landing_status: landed'] + [
+            f'{f}: ' + ('v' * 504) for f in server.RECEIPT_FIELDS if f != 'landing_status']
+        r7880 = '\n'.join(blocked_lines)
+        c7880 = jobs.compact_result(dict(ok=True, summary=('pre ' * 200) + '\n\n' + r7880,
+                                         **jobs.parse_host_receipt(r7880)))
+        self.assertTrue(c7880['receipt_valid'])
+        self.assertEqual(jobs._parse_host_receipt_detail(c7880['summary'])[1]['landing_status'], 'blocked')
+        fenced_pre = '```text\n' + ('a' * 5000) + '\n```\n\n' + ('b' * 5000) + '\n\n' + full
+        cfp = jobs.compact_result(dict(ok=True, summary=fenced_pre, **jobs.parse_host_receipt(fenced_pre)))
+        self.assertTrue(cfp['receipt_valid'])
+        self.assertEqual(cfp['receipt_fields_present'], 16)
+        # Strict grammar rejects list-indented fences, colon prose splits, malformed lines, extra conflicts, and ':'.
+        indented_list = '-   ```text\n' + '\n'.join('    ' + ln for ln in full.splitlines())
+        split_colon = '\n'.join(lines[:8]) + '\nIt is 12:30 already.\n' + '\n'.join(lines[8:])
+        for bad in (indented_list, split_colon, full + '\nlanding_status:blocked',
+                    full + '\nextra: a\nextra: b', full + '\n:'):
+            self.assertFalse(jobs.parse_host_receipt(bad)['receipt_valid'])
+        # Lossless paths (no mid-path 300-char slicing) and aggregate serialized-byte budget < MAX_STATE_BYTES.
+        p301_a, p301_b = 'a' * 300 + '1', 'a' * 300 + '2'
+        nonutf = worktree.encode_path_json(b'\xff' * 151)
+        res_p = jobs.compact_result(dict(ok=True, summary='ok', changed_files=[p301_a, p301_b, nonutf]))
+        self.assertEqual(res_p['changed_files'], [p301_a, p301_b, nonutf])
+        huge_inv = ['\x01' * 250 + f'{i:04d}' for i in range(200)]
+        big = jobs.compact_result(dict(ok=True, summary='ok', changed_files=huge_inv, allowed_paths=huge_inv,
+                                       out_of_scope_files=huge_inv, delta_files=huge_inv))
+        self.assertLessEqual(len(json.dumps(big, ensure_ascii=False, allow_nan=False).encode('utf-8')),
+                             worktree.MAX_STATE_BYTES)
+        self.assertTrue(any(big.get(k + '_truncated') for k in ('changed_files', 'allowed_paths',
+                                                                'out_of_scope_files', 'delta_files')))
+        # Finite epoch subtraction overflow (-1e308 to +1e308) must stay finite 0.0 and valid JSON.
+        self.receipt(status='done', phase='done', started_epoch=-1e308, finished_epoch=1e308)
+        v_fin = jobs.view(jobs.load(self.jid))
+        self.assertEqual(v_fin['elapsed_sec'], 0.0)
+        json.dumps(v_fin, allow_nan=False)
+
+    def test_r3_supervisor_loss_launch_pending_and_early_cli_pid_publication(self):
+        repo, _ = self.repo()
+        with mock.patch.object(worktree, 'uid_tmp_root', return_value=self.root):
+            rec = worktree.create(str(repo), worktree_root=str(self.root / 'trees'))
+        wt = rec['worktree_path']
+        worktree.begin_run(wt)
+        self.receipt(status='running', repo_path=str(repo), worktree_path=wt,
+                     worker_pid=999999, worker_identity='dead-ident', cli_pid=22222, cli_identity='prep-ident')
+        # Transitioning to launch_pending clears stale prep PID and marks unsettled if supervisor dies before CLI starts.
+        jobs._set_launch_pending(self.jid)
+        worktree.begin_run(wt)
+        cur = jobs.load(self.jid)
+        self.assertTrue(cur['launch_pending'])
+        self.assertNotIn('cli_pid', cur)
+        with mock.patch.object(jobs, 'worker_state', return_value='dead'), \
+             mock.patch.object(jobs, 'worker_group_state', return_value='dead'), \
+             mock.patch.object(jobs, 'cli_group_state', return_value='dead'):
+            self.assertEqual(jobs.reconcile(self.jid)['status'], 'unsettled')
+        # _publish_cli_pid MUST persist cli_pid + manifest pgid BEFORE identity() executes.
+        self.receipt(status='running', repo_path=str(repo), worktree_path=wt,
+                     worker_pid=os.getpid(), worker_identity='uid pgid birth', launch_pending=True)
+        seen_during_identity = {}
+        def probe_identity(pid):
+            seen_during_identity['job_cli_pid'] = jobs.load(self.jid).get('cli_pid')
+            seen_during_identity['job_launch_pending'] = jobs.load(self.jid).get('launch_pending')
+            seen_during_identity['manifest_pgid'] = json.loads(worktree.manifest_path(wt).read_text()).get('unsettled_pgid')
+            return 'uid pgid birth'
+        with mock.patch.object(jobs, 'identity', side_effect=probe_identity):
+            jobs._publish_cli_pid(self.jid, 33333, wt)
+        self.assertEqual(seen_during_identity, {'job_cli_pid': 33333, 'job_launch_pending': False, 'manifest_pgid': 33333})
+        self.assertEqual(jobs.load(self.jid)['cli_identity'], 'uid pgid birth')
 
     def test_view_guards_overflow_epoch_and_malformed_stored_progress(self):
         self.receipt(status='running', started_epoch=10 ** 400, command_category='test',
