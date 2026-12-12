@@ -17,7 +17,7 @@ from runner import BridgeError, STATE, _pgroup_live_members, _sanitize_path, cwd
 
 SAFE_BRANCH = re.compile(r'ai-bridge(?:/|-)[A-Za-z0-9][A-Za-z0-9._/-]{0,150}\Z')
 SNAPSHOT_REF_PREFIX = 'refs/ai-bridge-snap/'
-SNAPSHOT_REF_RE = re.compile(r'^refs/ai-bridge-snap/[A-Za-z0-9._-]+/[0-9]{1,6}$')
+SNAPSHOT_REF_RE = re.compile(r'^refs/ai-bridge-snap/[A-Za-z0-9._-]+/[1-9][0-9]{0,5}$')
 DIGEST_PATTERN = re.compile(r'sha256:[a-f0-9]{64}\Z')
 MAX_DIGEST_BYTES = 128 * 1024 * 1024
 MAX_REPORTED_FILES = 200
@@ -115,43 +115,47 @@ def manifest_path(path):
     return root / (hashlib.sha256(str(path).encode()).hexdigest() + '.json')
 
 
-def _read_manifest_file(mp):
-    """Read a regular non-symlink ownership manifest file safely; return None only when absent."""
-    try:
-        fd = os.open(str(mp), os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK | os.O_CLOEXEC)
-    except FileNotFoundError:
-        return None
-    except OSError as exc:
-        raise BridgeError('unsafe worktree ownership manifest') from exc
+def read_state_json(path, *, dir_fd=None):
+    """Read one bounded regular file, optionally relative to a pinned state directory."""
+    flags = os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK | os.O_CLOEXEC
+    fd = os.open(str(path), flags, dir_fd=dir_fd)
     try:
         st = os.fstat(fd)
         if not stat.S_ISREG(st.st_mode) or st.st_size > 1024 * 1024:
-            raise BridgeError('unsafe worktree ownership manifest')
+            raise OSError('unsafe bridge state file')
         with os.fdopen(fd, 'rb', closefd=False) as stream:
             raw = stream.read(1024 * 1024 + 1)
     finally:
         os.close(fd)
     if len(raw) > 1024 * 1024:
-        raise BridgeError('unsafe worktree ownership manifest')
+        raise OSError('oversized bridge state file')
+    return json.loads(raw.decode('utf-8'))
+
+
+def _read_manifest_file(mp):
+    """Read a regular non-symlink ownership manifest file safely; return None only when absent."""
     try:
-        data = json.loads(raw.decode('utf-8'))
-    except (UnicodeDecodeError, ValueError) as exc:
+        data = read_state_json(mp)
+    except FileNotFoundError:
+        return None
+    except OSError as exc:
+        raise BridgeError('unsafe worktree ownership manifest') from exc
+    except (ValueError, RecursionError) as exc:
         raise BridgeError('invalid worktree ownership manifest') from exc
     if not isinstance(data, dict):
         raise BridgeError('invalid worktree ownership manifest')
     return data
 
 
-def owned_worktree_paths(cwd):
-    """Find all owned worktrees containing cwd, ordered outermost to innermost."""
+def owned_worktree_paths(cwd, *, manifests=None):
+    """Find owned ancestors outermost first. A pre-read inventory avoids creating state."""
     try:
         cur = Path(cwd).resolve()
     except OSError:
         return []
     found = []
     for root in (cur, *cur.parents):
-        mp = manifest_path(root)
-        record = _read_manifest_file(mp)
+        record = manifests.get(str(root)) if manifests is not None else _read_manifest_file(manifest_path(root))
         if record is None:
             continue
         try:
@@ -883,11 +887,64 @@ def _assert_not_symbolic_ref(repo_root, ref):
         raise BridgeError('unable to verify snapshot ref type')
 
 
-def remove_snapshot_ref(repo_root, ref):
+def _snapshot_key(record):
+    raw = record.get('snapshot_key') or record.get('run_id', '')
+    if not isinstance(raw, str):
+        raise BridgeError('invalid snapshot key')
+    key = re.sub(r'[^A-Za-z0-9._-]', '_', raw)
+    return key.replace('..', '_').lstrip('-') or hashlib.sha256(record['worktree_path'].encode()).hexdigest()[:16]
+
+
+def _snapshot_oids(record):
+    refs = record.get('snapshot_refs', [])
+    oids = record.get('snapshot_oids', {})
+    if not isinstance(refs, list) or not isinstance(oids, dict):
+        raise BridgeError('invalid snapshot metadata')
+    prefix = SNAPSHOT_REF_PREFIX + _snapshot_key(record) + '/'
+    for ref in refs:
+        if not validate_snapshot_ref(ref).startswith(prefix):
+            raise BridgeError('snapshot not owned by this worktree')
+        oid = oids.get(ref)
+        if not isinstance(oid, str) or not re.fullmatch('[0-9a-f]{40}', oid):
+            raise BridgeError('missing or invalid snapshot OID in ownership manifest')
+    if len(set(refs)) != len(refs) or len(oids) != len(refs):
+        raise BridgeError('inconsistent snapshot metadata')
+    return oids
+
+
+def snapshot_oid(record, ref):
+    validate_snapshot_ref(ref)
+    oids = _snapshot_oids(record)
+    if ref not in oids:
+        raise BridgeError('snapshot not owned by this worktree')
+    return oids[ref]
+
+
+def _cleanup_snapshots(repo, record):
+    """Preflight all refs before the first delete. An interrupted cleanup can leave refs absent."""
+    oids = _snapshot_oids(record)
+    refs = record.get('snapshot_refs', [])
+    pending = []
+    for ref in refs:
+        _assert_not_symbolic_ref(repo, ref)
+        proc = subprocess.run(['git', *git_config_args(repo), '-C', repo, 'rev-parse', '--verify',
+                               '--quiet', '--end-of-options', ref], env=safe_git_env(),
+                              stdout=subprocess.PIPE, stderr=subprocess.PIPE, timeout=30)
+        if proc.returncode == 1:
+            continue
+        if proc.returncode or proc.stdout.strip() != oids[ref].encode('ascii'):
+            raise BridgeError('snapshot ref changed before cleanup')
+        pending.append(ref)
+    for ref in pending:
+        remove_snapshot_ref(repo, ref, oids[ref])
+    return refs
+
+
+def remove_snapshot_ref(repo_root, ref, expected_oid=None):
     validate_snapshot_ref(ref)
     _assert_not_symbolic_ref(repo_root, ref)
     # --no-deref also protects against a symbolic-ref swap after the check.
-    git(repo_root, 'update-ref', '--no-deref', '-d', ref)
+    git(repo_root, 'update-ref', '--no-deref', '-d', ref, *([expected_oid] if expected_oid else []))
 
 
 @contextlib.contextmanager
@@ -1018,14 +1075,19 @@ def prepare_resume(repo_path, worktree_path, expected_digest, allowed_paths=None
     if prior_allowed:
         if allowed is not None and any(not path_in_allowed(p, prior_allowed) for p in allowed):
             raise BridgeError('allowed_paths cannot widen on resume')
+    oids = _snapshot_oids(record)
+    scopes = record.setdefault('snapshot_scopes', {})
+    if not isinstance(scopes, dict):
+        raise BridgeError('invalid snapshot scopes')
     seq = record.get('resume_count', 0) + 1
-    key = re.sub(r'[^A-Za-z0-9._-]', '_', record.get('snapshot_key') or record.get('run_id', ''))
-    key = key.replace('..', '_').lstrip('-') or hashlib.sha256(path.encode()).hexdigest()[:16]
+    key = _snapshot_key(record)
     snap = capture_snapshot(repo, path, key, seq)
     record.update(snapshot_key=key, snapshot_refs=record.get('snapshot_refs', []) + [snap['snapshot_ref']],
+                  snapshot_oids={**oids, snap['snapshot_ref']: snap['snapshot_sha']},
                   latest_snapshot_ref=snap['snapshot_ref'], resume_count=seq, status='idle')
     if allowed is not None:
         record['resume_allowed_paths'] = allowed
+        scopes[snap['snapshot_ref']] = allowed
     else:
         record.pop('resume_allowed_paths', None)
     try:
@@ -1034,7 +1096,7 @@ def prepare_resume(repo_path, worktree_path, expected_digest, allowed_paths=None
             raise BridgeError('candidate mutated while preparing resume')
         _write_manifest(manifest_path(path), record)
     except Exception:
-        remove_snapshot_ref(repo, snap['snapshot_ref'])
+        remove_snapshot_ref(repo, snap['snapshot_ref'], snap['snapshot_sha'])
         raise
     return dict(record, resumed=True, prior_digest=before['candidate_digest'],
                 prior_content_digest=before['content_digest'], **snap)
@@ -1042,12 +1104,19 @@ def prepare_resume(repo_path, worktree_path, expected_digest, allowed_paths=None
 
 def rollback_resume_snapshot(repo_root, worktree_path, snapshot_ref):
     record = owned_manifest(repository(repo_root), worktree_path)
-    validate_snapshot_ref(snapshot_ref)
-    if snapshot_ref not in record.get('snapshot_refs', []):
-        raise BridgeError('snapshot not owned by this worktree')
-    remove_snapshot_ref(repo_root, snapshot_ref)
+    expected = snapshot_oid(record, snapshot_ref)
+    scopes = record.get('snapshot_scopes', {})
+    if not isinstance(scopes, dict):
+        raise BridgeError('invalid snapshot scopes')
+    remove_snapshot_ref(repo_root, snapshot_ref, expected)
+    scopes.pop(snapshot_ref, None)
+    del record['snapshot_oids'][snapshot_ref]
     record['snapshot_refs'] = [r for r in record['snapshot_refs'] if r != snapshot_ref]
     record['latest_snapshot_ref'] = record['snapshot_refs'][-1] if record['snapshot_refs'] else None
+    # A launch that never ran cannot lift the preceding resume's restrictions.
+    record.pop('resume_allowed_paths', None)
+    if record['latest_snapshot_ref'] in scopes:
+        record['resume_allowed_paths'] = scopes[record['latest_snapshot_ref']]
     _write_manifest(manifest_path(record['worktree_path']), record)
 
 
@@ -1344,12 +1413,7 @@ def cleanup(repo_path, worktree_path, branch_name, allow_active_job=False, exclu
                     git(repo, 'merge-base', '--is-ancestor', 'refs/heads/' + name, 'HEAD')
                 except BridgeError as exc:
                     raise BridgeError('candidate branch is not merged into repo HEAD') from exc
-        removed_refs = list(record.get('snapshot_refs', []))
-        for ref in removed_refs:
-            validate_snapshot_ref(ref)
-            _assert_not_symbolic_ref(repo, ref)
-        for ref in removed_refs:
-            remove_snapshot_ref(repo, ref)
+        removed_refs = _cleanup_snapshots(repo, record)
         record['state'] = 'removing'
         record['status'] = 'removing'
         _write_manifest(mp, record)

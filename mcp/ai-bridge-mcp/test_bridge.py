@@ -485,6 +485,7 @@ class BridgeTests(unittest.TestCase):
         for version in ('2025-11-25', '2025-06-18'):
             s, sink = self.handshake(version=version)
             self.assertEqual(json.loads(sink.getvalue())['result']['protocolVersion'], version)
+            self.assertEqual(json.loads(sink.getvalue())['result']['serverInfo']['version'], '1.6.0')
             self.assertTrue(s.ready)
 
     def test_version_fallback(self):
@@ -498,16 +499,16 @@ class BridgeTests(unittest.TestCase):
         self.assertEqual(json.loads(sink.getvalue())['error']['code'], -32002)
 
     def test_schema_modes_and_defaults(self):
-        # Each engine exposes 6 tools (ask, review, task, task_start, task_status, task_cancel)
-        # plus candidate_inspect and worktree_cleanup (+ codex compatibility alias).
-        self.assertEqual(len(server.tools_for('codex')), 10)
-        self.assertEqual(len(server.tools_for('agy')), 9)
-        self.assertEqual(len(server.tools_for('claude')), 9)
-        self.assertEqual(len(server.tools_for('opencode')), 9)
-        self.assertEqual(len(server.tools_for('deepseek')), 9)
-        self.assertEqual(len(server.tools_for('both')), 17)
-        self.assertEqual(len(server.tools_for('claude,deepseek')), 16)
-        self.assertEqual(len(server.tools_for('all')), 38)
+        # Seven tools per engine, three shared tools and the codex compatibility alias.
+        for mode, count in (('codex', 11), ('agy', 10), ('claude', 10), ('opencode', 10),
+                            ('deepseek', 10), ('both', 18), ('claude,deepseek', 17), ('all', 39)):
+            with self.subTest(mode=mode):
+                specs = server.tools_for(mode)
+                self.assertEqual(len(specs), count)
+                status = next(t for t in specs if t['name'] == 'workspace_status')
+                self.assertTrue(status['annotations']['readOnlyHint'])
+                self.assertEqual(status['inputSchema']['properties'], {'repo_path': server.PATH_PROP})
+                self.assertEqual(status['inputSchema']['required'], ['repo_path'])
         for spec in server.TOOLS:
             p = spec['inputSchema']['properties']
             self.assertFalse(spec['inputSchema']['additionalProperties'])
@@ -553,7 +554,7 @@ class BridgeTests(unittest.TestCase):
             self.assertTrue(spec['annotations']['openWorldHint'])
             self.assertTrue(spec['annotations']['destructiveHint'])
             self.assertIn('NO SANDBOX', spec['description'])
-            self.assertEqual(len(server.tools_for('codex')), 12)
+            self.assertEqual(len(server.tools_for('codex')), 13)
 
     def test_full_access_runner_arguments_and_env_passthrough(self):
         captured = {}
@@ -1289,7 +1290,7 @@ class BridgeTests(unittest.TestCase):
         self.assertEqual(json.loads(p.stdout.readline())['id'], 1)
         request({'jsonrpc': '2.0', 'method': 'notifications/initialized'})
         request({'jsonrpc': '2.0', 'id': 2, 'method': 'tools/list'})
-        self.assertEqual(len(json.loads(p.stdout.readline())['result']['tools']), 9)
+        self.assertEqual(len(json.loads(p.stdout.readline())['result']['tools']), 10)
         p.stdin.close()
         self.assertEqual(p.wait(timeout=5), 0)
         p.stdout.close()
@@ -2781,7 +2782,12 @@ jobs.worker(sys.argv[3],payload,stop)
         jid = start['job_id']
         end = server.execute('codex_task_cancel', {'job_id': jid})
         self.assertEqual(end['status'], 'cancelled', end)
+        self.assertEqual(jobs.cli_group_state(jobs.load(jid)), 'dead')
         self.assertEqual(jobs.cancel(jid)['status'], 'cancelled')
+        # _finish publishes the terminal receipt just before the supervisor exits.
+        deadline = time.monotonic() + 2
+        while time.monotonic() < deadline and jobs.owned(jobs.load(jid)):
+            time.sleep(.01)
         self.assertFalse(jobs.owned(jobs.load(jid)))
 
     def test_async_timeout_persisted(self):

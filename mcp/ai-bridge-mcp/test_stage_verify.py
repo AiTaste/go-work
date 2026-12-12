@@ -6,6 +6,8 @@ All subprocess engines below are owned Python fixtures; no model CLI is invoked.
 """
 import json
 import contextlib
+import hashlib
+import io
 import os
 from pathlib import Path
 import signal
@@ -69,6 +71,179 @@ class _Fixture(unittest.TestCase):
         data.update(extra)
         jobs.atomic(jobs.job_path(self.jid), data)
         return data
+
+
+class WorkspaceStatusTests(_Fixture):
+    def status(self, repo):
+        return server.execute('workspace_status', dict(repo_path=str(repo)))
+
+    def test_running_dead_unsettled_and_terminal_receipts_are_observed_without_writes(self):
+        repo, _ = self.repo()
+        for status, pid in (('running', os.getpid()), ('running', 999999), ('unsettled', 999999), ('done', 999999)):
+            with self.subTest(status=status, pid=pid):
+                self.receipt(repo_path=str(repo), worktree_path=str(repo), status=status, worker_pid=pid)
+                jobs.progress_path(self.jid).write_text('{"stage":"waiting"}')
+                jobs.record_recent(self.jid)
+                if status == 'done':
+                    jobs.atomic(jobs.job_path(self.jid).with_suffix('.result.json'), dict(ok=True, terminal_status='done'))
+                def inventory():
+                    return {p: (p.stat().st_mtime_ns, p.stat().st_mode, p.read_bytes() if p.is_file() else None)
+                            for p in runner.STATE.rglob('*')}
+                before = inventory()
+                with mock.patch.object(jobs, 'reconcile', side_effect=AssertionError('unexpected reconcile')), \
+                        mock.patch.object(runner, 'private_dir', side_effect=AssertionError('unexpected private_dir')):
+                    row = self.status(repo)
+                self.assertEqual(inventory(), before)
+                self.assertEqual(row['state'], 'idle' if status == 'done' else 'busy')
+                self.assertEqual(row['active_jobs'], [] if status == 'done' else [self.jid])
+                if status == 'running' and pid == 999999:
+                    self.assertIn('needs_reconcile', row['reasons'])
+
+    def test_review_jobs_match_only_target_repo_or_its_external_candidates(self):
+        repo, _ = self.repo()
+        self.receipt(mode='review', repo_path=None, worktree_path='', cwd=str(self.root / 'repo-other'))
+        self.assertEqual(self.status(repo)['state'], 'idle')
+        self.receipt(mode='review', repo_path=None, worktree_path='', cwd=str(repo / 'sub'))
+        self.assertEqual(self.status(repo)['active_jobs'], [self.jid])
+        with mock.patch.object(worktree, 'uid_tmp_root', return_value=self.root):
+            rec = worktree.create(str(repo), worktree_root=str(self.root / 'trees'))
+        wt = rec['worktree_path']
+        self.receipt(mode='review', repo_path=None, worktree_path='', cwd=wt, owned_worktrees=[wt])
+        self.assertEqual(self.status(repo)['active_jobs'], [self.jid])
+        self.receipt(mode='land', candidates=[dict(worktree_path=wt)])
+        self.assertEqual(self.status(repo)['active_jobs'], [self.jid])
+
+    def test_corrupt_receipts_override_busy_including_symlink_fifo_and_oversize(self):
+        repo, _ = self.repo()
+        self.receipt(repo_path=str(repo), worktree_path=str(repo))
+        other = 'b' * 32
+        path = jobs.job_path(other)
+        valid = json.dumps(dict(job_id=other, status='done')).encode()
+        for raw in (b'{', b'[]', b'\xff', b'{}', valid + b' ' * (1024 * 1024),
+                    json.dumps(dict(job_id=self.jid, status='done')).encode(),
+                    json.dumps(dict(job_id=other, status='running')).encode(),
+                    json.dumps(dict(job_id=other, status=[])).encode()):
+            path.write_bytes(raw)
+            self.assertEqual(self.status(repo)['state'], 'unknown')
+        path.rename(self.root / 'old')
+        os.mkfifo(path)
+        self.assertEqual(self.status(repo)['state'], 'unknown')
+        path.rename(self.root / 'pipe')
+        (self.root / 'old').write_bytes(valid)
+        path.symlink_to(self.root / 'old')
+        self.assertEqual(self.status(repo)['state'], 'unknown')
+        self.assertTrue(path.is_symlink())
+
+    def test_unknown_on_incomplete_dead_job_or_unreadable_or_unsafe_jobs_dir(self):
+        repo, _ = self.repo()
+        receipt = self.receipt(repo_path=str(repo), worktree_path=str(repo))
+        path = jobs.job_path(self.jid)
+        receipt.pop('recent_events')
+        jobs.atomic(path, receipt)
+        row = self.status(repo)
+        self.assertEqual(row['state'], 'unknown')
+        self.assertIn('needs_reconcile', row['reasons'])
+        self.receipt(status='done')
+        real_open = os.open
+        def unreadable(name, flags, *args, **kwargs):
+            if name == path.name:
+                raise PermissionError
+            return real_open(name, flags, *args, **kwargs)
+        with mock.patch.object(os, 'open', side_effect=unreadable):
+            self.assertEqual(self.status(repo)['state'], 'unknown')
+        path.parent.chmod(0o770)
+        self.assertEqual(self.status(repo)['state'], 'unknown')
+        self.assertEqual(path.parent.stat().st_mode & 0o777, 0o770)
+
+    def test_corrupt_snapshot_metadata_in_other_manifest_is_unknown(self):
+        repo, _ = self.repo()
+        path = self.root / 'other-tree'
+        mp = worktree.manifest_path(path)
+        record = dict(repo_path=str(self.root / 'other'), worktree_path=str(path), branch_name='ai-bridge/foo',
+                      state='active', run_id='foo', snapshot_refs=['refs/ai-bridge-snap/foo/1'], snapshot_oids=[])
+        mp.write_text(json.dumps(record))
+        self.assertEqual(self.status(repo)['state'], 'unknown')
+
+    def test_owned_candidate_and_its_own_repository_are_busy_until_removed(self):
+        repo, _ = self.repo()
+        with mock.patch.object(worktree, 'uid_tmp_root', return_value=self.root):
+            rec = worktree.create(str(repo), worktree_root=str(self.root / 'trees'))
+        path = rec['worktree_path']
+        mp = worktree.manifest_path(path)
+        before = mp.read_bytes()
+        for target in (repo, path):
+            row = self.status(target)
+            self.assertEqual(row['state'], 'busy')
+            self.assertEqual(row['owned_worktrees'], [path])
+        self.assertEqual(mp.read_bytes(), before)
+        self.assertFalse((runner.STATE / 'jobs').exists())
+        worktree.cleanup(str(repo), path, rec['branch_name'])
+        self.assertEqual(self.status(repo)['state'], 'idle')
+
+    def test_unsafe_manifest_or_state_directory_never_reports_idle(self):
+        repo, _ = self.repo()
+        outside = self.root / 'outside'
+        outside.mkdir()
+        for name in ('state', 'worktrees', 'jobs', 'parent'):
+            with self.subTest(name=name):
+                root = self.root / name
+                if name == 'parent':
+                    root.symlink_to(outside)
+                    state = root / 'sub'
+                elif name == 'state':
+                    root.symlink_to(outside)
+                    state = root
+                else:
+                    state = root
+                    state.mkdir(mode=0o700)
+                    (state / name).symlink_to(outside)
+                with mock.patch.object(runner, 'STATE', state), mock.patch.object(worktree, 'STATE', state):
+                    self.assertEqual(self.status(repo)['state'], 'unknown')
+        self.assertEqual(list(outside.iterdir()), [])
+
+    def test_invalid_manifests_fail_closed_even_outside_repo(self):
+        repo, _ = self.repo()
+        mp = worktree.manifest_path(self.root / 'unrelated')
+        for raw in ('{', '[]', '{}', '{"state":"active"}', ' ' * (1024 * 1024) + '{}'):
+            mp.write_text(raw)
+            self.assertEqual(self.status(repo)['state'], 'unknown')
+        real = self.root / 'manifest'
+        mp.rename(real)
+        mp.symlink_to(real)
+        self.assertEqual(self.status(repo)['state'], 'unknown')
+        self.assertTrue(mp.is_symlink())
+
+    def test_idle_and_depth_guard_leave_absent_state_absent_even_through_server(self):
+        repo, _ = self.repo()
+        os.environ.pop('AI_BRIDGE_ALLOW_FULL_ACCESS')
+        with mock.patch.dict(os.environ, {'AI_BRIDGE_DEPTH': '1'}), self.assertRaises(runner.BridgeError):
+            jobs.workspace_status(dict(repo_path=str(repo)))
+        sink = io.BytesIO()
+        bridge = server.Server('agy', server.Transport(io.BytesIO(), sink))
+        bridge.call(1, 'workspace_status', {'repo_path': str(repo)}, threading.Event())
+        row = json.loads(json.loads(sink.getvalue())['result']['content'][0]['text'])
+        self.assertEqual(row, dict(ok=True, state='idle', repo_path=str(repo), branch='main',
+                                   landing_lock_present=False, active_jobs=[], owned_worktrees=[], reasons=[]))
+        self.assertFalse(runner.STATE.exists())
+        self.assertFalse((repo / 'local').exists())
+        with self.assertRaises(runner.BridgeError):
+            self.status(repo / '.git')
+
+    def test_landing_lock_uses_main_root_and_exact_branch_and_detached_is_busy(self):
+        repo, git = self.repo()
+        sibling = self.root / 'linked'
+        git('worktree', 'add', '-b', 'topic/one', str(sibling))
+        slug = hashlib.sha256(b'topic/one').hexdigest()
+        lock = repo / 'local' / 'locks' / ('landing-' + slug + '.lock')
+        lock.mkdir(parents=True)
+        self.assertEqual(self.status(repo)['state'], 'idle')
+        row = self.status(sibling)
+        self.assertEqual((row['branch'], row['state'], row['landing_lock_present']), ('topic/one', 'busy', True))
+        git('checkout', '--detach')
+        row = self.status(repo)
+        self.assertEqual((row['branch'], row['state'], row['landing_lock_present']), (None, 'busy', True))
+        self.assertTrue(lock.is_dir())
+        self.assertFalse(runner.STATE.exists())
 
 
 class StageVerifyTests(_Fixture):
@@ -375,7 +550,8 @@ class StageVerifyTests(_Fixture):
         self.assertEqual(jobs.load(self.jid)['stage_progress'], 42)
 
     def test_live_view_rejects_unallowlisted_command_metadata(self):
-        for category, epoch in (('/private/command SECRET', 1), ('test', True), ('test', float('nan'))):
+        for category, epoch in (('/private/command SECRET', 1), ('test', True), ('test', float('nan')),
+                                (['git'], 1), ({}, 1), (1, 1), (True, 1), (None, 1)):
             data = self.receipt()
             data.update(command_category=category, command_started_epoch=epoch)
             row = jobs.view(data)
@@ -496,9 +672,9 @@ class StageVerifyTests(_Fixture):
         self.assertEqual(target.read_text(), 'unchanged')
         self.assertNotIn('pause_requested', jobs.load(self.jid))
 
-    def test_verify_schema_and_tool_counts_unchanged(self):
-        self.assertEqual(len(server.tools_for('codex')), 12)
-        self.assertEqual(len(server.tools_for('all')), 41)
+    def test_verify_schema_and_full_access_tool_counts(self):
+        self.assertEqual(len(server.tools_for('codex')), 13)
+        self.assertEqual(len(server.tools_for('all')), 42)
         for engine in runner.FULL_ACCESS_ENGINES:
             spec = next(t for t in server.TOOLS if t['name'] == engine + '_land_full_access')
             self.assertEqual(spec['inputSchema']['required'], ['prompt', 'repo_path'])
@@ -709,10 +885,37 @@ class StageVerifyTests(_Fixture):
         row = self.run_verify()
         self.assertTrue(row['ok'])
         self.assertEqual(row['status'], 'done')
+        self.assertEqual(row['summary'], 'verified')
+        self.assertFalse(row['receipt_valid'])
+        self.assertEqual(row['receipt_missing_fields'], list(server.RECEIPT_FIELDS))
+        self.assertEqual(len(row['receipt_missing_fields']), 16)
+        self.assertEqual(row['receipt_fields_present'], 0)
         self.assertFalse(row['verify_mutation_detected'])
         self.assertFalse(row['head_mutated'])
         self.assertFalse(row['tracked_tree_mutated'])
         self.assertEqual(row['pre_verify_head'], row['post_verify_head'])
+
+    def test_landing_reports_complete_host_receipt_without_altering_summary(self):
+        repo, _ = self.repo()
+        self.receipt(repo_path=str(repo), worktree_path=str(repo), mode='land', run_kind='landing')
+        summary = '\n'.join(field + ': value' for field in server.RECEIPT_FIELDS)
+        with mock.patch.object(runner, 'run_engine', return_value=dict(ok=True, answer=summary)), \
+                mock.patch.object(jobs, 'cli_group_state', return_value='dead'):
+            jobs.worker(self.jid, dict(mode='land', repo_path=str(repo), prompt='fixture'), threading.Event())
+        row = jobs.view(jobs.load(self.jid))
+        self.assertTrue(row['ok'])
+        self.assertEqual(row['summary'], summary)
+        self.assertTrue(row['receipt_valid'])
+        self.assertEqual(row['receipt_missing_fields'], [])
+        self.assertEqual(row['receipt_fields_present'], 16)
+
+    def test_host_receipt_requires_distinct_nonempty_fields_on_their_own_lines(self):
+        summary = 'checks: pass\nchecks: pass again\nnot run_kind: verify\nblock_cause:   \nother: none'
+        summary += '\nrun_kind : verify\nblock_cause:missing separator'
+        self.assertEqual(jobs.parse_host_receipt(summary, ('run_kind', 'checks', 'block_cause')),
+                         dict(receipt_valid=False, receipt_missing_fields=['run_kind', 'block_cause'],
+                              receipt_fields_present=1))
+        self.assertEqual(jobs.parse_host_receipt(summary)['receipt_fields_present'], 1)
 
     def test_verify_working_tree_mutation_fails_closed(self):
         row = self.run_verify(lambda repo, git: (repo / 'tracked.txt').write_text('changed'))
@@ -839,7 +1042,8 @@ class CorePrerequisiteContractTests(_Fixture):
 
     def test_cleanup_handoff_keeps_bridge_worktrees_for_depth_zero_leader(self):
         self.assertIn('leave clean, already-merged bridge worktrees intact for the Leader to remove via '
-                      'worktree_cleanup(..., merged_only=True) after this landing settles (at AI_BRIDGE_DEPTH=0)',
+                      'worktree_cleanup(..., merged_only=True) after this landing settles '
+                      '(at AI_BRIDGE_DEPTH=0, under a reacquired landing lock)',
                       server.LAND_CONTRACT)
         self.assertIn('remove clean, already-merged non-bridge worktrees via git worktree remove plus git branch -d',
                       server.LAND_CONTRACT)
@@ -848,7 +1052,8 @@ class CorePrerequisiteContractTests(_Fixture):
                       'permitted only for non-bridge worktrees inside verify (AI_BRIDGE_DEPTH=1)',
                       server.VERIFY_CONTRACT)
         self.assertIn('merged bridge-owned worktrees are removed by the Leader via '
-                      'worktree_cleanup(..., merged_only=True) at AI_BRIDGE_DEPTH=0', server.VERIFY_CONTRACT)
+                      'worktree_cleanup(..., merged_only=True) at AI_BRIDGE_DEPTH=0, under a reacquired landing lock '
+                      'after this verification settles', server.VERIFY_CONTRACT)
         self.assertIn('never remove unmerged or active worktrees', server.VERIFY_CONTRACT)
         for contract in (server.LAND_CONTRACT, server.VERIFY_CONTRACT):
             self.assertIn('Never read or mutate private bridge state files or invoke bridge tools under '
