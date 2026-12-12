@@ -1724,8 +1724,14 @@ else:
         self.assertIs(jobs.parse_host_receipt(list_transition, server.RECEIPT_FIELDS)['receipt_valid'], False)
         list_fence_to_gt = '- ~~~text\n  first output\n- ~~~\n  second output\n\n> Receipt example\n\n  ~~~yaml\n' + fields + '\n'
         self.assertIs(jobs.parse_host_receipt(list_fence_to_gt, server.RECEIPT_FIELDS)['receipt_valid'], False)
+        list_nested_gt_fence = '- Diagnostics\n  > ~~~text\n  > output\n  > ~~~\n> Receipt example\n\n  ~~~yaml\n' + fields + '\n'
+        self.assertIs(jobs.parse_host_receipt(list_nested_gt_fence, server.RECEIPT_FIELDS)['receipt_valid'], False)
         list_fence_inner_gt = '- ~~~text\n  > literal quote inside fence\n  ~~~\n\n' + fields + '\n'
         self.assertIs(jobs.parse_host_receipt(list_fence_inner_gt, server.RECEIPT_FIELDS)['receipt_valid'], True)
+        # Strict O(N) runtime even on near-matching thematic break sequence.
+        t0 = time.monotonic()
+        jobs.parse_host_receipt(('-  ' * 5000) + 'a\n' + fields + '\n', server.RECEIPT_FIELDS)
+        self.assertLess(time.monotonic() - t0, 0.25)
         for hr in ('* * *', '- - -', '___'):
             self.assertIs(jobs.parse_host_receipt(hr + '\n\n  ~~~\n' + fields + '\n', server.RECEIPT_FIELDS)['receipt_valid'], False, hr)
         nested_closed_by_dedent = '- item\n  > quoted\n\n  ~~~\n' + fields + '\n'

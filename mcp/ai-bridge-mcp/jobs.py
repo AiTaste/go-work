@@ -2579,165 +2579,158 @@ def _consume_list_post_spaces(line, pos, col):
     return ws_pos, ws_col
 
 
-_THEMATIC_BREAK_RE = re.compile(r'^([*\-_])(?:[ \t]*\1){2,}[ \t]*$')
+def _match_open_containers(line, containers):
+    """CommonMark §3.1 Phase 1: match existing container stack outer-to-inner.
 
-
-def _parse_line_containers(line, list_stack):
-    """Strictly O(N) CommonMark container scanner tracking nested blockquotes and a full list_stack.
-
-    Returns (gt, post_gt_pos, post_gt_col, effective_list_col, cand_pos, new_list_stack, blank_after_gt, ind_col).
+    Each container is either ('>',) or ('L', abs_col, rel_cols).
+    Returns (matched_count, pos, col).
     """
     n = len(line)
     pos = 0
     col = 0
-    gt = 0
-    # Step 1: Consume leading blockquotes (stopping if indentation already enters any active list at current gt).
-    while pos < n:
-        save_pos, save_col = pos, col
-        spaces = 0
-        while pos < n and line[pos] == ' ' and spaces < 3:
-            pos += 1
-            col += 1
-            spaces += 1
-        if (pos < n and line[pos] == '>'
-                and not any(entry[0] == gt and col >= entry[1] for entry in list_stack)):
-            gt += 1
-            pos += 1
-            col += 1
-            if pos < n and line[pos] == ' ':
+    matched = 0
+    for c in containers:
+        if c[0] == '>':
+            save_pos, save_col = pos, col
+            spaces = 0
+            while pos < n and line[pos] == ' ' and spaces < 3:
                 pos += 1
                 col += 1
-            elif pos < n and line[pos] == '\t':
-                pos += 1
-                col += 4 - (col % 4)
-            continue
-        pos, col = save_pos, save_col
-        break
-    post_gt_pos, post_gt_col = pos, col
-    step1_gt, step1_pg_pos, step1_pg_col = gt, pos, col
-    ind_pos, ind_col = _leading_indent_after(line, post_gt_pos, post_gt_col)
-    blank_after_gt = ind_pos == n
-    # Step 2: Retain only lists at the exact current blockquote depth (a top-level `>` terminates prior lists);
-    # avoid allocating a copy on blank lines when depth matches.
-    if blank_after_gt and (not list_stack or all(e[0] == gt for e in list_stack)):
-        stack = list_stack
-    else:
-        stack = [entry for entry in list_stack if entry[0] == gt]
-        if not blank_after_gt:
-            while stack and ind_col < stack[-1][1]:
-                stack.pop()
-    # Advance to innermost active list content column at this gt depth.
-    if stack and not blank_after_gt:
-        pos, col = _strip_cols(line, stack[-1][1], post_gt_pos, post_gt_col)
-    # Step 3: Consume any new list markers (and nested blockquotes/lists) on this line in strictly O(N) time.
-    had_marker = False
-    while pos < n:
-        save_pos, save_col = pos, col
-        spaces = 0
-        while pos < n and line[pos] == ' ' and spaces < 3:
-            pos += 1
-            col += 1
-            spaces += 1
-        if pos < n and line[pos] == '>':
-            gt += 1
-            pos += 1
-            col += 1
-            if pos < n and line[pos] == ' ':
+                spaces += 1
+            if pos < n and line[pos] == '>':
                 pos += 1
                 col += 1
-            elif pos < n and line[pos] == '\t':
-                pos += 1
-                col += 4 - (col % 4)
-            post_gt_pos, post_gt_col = pos, col
-            had_marker = True
-            continue
-        if pos < n and line[pos] in ('*', '-', '_') and not had_marker and _THEMATIC_BREAK_RE.match(line[pos:]):
-            # CommonMark §4.1 thematic breaks (* * *, - - -, _ _ _) take precedence over list markers (checked once).
+                if pos < n and line[pos] == ' ':
+                    pos += 1
+                    col += 1
+                elif pos < n and line[pos] == '\t':
+                    pos += 1
+                    col += 4 - (col % 4)
+                matched += 1
+                continue
             pos, col = save_pos, save_col
             break
-        if pos < n and line[pos] in ('-', '*', '+') and (pos + 1 == n or line[pos + 1] in (' ', '\t')):
+        ind_pos, ind_col = _leading_indent_after(line, pos, col)
+        if ind_pos == n:
+            # CommonMark §5.2: an empty list item (no non-blank line yet) ends at the first blank line.
+            if not c[3]:
+                break
+            pos, col = n, ind_col
+            matched += 1
+            continue
+        if ind_col >= c[1]:
+            c[3] = True
+            pos, col = _strip_cols(line, c[1], pos, col)
+            matched += 1
+            continue
+        break
+    return matched, pos, col
+
+
+def _open_new_containers(line, pos, col, containers):
+    """CommonMark §3.1 Phase 2: consume any new blockquote/list markers from (pos, col) in strict O(N) time."""
+    n = len(line)
+    start_len = len(containers)
+    tb_fail = {'*': -1, '-': -1, '_': -1}
+    while pos < n:
+        save_pos, save_col = pos, col
+        spaces = 0
+        while pos < n and line[pos] == ' ' and spaces < 3:
+            pos += 1
+            col += 1
+            spaces += 1
+        if pos >= n:
+            pos, col = save_pos, save_col
+            break
+        ch = line[pos]
+        if ch == '>':
+            pos += 1
+            col += 1
+            if pos < n and line[pos] == ' ':
+                pos += 1
+                col += 1
+            elif pos < n and line[pos] == '\t':
+                pos += 1
+                col += 4 - (col % 4)
+            containers.append(('>',))
+            continue
+        if ch in tb_fail and pos >= tb_fail[ch]:
+            # Strictly O(N) CommonMark §4.1 thematic break scan: once a mismatching char at k is seen,
+            # no position < k + 1 can start a thematic break of `ch`.
+            k = pos
+            cnt = 0
+            while k < n:
+                c = line[k]
+                if c == ch:
+                    cnt += 1
+                elif c not in (' ', '\t'):
+                    break
+                k += 1
+            if k == n and cnt >= 3:
+                pos, col = save_pos, save_col
+                break
+            tb_fail[ch] = k + 1
+        if ch in ('-', '*', '+') and (pos + 1 == n or line[pos + 1] in (' ', '\t')):
+            parent_col = save_col
             pos += 1
             col += 1
             pos, col = _consume_list_post_spaces(line, pos, col)
-            stack.append((gt, col))
-            had_marker = True
+            containers.append(['L', col, max(1, col - parent_col), False])
             continue
         d_start = pos
         while pos < n and '0' <= line[pos] <= '9' and pos - d_start < 9:
             pos += 1
         if pos > d_start and pos < n and line[pos] in ('.', ')') and (pos + 1 == n or line[pos + 1] in (' ', '\t')):
+            parent_col = save_col
             col += (pos - d_start) + 1
             pos += 1
             pos, col = _consume_list_post_spaces(line, pos, col)
-            stack.append((gt, col))
-            had_marker = True
+            containers.append(['L', col, max(1, col - parent_col), False])
             continue
         pos, col = save_pos, save_col
         break
-    eff_lcol = stack[-1][1] if (stack and stack[-1][0] == gt) else 0
-    return gt, post_gt_pos, post_gt_col, eff_lcol, pos, stack, blank_after_gt, ind_col, step1_gt, step1_pg_pos, step1_pg_col
+    # Mark newly opened list containers as non-empty if content or a nested container follows on this line.
+    if len(containers) > start_len:
+        has_tail = bool(line[pos:].strip(' \t'))
+        for idx_c in range(start_len, len(containers)):
+            if containers[idx_c][0] == 'L' and (has_tail or idx_c + 1 < len(containers)):
+                containers[idx_c][3] = True
+    return pos, col
 
 
 def _close_fence_line(open_fence):
-    """Build a canonical CommonMark closing fence line matching open_fence = (gt, rel_lcol, char, length)."""
-    o_gt, o_rel_lcol, fchar, flen = open_fence
-    return ('> ' * o_gt) + (' ' * o_rel_lcol) + (fchar * flen)
+    """Build a canonical CommonMark closing fence line matching open_fence = (containers, char, length)."""
+    containers, fchar, flen = open_fence
+    return ''.join('> ' if c[0] == '>' else (' ' * c[2]) for c in containers) + (fchar * flen)
 
 
 def _scan_fences(text):
-    """Scan lines in strict O(N) time with ASCII line endings and CommonMark top-level/blockquote/list fences."""
-    open_fence = None  # None or (gt_depth: int, rel_lcol: int, char: str, length: int)
-    open_abs_lcol = 0
-    list_stack = []  # [(gt_depth: int, abs_content_col: int), ...]
+    """Scan lines in strict O(N) time with ASCII line endings and CommonMark §3.1 container-stack fences."""
+    open_fence = None  # None or (containers_tuple, char: str, length: int)
+    containers = []  # ordered outer-to-inner: ('>',) or ['L', abs_col, rel_cols, has_content]
     tagged = []  # (raw_line_no_nl, start_off, end_off, is_fenced_or_delim)
     for raw_line, start_off, end_off in _split_ascii_lines(text):
-        gt, pg_pos, pg_col, eff_lcol, f_pos, new_stack, blank_after_gt, ind_col, step1_gt, s1_pos, s1_col = (
-            _parse_line_containers(raw_line, list_stack))
-        # Enforce CommonMark container-exit termination BEFORE treating the line as fenced content.
+        matched, pos, col = _match_open_containers(raw_line, containers)
+        if open_fence is not None and matched < len(containers):
+            open_fence = None
         if open_fence is not None:
-            o_gt, o_rel_lcol, _, _ = open_fence
-            if step1_gt < o_gt:
+            _, fchar, flen = open_fence
+            m_close = _TOP_FENCE_RE.match(raw_line[pos:])
+            if m_close and m_close.group(1)[0] == fchar and len(m_close.group(1)) >= flen and not m_close.group(2).strip(' \t'):
                 open_fence = None
-                open_abs_lcol = 0
-            elif open_abs_lcol > 0 and (step1_gt != o_gt or (not blank_after_gt and ind_col < open_abs_lcol)):
-                open_fence = None
-                open_abs_lcol = 0
-        if open_fence is None:
-            list_stack = new_stack
-            cand = raw_line[f_pos:] if (eff_lcol > 0 or gt > 0) else raw_line
-            m_open = _TOP_FENCE_RE.match(cand)
-            if m_open:
-                seq, rest = m_open.group(1), m_open.group(2)
-                if not (seq[0] == '`' and '`' in rest):
-                    rel_lcol = max(0, eff_lcol - pg_col) if eff_lcol > 0 else 0
-                    open_fence = (gt, rel_lcol, seq[0], len(seq))
-                    open_abs_lcol = eff_lcol
-                    tagged.append((raw_line, start_off, end_off, True))
-                    continue
-            tagged.append((raw_line, start_off, end_off, False))
-        else:
-            o_gt, o_rel_lcol, fchar, flen = open_fence
-            closed = False
-            if step1_gt == o_gt:
-                if open_abs_lcol > 0:
-                    if ind_col >= open_abs_lcol:
-                        s_pos, _ = _strip_cols(raw_line, open_abs_lcol, s1_pos, s1_col)
-                        cand_close = raw_line[s_pos:]
-                    else:
-                        cand_close = ''
-                elif o_gt > 0:
-                    cand_close = raw_line[s1_pos:]
-                else:
-                    cand_close = raw_line
-                m_close = _TOP_FENCE_RE.match(cand_close)
-                if m_close and m_close.group(1)[0] == fchar and len(m_close.group(1)) >= flen and not m_close.group(2).strip(' \t'):
-                    closed = True
-            if closed:
-                open_fence = None
-                open_abs_lcol = 0
+            tagged.append((raw_line, start_off, end_off, True))
+            continue
+        if matched < len(containers):
+            del containers[matched:]
+        pos, col = _open_new_containers(raw_line, pos, col, containers)
+        m_open = _TOP_FENCE_RE.match(raw_line[pos:])
+        if m_open:
+            seq, rest = m_open.group(1), m_open.group(2)
+            if not (seq[0] == '`' and '`' in rest):
+                open_fence = (tuple(tuple(c) for c in containers), seq[0], len(seq))
                 tagged.append((raw_line, start_off, end_off, True))
-            else:
-                tagged.append((raw_line, start_off, end_off, True))
+                continue
+        tagged.append((raw_line, start_off, end_off, False))
     return tagged, open_fence
 
 
