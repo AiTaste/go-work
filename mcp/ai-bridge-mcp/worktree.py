@@ -338,9 +338,14 @@ def release_lease(stream):
         stream.close()
 
 
-def acquire_ancestor_leases(paths):
+def acquire_ancestor_leases(paths, *, missing_target=False):
     """Acquire exclusive nonblocking leases on the union, outer to inner."""
-    owned = {Path(p).resolve(): owned_worktree_paths(p) for p in paths}
+    # Cleanup must still lease the absent target, but can only verify registration of its ancestors.
+    def ancestors_for(p):
+        return owned_worktree_paths(p.parent if missing_target else p)
+
+    resolved = [Path(p).resolve() for p in paths]
+    owned = {p: ancestors_for(p) for p in resolved}
     targets = set(owned)
     for ancestors in owned.values():
         targets.update(ancestors)
@@ -349,7 +354,7 @@ def acquire_ancestor_leases(paths):
         for target in sorted(targets):
             streams.append(_try_exclusive_lease(target))
         for p, ancestors in owned.items():
-            if owned_worktree_paths(p) != ancestors:
+            if ancestors_for(p) != ancestors:
                 raise BridgeError('worktree ownership changed while acquiring leases')
             _assert_owned_manifests_idle(ancestors, exclude=[p])
         return streams
@@ -360,10 +365,10 @@ def acquire_ancestor_leases(paths):
 
 
 @contextlib.contextmanager
-def hold_ancestor_leases(path, exclusive=True, nonblocking=True, readonly=False):
+def hold_ancestor_leases(path, exclusive=True, nonblocking=True, readonly=False, *, missing_target=False):
     """Lease a target and every owned ancestor, and revalidate the ancestry."""
     if exclusive and nonblocking:
-        streams = acquire_ancestor_leases([path])
+        streams = acquire_ancestor_leases([path], missing_target=missing_target)
         try:
             yield
         finally:
@@ -2173,6 +2178,38 @@ def mark_unsettled(worktree_path, pgid=None):
     end_run(worktree_path, unsettled=True, pgid=pgid)
 
 
+def _worktree_missing(path):
+    try:
+        os.lstat(path)
+    except FileNotFoundError:
+        return True
+    except OSError as exc:
+        raise BridgeError('unable to inspect worktree path') from exc
+    return False
+
+
+def _branch_and_snapshots_absent(repo, name, record):
+    """Check Git resources only after proving the worktree is missing and unregistered."""
+    if git(repo, 'branch', '--list', '--', name):
+        return False
+    refs = record.get('snapshot_refs', [])
+    if not isinstance(refs, list):
+        raise BridgeError('invalid snapshot refs')
+    for ref in refs:
+        validate_snapshot_ref(ref)
+        for args in (('symbolic-ref', '--quiet'), ('rev-parse', '--verify', '--quiet', '--end-of-options')):
+            probe = subprocess.run(['git', *git_config_args(repo), '-C', str(repo), *args, ref],
+                                   env=safe_git_env(), stdout=subprocess.PIPE, stderr=subprocess.PIPE, timeout=30)
+            if probe.returncode == 0:
+                return False
+            if probe.returncode != 1:
+                raise BridgeError('unable to verify snapshot absence')
+    # Legacy snapshots predate the OID map. Never relax metadata checks for surviving resources.
+    if not refs or 'snapshot_oids' in record:
+        validate_snapshot_metadata(record)
+    return True
+
+
 def cleanup(repo_path, worktree_path, branch_name, allow_active_job=False, exclude_job_id=None, merged_only=False):
     depth()
     if type(merged_only) is not bool:
@@ -2187,17 +2224,24 @@ def cleanup(repo_path, worktree_path, branch_name, allow_active_job=False, exclu
     if not path.name.startswith('ai-bridge-') or path == Path(repo):
         raise BridgeError('cleanup only accepts owned ai-bridge- worktrees')
     mp = manifest_path(path)
-    if not mp.exists() or mp.is_symlink():
-        raise BridgeError('no ownership manifest; cleanup refused')
-    record = json.loads(mp.read_text())
-    if any(record.get(k) != v for k, v in {'repo_path': repo, 'worktree_path': str(path), 'branch_name': name}.items()):
-        raise BridgeError('ownership manifest mismatch')
+
+    def read_owned():
+        record = _read_manifest_file(mp)
+        if record is None:
+            raise BridgeError('no ownership manifest; cleanup refused')
+        if any(record.get(k) != v for k, v in {'repo_path': repo, 'worktree_path': str(path), 'branch_name': name}.items()):
+            raise BridgeError('ownership manifest mismatch')
+        return record
+
+    record = read_owned()
     if record.get('state') in ('cleaned', 'removed'):
         return {'ok': True, 'cleaned': True, 'already_clean': True}
     if record.get('state') not in ('active', 'unsettled', 'in_use', 'removing'):
         raise BridgeError('worktree not active; manual reconciliation required')
-    with hold_ancestor_leases(path):
-        record = json.loads(mp.read_text())
+    missing = record['state'] == 'active' and _worktree_missing(path)
+    with hold_ancestor_leases(path, missing_target=missing):
+        _reject_symlink_components(raw)
+        record = read_owned()
         if record.get('state') in ('unsettled', 'in_use'):
             pgid = record.get('unsettled_pgid')
             if not isinstance(pgid, int) or pgid <= 1:
@@ -2211,7 +2255,9 @@ def cleanup(repo_path, worktree_path, branch_name, allow_active_job=False, exclu
         elif record.get('state') not in ('active', 'removing'):
             raise BridgeError('worktree not active; manual reconciliation required')
         import jobs as jobs_mod
-        active = jobs_mod.active_job_for_worktree(str(path), exclude_job_id=exclude_job_id)
+        if missing and jobs_mod._readonly_active_job_for_worktree(str(path), candidate_only=True, repo_path=repo):
+            raise BridgeError('missing worktree has an active or unsettled job')
+        active = jobs_mod.active_job_for_worktree(str(path), exclude_job_id=None if missing else exclude_job_id)
         if active:
             raise BridgeError('worktree has active or unsettled job ' + active + '; cancel and settle first')
         nested_owned = _nested_owned_worktree(path)
@@ -2219,6 +2265,14 @@ def cleanup(repo_path, worktree_path, branch_name, allow_active_job=False, exclu
             raise BridgeError('worktree contains nested owned worktree ' + nested_owned + '; clean inner worktree first')
         inventory = git(repo, 'worktree', 'list', '--porcelain').split('\n\n')
         entry = next((x for x in inventory if x.splitlines()[0] == 'worktree ' + str(path)), None)
+        if missing:
+            if (record['state'] != 'active' or merged_only or entry or not _worktree_missing(path)
+                    or not _branch_and_snapshots_absent(repo, name, record)):
+                raise BridgeError('worktree missing or not registered in git; unable to confirm complete removal')
+            record.update(state='removed', status='removed')
+            _write_manifest(mp, record)
+            _unlink_checkout_sidecar(mp)
+            return {'ok': True, 'cleaned': True, 'worktree_path': str(path), 'branch_name': name}
         if not entry and record['state'] != 'removing':
             raise BridgeError('worktree not registered in git (may have already been removed by host; '
                               'use git worktree prune / git branch -d to finish cleanup)')

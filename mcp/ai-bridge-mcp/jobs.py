@@ -1167,6 +1167,17 @@ def _workspace_state():
         os.close(fd)
 
 
+def _blocking_item(kind, value):
+    """Expose only a bounded locator, never receipt contents or exception messages."""
+    value = ''.join(c for c in value if c.isprintable())
+    if re.search(r'(?i)(?:token|secret|password|passwd|credential|api[_-]?key)\s*[:=]|'
+                 r'\b(?:bearer |basic |sk-|ghp_|github_pat_|xox[baprs]-|AKIA)|://', value):
+        value = 'redacted'
+    if kind in ('manifest', 'job', 'sync_review'):
+        value = re.sub(r'[^A-Za-z0-9_.-]', '_', value)
+    return (kind + ':' + (value or 'unknown'))[:256]
+
+
 def _workspace_records(state_fd, directory, errors):
     """Never use directory(), job_path() or manifest_path() here. They create private state."""
     try:
@@ -1182,13 +1193,13 @@ def _workspace_records(state_fd, directory, errors):
                 try:
                     data = worktree.read_state_json(name, dir_fd=fd)
                 except _STATE_ERRORS:
-                    errors.add('unsafe_' + directory)
-                    continue
+                    # Defer unreadable results until their job and its paths have been classified.
+                    data = None
                 yield name, data
         finally:
             os.close(fd)
-    except OSError:
-        errors.add('unsafe_' + directory)
+    except _STATE_ERRORS:
+        errors.add(('unsafe_' + directory, directory + ':unreadable'))
 
 
 def _workspace_path(value):
@@ -1429,7 +1440,7 @@ def _sync_review_alive(sync_fd, rev_id, data):
         os.close(lfd)
 
 
-def _workspace_sync_reviews(state_fd, targets, errors):
+def _workspace_sync_reviews(state_fd, targets, errors, active_paths=None):
     """Read-only scan of active synchronous reviews; never creates directories or mutates files."""
     active = []
     try:
@@ -1454,12 +1465,14 @@ def _workspace_sync_reviews(state_fd, targets, errors):
                     if _sync_review_alive(sync_fd, rev_id, data):
                         if any(_paths_overlap(cwd, t) for t in targets):
                             active.append(rev_id)
+                            if active_paths is not None:
+                                active_paths.add(cwd)
                 except _STATE_ERRORS:
-                    errors.add('unsafe_jobs')
+                    errors.add(('unsafe_jobs', _blocking_item('sync_review', name)))
         finally:
             os.close(sync_fd)
     except _STATE_ERRORS:
-        errors.add('unsafe_jobs')
+        errors.add(('unsafe_jobs', 'sync_review:unreadable'))
     return active
 
 
@@ -1588,8 +1601,9 @@ def _registered_worktrees(repo):
     registered = set()
     for block in worktree.git(repo, 'worktree', 'list', '--porcelain').split('\n\n'):
         first = block.splitlines()[0] if block.splitlines() else ''
-        if first.startswith('worktree '):
-            registered.add(str(_workspace_path(first[len('worktree '):])))
+        if not first.startswith('worktree '):
+            raise ValueError('invalid worktree inventory')
+        registered.add(str(_workspace_path(first[len('worktree '):])))
     return registered
 
 
@@ -1598,14 +1612,15 @@ def _workspace_worktrees(state_fd, repo, errors):
     owned = set()
     repo_norm = _workspace_path(repo)
     registered_cache = {}
+    orphans = set()
     for name, record in _workspace_records(state_fd, 'worktrees', errors):
+        locator = _blocking_item('manifest', name)
         try:
             if not isinstance(record, dict):
                 raise ValueError
             raw_path = record.get('worktree_path')
-            if not isinstance(raw_path, str) or not raw_path or '\x00' in raw_path or not os.path.isabs(raw_path) or '..' in Path(raw_path).parts:
-                raise ValueError
             path = str(_workspace_path(raw_path))
+            locator = _blocking_item('worktree', path)
             root = str(_workspace_path(record.get('repo_path')))
             if name not in (hashlib.sha256(raw_path.encode()).hexdigest() + '.json',
                             hashlib.sha256(path.encode()).hexdigest() + '.json'):
@@ -1613,49 +1628,60 @@ def _workspace_worktrees(state_fd, repo, errors):
             state = record.get('state')
             if state in ('removed', 'cleaned'):
                 continue
-            if state == 'create_failed':
-                bname = worktree.branch(record.get('branch_name'))
-                if _paths_overlap(Path(root), repo_norm) or _paths_overlap(Path(path), repo_norm):
-                    try:
-                        os.lstat(path)
-                        path_exists = True
-                    except FileNotFoundError:
-                        path_exists = False
-                    owner_repo = root
-                    if owner_repo not in registered_cache:
-                        registered_cache[owner_repo] = _registered_worktrees(owner_repo)
-                    has_branch = bool(worktree.git(owner_repo, 'branch', '--list', '--', bname))
-                    is_registered = any(_paths_same_entry(path, rp) for rp in registered_cache[owner_repo])
-                    if is_registered or path_exists or has_branch:
-                        owned.add(path)
+            if state not in ('creating', 'active', 'in_use', 'unsettled', 'removing', 'create_failed'):
+                raise ValueError
+            bname = worktree.branch(record.get('branch_name'))
+            if state != 'create_failed':
+                base_sha = record.get('base_sha')
+                if not isinstance(base_sha, str) or not re.fullmatch('[0-9a-f]{40}', base_sha):
+                    raise ValueError
+            relevant = _paths_overlap(Path(root), repo_norm) or _paths_overlap(Path(path), repo_norm)
+            if state == 'create_failed' and not relevant:
                 continue
-            if state not in ('creating', 'active', 'in_use', 'unsettled', 'removing'):
-                raise ValueError
-            worktree.branch(record.get('branch_name'))
-            base_sha = record.get('base_sha')
-            if not isinstance(base_sha, str) or not re.fullmatch('[0-9a-f]{40}', base_sha):
-                raise ValueError
-            worktree.validate_snapshot_metadata(record)
-            manifests[path] = record
-            if _paths_overlap(Path(root), repo_norm) or _paths_overlap(Path(path), repo_norm):
+            if state in ('active', 'create_failed') and worktree._worktree_missing(path):
+                if state == 'active' and not relevant and worktree._worktree_missing(root):
+                    # A deleted repository has no Git inventory. Still check the manifest, including legacy refs.
+                    refs = record.get('snapshot_refs', [])
+                    if not isinstance(refs, list):
+                        raise ValueError
+                    for ref in refs:
+                        worktree.validate_snapshot_ref(ref)
+                    if 'snapshot_oids' in record:
+                        worktree.validate_snapshot_metadata(record)
+                    continue
+                if root not in registered_cache:
+                    registered_cache[root] = _registered_worktrees(root)
+                if not any(_paths_same_entry(path, rp) for rp in registered_cache[root]):
+                    if state == 'create_failed':
+                        if not worktree.git(root, 'branch', '--list', '--', bname):
+                            continue
+                    elif worktree._branch_and_snapshots_absent(root, bname, record):
+                        # Still scan this path for running/unsettled jobs and synchronous reviews.
+                        if relevant:
+                            orphans.add(path)
+                        continue
+            if state != 'create_failed':
+                worktree.validate_snapshot_metadata(record)
+                manifests[path] = record
+            if relevant:
                 owned.add(path)
         except _STATE_ERRORS:
-            errors.add('unsafe_worktrees')
+            errors.add(('unsafe_worktrees', locator))
     try:
         owned.update(str(_workspace_path(str(p))) for p in worktree.owned_worktree_paths(repo, manifests=manifests))
     except _STATE_ERRORS:
-        errors.add('unsafe_worktrees')
-    return owned
+        errors.add(('unsafe_worktrees', _blocking_item('worktree', repo)))
+    return owned, orphans
 
 
-def _workspace_job_targets(data):
+def _workspace_job_targets(data, *, orphan_result=False):
     mode = data.get('mode')
     paths = []
     for key in ('repo_path', 'worktree_path', 'cwd', 'owned_worktree'):
         if key not in data:
             continue
         val = data[key]
-        if val is None or val == '':
+        if not orphan_result and (val is None or val == ''):
             if key == 'worktree_path' and mode == 'review' and val == '':
                 continue
             if key == 'repo_path' and mode == 'review' and val is None:
@@ -1677,53 +1703,90 @@ def _workspace_job_targets(data):
             if not isinstance(candidate, dict):
                 raise ValueError
             paths.append(_workspace_path(candidate.get('worktree_path')))
-    if mode == 'review' and 'cwd' not in data:
-        raise ValueError
-    if mode in ('land', 'verify') and ('repo_path' not in data or 'worktree_path' not in data):
-        raise ValueError
-    if mode not in ('review', 'land', 'verify') and ('repo_path' not in data or 'worktree_path' not in data):
-        raise ValueError
+    if not orphan_result:
+        required = ('cwd',) if mode == 'review' else ('repo_path', 'worktree_path')
+        if any(key not in data for key in required):
+            raise ValueError
     if not paths:
         raise ValueError
     return paths
 
 
-def _workspace_jobs(state_fd, repo, owned, reasons, errors, *, candidate_only=False):
-    targets = {_workspace_path(p) for p in owned | {repo}}
+def _orphan_job_targets(data):
+    """Select paths that can keep a missing worktree owned after validating the full receipt."""
+    mode = data.get('mode')
+    if mode in ('land', 'verify'):
+        yield _workspace_path(data['repo_path'])
+    else:
+        if data.get('owned_worktree') is not None:
+            yield _workspace_path(data['owned_worktree'])
+        for path in data.get('owned_worktrees', []):
+            yield _workspace_path(path)
+    if mode == 'review':
+        yield _workspace_path(data['cwd'])
+    else:
+        yield _workspace_path(data['worktree_path'])
+        for candidate in data.get('candidates', []):
+            yield _workspace_path(candidate['worktree_path'])
+
+
+def _workspace_jobs(state_fd, repo, owned, reasons, errors, *, candidate_only=False, orphans=None, cleanup_repo=None):
+    orphans = orphans or set()
+    targets = {_workspace_path(p) for p in owned | orphans | {repo}}
     active = []
+    active_paths = set()
     jobs_by_id = {}
     results = {}
     recent_ids = set()
     for name, data in _workspace_records(state_fd, 'jobs', errors):
-        try:
-            if name == 'recent.json':
-                if not isinstance(data, list) or any(not isinstance(jid, str) or not JOB_ID.fullmatch(jid) for jid in data):
-                    raise ValueError
+        if name == 'recent.json':
+            if not isinstance(data, list) or any(not isinstance(jid, str) or not JOB_ID.fullmatch(jid) for jid in data):
+                errors.add(('unsafe_jobs', 'job:recent.json'))
+            else:
                 recent_ids.update(data)
-                continue
-            jid = name.partition('.')[0]
-            if not JOB_ID.fullmatch(jid) or not isinstance(data, dict):
-                raise ValueError
-            if name == jid + '.result.json':
-                if not _result_self_consistent(data):
+            continue
+        jid = name.partition('.')[0]
+        if not JOB_ID.fullmatch(jid):
+            errors.add(('unsafe_jobs', _blocking_item('job', name)))
+        elif name == jid + '.result.json':
+            results[jid] = data
+        elif name == jid + '.json':
+            jobs_by_id[jid] = data
+        else:
+            errors.add(('unsafe_jobs', 'job:' + jid))
+
+    for jid in sorted(jobs_by_id.keys() | results.keys() | recent_ids):
+        try:
+            rdata = results.get(jid)
+            if jid not in jobs_by_id:
+                # A recent ID alone proves nothing. A deleted job needs a settled, path-bearing result.
+                if (not isinstance(rdata, dict) or rdata.get('unsettled') or rdata.get('terminal_status') == 'unsettled'
+                        or any(_paths_overlap(p, t) for p in _workspace_job_targets(rdata, orphan_result=True)
+                               for t in targets)):
                     raise ValueError
-                results[jid] = data
                 continue
-            if name != jid + '.json' or data.get('job_id') != jid:
+            data = jobs_by_id[jid]
+            if not isinstance(data, dict) or data.get('job_id') != jid:
                 raise ValueError
             status = data.get('status')
-            jobs_by_id[jid] = data
+            paths = _workspace_job_targets(data)
+            if status in TERMINAL and not any(_paths_overlap(p, t) for p in paths for t in targets):
+                continue
             if not _job_meta_valid(data):
                 raise ValueError
-            if status in TERMINAL:
-                _workspace_job_targets(data)
-                continue
-            if status not in ACTIVE_OR_UNSETTLED:
+            if jid in results:
+                if status == 'running':
+                    if not _result_self_consistent(rdata) or rdata.get('unsettled') or rdata.get('terminal_status') == 'unsettled':
+                        raise ValueError
+                elif not _receipt_pair_valid(data, rdata):
+                    raise ValueError
+            elif status == 'done':
                 raise ValueError
+            if status in TERMINAL:
+                continue
             if not _has_active_ownership(data):
                 reasons.add('needs_reconcile')
                 raise ValueError
-            paths = _workspace_job_targets(data)
             if candidate_only:
                 # Candidate-level inspection matches exact active_job_for_worktree semantics so a sibling task
                 # running in another worktree under the same repo does not falsely block this idle candidate.
@@ -1746,36 +1809,27 @@ def _workspace_jobs(state_fd, repo, owned, reasons, errors, *, candidate_only=Fa
                     wt_p = _workspace_path(wt)
                     if repo_t is None or not _paths_same_entry(wt_p, repo_t):
                         cand_paths.append(wt_p)
-                matched = ((repo_t is not None and any(_paths_same_entry(repo_t, t) for t in targets))
+                matched = ((repo_t is not None and cleanup_repo is not None
+                            and (_paths_overlap(repo_t, cleanup_repo) or _paths_overlap(repo_t, repo)))
+                           or (repo_t is not None and any(_paths_same_entry(repo_t, t) for t in targets))
                            or any(_paths_overlap(p, t) for p in cand_paths for t in targets))
             else:
                 matched = any(_paths_overlap(p, t) for p in paths for t in targets)
             if matched:
                 active.append(jid)
+                if orphans:
+                    active_paths.update(_orphan_job_targets(data))
                 if status == 'running' and not pid_alive(data.get('worker_pid')):
                     reasons.add('needs_reconcile')
         except _STATE_ERRORS:
-            errors.add('unsafe_jobs')
-    for jid in recent_ids:
-        if jid not in jobs_by_id:
-            errors.add('unsafe_jobs')
-    for jid, jdata in jobs_by_id.items():
-        if jdata.get('status') == 'done' and jid not in results:
-            errors.add('unsafe_jobs')
-    for jid, rdata in results.items():
-        if jid not in jobs_by_id:
-            if (rdata.get('unsettled') or rdata.get('terminal_status') == 'unsettled'
-                    or jid in recent_ids or rdata.get('ok') is False or not _result_self_consistent(rdata)):
-                errors.add('unsafe_jobs')
-        else:
-            jdata = jobs_by_id[jid]
-            st = jdata.get('status')
-            if st == 'running':
-                if rdata.get('unsettled') or rdata.get('terminal_status') == 'unsettled':
-                    errors.add('unsafe_jobs')
-            elif not _receipt_pair_valid(jdata, rdata):
-                errors.add('unsafe_jobs')
-    active.extend(_workspace_sync_reviews(state_fd, targets, errors))
+            errors.add(('unsafe_jobs', 'job:' + jid))
+    active.extend(_workspace_sync_reviews(state_fd, targets, errors, active_paths))
+    for path in orphans:
+        try:
+            if any(_paths_overlap(path, p) for p in active_paths):
+                owned.add(path)
+        except _STATE_ERRORS:
+            errors.add(('unsafe_worktrees', _blocking_item('worktree', path)))
     return active
 
 
@@ -1872,14 +1926,16 @@ def workspace_status(arguments):
         raise runner.BridgeError('invalid lock_owner_token')
     try:
         repo = worktree.repository(raw_repo)
-    except PermissionError:
+    except (OSError, subprocess.TimeoutExpired):
         return dict(ok=True, repo_path=raw_repo, branch=None, state='unknown', active_jobs=[],
-                    owned_worktrees=[], landing_lock_present=True, reasons=['unsafe_repo'])
+                    owned_worktrees=[], landing_lock_present=True, reasons=['unsafe_repo'],
+                    blocking_items=[_blocking_item('repo', raw_repo)])
     except runner.BridgeError as exc:
         if not os.path.exists(raw_repo) or Path(raw_repo).name == '.git' or 'not a git repository' in str(exc).lower() or 'repository root' in str(exc).lower() or 'SVN-only' in str(exc):
             raise
         return dict(ok=True, repo_path=raw_repo, branch=None, state='unknown', active_jobs=[],
-                    owned_worktrees=[], landing_lock_present=True, reasons=['unsafe_repo'])
+                    owned_worktrees=[], landing_lock_present=True, reasons=['unsafe_repo'],
+                    blocking_items=[_blocking_item('repo', raw_repo)])
     reasons = set()
     errors = set()
     active = []
@@ -1887,10 +1943,10 @@ def workspace_status(arguments):
     try:
         with _workspace_state() as state_fd:
             if state_fd is not None:
-                owned = _workspace_worktrees(state_fd, repo, errors)
-                active = _workspace_jobs(state_fd, repo, owned, reasons, errors)
+                owned, orphans = _workspace_worktrees(state_fd, repo, errors)
+                active = _workspace_jobs(state_fd, repo, owned, reasons, errors, orphans=orphans)
     except _STATE_ERRORS:
-        errors.add('unsafe_state')
+        errors.add(('unsafe_state', 'state:root'))
     if owned:
         reasons.add('owned_worktree')
     if active:
@@ -1905,7 +1961,7 @@ def workspace_status(arguments):
         else:
             locked, lock_owned = _landing_lock_status(repo, branch, owner_token=owner_token)
     except (OSError, ValueError, runner.BridgeError, subprocess.TimeoutExpired):
-        errors.add('unsafe_landing_lock')
+        errors.add(('unsafe_landing_lock', _blocking_item('landing_lock', branch or 'repo')))
     if owner_token is not None:
         if not locked:
             reasons.add('landing_lock_missing')
@@ -1915,7 +1971,12 @@ def workspace_status(arguments):
         reasons.add('landing_lock_present')
     state = 'unknown' if errors else 'busy' if reasons else 'idle'
     result = dict(ok=True, repo_path=repo, branch=branch, state=state, active_jobs=active,
-                  owned_worktrees=sorted(owned), landing_lock_present=locked, reasons=sorted(reasons | errors))
+                  owned_worktrees=sorted(owned), landing_lock_present=locked, reasons=sorted(reasons | {reason for reason, _ in errors}))
+    if errors:
+        items = sorted({item for _, item in errors})
+        result['blocking_items'] = items[:20]
+        if len(items) > 20:
+            result['blocking_items_truncated'] = True
     if owner_token is not None:
         result['landing_lock_owned'] = lock_owned
     return result
@@ -1926,8 +1987,8 @@ def _approval_path(worktree_path):
     return root / (hashlib.sha256(str(worktree_path).encode()).hexdigest() + '.json')
 
 
-def _readonly_active_job_for_worktree(worktree_path):
-    """Strictly read-only activity check for candidate_inspect: never reconciles or mutates any job receipts."""
+def _readonly_active_job_for_worktree(worktree_path, *, candidate_only=True, repo_path=None):
+    """Check activity without reconciling jobs. Missing worktrees also guard repository landing and verification."""
     target = _workspace_path(str(Path(worktree_path).resolve()))
     errors = set()
     reasons = set()
@@ -1935,7 +1996,8 @@ def _readonly_active_job_for_worktree(worktree_path):
         with _workspace_state() as state_fd:
             if state_fd is None:
                 return None
-            active = _workspace_jobs(state_fd, str(target), set(), reasons, errors, candidate_only=True)
+            active = _workspace_jobs(state_fd, str(target), set(), reasons, errors, candidate_only=candidate_only,
+                                     cleanup_repo=repo_path)
     except _STATE_ERRORS as exc:
         raise runner.BridgeError('unable to safely verify active jobs during inspection') from exc
     if active:
@@ -2542,7 +2604,7 @@ def _leading_indent_after(line, start=0, base_col=0):
 
 
 def _strip_cols(line, target_cols, start=0, base_col=0):
-    """Advance line from start by at least target_cols of leading ASCII spaces/tabs; return (pos, col)."""
+    """Return raw position, absolute column and unconsumed columns of the last tab."""
     pos = start
     col = base_col
     n = len(line)
@@ -2556,102 +2618,57 @@ def _strip_cols(line, target_cols, start=0, base_col=0):
             pos += 1
         else:
             break
-    return pos, col
+    return pos, col, max(0, col - target_cols)
 
 
 def _consume_list_post_spaces(line, pos, col):
-    """CommonMark §5.2 list marker post-whitespace: 1..4 columns sets content_col; >=5 or blank uses +1."""
-    n = len(line)
-    if pos == n:
-        return pos, col + 1
-    ws_pos, ws_col = pos, col
-    while ws_pos < n and line[ws_pos] in (' ', '\t'):
-        if line[ws_pos] == ' ':
-            ws_col += 1
-        else:
-            ws_col += 4 - (ws_col % 4)
-        ws_pos += 1
-    if ws_pos == n or (ws_col - col) > 4:
-        # Blank after marker or indented code block (>=5 cols): consume 1 space/tab slot.
-        if line[pos] == ' ':
-            return pos + 1, col + 1
-        return pos + 1, col + (4 - (col % 4))
-    return ws_pos, ws_col
+    """Use 1..4 columns of padding, or one virtual column for a blank or indented item."""
+    if pos == len(line):
+        return pos, col + 1, 0
+    ws_pos, ws_col = _leading_indent_after(line, pos, col)
+    if ws_pos == len(line) or ws_col - col > 4:
+        return _strip_cols(line, col + 1, pos, col)
+    return ws_pos, ws_col, 0
 
 
 def _match_open_containers(line, containers):
-    """CommonMark §3.1 Phase 1: match existing container stack outer-to-inner.
-
-    Each container is either ('>',) or ('L', abs_col, rel_cols).
-    Returns (matched_count, pos, col).
-    """
+    """Match existing containers. col is the column at pos, col - pad is the consumed indent."""
     n = len(line)
-    pos = 0
-    col = 0
-    matched = 0
+    pos = col = pad = matched = 0
     for c in containers:
-        if c[0] == '>':
-            save_pos, save_col = pos, col
-            spaces = 0
-            while pos < n and line[pos] == ' ' and spaces < 3:
-                pos += 1
-                col += 1
-                spaces += 1
-            if pos < n and line[pos] == '>':
-                pos += 1
-                col += 1
-                if pos < n and line[pos] == ' ':
-                    pos += 1
-                    col += 1
-                elif pos < n and line[pos] == '\t':
-                    pos += 1
-                    col += 4 - (col % 4)
-                matched += 1
-                continue
-            pos, col = save_pos, save_col
-            break
         ind_pos, ind_col = _leading_indent_after(line, pos, col)
-        if ind_pos == n:
-            # CommonMark §5.2: an empty list item (no non-blank line yet) ends at the first blank line.
+        if c[0] == '>':
+            if ind_col - col + pad > 3 or ind_pos == n or line[ind_pos] != '>':
+                break
+            pos, col, pad = _strip_cols(line, ind_col + 2, ind_pos + 1, ind_col + 1)
+        elif ind_pos == n:
+            # An empty list item ends at the first blank line.
             if not c[3]:
                 break
-            pos, col = n, ind_col
-            matched += 1
-            continue
-        if ind_col >= c[1]:
+            pos, col, pad = n, ind_col, 0
+        elif ind_col >= c[1]:
             c[3] = True
-            pos, col = _strip_cols(line, c[1], pos, col)
-            matched += 1
-            continue
-        break
-    return matched, pos, col
+            pos, col, pad = _strip_cols(line, c[1], pos, col)
+        else:
+            break
+        matched += 1
+    return matched, pos, col, pad
 
 
-def _open_new_containers(line, pos, col, containers):
-    """CommonMark §3.1 Phase 2: consume any new blockquote/list markers from (pos, col) in strict O(N) time."""
+def _open_new_containers(line, pos, col, containers, pad=0):
+    """CommonMark §3.1 Phase 2: consume new blockquote/list markers in strict O(N) time."""
     n = len(line)
     start_len = len(containers)
     tb_fail = {'*': -1, '-': -1, '_': -1}
     while pos < n:
         save_pos, save_col = pos, col
-        spaces = 0
-        while pos < n and line[pos] == ' ' and spaces < 3:
-            pos += 1
-            col += 1
-            spaces += 1
-        if pos >= n:
+        pos, col = _leading_indent_after(line, pos, col)
+        if pos >= n or col - save_col + pad > 3:
             pos, col = save_pos, save_col
             break
         ch = line[pos]
         if ch == '>':
-            pos += 1
-            col += 1
-            if pos < n and line[pos] == ' ':
-                pos += 1
-                col += 1
-            elif pos < n and line[pos] == '\t':
-                pos += 1
-                col += 4 - (col % 4)
+            pos, col, pad = _strip_cols(line, col + 2, pos + 1, col + 1)
             containers.append(('>',))
             continue
         if ch in tb_fail and pos >= tb_fail[ch]:
@@ -2671,21 +2688,21 @@ def _open_new_containers(line, pos, col, containers):
                 break
             tb_fail[ch] = k + 1
         if ch in ('-', '*', '+') and (pos + 1 == n or line[pos + 1] in (' ', '\t')):
-            parent_col = save_col
+            parent_col = save_col - pad
             pos += 1
             col += 1
-            pos, col = _consume_list_post_spaces(line, pos, col)
-            containers.append(['L', col, max(1, col - parent_col), False])
+            pos, col, pad = _consume_list_post_spaces(line, pos, col)
+            containers.append(['L', col - pad, max(1, col - pad - parent_col), False])
             continue
         d_start = pos
         while pos < n and '0' <= line[pos] <= '9' and pos - d_start < 9:
             pos += 1
         if pos > d_start and pos < n and line[pos] in ('.', ')') and (pos + 1 == n or line[pos + 1] in (' ', '\t')):
-            parent_col = save_col
+            parent_col = save_col - pad
             col += (pos - d_start) + 1
             pos += 1
-            pos, col = _consume_list_post_spaces(line, pos, col)
-            containers.append(['L', col, max(1, col - parent_col), False])
+            pos, col, pad = _consume_list_post_spaces(line, pos, col)
+            containers.append(['L', col - pad, max(1, col - pad - parent_col), False])
             continue
         pos, col = save_pos, save_col
         break
@@ -2695,7 +2712,13 @@ def _open_new_containers(line, pos, col, containers):
         for idx_c in range(start_len, len(containers)):
             if containers[idx_c][0] == 'L' and (has_tail or idx_c + 1 < len(containers)):
                 containers[idx_c][3] = True
-    return pos, col
+    return pos, col, pad
+
+
+def _fence_match(line, pos, col, pad):
+    start, indent = _leading_indent_after(line, pos, col)
+    if indent - col + pad <= 3:
+        return _TOP_FENCE_RE.match(line[start:])
 
 
 def _close_fence_line(open_fence):
@@ -2710,20 +2733,20 @@ def _scan_fences(text):
     containers = []  # ordered outer-to-inner: ('>',) or ['L', abs_col, rel_cols, has_content]
     tagged = []  # (raw_line_no_nl, start_off, end_off, is_fenced_or_delim)
     for raw_line, start_off, end_off in _split_ascii_lines(text):
-        matched, pos, col = _match_open_containers(raw_line, containers)
+        matched, pos, col, pad = _match_open_containers(raw_line, containers)
         if open_fence is not None and matched < len(containers):
             open_fence = None
         if open_fence is not None:
             _, fchar, flen = open_fence
-            m_close = _TOP_FENCE_RE.match(raw_line[pos:])
+            m_close = _fence_match(raw_line, pos, col, pad)
             if m_close and m_close.group(1)[0] == fchar and len(m_close.group(1)) >= flen and not m_close.group(2).strip(' \t'):
                 open_fence = None
             tagged.append((raw_line, start_off, end_off, True))
             continue
         if matched < len(containers):
             del containers[matched:]
-        pos, col = _open_new_containers(raw_line, pos, col, containers)
-        m_open = _TOP_FENCE_RE.match(raw_line[pos:])
+        pos, col, pad = _open_new_containers(raw_line, pos, col, containers, pad)
+        m_open = _fence_match(raw_line, pos, col, pad)
         if m_open:
             seq, rest = m_open.group(1), m_open.group(2)
             if not (seq[0] == '`' and '`' in rest):
