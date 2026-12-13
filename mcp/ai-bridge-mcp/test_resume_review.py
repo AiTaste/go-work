@@ -138,6 +138,49 @@ class ResumeTests(Fixture):
         refused()
         git('symbolic-ref', '--delete', ref)
         refused(merged_only=True)
+        # Unlisted snapshot ref surviving a crash under this candidate's snapshot namespace must refuse orphan cleanup.
+        unlisted = worktree.SNAPSHOT_REF_PREFIX + worktree._snapshot_key(legacy) + '/9'
+        git('update-ref', unlisted, git('rev-parse', 'HEAD'))
+        refused()
+        git('update-ref', '-d', unlisted)
+        # Orphan cleanup must serialize with dispatch_locked() so a concurrent verify job cannot race removal.
+        verify_jid = 'f' * 32
+        verify_path = jobs.job_path(verify_jid)
+        outcome = []
+        entered = threading.Event()
+        real_dispatch = jobs.dispatch_locked
+
+        @worktree.contextlib.contextmanager
+        def observed_dispatch():
+            entered.set()
+            with real_dispatch():
+                yield
+
+        with mock.patch.object(jobs, 'dispatch_locked', side_effect=observed_dispatch):
+            with real_dispatch():
+                def _run_cleanup():
+                    try:
+                        outcome.append(('ok', worktree.cleanup(*args)))
+                    except runner.BridgeError as exc:
+                        outcome.append(('err', str(exc)))
+                t = threading.Thread(target=_run_cleanup)
+                t.start()
+                self.assertTrue(entered.wait(2))
+                time.sleep(0.05)
+                self.assertEqual(outcome, [])
+                jobs.atomic(verify_path, dict(
+                    job_id=verify_jid, mode='verify', status='running', phase='running',
+                    repo_path=str(repo), worktree_path=str(repo), worker_pid=os.getpid(),
+                    worker_identity=jobs.identity(os.getpid()), recent_events=[],
+                ))
+            t.join(5)
+        self.assertFalse(t.is_alive())
+        self.assertEqual(len(outcome), 1)
+        self.assertEqual(outcome[0][0], 'err')
+        self.assertIn('active or unsettled job', outcome[0][1])
+        self.assertEqual(json.loads(mp.read_text())['state'], 'active')
+        self.assertTrue(sidecar.exists())
+        verify_path.unlink()
         path.mkdir()
         refused()
         path.rename(self.root / 'moved')

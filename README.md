@@ -11,7 +11,7 @@
 
 1. **[`skills/go-work/`](skills/go-work/SKILL.md)** — Portable Agent Skill compatible with **Antigravity, Codex, Claude Code, Cursor, Windsurf, and GitHub Copilot**:
    - **Auto-adapts to your environment**: Mode A (read-only Leader + external MCP worker bridge) or Mode B (standalone native multi-agent / worktree mode).
-     - **Mode A** also lets single-tool Git users enable their own bridge (Codex with `ai-codex` or Claude Code with `ai-claude`) for tamper detection (`candidate_digest`), hard scope enforcement (`allowed_paths`), incremental micro-rework (`resume_worktree` + `since_snapshot`) and the `ai-bridge-watch` live dashboard.
+     - **Mode A** also lets single-tool Git users enable their own bridge (Codex with `ai-codex` or Claude Code with `ai-claude`) for tamper detection (`candidate_digest`), automatic scope-violation detection (`allowed_paths`, blocking review and rejecting full-access approval/landing), incremental micro-rework (`resume_worktree` + `since_snapshot`) and the `ai-bridge-watch` live dashboard.
      - **Mode B** is the first choice for zero-install use, SVN repositories, IDEs without a headless CLI and heavy native host toolchains.
    - **Ask-once local config (`~/.config/go-work/config.json`)**: saves your preferred Leader/Worker models, timeout, default call cap, MCP bridge, and SVN strategy once—never asks again on future rounds (with optional per-project `local/go-work.json` override).
    - **[3 Core Ledgers + 3 Optional Plugins](skills/go-work/references/handoff-and-tables.md)**. Track durable rules and Worker Environment in `AGENTS.md`. Keep dispatches, reviews and next priorities in the ignored `local/master-handoff-YYYYMMDD.md` or `local/handoff-<topic>-YYYYMMDD.md`. Multi-round milestones require ignored `local/<phase>-criteria.json` with immutable criteria, fresh evidence and human sign-off.
@@ -82,7 +82,7 @@ Invoke `/go-work` in any Git or SVN repository. On the very first run, `go-work`
 `go-work` 是一套经过高并发跨端项目实战打磨的 **Leader–Worker 长期工程协作 Skill**，并附带零依赖 Python 多工具跨模型 MCP 桥接服务 **`ai-bridge-mcp`**（原生适配 **Codex / Antigravity / Claude Code / OpenCode / DeepSeek Harness** 五大主流编程工具，内置默认旗舰模型：`gpt-6.1-sol (high)`、`gemini-4-neon-high`、`claude-opus-5-5 (high)`、`deepseek-flash-max`）：
 
 - **双模式自动适配**。Mode A 由只读总控通过 MCP 桥接服务派单，Mode B 使用原生多代理和隔离工作区。
-  - **Mode A** 也适合只用一种工具的 Git 用户，可启用自己的桥接服务（Codex 配 `ai-codex` 或 Claude Code 配 `ai-claude`），获得篡改检测（`candidate_digest`）、修改范围强制限制（`allowed_paths`）、增量小修（`resume_worktree` + `since_snapshot`）和 `ai-bridge-watch` 实时看板。
+  - **Mode A** 也适合只用一种工具的 Git 用户，可启用自己的桥接服务（Codex 配 `ai-codex` 或 Claude Code 配 `ai-claude`），获得篡改检测（`candidate_digest`）、自动越界检测（`allowed_paths`，复审拦截且 full-access 审批合入硬拒绝）、增量小修（`resume_worktree` + `since_snapshot`）和 `ai-bridge-watch` 实时看板。
   - **Mode B** 是零安装即用、SVN 仓库、没有无头 CLI 的 IDE 和重型原生宿主工具链的首选。
 - **一次配置、永久免重复提问**：首次运行用 2 个大白话问题把主力总控模型、施工模型、超时上限、默认调用预算和 SVN 隔离方式写入 `~/.config/go-work/config.json`（支持项目内 `local/go-work.json` 覆写）；Skill 本身严守供应链安全边界，绝不替用户下载外部代码或修改宿主 MCP 配置——如需跨工具协作，按上方命令在终端手动安装并校验 `v1.7.0` 提交 SHA、注册 MCP 与看板/等待命令，重启一次会话即可直接开工。
 - **3 项核心记录 + 3 个可选插件**。多轮项目把长期规则、构建测试命令和施工环境写入版本库中的 `AGENTS.md`。派单、审查结论和下一步留在本地 `local/master-handoff-YYYYMMDD.md` 或分主题的 `local/handoff-<topic>-YYYYMMDD.md`。跨轮里程碑必须用 `local/<phase>-criteria.json` 固定验收标准，证据失效时撤回通过状态，最终由人签收。

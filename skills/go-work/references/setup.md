@@ -41,7 +41,7 @@ All four numeric keys (`worker_timeout_sec`, `default_call_cap`, `max_landing_cy
 ### Key Semantics
 
 - `mode`: `"auto"` (detect MCP vs native), `"mcp"` (Mode A), or `"native"` (Mode B).
-  - **Mode A** also lets single-tool Git users enable their own bridge (Codex with `ai-codex` or Claude Code with `ai-claude`) for tamper detection (`candidate_digest`), hard scope enforcement (`allowed_paths`), incremental micro-rework (`resume_worktree` + `since_snapshot`) and the `ai-bridge-watch` live dashboard.
+  - **Mode A** also lets single-tool Git users enable their own bridge (Codex with `ai-codex` or Claude Code with `ai-claude`) for tamper detection (`candidate_digest`), automatic scope-violation detection (`allowed_paths`, blocking review and rejecting full-access approval/landing), incremental micro-rework (`resume_worktree` + `since_snapshot`) and the `ai-bridge-watch` live dashboard.
   - **Mode B** is the first choice for zero-install use, SVN repositories, IDEs without a headless CLI and heavy native host toolchains.
 - `small_task_policy` controls entry triage. `"ask"` (default) offers a direct edit or the full pipeline, `"auto"` chooses the direct edit only when every Auto-Gear guard passes, and `"full"` always uses the full pipeline. Warn on invalid values and use `"ask"`. Require `workspace_status(repo_path).state == "idle"` and recheck under the landing lock via `workspace_status(repo_path, lock_owner_token=<token>).state == "idle"`. Fail closed to the full pipeline on `busy`, `unknown`, errors or unavailable status. Never bypass the trust, ownership, candidate, Host mutex or review gates.
 - `mcp_bridge`: `"none"`, or `"ai-codex"` / `"ai-claude"` / `"ai-agy"` / `"ai-opencode"` / `"ai-deepseek"`.

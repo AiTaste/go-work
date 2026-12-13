@@ -2192,6 +2192,8 @@ def _branch_and_snapshots_absent(repo, name, record):
     """Check Git resources only after proving the worktree is missing and unregistered."""
     if git(repo, 'branch', '--list', '--', name):
         return False
+    if _owned_snapshot_refs_in_git(repo, _snapshot_key(record)):
+        return False
     refs = record.get('snapshot_refs', [])
     if not isinstance(refs, list):
         raise BridgeError('invalid snapshot refs')
@@ -2238,8 +2240,12 @@ def cleanup(repo_path, worktree_path, branch_name, allow_active_job=False, exclu
         return {'ok': True, 'cleaned': True, 'already_clean': True}
     if record.get('state') not in ('active', 'unsettled', 'in_use', 'removing'):
         raise BridgeError('worktree not active; manual reconciliation required')
+    import jobs as jobs_mod
     missing = record['state'] == 'active' and _worktree_missing(path)
-    with hold_ancestor_leases(path, missing_target=missing):
+    with contextlib.ExitStack() as stack:
+        if missing:
+            stack.enter_context(jobs_mod.dispatch_locked())
+        stack.enter_context(hold_ancestor_leases(path, missing_target=missing))
         _reject_symlink_components(raw)
         record = read_owned()
         if record.get('state') in ('unsettled', 'in_use'):
@@ -2254,7 +2260,6 @@ def cleanup(repo_path, worktree_path, branch_name, allow_active_job=False, exclu
             _write_manifest(mp, record)
         elif record.get('state') not in ('active', 'removing'):
             raise BridgeError('worktree not active; manual reconciliation required')
-        import jobs as jobs_mod
         if missing and jobs_mod._readonly_active_job_for_worktree(str(path), candidate_only=True, repo_path=repo):
             raise BridgeError('missing worktree has an active or unsettled job')
         active = jobs_mod.active_job_for_worktree(str(path), exclude_job_id=None if missing else exclude_job_id)

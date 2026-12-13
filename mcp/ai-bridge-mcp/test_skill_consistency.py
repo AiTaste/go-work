@@ -555,14 +555,17 @@ for index, (branch, digest) in enumerate(json.loads(sys.argv[2]).items()):
                 if name == 'README ZH':
                     self.assertClauses(mode_a, '只用一种工具的 Git 用户', '可启用自己的桥接服务',
                                        'Codex 配 ai-codex', 'Claude Code 配 ai-claude',
-                                       '篡改检测（candidate_digest）', '修改范围强制限制（allowed_paths）',
+                                       '篡改检测（candidate_digest）',
+                                       '自动越界检测（allowed_paths，复审拦截且 full-access 审批合入硬拒绝）',
                                        '增量小修（resume_worktree + since_snapshot）', 'ai-bridge-watch 实时看板')
                     self.assertClauses(mode_b, '零安装即用', 'SVN 仓库', '没有无头 CLI 的 IDE',
                                        '重型原生宿主工具链', '首选')
                 else:
                     self.assertClauses(mode_a, 'single-tool Git users enable their own bridge',
                                        'Codex with ai-codex', 'Claude Code with ai-claude',
-                                       'tamper detection (candidate_digest)', 'hard scope enforcement (allowed_paths)',
+                                       'tamper detection (candidate_digest)',
+                                       'automatic scope-violation detection (allowed_paths, blocking review and '
+                                       'rejecting full-access approval/landing)',
                                        'incremental micro-rework (resume_worktree + since_snapshot)',
                                        'ai-bridge-watch live dashboard')
                     self.assertClauses(mode_b, 'is the first choice for', 'zero-install', 'SVN repositories',
@@ -905,7 +908,12 @@ for index, (branch, digest) in enumerate(json.loads(sys.argv[2]).items()):
         for doc in (self.skill.split('---')[1], _body(self.skill, 'Step 1'),
                     self.handoff, overview, self.bridge):
             self.assertClauses(doc, '3 Core Ledgers', '3 Optional Plugins')
-        for doc in (*self.documents.values(), overview):
+        bridge_without_migration_note = re.sub(
+            r'\*\*Upgrade prerequisite.*?(?=\n\n|\Z)',
+            lambda m: m[0].replace('(formerly Table 4)', ''),
+            self.bridge, flags=re.S,
+        )
+        for doc in (*self.documents.values(), overview, bridge_without_migration_note):
             self.assertNotRegex(doc, r'(?i)\b(?:five|5)-table|\btables? [1-5]\b|五表')
         self.assertClauses(overview, 'v1.7.0 Highlights', 'v1.7.0 亮点',
                            '3 项核心记录 + 3 个可选插件', '插件 A', '插件 B', '插件 C')
@@ -982,22 +990,27 @@ for index, (branch, digest) in enumerate(json.loads(sys.argv[2]).items()):
         for doc in (_section(self.vcs, 2), self.bridge):
             self.assertClauses(doc, 'Concurrent read-only reviews (including since_snapshot)',
                                'same idle candidate worktree', 'Write tasks and exclusive leases still block reviews',
-                               'OpenCode error classification uses only stderr and structured failure envelopes',
-                               'Ordinary text events are ignored', 'workspace_status', 'state == "unknown"',
+                               'OpenCode error classification consumes stderr, structured failure envelopes, and '
+                               'unstructured non-JSON stdout diagnostics on failure',
+                               'Ordinary structured text events are ignored', 'workspace_status', 'state == "unknown"',
                                'sanitized blocking_items', 'max 20', 'blocking_items_truncated: true',
                                'no secrets or raw exception text', "orphaned state='active' manifest",
                                'five disappearance proofs', 'explicit worktree_cleanup',
                                'candidate_inspect and workspace_status ignore provably disjoint terminal job history',
-                               'Overlapping, unprovable or corrupt records remain fail-closed')
+                               'skipping .result.json validation for those disjoint terminal jobs, including missing or malformed results',
+                               'Overlapping, unprovable or corrupt <job_id>.json records remain fail-closed')
         self.assertClauses(self.bridge, 'Read-only workspace_status may skip', 'It never repairs state',
                            'worktree path is absent', 'no worktree registration', 'branch ref is absent',
-                           'No manifest-listed snapshot refs still exist in Git (direct or symbolic',
+                           'No owned snapshot refs still exist in Git',
                            'legacy manifests lacking snapshot_oids qualify only when every listed ref is absent',
-                           'No active or unsettled job',
+                           'unlisted refs under refs/ai-bridge-snap/<snapshot_key>/',
+                           'No active or unsettled job or synchronous review targets the candidate',
+                           'explicit worktree_cleanup additionally serializes under dispatch and exclusive candidate leases',
                            "merged_only=false reconciles the vanished candidate's manifest to removed",
                            'and removes its .checkout sidecar',
                            'merged_only=true, cleanup fails closed when the branch is absent',
-                           'because merged ancestry cannot be verified')
+                           'because merged ancestry cannot be verified',
+                           'except worktree_cleanup when reconciling an orphaned vanished state=\'active\' manifest')
 
     def test_small_task_policy_defaults_and_fail_closed_gate(self):
         config, = [json.loads(body) for language, body in FENCE_RE.findall(_section(self.setup, 1))

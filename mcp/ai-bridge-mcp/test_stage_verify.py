@@ -97,8 +97,8 @@ class WorkspaceStatusTests(_Fixture):
     def test_orphan_status_requires_absent_directory_registration_branch_and_refs(self):
         repo, git, path, branch = self.external_candidate()
         mp = worktree.manifest_path(path)
-        rec = json.loads(mp.read_text())
-        digest = worktree.candidate_digest(path, 'base', rec['base_sha'])['candidate_digest']
+        pre_resume = json.loads(mp.read_text())
+        digest = worktree.candidate_digest(path, 'base', pre_resume['base_sha'])['candidate_digest']
         ref = worktree.prepare_resume(str(repo), path, digest)['snapshot_ref']
         rec = json.loads(mp.read_text())
 
@@ -123,6 +123,18 @@ class WorkspaceStatusTests(_Fixture):
         git('symbolic-ref', ref, 'refs/heads/nowhere')
         check('unknown')
         git('symbolic-ref', '--delete', ref)
+        check('idle')
+        # Unlisted snapshot ref surviving a mid-resume crash must never report idle (unknown on legacy manifest, busy on fresh manifest).
+        head = git('rev-parse', 'HEAD')
+        unlisted = worktree.SNAPSHOT_REF_PREFIX + worktree._snapshot_key(rec) + '/9'
+        git('update-ref', unlisted, head)
+        try:
+            check('unknown')
+            mp.write_text(json.dumps(pre_resume))
+            check('busy')
+        finally:
+            git('update-ref', '-d', unlisted)
+            mp.write_text(json.dumps(rec))
         check('idle')
         rec['snapshot_refs'] = ['invalid']
         mp.write_text(json.dumps(rec))
@@ -309,6 +321,8 @@ class WorkspaceStatusTests(_Fixture):
                      dict(cwd=other, terminal_status='unsettled'), dict(cwd=other, candidates=[{}])):
             jobs.atomic(rp, dict(ok=True, **data))
             check()
+        jobs.atomic(rp, dict(ok=False, cwd=other, launch_pending=True))
+        check()
         rp.write_text('{')
         check()
         rp.rename(self.root / 'archived-result')
@@ -412,6 +426,7 @@ class WorkspaceStatusTests(_Fixture):
         record = dict(repo_path=str(self.root / 'other'), worktree_path=str(path), branch_name='ai-bridge/foo',
                       state='active', run_id='foo', base_sha='a' * 40)
         for metadata in (dict(snapshot_refs=['refs/ai-bridge-snap/foo/1'], snapshot_oids=[]),
+                         dict(snapshot_refs=[], resume_count=1),
                          dict(snapshot_refs=['invalid']), dict(snapshot_refs={})):
             mp.write_text(json.dumps(dict(record, **metadata)))
             with self.subTest(metadata=metadata):

@@ -1646,7 +1646,7 @@ def _workspace_worktrees(state_fd, repo, errors):
                         raise ValueError
                     for ref in refs:
                         worktree.validate_snapshot_ref(ref)
-                    if 'snapshot_oids' in record:
+                    if not refs or 'snapshot_oids' in record:
                         worktree.validate_snapshot_metadata(record)
                     continue
                 if root not in registered_cache:
@@ -1759,8 +1759,9 @@ def _workspace_jobs(state_fd, repo, owned, reasons, errors, *, candidate_only=Fa
         try:
             rdata = results.get(jid)
             if jid not in jobs_by_id:
-                # A recent ID alone proves nothing. A deleted job needs a settled, path-bearing result.
-                if (not isinstance(rdata, dict) or rdata.get('unsettled') or rdata.get('terminal_status') == 'unsettled'
+                # A recent ID alone proves nothing. A deleted job needs a settled, self-consistent, path-bearing result.
+                if (not isinstance(rdata, dict) or not _result_self_consistent(rdata)
+                        or rdata.get('unsettled') or rdata.get('terminal_status') == 'unsettled'
                         or any(_paths_overlap(p, t) for p in _workspace_job_targets(rdata, orphan_result=True)
                                for t in targets)):
                     raise ValueError
