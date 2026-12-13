@@ -32,17 +32,17 @@ OpenCode read-only permissions enforce `external_directory: 'deny'` fail closed;
 
 ### Register as an MCP Server
 
-Step 1 — Choose either fresh install or upgrade below. Both subshells verify the pinned immutable `v1.6.0` release commit SHA (`b1a785e369681e8ceb557f3373bbb9e2ff299af0`), stop before checkout if the tag resolves to a different commit, and contain no inline `#` comments so they paste cleanly into default interactive `zsh` as well as `bash`.
+Step 1 — Export `GO_WORK_SHA` with the independently verified 40-character `v1.7.0` release commit SHA. Choose fresh install or upgrade. Both subshells stop before checkout on a missing value or tag mismatch and work in interactive `zsh` and `bash`.
 
-**Upgrade prerequisite (pre-`v1.6.0` → `v1.6.0`)**: before upgrading an existing installation, settle any active pre-`v1.6.0` resumed candidate worktrees with your previous bridge (older manifests saved `snapshot_refs` without `snapshot_oids`, which `v1.6.0` rejects fail-closed and reports as `workspace_status.state == "unknown"`): land and verify retained unmerged work first. Because pre-`v1.6.0` bridges do not store `snapshot_oids` or verify expected OIDs before ref deletion, even if your previous bridge's `tools/list` schema exposes `merged_only`, you must first independently verify every `refs/ai-bridge-snap/*` ref is non-symbolic (`git symbolic-ref --quiet <ref>` exits 1) and resolves (`git rev-parse --verify --end-of-options <ref>`) to the saved `snapshot_sha` receipt in Table 4, stopping and preserving any mismatched, symbolic, or unverifiable ref before invoking legacy [merged worktree cleanup](#merged-worktree-cleanup). If your previous pre-`v1.6.0` release lacks `merged_only` (for example the initial 1.5 release, whose cleanup rejects `merged_only` and uses forced removal), preserve all work and stop before destructive removal, cleaning up only after verifying commits are safely on the target branch or obtaining explicit user authorization to discard unmerged work. If you upgraded before settling a legacy resumed candidate, preserve unmerged work first, check out your verified previous pre-`v1.6.0` release commit, **restart** the bridge server process so it reloads that previous code, check `tools/list` for `merged_only` support and complete the independent `snapshot_sha` verification above before finishing landing or authorized cleanup (stopping to preserve work whenever `merged_only` or snapshot verification is unavailable until verified/authorized), then switch back to `v1.6.0` and restart once.
+**Upgrade prerequisite (pre-`v1.6.0` → `v1.7.0`)**: before upgrading an existing installation, settle any active pre-`v1.6.0` resumed candidate worktrees with your previous bridge (older manifests saved `snapshot_refs` without `snapshot_oids`, which `v1.7.0` rejects fail-closed and reports as `workspace_status.state == "unknown"`): land and verify retained unmerged work first. Because pre-`v1.6.0` bridges do not store `snapshot_oids` or verify expected OIDs before ref deletion, even if your previous bridge's `tools/list` schema exposes `merged_only`, you must first independently verify every `refs/ai-bridge-snap/*` ref is non-symbolic (`git symbolic-ref --quiet <ref>` exits 1) and resolves (`git rev-parse --verify --end-of-options <ref>`) to the saved `snapshot_sha` receipt in the local handoff (formerly Table 4), stopping and preserving any mismatched, symbolic, or unverifiable ref before invoking legacy [merged worktree cleanup](#merged-worktree-cleanup). If your previous pre-`v1.6.0` release lacks `merged_only` (for example the initial 1.5 release, whose cleanup rejects `merged_only` and uses forced removal), preserve all work and stop before destructive removal, cleaning up only after verifying commits are safely on the target branch or obtaining explicit user authorization to discard unmerged work. If you upgraded before settling a legacy resumed candidate, preserve unmerged work first, check out your verified previous pre-`v1.6.0` release commit, **restart** the bridge server process so it reloads that previous code, check `tools/list` for `merged_only` support and complete the independent `snapshot_sha` verification above before finishing landing or authorized cleanup (stopping to preserve work whenever `merged_only` or snapshot verification is unavailable until verified/authorized), then switch back to `v1.7.0` and restart once.
 
 Fresh install:
 
 ```bash
 ( set -euo pipefail
-  EXPECTED_SHA="b1a785e369681e8ceb557f3373bbb9e2ff299af0"
-  git clone --no-checkout --branch v1.6.0 --depth 1 https://github.com/AiTaste/go-work.git "$HOME/.local/share/go-work"
-  test "$(git -C "$HOME/.local/share/go-work" rev-parse 'v1.6.0^{commit}')" = "$EXPECTED_SHA"
+  EXPECTED_SHA="${GO_WORK_SHA:?Set GO_WORK_SHA to the verified v1.7.0 release commit SHA}"
+  git clone --no-checkout --branch v1.7.0 --depth 1 https://github.com/AiTaste/go-work.git "$HOME/.local/share/go-work"
+  test "$(git -C "$HOME/.local/share/go-work" rev-parse 'v1.7.0^{commit}')" = "$EXPECTED_SHA"
   git -C "$HOME/.local/share/go-work" checkout --detach "$EXPECTED_SHA"
   mkdir -p "$HOME/.local/bin"
   chmod +x "$HOME/.local/share/go-work/mcp/ai-bridge-mcp/watch.py" "$HOME/.local/share/go-work/mcp/ai-bridge-mcp/wait.py"
@@ -51,15 +51,15 @@ Fresh install:
 )
 ```
 
-Upgrade an existing clean checkout to `v1.6.0`:
+Upgrade an existing clean checkout to `v1.7.0`:
 
 ```bash
 ( set -euo pipefail
-  EXPECTED_SHA="b1a785e369681e8ceb557f3373bbb9e2ff299af0"
+  EXPECTED_SHA="${GO_WORK_SHA:?Set GO_WORK_SHA to the verified v1.7.0 release commit SHA}"
   dirty="$(git -C "$HOME/.local/share/go-work" status --short)"
   test -z "$dirty"
-  git -C "$HOME/.local/share/go-work" fetch --tags --depth 1 origin tag v1.6.0
-  test "$(git -C "$HOME/.local/share/go-work" rev-parse 'v1.6.0^{commit}')" = "$EXPECTED_SHA"
+  git -C "$HOME/.local/share/go-work" fetch --tags --depth 1 origin tag v1.7.0
+  test "$(git -C "$HOME/.local/share/go-work" rev-parse 'v1.7.0^{commit}')" = "$EXPECTED_SHA"
   git -C "$HOME/.local/share/go-work" checkout --detach "$EXPECTED_SHA"
   mkdir -p "$HOME/.local/bin"
   chmod +x "$HOME/.local/share/go-work/mcp/ai-bridge-mcp/watch.py" "$HOME/.local/share/go-work/mcp/ai-bridge-mcp/wait.py"
@@ -120,12 +120,18 @@ python3 "$HOME/.local/share/go-work/mcp/ai-bridge-mcp/server.py" --mode all
 
 ### Exposed Tools (Per Enabled Engine `<e>`)
 
-For v1.6.0 Mode A, check `serverInfo.version >= 1.6.0` in the `initialize` result whenever the host exposes initialization metadata. Always confirm all nine required tools via `tools/list` (the six engine tools for ask, async tasks and review plus inspection, cleanup and workspace status), and verify both `worktree_cleanup.merged_only` and `workspace_status` in tool schemas. If the host hides `initialize` metadata, fail closed unless all nine tools and both capabilities are present; a version string alone is insufficient.
+The [3 Core Ledgers + 3 Optional Plugins](../../skills/go-work/references/handoff-and-tables.md) guide explains where to save bridge receipts. Keep dispatches, review digests and outcomes in the ignored handoff. Bind milestone evidence in the local criteria file. Only update active tracked plugins during landing. Verify keeps documentation changes local.
+
+For v1.7.0 Mode A, check `serverInfo.version >= 1.7.0` in the `initialize` result whenever the host exposes initialization metadata. Always confirm all nine required tools via `tools/list` (the six engine tools for ask, async tasks and review plus inspection, cleanup and workspace status), and verify both `worktree_cleanup.merged_only` and `workspace_status` in tool schemas. If the host hides `initialize` metadata, fail closed unless all nine tools and both capabilities are present; a version string alone is insufficient.
 
 - **Workspace check** — `workspace_status(repo_path, lock_owner_token=...)` returns a structured object whose `state` field is `"idle"`, `"busy"`, or `"unknown"` (alongside `branch`, `active_jobs`, `owned_worktrees`, `landing_lock_present`, optional `landing_lock_owned`, and `reasons`) without starting an engine or creating bridge state directories. It observes detached jobs, active synchronous reviews (including unsettled sync reviews until their child process group exits), owned worktrees, and filesystem aliases (via device/inode identity). Only `state == "idle"` permits further direct-edit checks; fail closed on `busy`, `unknown`, missing, or error results. Before editing, verify target ownership and absence of pending candidates/jobs/Host mutex, acquire the landing lock with an atomic `owner` file containing `owner_token=<token>` (with optional metadata lines, or a single bare `<token>` line, using LF or CRLF line endings with stray CR rejected; `<token>` must match `[A-Za-z0-9._:@/+-]{1,256}` with no `=` or surrounding whitespace), and recheck under lock via `workspace_status(repo_path, lock_owner_token=<token>).state == "idle"`. Supplying `lock_owner_token` requires the landing lock to exist and match `<token>` byte-for-byte (failing closed to `busy` if the lock is missing, malformed, or mismatched) while continuing to enforce every other busy/unknown guard.
 
+  - When `state == "unknown"`, `workspace_status` returns sanitized `blocking_items` (max 20, `blocking_items_truncated: true` when truncated, no secrets or raw exception text). Resolve the blockers before trying direct edits.
+  - `candidate_inspect` and `workspace_status` ignore provably disjoint terminal job history from other repos. Overlapping, unprovable or corrupt records remain fail-closed.
+  - Read-only `workspace_status` may skip an orphaned `state='active'` manifest only with all five disappearance proofs below. It never repairs state.
+
 - **Async detached tasks (preferred)**: `<e>_task_start` (supports optional `allowed_paths` for automatic out-of-scope edit detection), `<e>_task_status` (`wait_sec=0..120`, returns `candidate_digest`, `changed_files`, and `scope_ok`/`out_of_scope_files`), `<e>_task_cancel`
-- **Independent read-only review**: `<e>_review` and detached `<e>_review_start` (`uncommitted`, `base`, `commit`, or `since_snapshot` + optional `instructions` and optional `expected_digest`; binds review receipts to `candidate_digest` and invalidates on mid-review mutation)
+- **Independent read-only review**: `<e>_review` and detached `<e>_review_start` (`uncommitted`, `base`, `commit`, or `since_snapshot` + optional `instructions` and optional `expected_digest`; binds review receipts to `candidate_digest` and invalidates on mid-review mutation). Concurrent read-only reviews (including `since_snapshot`) may share the same idle candidate worktree. Write tasks and exclusive leases still block reviews.
 - **Read-only Q&A**: `<e>_ask`
 - **Synchronous worktree task**: `<e>_task` (supports optional `allowed_paths` and returns `candidate_digest` + scope verification)
 - **Read-only candidate inspection**: `candidate_inspect(repo_path, worktree_path, since_snapshot=..., list_offset=..., list_limit=...)` is available in every mode without `AI_BRIDGE_ALLOW_FULL_ACCESS=1`. It verifies ownership, repository, branch, idle state (strictly zero-write: creates no state directories, temp directories, disposable Git indexes, lease files, or metadata logs, and never reconciles or signals unrelated jobs; holds only `O_RDONLY` shared `flock` leases on pre-existing candidate lease files), and recursion depth, then returns identity, base/HEAD, both digests, current changed/out-of-scope/delta/ignored inventories with exact counts and `*_truncated` flags, and manifest scope fields when present. Omitting both `list_offset` and `list_limit` returns the first 200 file paths and 20 ignored entries; passing `list_offset` (0-based, including `0`) without `list_limit` defaults to 200 across both file and ignored inventories, and `list_limit` accepts `1..1000`. Optional `since_snapshot` (any manifest-owned snapshot ref) additionally computes and paginates `delta_files` from that snapshot to the current worktree state (it does not reconstruct earlier historical receipts' changed/ignored/scope inventories after subsequent resumes). It runs no engine.
@@ -142,11 +148,21 @@ Follow the [local Host rules](../../skills/go-work/references/host-local.md#1-lo
 
 - A native or human Host at `AI_BRIDGE_DEPTH=0` calls MCP `worktree_cleanup(repo_path, worktree_path, branch_name, merged_only=True)` under the landing lock.
 - `mcp-full` at `AI_BRIDGE_DEPTH=1` has no MCP access. It leaves clean, already-merged bridge worktrees intact and never touches private bridge state files or calls bridge tools recursively.
-- After settlement with `landing_status: landed`, the depth-0 Leader reacquires the landing lock and calls MCP `worktree_cleanup(..., merged_only=True)`. Record the result in Table 4.
+- After settlement with `landing_status: landed`, the depth-0 Leader reacquires the landing lock and calls MCP `worktree_cleanup(..., merged_only=True)`. Record the result in the local handoff.
 
 The tool checks ownership, merged ancestry and a clean tree, rejecting `assume-unchanged` and `skip-worktree`. Snapshot cleanup is limited to manifest-owned `snapshot_refs`. The `snapshot_oids` mapping binds refs to expected object IDs so a moved ref cannot be treated as the reviewed snapshot. Preserve mismatches for investigation. Never delete the entire snapshot namespace. Merged removal uses non-force Git operations.
 
-### Tool Parameters & v1.6.0 Micro-Rework
+For an orphaned `state='active'` manifest, check ownership and all five disappearance proofs before treating the candidate as gone.
+
+1. The worktree path is absent, including any symlink at that path.
+2. Git has no worktree registration for it.
+3. The candidate branch ref is absent.
+4. No manifest-listed snapshot refs still exist in Git (direct or symbolic; legacy manifests lacking snapshot_oids qualify only when every listed ref is absent).
+5. No active or unsettled job, live process group or conflicting lease holds the candidate.
+
+If any proof is missing or uncertain, preserve the record for investigation. With all five proofs, explicit `worktree_cleanup` with `merged_only=false` reconciles the vanished candidate's manifest to `removed` and removes its `.checkout` sidecar. With `merged_only=true`, cleanup fails closed when the branch is absent because merged ancestry cannot be verified. Never edit private bridge state by hand.
+
+### Tool Parameters & v1.7.0 Micro-Rework
 
 All tools reject unknown arguments. Input directories `repo_path`, `cwd`, `worktree_path`, and `resume_worktree` must already exist and be absolute. `worktree_root` must be absolute but is created with mode `0700` if absent, subject to the existing ownership/placement checks. POSIX paths use lossless JSON-safe serialization (`non-utf8:hex:...` for non-UTF-8 paths); `allowed_paths` scope matching uses strict raw bytes, never lossy replacement decoding. Detached receipts never slice inside an individual path entry; when bounded by producer item caps (200 paths / 20 ignored) or the aggregate serialized-byte budget, whole entries are omitted with explicit `<field>_truncated: true` indicators while preserving exact `*_count` totals (including `allowed_paths_count` / `resume_allowed_paths_count` when scope lists exceed byte limits), and `candidate_inspect(..., since_snapshot=..., list_offset=..., list_limit=...)` provides complete lossless pagination over every current candidate inventory (plus `delta_files` from an owned `since_snapshot` to the current worktree state; it does not reconstruct earlier historical receipts after subsequent resumes). Engine calls accept `model` and `reasoning_effort` (Codex) or `effort` (other engines), using the configured engine defaults above; effort values are `low`/`medium`/`high`/`xhigh`. Timeout values below are positive seconds.
 
@@ -230,6 +246,8 @@ The bridge also generates per-run settings: OpenCode receives `OPENCODE_CONFIG_C
 - **Codex**: preserve `-s read-only` / `-s workspace-write`, sealed config/rules flags, and `-o` final-answer output; async calls also require `--json` progress on stdout. Do not replace the sandbox with `danger-full-access`. Reported downgrade banners on stdout/stderr, and sandbox configuration events in async stdout, fail closed with `error_kind=sandbox-mismatch` even on exit 0 and discard the answer/review. Detection ignores ordinary review sentences and agent-message/item events quoting those settings.
 - **Claude Code**: preserve stdin prompts, JSON stdout, disabled hooks/MCP inheritance, and the read-only restrictions or fail-closed write sandbox settings. Supply authentication through the allowlisted variables or the CLI's auth store; missing Linux sandbox dependencies never authorize an unsandboxed retry.
 - **OpenCode**: preserve NDJSON stdout and exactly one `--standalone` flag. The bridge supplies it by default; only wrappers already injecting it should set `AI_BRIDGE_OPENCODE_OMIT_STANDALONE=1`. Do not add a duplicate. `provider/model#low` selects a variant and rejects conflicting explicit effort. For a model without variants, use `provider/model#` and omit the per-call `effort`; the trailing `#` is stripped before `--model`, environment effort is ignored, the result reports `effort=none`, and the tool schema omits an effort default. `cli-default` remains unsupported for OpenCode.
+
+OpenCode error classification uses only `stderr` and structured failure envelopes. Ordinary `text` events are ignored so quoted errors cannot cause a false failure.
 
 CLI failure diagnostics are classified in memory into fixed `error_kind` values, including `model-unavailable` when the requested model is unavailable; raw stderr/stdout are never copied into diagnostic logs or job receipts.
 

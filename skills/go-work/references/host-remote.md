@@ -2,6 +2,8 @@
 
 Load only for remote, multi-host, load, deploy or physical-device runs. Apply [host-local.md](./host-local.md) first, including its lock, authorization, verify-only restrictions, receipt and accounting rules.
 
+Use Plugin B for Tier-R only. Read `local/<phase>-hosts.md` or reuse legacy `local/<phase>.md` in place. Confirm node redlines and the user-approved test-host allowlist before probes or AFK resets. Never infer authorization from connection commands.
+
 ## 1. Single Tested Harness Source & Anti-Patterns
 
 Keep recurring operations, health, start/stop, baseline and load scripts in one canonical source, either tracked `devtools/` or ignored `local/harness/`, with offline unit tests. Pass run parameters and record the path and version/hash in `harness_source`. Never edit throwaway copies under run artifacts. Fix the canonical source. Tracked changes require separate landing or a local commit outside verify.
@@ -17,6 +19,7 @@ Apply the bounded one-time pre-side-effect harness fix in [host-local.md](./host
 
 ## 2. Smoke Before Scale & Real-Target Acceptance
 
+- For cross-client protocol, wire fields or persisted schema changes, independent review MUST explain degradation for new client → older live server and older client → new server when fields are missing or stripped by the older server. Same-version integration alone cannot grant GO. Record exact version pairs, fallback behavior and any pending live checks in the handoff.
 - Before any expensive or externally visible step (including grants, deployment or device install), run a `<5s` same-protocol reachability probe from every participating host, including local, to every target. Use UDP STUN for a UDP relay. TCP or SSH cannot establish UDP reachability.
 - Before prep lasting **>2 min** or scaling load, and after every service restart or `pprof` toggle, check clocks, an internal process readiness signal and **1-unit real E2E business transaction** through the full path. Require the same readiness and smoke baseline before disruptive changes. Bound the smoke to authorized actions. Keep writeful smoke outside verify.
 - Abort within ~30s on probe failure. Before side effects return `blocked` with `block_cause: env` after restoration. After side effects follow §3.
@@ -40,4 +43,4 @@ Apply the universal Anti-Thrash Circuit Breaker in [host-local.md](./host-local.
 2. Batch all scaffold and readiness fixes. Keep tracked edits outside verify.
 3. Require a passing **1-unit real E2E smoke** per §2 before resuming full landing. Escalate if authorization or evidence is missing.
 
-Record consecutive aborts, phases, causes and smoke evidence in receipts and Table 4. Matching causes twice still require human intervention under [host-local.md](./host-local.md) §5. External failures still stop immediately with zero retries.
+Record consecutive aborts, phases, causes and smoke evidence in receipts and the handoff. Matching causes twice still require human intervention under [host-local.md](./host-local.md) §5. External failures still stop immediately with zero retries.
