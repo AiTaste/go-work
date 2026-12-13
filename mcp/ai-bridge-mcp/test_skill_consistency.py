@@ -11,6 +11,7 @@ import hashlib
 import json
 from pathlib import Path
 import re
+import shlex
 import shutil
 import subprocess
 import sys
@@ -31,6 +32,7 @@ EXPECTED_LAYOUT = {
     'references/host-remote.md',
     'references/vcs-and-mode-b.md',
     'references/retro.md',
+    'references/regress.md',
 }
 LINK_RE = re.compile(
     r'\[[^\]]*\]\(\s*(<[^>]+>|(?:[^()\s]|\([^()\s]*\))+)(?:\s+["\'][^"\']*["\'])?\s*\)'
@@ -203,6 +205,7 @@ class SkillConsistencyTests(unittest.TestCase):
         cls.handoff = cls.documents['references/handoff-and-tables.md']
         cls.host = cls.documents['references/host-local.md']
         cls.remote = cls.documents['references/host-remote.md']
+        cls.regress = cls.documents['references/regress.md']
         cls.vcs = cls.documents['references/vcs-and-mode-b.md']
         cls.readmes = {
             name: (ROOT / name).read_text(encoding='utf-8')
@@ -211,6 +214,7 @@ class SkillConsistencyTests(unittest.TestCase):
         cls.bridge = cls.readmes['mcp/ai-bridge-mcp/README.md']
         cls.markdown = {SKILL_DIR / name: text for name, text in cls.documents.items()}
         cls.markdown.update({ROOT / name: text for name, text in cls.readmes.items()})
+        cls.markdown[ROOT / 'AGENTS.md'] = (ROOT / 'AGENTS.md').read_text(encoding='utf-8')
         cls.server_source = (BRIDGE_DIR / 'server.py').read_text(encoding='utf-8')
         cls.runner_source = (BRIDGE_DIR / 'runner.py').read_text(encoding='utf-8')
         cls.server = _constant_values(
@@ -225,7 +229,7 @@ class SkillConsistencyTests(unittest.TestCase):
         for clause in clauses:
             self.assertIn(_flow(clause), prose, f'Missing clause: {clause}')
 
-    def test_modular_seven_file_layout(self):
+    def test_modular_eight_file_layout(self):
         self.assertEqual(set(self.all_skill_files), EXPECTED_LAYOUT)
         self.assertEqual(set(self.documents), EXPECTED_LAYOUT)
         for obsolete in ('host-integrator.md', 'workflow-templates.md'):
@@ -239,11 +243,22 @@ class SkillConsistencyTests(unittest.TestCase):
                 self.assertNotRegex(text, r'(?i)workflow-templates|ask-matt|mattpocock|'
                                           r'host-integrator\.md|\bv1\.(?:5\.[01]|4\.2)\b')
 
+                # Only the legacy migration paragraph may refer to the previous release.
+                if path == BRIDGE_DIR / 'README.md':
+                    text = re.sub(r'\*\*Upgrade prerequisite.*?(?=\n\n|\Z)',
+                                  lambda m: m[0].replace('pre-`v1.6.0`', ''), text, flags=re.S)
+                self.assertNotRegex(text, r'(?i)\bv?1\.6\.0\b')
+
+    def test_git_version_floor_parity(self):
+        for doc in (*self.readmes.values(), _section(self.setup, 3)):
+            self.assertIn('Git >= 2.30 recommended; Git >= 2.20 supported for core worktrees', doc)
+
     def test_skill_byte_and_line_budgets(self):
         self.assertLessEqual((SKILL_DIR / 'SKILL.md').stat().st_size, 19000)
         for name, text in sorted(self.all_skill_files.items()):
+            limit = 320 if name == 'SKILL.md' else 650
             for lineno, line in enumerate(text.splitlines(), 1):
-                self.assertLessEqual(len(line), 650, f'{name}:{lineno}: {line[:70]}')
+                self.assertLessEqual(len(line), limit, f'{name}:{lineno}: {line[:70]}')
 
     def test_snyk_supply_chain_zero_triggers(self):
         forbidden = (
@@ -257,31 +272,77 @@ class SkillConsistencyTests(unittest.TestCase):
                 with self.subTest(document=name, trigger=trigger):
                     self.assertNotIn(trigger, normalized)
 
+    def _assert_links(self, path, text):
+        for destination, fragment, match in _links(text):
+            target = (path.parent / destination).resolve() if destination else path
+            self.assertIn(ROOT, target.parents, 'Link escapes repository')
+            self.assertTrue(target.is_file(), f'Missing file: {target}')
+            if fragment:
+                content = text if target == path else target.read_text(encoding='utf-8')
+                self.assertIn(fragment, _anchors(content), f'{path}: broken link {match[0]}')
+
     def test_relative_markdown_links_and_fragments(self):
         for path, text in self.markdown.items():
-            for destination, fragment, match in _links(text):
-                with self.subTest(document=path, link=match[0]):
-                    target = (path.parent / destination).resolve() if destination else path
-                    self.assertIn(ROOT, target.parents, 'Link escapes repository')
-                    self.assertTrue(target.is_file(), f'Missing file: {target}')
-                    if fragment:
-                        self.assertIn(fragment, _anchors(target.read_text(encoding='utf-8')))
+            with self.subTest(document=path):
+                self._assert_links(path, text)
+
+    def test_agents_rejects_broken_links_and_fragments(self):
+        path = ROOT / 'AGENTS.md'
+        source = self.markdown[path]
+        for dest in ('missing-doc.md', 'README.md#missing-section', '#missing-section'):
+            with self.subTest(link=dest), self.assertRaises(AssertionError):
+                self._assert_links(path, source + f'\n[Broken]({dest})\n')
+
+    def _assert_section_references(self, path, text):
+        # Index link ends in the same fence-free text scanned for bare references.
+        prose = FENCE_RE.sub('', text)
+        targets = {match.end(): (path.parent / dest).resolve() if dest else path
+                   for dest, _, match in _links(text)}
+        hosts = {'HL': self.host, 'HR': self.remote}
+        for ref in re.finditer(r'§{1,2}(\d+)(?:\.(\d+))?(?:[–-](\d+)(?:\.(\d+))?)?', prose):
+            prefix = prose[:ref.start()].rstrip()
+            alias = re.search(r'\b(HL|HR)$', prefix)
+            if alias:
+                doc = hosts[alias[1]]
+            elif len(prefix) in targets:
+                target = targets[len(prefix)]
+                self.assertIn(target, self.markdown, f'Unknown section target {target}')
+                doc = self.markdown[target]
+            else:
+                doc = text
+            doc = FENCE_RE.sub('', doc)
+            start, end = int(ref[1]), int(ref[3] or ref[1])
+            self.assertGreaterEqual(end, start, ref[0])
+            if ref[2] is None:
+                self.assertIsNone(ref[4], ref[0])
+                for number in range(start, end + 1):
+                    _section(doc, number)
+                continue
+            # Decimal references address a numbered heading or top-level list item
+            # inside the selected section, never a sibling section or fenced example.
+            self.assertEqual(start, end, ref[0])
+            section = _section(doc, start)
+            first, last = int(ref[2]), int(ref[4] or ref[2])
+            self.assertGreaterEqual(last, first, ref[0])
+            for number in range(first, last + 1):
+                marker = rf'^(?:#{{3,6}}[ \t]+{start}\.{number}\.?|{number}[.)])[ \t]+'
+                self.assertRegex(section, re.compile(marker, re.M), f'{path}: invalid {ref[0]}')
 
     def test_numbered_section_references_and_ranges(self):
         for path, text in self.markdown.items():
-            for dest, _, match in _links(text):
-                ref = re.match(r'\s+§{1,2}(\d+)(?:[–-](\d+))?', match.string[match.end():])
-                if ref:
-                    linked = self.markdown[(path.parent / dest).resolve()]
-                    start, end = int(ref[1]), int(ref[2] or ref[1])
-                    self.assertGreaterEqual(end, start)
-                    for number in range(start, end + 1):
-                        _section(linked, number)
-            for short, start, end in re.findall(r'\b(HL|HR)\s+§{1,2}(\d+)(?:[–-](\d+))?', text):
-                host = self.host if short == 'HL' else self.remote
-                self.assertGreaterEqual(int(end or start), int(start))
-                for number in range(int(start), int(end or start) + 1):
-                    _section(host, number)
+            with self.subTest(document=path):
+                self._assert_section_references(path, text)
+
+    def test_section_reference_mutations(self):
+        path = SKILL_DIR / 'references/host-remote.md'
+        link = '[local](./host-local.md)'
+        sample = (self.remote + f'\nHL §1.2, HL §1.7, HR §1, {link} §1.2, {link} §§1–5, §1.2, §3.\n'
+                  '### 4.8. Example\n§4.8\n```text\n§99 and HL §1.99\n```\n')
+        self._assert_section_references(path, sample)
+        for bad in ('HL §1.99', '§99', '§1.99', f'{link} §1.99', 'HR §1–5',
+                    'HL §4–1', f'{link} §1–6', '§4.9'):
+            with self.subTest(reference=bad), self.assertRaises(AssertionError):
+                self._assert_section_references(path, sample + '\n' + bad)
 
     def test_host_reference_routing(self):
         for doc, titles in (
@@ -313,6 +374,10 @@ class SkillConsistencyTests(unittest.TestCase):
         self.assertEqual(fields, list(self.server['RECEIPT_FIELDS']))
         self.assertIn('merged_tracks: <track list + cleanup confirmed | cleanup deferred '
                       'to depth-0 Leader | n/a>', receipt.splitlines())
+        docs = next(line for line in receipt.splitlines() if line.startswith('docs_updated:'))
+        self.assertClauses(docs, 'criteria.json if applicable', 'active tracked plugins updated',
+                           'docs/CURRENT-STATUS.md', 'docs/TODO.md', 'docs/REGRESSION-MATRIX.md',
+                           'verify: local/ only')
         self.assertClauses(_section(self.host, 4), 'receipt_valid', 'receipt_missing_fields')
 
     def test_host_contracts_preserve_core_boundaries(self):
@@ -330,44 +395,81 @@ class SkillConsistencyTests(unittest.TestCase):
                 self.assertRegex(contract, r'\b' + re.escape(field) + r'\b')
 
     def test_canonical_sha256_lock_slug_vectors(self):
-        rows = [line for line in _section(self.vcs, 3).splitlines() if line.startswith('|')]
-        table = '\n'.join(rows[2:])  # Skip the column titles and separator.
-        # Capture all arrow pairs, including malformed hashes, so they cannot vanish
-        # from the test merely by ceasing to match a 64-hex-only regex.
-        vectors = re.findall(r'`([^`\n]+)`\s*→\s*`([^`\n]+)`', table)
-        self.assertEqual(len(vectors), 7)
-        self.assertTrue({'foo', 'refs/heads/foo', 'feat/a-b', 'feat-a/b', 'feat_a', 'feat-a',
-                         'local/master-handoff-20261211.md'} <= set(dict(vectors)))
-        self.assertEqual(len(vectors), table.count('→'))
-        self.assertEqual(len({digest for _, digest in vectors}), len(vectors))
-        self.assertClauses(_section(self.vcs, 3), 'hash only the exact bare branch name',
+        section = _section(self.vcs, 3)
+        self.assertNotRegex(section, r'(?i)[0-9a-f]{64}')
+        self.assertClauses(section, 'hash only the exact bare branch name (UTF-8, lowercase 64-hex SHA-256)',
                            'Never strip a refs/heads/ prefix from a bare branch name',
-                           'fully qualified refs/heads/<name> ref',
-                           'strip the single leading refs/heads/ namespace once before hashing')
-        self.assertEqual(len({input_text for input_text, _ in vectors}), len(vectors))
-        for input_text, digest in vectors:
-            with self.subTest(input=input_text):
-                self.assertRegex(digest, r'^[0-9a-f]{64}$')
-                self.assertEqual(hashlib.sha256(input_text.encode('utf-8')).hexdigest(), digest)
+                           'Only callers starting with a fully qualified refs/heads/<name> ref '
+                           'strip the single leading refs/heads/ namespace once before hashing',
+                           'UTF-8 canonical repo-relative POSIX path',
+                           'No punctuation substitution, case folding, Unicode normalization, '
+                           'trailing newline, or hash truncation')
 
-    def test_canonical_one_line_hash_command_and_host_delegation(self):
-        command = (
-            "python3 -c 'import hashlib,sys; "
-            'print(hashlib.sha256(sys.argv[1].encode()).hexdigest())\' "<canonical-input>"'
-        )
-        commands = [body.strip() for language, body in FENCE_RE.findall(_section(self.vcs, 3))
-                    if language in ('sh', 'bash')]
-        self.assertIn(command, commands)
+        # Validate the entire documented command before executing its Python argument.
+        command, = [body.strip() for lang, body in FENCE_RE.findall(section) if lang in ('sh', 'bash')]
+        self.assertEqual(command, "python3 -c 'import hashlib,sys; "
+                         'print(hashlib.sha256(sys.argv[1].encode()).hexdigest())\' "<canonical-input>"')
+        _, flag, script, _ = shlex.split(command)
+        branches = {
+            'feat/a-b': 'e983c6ccfc012b3b8ec014cbb1febeda47b1b591b0e58c83d2d09b22d007b9e1',
+            'feat-a/b': '17ba8339476fc7adf75ab313d026297da83bad8ad1f6b5e0b034561d1612194a',
+            'feat_a': 'a40a705023ad225eefb6413f0ec883db9ef14559244572fd2c7dc82254c28b8b',
+            'feat-a': 'f4ff5ff42e0723a628061d14b84a4ffc92950b9a74e94b6cf384a71b568b0f3d',
+            'foo': '2c26b46b68ffc68ff99b453c1d30413413422d706483bfa0f98a5e886266e7ae',
+            'refs/heads/foo': 'c86b97391a6ad5cecee334e580f90c43befec37ef04c5f474d0a2d5f0818938b',
+        }
+        vectors = dict(branches)
+        vectors['local/master-handoff-20261211.md'] = (
+            'f26648a5ac6be399e8d98e0c60bf200ba1753da07e30e05d3899a5030aee0e7a')
+        self.assertEqual(len(set(vectors.values())), 7)
+        python = [sys.executable, '-I', '-B']
+        for value, digest in vectors.items():
+            with self.subTest(input=value):
+                self.assertEqual(hashlib.sha256(value.encode('utf-8')).hexdigest(), digest)
+                output = subprocess.check_output(python + [flag, script, value], text=True, timeout=10)
+                self.assertEqual(output, digest + '\n')
+
+        # Give each branch its own fixture so a collision cannot match another lock.
+        probe = """
+import json, sys
+from pathlib import Path
+from unittest.mock import patch
+sys.path.insert(0, sys.argv[1])
+import jobs
+
+for index, (branch, digest) in enumerate(json.loads(sys.argv[2]).items()):
+    root = Path.cwd() / str(index)
+    lock = root / 'local' / 'locks' / f'landing-{digest}.lock'
+    lock.parent.mkdir(parents=True)
+    with patch.object(jobs.worktree, 'git', return_value=f'worktree {root}'):
+        if jobs._landing_lock_status(str(root), branch) != (False, False):
+            raise AssertionError(f'{branch} reported a lock before acquisition')
+        lock.mkdir()
+        if jobs._landing_lock_status(str(root), branch) != (True, False):
+            raise AssertionError(f'{branch} did not match {lock.name}')
+"""
+        with tempfile.TemporaryDirectory(dir='/tmp', prefix='go-work-slugs-') as tmp:
+            subprocess.run(python + ['-c', probe, str(BRIDGE_DIR), json.dumps(branches)],
+                           cwd=tmp, check=True, timeout=15)
+
+    def test_lock_scope_and_host_delegation(self):
+        self.assertClauses(_section(self.vcs, 3),
+                           'Shared local/ file locks (<canonical-file-slug>.lock) are required only '
+                           'when concurrent sessions edit the same repository',
+                           'Single-session Mode B skips manual mkdir file locks for handoff, criteria and counter updates',
+                           'Landing and Direct-Edit always require <main-repo-root>/local/locks/'
+                           'landing-<target-branch-slug>.lock, even in a single session')
+        for doc in (self.handoff, self.documents['references/retro.md']):
+            self.assertClauses(doc, 'Lock shared files only when concurrent sessions edit the same repository')
         self.assertClauses(_section(self.host, 1), 'canonical SHA-256 slug rule',
                            '[vcs-and-mode-b.md](./vcs-and-mode-b.md) §3')
-        self.assertClauses(_section(self.vcs, 3), 'UTF-8', 'lowercase 64-hex SHA-256',
-                           'No punctuation substitution', 'trailing newline', 'hash truncation')
 
     def test_mkdir_only_lock_protocol_in_both_references(self):
         for text in (_section(self.vcs, 3), _section(self.host, 1)):
             self.assertClauses(text, 'Never mix flock and mkdir on the same resource',
                                'atomic', 'owner', 'ownership token', 'trap/finally',
                                'landing-<target-branch-slug>.lock',
+                               'owner_token=<token>', 'single bare <token> line',
                                'owner token still matches this acquisition')
 
     def test_python_and_posix_sh_mkdir_lock_mutual_exclusion(self):
@@ -438,9 +540,37 @@ class SkillConsistencyTests(unittest.TestCase):
             with self.subTest(document='README.md', engine=engine):
                 self.assertIn('`{}`'.format(overview_model), root_readme)
 
+    def test_mode_a_single_tool_git_and_mode_b_first_choice(self):
+        readme = self.readmes['README.md']
+        for name, section in (
+            ('README EN', _body(readme, "What's Inside")),
+            ('README ZH', _body(readme, '中文简介')),
+            ('setup.md', _section(self.setup, 1)),
+        ):
+            with self.subTest(document=name):
+                # Keep each claim in its own mode's bullet, independent of wrapping or emphasis.
+                items = [_flow(item) for item in re.split(r'(?m)^[ \t]*- ', section)]
+                mode_a = next((item for item in items if item.startswith('Mode A ')), '')
+                mode_b = next((item for item in items if item.startswith('Mode B ')), '')
+                if name == 'README ZH':
+                    self.assertClauses(mode_a, '只用一种工具的 Git 用户', '可启用自己的桥接服务',
+                                       'Codex 配 ai-codex', 'Claude Code 配 ai-claude',
+                                       '篡改检测（candidate_digest）', '修改范围强制限制（allowed_paths）',
+                                       '增量小修（resume_worktree + since_snapshot）', 'ai-bridge-watch 实时看板')
+                    self.assertClauses(mode_b, '零安装即用', 'SVN 仓库', '没有无头 CLI 的 IDE',
+                                       '重型原生宿主工具链', '首选')
+                else:
+                    self.assertClauses(mode_a, 'single-tool Git users enable their own bridge',
+                                       'Codex with ai-codex', 'Claude Code with ai-claude',
+                                       'tamper detection (candidate_digest)', 'hard scope enforcement (allowed_paths)',
+                                       'incremental micro-rework (resume_worktree + since_snapshot)',
+                                       'ai-bridge-watch live dashboard')
+                    self.assertClauses(mode_b, 'is the first choice for', 'zero-install', 'SVN repositories',
+                                       'IDEs without a headless CLI', 'heavy native host toolchains')
+
     def test_release_and_mode_a_capabilities(self):
         for text in (*self.readmes.values(), self.skill, self.setup):
-            self.assertRegex(text, r'\bv1\.6\.0\b')
+            self.assertRegex(text, r'\bv1\.7\.0\b')
         tools = {'<engine>_' + name for name in (
             'ask', 'task_start', 'task_status', 'task_cancel', 'review', 'review_start'
         )} | {'candidate_inspect', 'worktree_cleanup', 'workspace_status'}
@@ -448,7 +578,7 @@ class SkillConsistencyTests(unittest.TestCase):
             self.assertRegex(_flow(section), r'\b9 (?:loaded )?tools\b')
             self.assertEqual(set(re.findall(r'`(<engine>_\w+|candidate_inspect|worktree_cleanup|'
                                            r'workspace_status)`', section)), tools)
-            self.assertClauses(section, 'serverInfo.version >= 1.6.0', 'worktree_cleanup.merged_only')
+            self.assertClauses(section, 'serverInfo.version >= 1.7.0', 'worktree_cleanup.merged_only')
         self.assertClauses(_body(self.skill, 'Step 4'), 'resume_scope_ok', 'review_truncated')
         # Verify actual server.py AST parity for serverInfo version, named tool schemas, and selection tuple.
         server_tree = ast.parse(self.server_source, filename='server.py')
@@ -507,7 +637,7 @@ class SkillConsistencyTests(unittest.TestCase):
              'import json, sys; sys.path.insert(0, sys.argv[1]); import runner, server; '
              'print(json.dumps({"engines": list(runner.ENGINES), "tools": [t["name"] for t in server.tools_for("all")]}))',
              str(BRIDGE_DIR)],
-            env={'PATH': '/usr/bin:/bin', 'HOME': str(Path.home()), 'PYTHONDONTWRITEBYTECODE': '1'},
+            env={'PATH': '/usr/bin:/bin', 'HOME': str(Path.home()), 'TMPDIR': '/tmp', 'PYTHONDONTWRITEBYTECODE': '1'},
             stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True, timeout=15, check=True)
         inv = json.loads(probe.stdout)
         expected_engines = ['codex', 'agy', 'claude', 'opencode', 'deepseek']
@@ -516,12 +646,14 @@ class SkillConsistencyTests(unittest.TestCase):
                           | {eng + suffix for eng in expected_engines for suffix in expected_suffixes})
         self.assertEqual(len(inv['tools']), len(expected_tools), 'Duplicate or unexpected tools in default all inventory')
         self.assertEqual(set(inv['tools']), expected_tools, 'Default all tool inventory mismatch')
-        self.assertRegex(self.server_source, r"'serverInfo'\s*:\s*\{[^}]*'version'\s*:\s*'1\.6\.0'")
+        server_info = re.search(r"'serverInfo'\s*:\s*\{[^}]*\}", self.server_source)
+        self.assertIsNotNone(server_info)
+        self.assertRegex(server_info[0], r"'version'\s*:\s*'1\.7\.0'")
         self.assertIn("('worktree_cleanup', 'candidate_inspect', 'workspace_status')", self.server_source)
 
     def test_install_upgrade_subshells_verify_pinned_sha_before_checkout(self):
         repo = '"$HOME/.local/share/go-work"'
-        check = f'''test "$(git -C {repo} rev-parse 'v1.6.0^{{commit}}')" = "$EXPECTED_SHA"'''
+        check = f'''test "$(git -C {repo} rev-parse 'v1.7.0^{{commit}}')" = "$EXPECTED_SHA"'''
         checkout = f'git -C {repo} checkout --detach "$EXPECTED_SHA"'
         pins = set()
         install_blocks = []
@@ -546,7 +678,8 @@ class SkillConsistencyTests(unittest.TestCase):
                     assignments = [c for c in commands if 'EXPECTED_SHA=' in c]
                     self.assertEqual(len(assignments), 1)
                     self.assertRegex(assignments[0],
-                                     r'^EXPECTED_SHA="(?:\$\{GO_WORK_SHA:\?[^}\n]+\}|[0-9a-f]{40})"$')
+                                     r'^EXPECTED_SHA="(?:\$\{GO_WORK_SHA:\?Set GO_WORK_SHA to the '
+                                     r'verified v1\.7\.0 release commit SHA\}|[0-9a-f]{40})"$')
                     pins.add(assignments[0])
                     self.assertEqual(commands.count(check), 1)
                     self.assertEqual([c for c in commands if ' checkout ' in c], [checkout])
@@ -558,7 +691,7 @@ class SkillConsistencyTests(unittest.TestCase):
                             self.assertGreater(i, commands.index(checkout))
                         if line.startswith('git clone '):
                             actions.append('clone')
-                            self.assertRegex(line, r'--no-checkout\b.*--branch v1\.6\.0\b')
+                            self.assertRegex(line, r'--no-checkout\b.*--branch v1\.7\.0\b')
                             self.assertTrue(line.endswith(repo))
                             self.assertLess(i, commands.index(check))
                         if ' fetch ' in line:
@@ -568,12 +701,11 @@ class SkillConsistencyTests(unittest.TestCase):
                             self.assertIn('test -z "$dirty"', commands[:i])
                             self.assertLess(commands.index(f'dirty="$(git -C {repo} status --short)"'),
                                             commands.index('test -z "$dirty"'))
-                            self.assertTrue(line.endswith('origin tag v1.6.0'))
+                            self.assertTrue(line.endswith('origin tag v1.7.0'))
                             self.assertLess(i, commands.index(check))
                     install_blocks.append((name, body, is_upgrade))
-            self.assertIn('clone', actions, name)
-            if name != 'README.md':
-                self.assertIn('fetch', actions, name)
+            self.assertCountEqual(actions, ['clone'] if name == 'README.md' else ['clone', 'fetch'])
+        self.assertEqual(len(install_blocks), 3)
         self.assertEqual(len(pins), 1, 'Install and upgrade must agree on the release pin')
         # Verify ALL shell blocks across README.md, mcp/ai-bridge-mcp/README.md, and AGENTS.md
         # contain zero `#` comments or `<...>` redirects, and execute cleanly under bash.
@@ -582,7 +714,7 @@ class SkillConsistencyTests(unittest.TestCase):
                                               shells=[('bash', ['/bin/bash', '-s'])])
 
     def _collect_all_copyable_shell_blocks(self):
-        agents_text = (ROOT / 'AGENTS.md').read_text(encoding='utf-8')
+        agents_text = self.markdown[ROOT / 'AGENTS.md']
         copyable_shell_blocks = []
         for doc_label, doc_text in (
             ('README.md', self.readmes['README.md']),
@@ -636,7 +768,7 @@ class SkillConsistencyTests(unittest.TestCase):
             '  printf "git %s\\n" "$*" >> "$log"\n'
             '  case "$*" in\n'
             '    *"status --short"*) [ "${STUB_STATUS_RC:-0}" -eq 0 ] || return "$STUB_STATUS_RC"; printf "%s" "${STUB_STATUS_OUT:-}"; return 0 ;;\n'
-            '    *"rev-parse v1.6.0^{commit}"*) printf "%s\\n" "${STUB_REV_SHA:-}" ; return 0 ;;\n'
+            '    *"rev-parse v1.7.0^{commit}"*) printf "%s\\n" "${STUB_REV_SHA:-}" ; return 0 ;;\n'
             '    *) return 0 ;;\n'
             '  esac\n'
             '}\n'
@@ -660,6 +792,8 @@ class SkillConsistencyTests(unittest.TestCase):
                 target_sha = m.group(1) if m else good_sha
                 for shell_name, argv in shells:
                     cases = [('ok', target_sha, 0, '', True), ('sha-mismatch', bad_sha, 0, '', False)]
+                    if not m:
+                        cases.append(('missing-sha', target_sha, 0, '', False))
                     if is_upgrade:
                         cases += [('dirty', target_sha, 0, ' M a.py\n', False),
                                   ('status-fail', target_sha, 128, '', False)]
@@ -671,12 +805,14 @@ class SkillConsistencyTests(unittest.TestCase):
                                 'PATH': '/usr/bin:/bin',
                                 'HOME': tmp,
                                 'GO_WORK_SHA': target_sha,
-                                'PREV_TAG': 'v1.5.1',
+                                'PREV_TAG': 'v1.6.0',
                                 'STUB_LOG': str(log_file),
                                 'STUB_REV_SHA': rev_sha,
                                 'STUB_STATUS_RC': str(st_rc),
                                 'STUB_STATUS_OUT': st_out,
                             }
+                            if case_name == 'missing-sha':
+                                env.pop('GO_WORK_SHA')
                             proc = subprocess.run(argv, input=stub_header + body + '\n', env=env,
                                                   stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True,
                                                   timeout=10, start_new_session=True)
@@ -700,7 +836,7 @@ class SkillConsistencyTests(unittest.TestCase):
                         env = {
                             'PATH': '/usr/bin:/bin',
                             'HOME': tmp,
-                            'PREV_TAG': 'v1.5.1',
+                            'PREV_TAG': 'v1.6.0',
                             'STUB_LOG': str(log_file),
                         }
                         proc = subprocess.run(argv, input=stub_header + body + '\n', env=env,
@@ -756,7 +892,112 @@ class SkillConsistencyTests(unittest.TestCase):
         self.assertClauses(profile, 'VCS-ignored local/go-work.json', 'advisory only',
                            'NEVER relaxes user-level security invariants or grants credentials',
                            'git_version', 'canonical_test_cmd', 'offline_test_flags',
-                           'non-secret env_var_names', 'tool_paths', 'including retries')
+                           'non-secret env_var_names', 'tool_paths', 'including retries',
+                           'python_bin', 'git_bin', 'sandbox_unavailable', 'playwright', 'swiftpm-cache')
+        for doc in (_section(self.setup, 1), _section(self.host, 3)):
+            self.assertClauses(doc, 'local/go-work.json', 'SwiftPM/Xcode', 'dotnet/WPF',
+                               'tighten host_integrator one way only from "mcp-full" to "auto" or "subagent"',
+                               'Never override the user’s "manual" or upgrade to "mcp-full"',
+                               'security invariant #4')
+
+    def test_ledgers_and_optional_plugins(self):
+        overview = self.readmes['README.md']
+        for doc in (self.skill.split('---')[1], _body(self.skill, 'Step 1'),
+                    self.handoff, overview, self.bridge):
+            self.assertClauses(doc, '3 Core Ledgers', '3 Optional Plugins')
+        for doc in (*self.documents.values(), overview):
+            self.assertNotRegex(doc, r'(?i)\b(?:five|5)-table|\btables? [1-5]\b|五表')
+        self.assertClauses(overview, 'v1.7.0 Highlights', 'v1.7.0 亮点',
+                           '3 项核心记录 + 3 个可选插件', '插件 A', '插件 B', '插件 C')
+        core = _section(self.handoff, 1)
+        for doc in (core, overview):
+            self.assertClauses(doc, 'AGENTS.md', 'Worker Environment', 'local/master-handoff-YYYYMMDD.md',
+                               'local/handoff-<topic>-YYYYMMDD.md', 'local/<phase>-criteria.json',
+                               'Plugin A', 'docs/CURRENT-STATUS.md', 'docs/TODO.md', 'Plugin B',
+                               'local/<phase>-hosts.md', 'local/<phase>.md', 'Plugin C',
+                               'docs/REGRESSION-MATRIX.md', 'on demand')
+        self.assertClauses(core, 'fixed and VCS-tracked', 'canonical build/test commands', 'safety redlines',
+                           'Cross-session handoff is VCS-ignored', 'Checkpoint each dispatch with job_id, branch',
+                           'summary, review verdicts', 'candidate_digest', 'content_digest', 'round_metrics',
+                           'rounds_since_retro', 'last_retro_summary', 'last_regress_ref', 'rounds_since_regress',
+                           'active plugin paths', 'next priorities', 'VCS-ignored and required for multi-round milestones',
+                           'immutable acceptance criteria', 'passing → pending | blocked', 'human final sign-off')
+        criteria, = [json.loads(b) for lang, b in FENCE_RE.findall(core) if lang == 'json']
+        self.assertEqual(set(criteria['items'][0]['evidence']), {'ref', 'env', 'command', 'result', 'verified_at'})
+        self.assertClauses(core, 'only if already present or explicitly requested by the user',
+                           'Enable only for Tier-R remote, multi-host, load or physical-device projects',
+                           'Reuse legacy local/<phase>.md in place', 'non-secret connection commands',
+                           'node redlines', 'user-approved test-host allowlist', 'Bounded Leader probes',
+                           'AFK reversible resets', 'never self-granted', 'VCS-tracked docs/REGRESSION-MATRIX.md',
+                           'Never force plugins or empty syncs', 'keep closeout local to the handoff and applicable criteria')
+        self.assertClauses(_section(self.host, 2), 'Sync Plugin A only where present or requested',
+                           'Maintain active Plugin C only for qualifying changes')
+
+    def test_regression_playbook(self):
+        for doc in (self.skill.split('---')[1], _body(self.skill, 'References'), self.readmes['README.md']):
+            self.assertIn('/go-work regress', doc)
+        self.assertIn('[regress.md](./references/regress.md)', _body(self.skill, 'References'))
+        self.assertClauses(self.regress, 'docs/REGRESSION-MATRIX.md', 'Plugin C', '/go-work regress')
+        self.assertClauses(_section(self.regress, 1), 'Never copy ordinary unit tests', 'Layer 1',
+                           'integration and E2E suites', 'auto:<cmd>', 'Layer 2', 'cross-module',
+                           'real-device', 'visual', 'mixed-version', 'upgrade compatibility',
+                           'historical production P0–P1', 'Stable ID', 'R-01', 'Scenario and risk',
+                           'Verification method', 'Origin feature or defect', 'Last verified ref',
+                           'live:', 'visual:', 'compat:')
+        self.assertClauses(_section(self.regress, 2), 'Plugin C active', 'add, update or delete 1–2 rows',
+                           'only when', 'user-visible primary flow', 'cross-client protocol',
+                           'real-device or production P0–P1', 'deletes or replaces an old feature',
+                           'Skip pure internal refactors, small fixes and repos without Plugin C',
+                           'release or tag', 'major milestone', 'protocol or architecture change',
+                           'rounds_since_regress >= 5', '/go-work regress', 'one brief line in Block 1',
+                           'never block daily development')
+        self.assertClauses(_section(self.handoff, 2), 'When Plugin C is active, increment rounds_since_regress',
+                           'once per normal round', '[regress.md](./regress.md) §2')
+        self.assertClauses(_section(self.regress, 3), 'test-only, zero business code edits',
+                           'run_kind="verify"', 'isolated Host verification', 'No tracked edits',
+                           'Run all auto: suites', 'live:, visual: and compat: checks only with user authorization',
+                           'flag zombie cases', 'last_regress_ref', 'rounds_since_regress = 0',
+                           'incomplete coverage partial', "user's language", 'Block 1', 'pass/fail overview',
+                           'newly discovered regressions', 'whether to open a fix cycle',
+                           'omit Block 2 if no privileged handoff remains',
+                           'omit Block 3 if no incomplete Active Milestone remains')
+
+    def test_dispatch_cadence_and_mixed_version_gate(self):
+        for doc in (_body(self.skill, 'Step 3'), _section(self.vcs, 2)):
+            self.assertClauses(doc, 'Workers and Reviewers', 'upfront', '.git/index.lock is read-only',
+                               'Never retry git commit', 'Leave reviewed uncommitted edits for Host-Integrator',
+                               'host_profile.sandbox_unavailable', 'ai-bridge-wait --mode any',
+                               'one sentence per completed track before waiting on remaining tracks')
+        for doc in (_section(self.vcs, 1), _section(self.vcs, 2), _body(self.skill, 'Step 4')):
+            self.assertIn('git diff --no-ext-diff <base>', doc)
+        for doc in self.markdown.values():
+            self.assertNotIn('-c diff.external=', doc)
+        for doc in (_body(self.skill, 'Step 4'), _section(self.remote, 2)):
+            self.assertClauses(doc, 'cross-client protocol, wire fields or persisted schema',
+                               'independent review MUST explain degradation', 'new client → older live server',
+                               'older client → new server', 'missing or stripped by the older server',
+                               'Same-version integration alone cannot grant GO')
+
+    def test_review_concurrency_and_workspace_diagnostics(self):
+        for doc in (_section(self.vcs, 2), self.bridge):
+            self.assertClauses(doc, 'Concurrent read-only reviews (including since_snapshot)',
+                               'same idle candidate worktree', 'Write tasks and exclusive leases still block reviews',
+                               'OpenCode error classification uses only stderr and structured failure envelopes',
+                               'Ordinary text events are ignored', 'workspace_status', 'state == "unknown"',
+                               'sanitized blocking_items', 'max 20', 'blocking_items_truncated: true',
+                               'no secrets or raw exception text', "orphaned state='active' manifest",
+                               'five disappearance proofs', 'explicit worktree_cleanup',
+                               'candidate_inspect and workspace_status ignore provably disjoint terminal job history',
+                               'Overlapping, unprovable or corrupt records remain fail-closed')
+        self.assertClauses(self.bridge, 'Read-only workspace_status may skip', 'It never repairs state',
+                           'worktree path is absent', 'no worktree registration', 'branch ref is absent',
+                           'No manifest-listed snapshot refs still exist in Git (direct or symbolic',
+                           'legacy manifests lacking snapshot_oids qualify only when every listed ref is absent',
+                           'No active or unsettled job',
+                           "merged_only=false reconciles the vanished candidate's manifest to removed",
+                           'and removes its .checkout sidecar',
+                           'merged_only=true, cleanup fails closed when the branch is absent',
+                           'because merged ancestry cannot be verified')
 
     def test_small_task_policy_defaults_and_fail_closed_gate(self):
         config, = [json.loads(body) for language, body in FENCE_RE.findall(_section(self.setup, 1))
@@ -770,7 +1011,7 @@ class SkillConsistencyTests(unittest.TestCase):
                                'workspace_status(repo_path).state == "idle"',
                                'workspace_status(repo_path, lock_owner_token=<token>).state == "idle"',
                                'landing lock', 'Fail closed to the full pipeline on busy, unknown')
-        self.assertClauses(gear, 'Before call_cap, Tables 1–5 or worktrees',
+        self.assertClauses(gear, 'Before call_cap, ledgers or worktrees',
                            'in-flight Mode A Direct-Edit Fast Lane',
                            '(1) Direct lightweight edit', '(2) Full go-work isolated pipeline',
                            '"auto" selects direct editing only with all guards',
@@ -800,7 +1041,7 @@ class SkillConsistencyTests(unittest.TestCase):
         for (number, guard), clauses in zip(guards, required):
             with self.subTest(guard=number):
                 self.assertClauses(guard, *clauses)
-        self.assertClauses(gear, 'edit and verification receipts in active Tables 4–5',
+        self.assertClauses(gear, 'edit and verification receipts in the active handoff',
                            'summarize the outcome in Block 1', 'no Step 4.5 candidate landing',
                            'even with mcp-full')
 
@@ -810,7 +1051,7 @@ class SkillConsistencyTests(unittest.TestCase):
                            'Silently omit inapplicable Blocks 2 and 3', 'Never print omission notices',
                            'Host merge and verification receipts', 'verified Direct-Edit Fast Lane',
                            'Leader full-surface diff + targeted verification receipts',
-                           'Table 4 (local/master-handoff-YYYYMMDD.md', 'commit SHAs', 'job IDs',
+                           'the handoff (local/master-handoff-YYYYMMDD.md', 'commit SHAs', 'job IDs',
                            'candidate_digest', 'content_digest', 'round_metrics', 'per-track receipts')
         step = _body(self.skill, 'Step 5')
         self.assertClauses(step, 'applicable blocks in order', 'Silently omit inapplicable blocks',
@@ -826,7 +1067,7 @@ class SkillConsistencyTests(unittest.TestCase):
                            'what finished and the core outcome', '3–5 plain-language bullets',
                            'risks or open issues needing attention', 'or “None”',
                            'what to do right now in one clear sentence',
-                           'Link to Table 4 exactly once when active',
+                           'Link to the handoff exactly once when active',
                            'Never dump machine audit trails into Block 1', 'No 40-character commit SHAs',
                            'job_id values', 'candidate_digest strings', 'raw metrics',
                            'per-track receipts', 'wide four-column per-track tables')
@@ -834,7 +1075,7 @@ class SkillConsistencyTests(unittest.TestCase):
         self.assertClauses(step, "Block 1 always uses the user's language", '10-second scan',
                            '3–5 plain bullets on completed work and outcome',
                            'risks or open issues (or None)', 'one clear sentence on what to do now',
-                           'Link active Table 4 once', 'Keep all audit details there',
+                           'Link the active handoff once', 'Keep all audit details there',
                            'Never print 40-character SHAs', 'job_id', 'candidate_digest',
                            'raw metrics', 'per-track receipts', 'wide four-column track tables')
         for text in (step, summary):
@@ -848,7 +1089,7 @@ class SkillConsistencyTests(unittest.TestCase):
                            'Omit for landed and verified work', 'pure read-only audits',
                            "Above the copyable prompt, give a one-line note in the user's language",
                            'explaining why and where to paste it', 'privileged terminal session',
-                           'start with a mutex warning', 'Table 4', 'post-merge joint verification')
+                           'start with a mutex warning', 'named handoff sections', 'post-merge joint verification')
         self.assertClauses(dict(_numbered(_body(self.skill, 'Step 5')))[2],
                            'Block 2 only for outstanding unmerged work outside session privileges',
                            'human-only operations', "Above the prompt, give a one-line note in the user's language",
@@ -863,7 +1104,7 @@ class SkillConsistencyTests(unittest.TestCase):
                            'a single-round task or /go-work retro completed cleanly',
                            'only human milestone sign-off remains',
                            'waiting for an external event',
-                           'save state to table 4', 'end block 1', 'completion note')
+                           'save state to the handoff', 'end block 1', 'completion note')
         sentence = triggers.split('.', 1)[0]
         self.assertRegex(
             sentence,
@@ -904,7 +1145,7 @@ class SkillConsistencyTests(unittest.TestCase):
             self.assertClauses(text.casefold(), 'immediately above the copyable box',
                                "one-line note in the user's language", 'open a fresh session',
                                'paste the prompt below', '5–10 line delta-context pointer',
-                               '/go-work', 'loads skill.md automatically', 'table 4',
+                               '/go-work', 'loads skill.md automatically', 'handoff',
                                'rounds_since_retro', 'last_retro_summary')
         self.assertClauses(step, 'task is unfinished', 'repo path', 'target branch',
                            'current baseline SHA', 'local/master-handoff-YYYYMMDD.md',
@@ -923,7 +1164,7 @@ class SkillConsistencyTests(unittest.TestCase):
         self.assertTrue(all(line.strip() for line in lines))
         self.assertEqual(lines[0], '/go-work')
         self.assertClauses(lines[1].casefold(), 'repo', 'target branch', 'baseline sha')
-        self.assertClauses(lines[2], 'Table 4', 'local/master-handoff-YYYYMMDD.md')
+        self.assertClauses(lines[2], 'Handoff', 'local/master-handoff-YYYYMMDD.md')
         self.assertClauses('\n'.join(lines[3:-1]).casefold(), 'unmerged or active tracks',
                            'top priority', 'rounds_since_retro', 'last_retro_summary')
         self.assertEqual(lines[-1], pointer)
@@ -962,7 +1203,7 @@ class SkillConsistencyTests(unittest.TestCase):
 
     def test_host_landing_tiers_and_fast_path(self):
         self.assertClauses(_section(self.host, 2), 'Tier-L (Local-only landing)',
-                           'Table 1 canonical build/test commands', 'once post-merge',
+                           'AGENTS.md canonical build/test commands', 'once post-merge',
                            'Forbid ad-hoc local/harness/ wrapper scripts',
                            'Tier-R', 'host-remote.md')
         self.assertClauses(_section(self.host, 1), 'Mutex', 'checkout ownership',
@@ -1047,7 +1288,7 @@ class SkillConsistencyTests(unittest.TestCase):
                            'sealed codex/claude bridges with write-network and full-access off')
         self.assertClauses(gates, 'Unattended (AFK)', 'Only explicit user instruction this session enables AFK',
                            'expires with the session', 'pause or hand off safely',
-                           'setup §4 Option 3', 'never dispatch an unclear goal')
+                           '[setup.md](./references/setup.md) §4 Option 3', 'never dispatch an unclear goal')
         anti_leak_cmd = 'git check-ignore -q local/ && tracked=$(git ls-files local/) && [ -z "$tracked" ]'
         self.assertIn(anti_leak_cmd, _body(skill, 'Pre-Flight'))
         self.assertIn(anti_leak_cmd, _section(handoff, 1))
@@ -1092,13 +1333,19 @@ class SkillConsistencyTests(unittest.TestCase):
         self._assert_operative_guards(self.skill, self.host, self.remote, self.handoff, self.vcs)
 
     def test_negative_mutations_fail_operative_guards(self):
+        def remove_bullet(prefix):
+            pattern = re.compile(r'^- ' + re.escape(prefix) + r'.*\n(?:  - .*\n)*', re.M)
+            return lambda text: pattern.sub('', text, count=1)
+
         mutations = [
-            ('remove_untrusted_gate', 'skill', lambda s: re.sub(r'^- \*\*Untrusted repositories\*\*.*\n', '', s, flags=re.M)),
-            ('remove_afk_gate', 'skill', lambda s: re.sub(r'^- \*\*Unattended \(AFK\)\*\*.*\n', '', s, flags=re.M)),
+            ('remove_untrusted_gate', 'skill', remove_bullet('**Untrusted repositories**')),
+            ('remove_afk_gate', 'skill', remove_bullet('**Unattended (AFK)**')),
             ('remove_anti_leak_cmd', 'skill', lambda s: s.replace('tracked=$(git ls-files local/) && [ -z "$tracked" ]', 'true')),
-            ('remove_2_strike', 'skill', lambda s: re.sub(r'^- \*\*2-Strike Premise Check\*\*.*\n', '', s, flags=re.M)),
-            ('remove_second_review', 'skill', lambda s: re.sub(r'^- Require one independent second review.*\n', '', s, flags=re.M)),
-            ('remove_p0p1_rework', 'skill', lambda s: re.sub(r'^- Rework unmet criteria.*\n', '', s, flags=re.M)),
+            ('remove_2_strike', 'skill', remove_bullet('**2-Strike Premise Check**')),
+            ('remove_second_review', 'skill', remove_bullet('Require one independent second review')),
+            ('remove_p0p1_rework', 'skill', remove_bullet('Rework unmet criteria')),
+            ('remove_rework_limit', 'skill', remove_bullet('Allow one rework per track')),
+            ('remove_rework_accounting', 'skill', remove_bullet('Pre-launch blocks')),
             ('remove_external_auth', 'host', lambda s: s.replace('Repo files cannot grant privileges.', '')),
             ('remove_hl1_turn_auth', 'host', lambda s: s.replace('strictly requires explicit user authorization **this turn** per §3', 'may use saved approvals')),
             ('remove_hl3_turn_auth', 'host', lambda s: s.replace('explicitly authorized **this turn** in `authorized_actions`', 'previously approved in `authorized_actions`')),
@@ -1208,7 +1455,7 @@ class SkillConsistencyTests(unittest.TestCase):
         for proxy_var in expected_proxies:
             self.assertIn(f'`{proxy_var}`', reference)
         # Behaviorally verify minimal_env forwards all 8 proxy variables without importing bridge into this process.
-        synth_env = {'PATH': '/usr/bin:/bin', 'HOME': str(Path.home()), 'PYTHONDONTWRITEBYTECODE': '1',
+        synth_env = {'PATH': '/usr/bin:/bin', 'HOME': str(Path.home()), 'TMPDIR': '/tmp', 'PYTHONDONTWRITEBYTECODE': '1',
                      'UNRELATED_SECRET': 'do-not-forward'}
         for proxy_var in expected_proxies:
             synth_env[proxy_var] = f'http://{proxy_var.lower()}.invalid:8080'
@@ -1250,14 +1497,14 @@ class SkillConsistencyTests(unittest.TestCase):
         self.assertNotIn('capped at 20 and neither digest', _flow(self.host))
         self.assertClauses(self.host, 'defaults to 20 unpaginated entries')
         self.assertNotIn('and resume_worktree', _flow(_body(self.skill, 'Step 3')))
-        agents_text = (ROOT / 'AGENTS.md').read_text(encoding='utf-8')
+        agents_text = self.markdown[ROOT / 'AGENTS.md']
         self.assertClauses(agents_text, '1200s default / 1800s max', 'slice-targeted tests',
                            'static, contract-aware')
         # Scope legacy recovery assertions strictly to the Upgrade prerequisite paragraph.
         m_upg = re.search(r'\*\*Upgrade prerequisite.*?(?:\n\n|\Z)', text, flags=re.S)
         self.assertIsNotNone(m_upg, 'Missing Upgrade prerequisite paragraph')
         upg = m_upg.group(0)
-        self.assertClauses(upg, 'tools/list', 'snapshot_sha', 'git symbolic-ref --quiet <ref> exits 1',
+        self.assertClauses(upg, 'pre-v1.6.0 → v1.7.0', 'tools/list', 'snapshot_sha', 'git symbolic-ref --quiet <ref> exits 1',
                            'git rev-parse --verify --end-of-options', 'stopping and preserving any mismatched, symbolic, or unverifiable ref',
                            'initial 1.5 release', 'lacks merged_only', 'stop before destructive removal',
                            'preserve unmerged work', 'restart the bridge server process so it reloads that previous code')

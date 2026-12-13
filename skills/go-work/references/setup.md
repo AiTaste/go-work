@@ -23,7 +23,9 @@ Persist per-machine defaults once; optional per-project overrides live in VCS-ig
 }
 ```
 
-Optional machine-local `host_profile` in VCS-ignored `local/go-work.json` may record `git_version`, `canonical_test_cmd`, `offline_test_flags`, non-secret `env_var_names`, and `tool_paths`. Step 3 briefs and Step 4.5 dispatches read it directly, including retries, so Leaders never manually re-type host details. It is advisory only: NEVER relaxes user-level security invariants or grants credentials.
+Optional machine-local `host_profile` in VCS-ignored `local/go-work.json` may record `git_version`, `canonical_test_cmd`, `offline_test_flags`, non-secret `env_var_names`, `python_bin`, `git_bin`, `tool_paths` and `sandbox_unavailable` (e.g. `["playwright", "swiftpm-cache"]`). Step 3 briefs and Step 4.5 dispatches read it directly, including retries, so Leaders never manually re-type host details. It is advisory only: NEVER relaxes user-level security invariants or grants credentials.
+
+For heavy native builds (SwiftPM/Xcode, dotnet/WPF, real PTY or multi-Python hosts), `local/go-work.json` may tighten `host_integrator` one way only from `"mcp-full"` to `"auto"` or `"subagent"`. Never override the user’s `"manual"` or upgrade to `"mcp-full"` (security invariant #4). Ignore other project overrides of this key.
 
 ### Numeric Bounds & Validation
 
@@ -39,6 +41,8 @@ All four numeric keys (`worker_timeout_sec`, `default_call_cap`, `max_landing_cy
 ### Key Semantics
 
 - `mode`: `"auto"` (detect MCP vs native), `"mcp"` (Mode A), or `"native"` (Mode B).
+  - **Mode A** also lets single-tool Git users enable their own bridge (Codex with `ai-codex` or Claude Code with `ai-claude`) for tamper detection (`candidate_digest`), hard scope enforcement (`allowed_paths`), incremental micro-rework (`resume_worktree` + `since_snapshot`) and the `ai-bridge-watch` live dashboard.
+  - **Mode B** is the first choice for zero-install use, SVN repositories, IDEs without a headless CLI and heavy native host toolchains.
 - `small_task_policy` controls entry triage. `"ask"` (default) offers a direct edit or the full pipeline, `"auto"` chooses the direct edit only when every Auto-Gear guard passes, and `"full"` always uses the full pipeline. Warn on invalid values and use `"ask"`. Require `workspace_status(repo_path).state == "idle"` and recheck under the landing lock via `workspace_status(repo_path, lock_owner_token=<token>).state == "idle"`. Fail closed to the full pipeline on `busy`, `unknown`, errors or unavailable status. Never bypass the trust, ownership, candidate, Host mutex or review gates.
 - `mcp_bridge`: `"none"`, or `"ai-codex"` / `"ai-claude"` / `"ai-agy"` / `"ai-opencode"` / `"ai-deepseek"`.
 - `svn_isolation`: `"auto"`, `"zfs-clone"`, `"btrfs-snapshot"`, `"reflink-clone"`, `"single-wc"`, or `"sparse"`.
@@ -70,26 +74,26 @@ Aligned with `ai-bridge-mcp` `runner.py`. Always present these exact defaults du
 - Ask at most **2 questions** tailored to detected local CLIs:
   1. **How do you want to work?**
      - **Use my current AI tool directly** *(ready now, zero setup)* → `mode: "native"`, `mcp_bridge: "none"`.
-     - **Pair two AI tools across models** *(current AI plans/reviews, paired CLI codes in isolated worktrees; requires you to install & register `ai-bridge-mcp` manually per the `AiTaste/go-work` repository's README and restart once)* → `mode: "mcp"` + chosen bridge.
+     - **Use a bridge with my current AI tool or pair it with another** *(your current AI plans and reviews while the chosen tool codes in isolated worktrees. Follow the `AiTaste/go-work` README to install and register `ai-bridge-mcp` manually, then restart once.)* → `mode: "mcp"` + chosen bridge.
   2. **Preferred models**: 2–3 options from the Flagship Presets above for planning/review (`leader_model`) and coding (`worker_model`, `worker_reasoning: "high"`). Add one short note that Other/Write-in supports custom wrappers, sandbox network opt-in, another model, or `cli-default` (CLI's own default model; not supported on OpenCode).
 - Silently fill remaining defaults (`small_task_policy: "ask"`, `worker_timeout_sec: 1800`, `default_call_cap: 15`, `svn_isolation: "auto"`, `host_integrator: "auto"`, `max_landing_cycles: "auto"`, `max_premerge_retries: 2`). Ask SVN isolation only in an SVN repo.
-- Save `~/.config/go-work/config.json`. If cross-model pairing was chosen and the required bridge tools are not loaded in this session, stop and follow §3 below (never download code or edit host MCP configuration automatically).
+- Save `~/.config/go-work/config.json`. If a bridge was chosen and the required bridge tools are not loaded in this session, stop and follow §3 below (never download code or edit host MCP configuration automatically).
 
 ## 3. Missing or Outdated Mode A MCP Bridge (User-Executed Setup Only)
 
-**Supply-chain boundary**: `go-work` is a pure orchestration skill. Never download external repositories/code, modify host MCP registration files, create system symlinks, or execute newly downloaded bridge scripts on the user's behalf. Installing, upgrading, and registering the optional `ai-bridge-mcp` (`v1.6.0`) bridge and `ai-bridge-watch` / `ai-bridge-wait` CLI tools is strictly a **user-executed terminal step** documented in the `AiTaste/go-work` repository's `README.md` and `mcp/ai-bridge-mcp/README.md` (with immutable release commit SHA verification).
+**Supply-chain boundary**: `go-work` is a pure orchestration skill. Never download external repositories/code, modify host MCP registration files, create system symlinks, or execute newly downloaded bridge scripts on the user's behalf. Installing, upgrading, and registering the optional `ai-bridge-mcp` (`v1.7.0`) bridge and `ai-bridge-watch` / `ai-bridge-wait` CLI tools is strictly a **user-executed terminal step** documented in the `AiTaste/go-work` repository's `README.md` and `mcp/ai-bridge-mcp/README.md` (with immutable release commit SHA verification).
 
 The bridge README contains the full environment-variable reference, distinguishing operator toggles from internal per-job variables, and the Tier-2 fail-closed opt-in guards for OpenCode / DeepSeek (off by default).
 
-Mode A requires all 9 tools for the selected engine and bridge. Check `<engine>_ask`, `<engine>_task_start`, `<engine>_task_status`, `<engine>_task_cancel`, `<engine>_review`, `<engine>_review_start`, `candidate_inspect`, `worktree_cleanup` and `workspace_status`. Require `serverInfo.version >= 1.6.0` whenever `initialize` metadata is exposed, and confirm both `worktree_cleanup.merged_only` and `workspace_status` via tool schemas. If the host hides `initialize` metadata, fail closed unless all 9 tools and both capabilities are present. A version string alone is insufficient.
+Mode A requires all 9 tools for the selected engine and bridge. Check `<engine>_ask`, `<engine>_task_start`, `<engine>_task_status`, `<engine>_task_cancel`, `<engine>_review`, `<engine>_review_start`, `candidate_inspect`, `worktree_cleanup` and `workspace_status`. Require `serverInfo.version >= 1.7.0` whenever `initialize` metadata is exposed, and confirm both `worktree_cleanup.merged_only` and `workspace_status` via tool schemas. If the host hides `initialize` metadata, fail closed unless all 9 tools and both capabilities are present. A version string alone is insufficient.
 
 If tools or capabilities are missing or outdated, follow these steps.
 
 1. **Report read-only** — List what is present and what is missing. Never silently downgrade or improvise.
 2. **Offer two choices via the interactive selector UI** *(AFK sessions pause and hand off without modifying config)*:
-   - **Option A — Pause for manual setup / upgrade**: direct the user to follow the `Quick Setup` instructions in the `AiTaste/go-work` repository's `README.md` / `mcp/ai-bridge-mcp/README.md` (POSIX, Python >= 3.9, Git >= 2.30 recommended / >= 2.20 supported for core worktrees; pin `v1.6.0` and verify the release commit SHA, register the chosen bridge in their host CLI, optionally link `ai-bridge-watch` and `ai-bridge-wait`), then restart the AI session **once** and re-run `/go-work`.
+   - **Option A — Pause for manual setup / upgrade**: direct the user to follow the `Quick Setup` instructions in the `AiTaste/go-work` repository's `README.md` / `mcp/ai-bridge-mcp/README.md` (POSIX, Python >= 3.9, Git >= 2.30 recommended; Git >= 2.20 supported for core worktrees; pin `v1.7.0` and verify the release commit SHA, register the chosen bridge in their host CLI, optionally link `ai-bridge-watch` and `ai-bridge-wait`), then restart the AI session **once** and re-run `/go-work`.
    - **Option B — Continue natively in Mode B (this session only)**: proceed with native subagents/worktrees without editing `~/.config/go-work/config.json`.
-3. **No restart loops**: if tools remain missing after a user-confirmed restart, report an MCP load/configuration failure (asking the user to inspect their host MCP list/logs and verify the registered checkout is clean and matches `v1.6.0`), rather than asking to restart again.
+3. **No restart loops**: if tools remain missing after a user-confirmed restart, report an MCP load/configuration failure (asking the user to inspect their host MCP list/logs and verify the registered checkout is clean and matches `v1.7.0`), rather than asking to restart again.
 
 ## 4. Runtime Failure & Human-Confirmed Fallback
 
@@ -100,6 +104,6 @@ Trigger immediately when a Worker CLI, model, MCP bridge, or native subagent fai
 3. **Ask via interactive selector UI** *(AFK sessions always take Option 3 without asking and note the failure atop Block 1)*:
    - **Option 1 — Switch Worker engine/model**: specify session-only vs permanent `config.json` update. If the model name itself is rejected, offer `model: "cli-default"` (CLI picks its own default; Codex still skips user `config.toml`; unsupported on OpenCode; persistent via `worker_model: "cli-default"` or `AI_BRIDGE_<ENGINE>_MODEL=cli-default` + restart).
    - **Option 2 — Native single-tool execution (this session only)**: run remaining tracks in isolated Git worktrees / SVN workspaces directly without editing `config.json`.
-   - **Option 3 — Pause & hand off**: run Step 4 review on completed tracks, refresh Table 4, and emit closeout blocks.
+   - **Option 3 — Pause & hand off**: run Step 4 review on completed tracks, refresh the handoff, and emit closeout blocks.
    - **Option 4 — Fix & retry**: pause while the user restores auth/quota/MCP, then retry.
 4. **Independent review outage**: ask to **(a)** switch review engine/subagent, **(b)** accept Leader-only review logged as an unverified boundary, or **(c)** pause until the reviewer returns.
