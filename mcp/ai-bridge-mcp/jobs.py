@@ -1345,14 +1345,15 @@ def active_sync_review(cwd, engine):
     rec_path = sync_dir / (rev_id + '.json')
     lfd = os.open(str(lock_path), os.O_RDWR | os.O_CREAT | os.O_EXCL | os.O_NOFOLLOW | os.O_CLOEXEC, 0o600)
     try:
-        fcntl.flock(lfd, fcntl.LOCK_EX | fcntl.LOCK_NB)
-        rec = dict(review_id=rev_id, mode='review', cwd=cwd_str, status='running',
-                   engine=engine, pid=os.getpid(), pid_identity=identity(os.getpid()),
-                   launch_pending=False, started_epoch=time.time())
-        atomic(rec_path, rec)
-        tracker = _SyncReviewTracker(rev_id, rec_path, rec)
-        with _SYNC_REVIEW_LOCK:
-            _ACTIVE_SYNC_REVIEWS.add(rev_id)
+        with dispatch_locked():
+            fcntl.flock(lfd, fcntl.LOCK_EX | fcntl.LOCK_NB)
+            rec = dict(review_id=rev_id, mode='review', cwd=cwd_str, status='running',
+                       engine=engine, pid=os.getpid(), pid_identity=identity(os.getpid()),
+                       launch_pending=False, started_epoch=time.time())
+            atomic(rec_path, rec)
+            tracker = _SyncReviewTracker(rev_id, rec_path, rec)
+            with _SYNC_REVIEW_LOCK:
+                _ACTIVE_SYNC_REVIEWS.add(rev_id)
         prev_tracker = getattr(_SYNC_REVIEW_TLS, 'tracker', None)
         _SYNC_REVIEW_TLS.tracker = tracker
         try:

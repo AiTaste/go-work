@@ -181,6 +181,23 @@ class ResumeTests(Fixture):
         self.assertEqual(json.loads(mp.read_text())['state'], 'active')
         self.assertTrue(sidecar.exists())
         verify_path.unlink()
+        # Synchronous review registration must also serialize with dispatch_locked() against orphan cleanup.
+        reg_entered = threading.Event()
+        reg_done = threading.Event()
+        with real_dispatch():
+            def _register_sync_review():
+                reg_entered.set()
+                with jobs.active_sync_review(str(repo), 'codex'):
+                    reg_done.set()
+            rt = threading.Thread(target=_register_sync_review)
+            rt.start()
+            self.assertTrue(reg_entered.wait(2))
+            self.assertFalse(reg_done.wait(0.08))
+        self.assertTrue(reg_done.wait(5))
+        rt.join(5)
+        self.assertFalse(rt.is_alive())
+        with jobs.active_sync_review(str(Path(path).parent), 'codex'):
+            refused()
         path.mkdir()
         refused()
         path.rename(self.root / 'moved')
