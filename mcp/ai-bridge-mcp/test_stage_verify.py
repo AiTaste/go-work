@@ -45,8 +45,8 @@ class _Fixture(unittest.TestCase):
             self.addCleanup(patch.stop)
         self.jid = 'a' * 32
 
-    def repo(self):
-        repo = self.root / 'repo'
+    def repo(self, name='repo'):
+        repo = self.root / name
         repo.mkdir()
         def git(*args):
             return subprocess.check_output(['git', '-C', str(repo), *args],
@@ -77,6 +77,244 @@ class WorkspaceStatusTests(_Fixture):
     def status(self, repo):
         return server.execute('workspace_status', dict(repo_path=str(repo)))
 
+    @contextlib.contextmanager
+    def unchanged_state(self):
+        def inventory():
+            return {p: (p.stat().st_mtime_ns, p.stat().st_mode, p.read_bytes() if p.is_file() else None)
+                    for p in [runner.STATE, *runner.STATE.rglob('*')]}
+        before = inventory()
+        with mock.patch.object(jobs, 'reconcile', side_effect=AssertionError('unexpected reconcile')), \
+                mock.patch.object(runner, 'private_dir', side_effect=AssertionError('unexpected private_dir')):
+            yield
+        self.assertEqual(inventory(), before)
+
+    def external_candidate(self):
+        repo, git = self.repo()
+        with mock.patch.object(worktree, 'uid_tmp_root', return_value=self.root):
+            rec = worktree.create(str(repo), worktree_root=str(self.root / 'trees'))
+        return repo, git, rec['worktree_path'], rec['branch_name']
+
+    def test_orphan_status_requires_absent_directory_registration_branch_and_refs(self):
+        repo, git, path, branch = self.external_candidate()
+        mp = worktree.manifest_path(path)
+        rec = json.loads(mp.read_text())
+        digest = worktree.candidate_digest(path, 'base', rec['base_sha'])['candidate_digest']
+        ref = worktree.prepare_resume(str(repo), path, digest)['snapshot_ref']
+        rec = json.loads(mp.read_text())
+
+        def check(state):
+            with self.unchanged_state():
+                row = self.status(repo)
+            self.assertEqual(row['state'], state, row)
+            if state == 'unknown':
+                self.assertIn('worktree:' + path, row['blocking_items'])
+            else:
+                self.assertEqual(row['owned_worktrees'], [path] if state == 'busy' else [])
+                self.assertNotIn('blocking_items', row)
+                self.assertNotIn('blocking_items_truncated', row)
+
+        git('worktree', 'remove', '--force', path)
+        git('branch', '-D', branch)
+        check('busy')
+        rec.pop('snapshot_oids')
+        mp.write_text(json.dumps(rec))
+        check('unknown')
+        git('update-ref', '-d', ref)
+        git('symbolic-ref', ref, 'refs/heads/nowhere')
+        check('unknown')
+        git('symbolic-ref', '--delete', ref)
+        check('idle')
+        rec['snapshot_refs'] = ['invalid']
+        mp.write_text(json.dumps(rec))
+        check('unknown')
+
+    def test_orphan_registration_branch_broken_symlink_and_unverifiable_path(self):
+        repo, git, path, branch = self.external_candidate()
+        Path(path).rename(self.root / 'moved')
+        git('update-ref', '-d', 'refs/heads/' + branch)
+        self.assertEqual(self.status(repo)['state'], 'busy')
+        with self.assertRaises(runner.BridgeError):
+            worktree.cleanup(str(repo), path, branch)
+        git('worktree', 'prune', '--expire=now')
+        git('branch', branch)
+        self.assertEqual(self.status(repo)['state'], 'busy')
+        with self.assertRaises(runner.BridgeError):
+            worktree.cleanup(str(repo), path, branch)
+        git('branch', '-D', branch)
+        real_lstat = os.lstat
+        real_git = worktree.git
+        def denied(p, *args, **kwargs):
+            if str(p) == path:
+                raise PermissionError('secret detail')
+            return real_lstat(p, *args, **kwargs)
+        def failed(root, *args):
+            if args[0] == 'branch':
+                raise runner.BridgeError('secret detail')
+            return real_git(root, *args)
+        for patch in (mock.patch.object(os, 'lstat', side_effect=denied),
+                      mock.patch.object(worktree, 'git', side_effect=failed)):
+            with patch:
+                row = self.status(repo)
+            self.assertEqual(row['state'], 'unknown')
+            self.assertEqual(row['blocking_items'], ['worktree:' + path])
+        Path(path).symlink_to(self.root / 'missing')
+        self.assertEqual(self.status(repo)['state'], 'busy')
+        self.assertEqual(json.loads(worktree.manifest_path(path).read_text())['state'], 'active')
+
+    def test_orphan_activity_keeps_external_target_owned_and_blocks_cleanup(self):
+        repo, git, path, branch = self.external_candidate()
+        git('worktree', 'remove', '--force', path)
+        git('branch', '-D', branch)
+        def check():
+            with self.unchanged_state():
+                row = self.status(repo)
+            self.assertEqual(row['state'], 'busy')
+            self.assertEqual(row['owned_worktrees'], [path])
+            self.assertTrue(row['active_jobs'])
+            with self.assertRaises(runner.BridgeError):
+                worktree.cleanup(str(repo), path, branch)
+            self.assertEqual(json.loads(worktree.manifest_path(path).read_text())['state'], 'active')
+        with jobs.active_sync_review(str(Path(path).parent), 'codex'):
+            check()
+        for mode in ('land', 'verify'):
+            self.receipt(mode=mode, repo_path=str(repo), worktree_path=str(repo), worker_pid=os.getpid())
+            with self.subTest(mode=mode), self.assertRaisesRegex(runner.BridgeError, 'active or unsettled job'):
+                worktree.cleanup(str(repo), path, branch)
+        # A parent verification target covers an absent worktree even without an explicit candidate.
+        self.receipt(mode='verify', worker_pid=os.getpid())
+        with mock.patch.object(jobs, 'worker_state', return_value='alive'):
+            check()
+        for status in ('running', 'unsettled'):
+            self.receipt(mode='review', cwd=path + '/child', repo_path=None, worktree_path='',
+                         status=status, worker_pid=os.getpid(), launch_pending=True)
+            with mock.patch.object(jobs, 'worker_state', return_value='alive'):
+                check()
+
+    def test_sibling_task_does_not_reclaim_or_block_cleanup_of_missing_worktree(self):
+        repo, git = self.repo()
+        root = str(repo / 'local' / 'worktrees.noindex')
+        old = worktree.create(str(repo), worktree_root=root)
+        sibling = worktree.create(str(repo), worktree_root=root)['worktree_path']
+        path, branch = old['worktree_path'], old['branch_name']
+        git('worktree', 'remove', '--force', path)
+        git('branch', '-D', branch)
+        self.receipt(mode='task', repo_path=str(repo), worktree_path=sibling, cwd=sibling, worker_pid=os.getpid())
+        with self.unchanged_state():
+            row = self.status(repo)
+        self.assertEqual(row['state'], 'busy')
+        self.assertEqual(row['active_jobs'], [self.jid])
+        self.assertEqual(row['owned_worktrees'], [sibling])
+        with mock.patch.object(jobs, 'worker_state', return_value='alive'):
+            self.assertTrue(worktree.cleanup(str(repo), path, branch)['cleaned'])
+        self.assertEqual(json.loads(worktree.manifest_path(path).read_text())['state'], 'removed')
+        self.assertTrue(Path(sibling).is_dir())
+
+    def test_blocking_items_are_bounded_sorted_and_locator_only(self):
+        repo, _ = self.repo()
+        with mock.patch.object(worktree, 'repository', side_effect=PermissionError('secret')):
+            self.assertEqual(self.status(repo)['blocking_items'], ['repo:' + str(repo)])
+        with mock.patch.object(jobs, '_landing_lock_status', side_effect=PermissionError('secret')):
+            self.assertEqual(self.status(repo)['blocking_items'], ['landing_lock:main'])
+        for directory, filename in (('worktrees', 'bad\nfile.json'), ('jobs', 'bad\tfile.json'),
+                                    ('sync-reviews', 'bad\rfile.json')):
+            (runner.private_dir(runner.STATE / directory) / filename).write_text('secret')
+        row = self.status(repo)
+        items = row['blocking_items']
+        self.assertEqual([v.split(':')[0] for v in items], ['job', 'manifest', 'sync_review'])
+        self.assertTrue(all(v.isprintable() and 'secret' not in v and len(v) <= 256 for v in items))
+        self.assertNotIn('blocking_items_truncated', row)
+        ids = ['%032x' % i for i in range(25)]
+        jobs.atomic(runner.STATE / 'jobs' / 'recent.json', ids[::-1] + ids)
+        with self.unchanged_state():
+            row = self.status(repo)
+        self.assertEqual(row['blocking_items'], ['job:' + jid for jid in ids[:20]])
+        self.assertTrue(row['blocking_items_truncated'])
+
+    def test_disjoint_terminal_history_is_read_only_for_status_and_inspect(self):
+        repo, _, path, _ = self.external_candidate()
+        idle, _ = self.repo('idle')
+        other = str(self.root / 'other')
+        jp = jobs.job_path(self.jid)
+        rp = jp.with_suffix('.result.json')
+        jobs.record_recent(self.jid)
+
+        def check():
+            with self.unchanged_state():
+                self.assertEqual(self.status(idle)['state'], 'idle')
+                self.assertEqual(self.status(repo)['state'], 'busy')
+                self.assertTrue(server.execute('candidate_inspect', dict(repo_path=str(repo), worktree_path=path))['ok'])
+
+        self.receipt(status='done', repo_path=other, worktree_path=other)
+        check()
+        rp.write_text('{')
+        records = jobs._workspace_records
+        with mock.patch.object(jobs, '_workspace_records', side_effect=lambda *args: reversed(list(records(*args)))):
+            check()
+        jobs.atomic(rp, dict(ok=False, terminal_status='failed'))
+        check()
+        self.receipt(status='done', repo_path=other, worktree_path=other, ok=False)
+        check()
+        jp.rename(self.root / 'archived')
+        for locator in (dict(repo_path=other), dict(candidates=[dict(worktree_path=other)])):
+            jobs.atomic(rp, dict(ok=False, terminal_status='failed', **locator))
+            check()
+
+    def test_failed_and_cancelled_jobs_can_settle_without_a_result(self):
+        repo, _ = self.repo()
+        for status, extra in (('failed', dict(reconciled_crash=True)),
+                              ('failed', dict(settled_from_unsettled=True)), ('cancelled', {})):
+            self.receipt(status=status, phase=status, repo_path=str(repo), worktree_path=str(repo), **extra)
+            with self.subTest(status=status, extra=extra), self.unchanged_state():
+                self.assertEqual(self.status(repo)['state'], 'idle')
+
+    def test_unproven_terminal_history_blocks_both_status_and_inspect(self):
+        repo, _, path, _ = self.external_candidate()
+        jp = jobs.job_path(self.jid)
+        rp = jp.with_suffix('.result.json')
+        other = str(self.root / 'other')
+        def check():
+            with self.unchanged_state():
+                with self.assertRaises(runner.BridgeError):
+                    server.execute('candidate_inspect', dict(repo_path=str(repo), worktree_path=path))
+                row = self.status(repo)
+            self.assertEqual(row['state'], 'unknown')
+            self.assertIn('unsafe_jobs', row['reasons'])
+            self.assertEqual(row['blocking_items'], ['job:' + self.jid])
+
+        self.receipt(status='done', repo_path=str(repo), worktree_path=path)
+        check()
+        for status in ('failed', 'cancelled', 'timed_out'):
+            with self.subTest(status=status):
+                self.receipt(status=status, repo_path=str(repo), worktree_path=path)
+                rp.write_text('{')
+                check()
+                jobs.atomic(rp, dict(ok=True, terminal_status='done'))
+                check()
+        self.receipt(status='done', repo_path=str(repo), worktree_path=path)
+        rp.write_text('{')
+        check()
+        jobs.atomic(rp, dict(ok=False, terminal_status='failed'))
+        check()
+        jobs.atomic(rp, dict(ok=True, cwd=other))
+        jp.write_text('{')
+        check()
+        jobs.atomic(jp, dict(job_id=self.jid, status='done'))
+        check()
+        for invalid in (dict(cwd=''), dict(owned_worktrees=['relative']),
+                        dict(candidates=[dict(worktree_path=None)])):
+            self.receipt(status='done', repo_path=other, worktree_path=other, **invalid)
+            check()
+        jp.rename(self.root / 'archived')
+        for data in ({}, dict(cwd=path), dict(cwd=other, repo_path=None), dict(cwd=other, unsettled=True),
+                     dict(cwd=other, terminal_status='unsettled'), dict(cwd=other, candidates=[{}])):
+            jobs.atomic(rp, dict(ok=True, **data))
+            check()
+        rp.write_text('{')
+        check()
+        rp.rename(self.root / 'archived-result')
+        jobs.record_recent(self.jid)
+        check()
+
     def test_running_dead_unsettled_and_terminal_receipts_are_observed_without_writes(self):
         repo, _ = self.repo()
         for status, pid in (('running', os.getpid()), ('running', 999999), ('unsettled', 999999), ('done', 999999)):
@@ -101,7 +339,8 @@ class WorkspaceStatusTests(_Fixture):
 
     def test_review_jobs_match_only_target_repo_or_its_external_candidates(self):
         repo, _ = self.repo()
-        self.receipt(mode='review', repo_path=None, worktree_path='', cwd=str(self.root / 'repo-other'))
+        self.receipt(mode='review', repo_path=None, worktree_path='', cwd=str(self.root / 'repo-other'),
+                     owned_worktree=None)
         self.assertEqual(self.status(repo)['state'], 'idle')
         self.receipt(mode='review', repo_path=None, worktree_path='', cwd=str(repo / 'sub'))
         self.assertEqual(self.status(repo)['active_jobs'], [self.jid])
@@ -155,14 +394,30 @@ class WorkspaceStatusTests(_Fixture):
         self.assertEqual(self.status(repo)['state'], 'unknown')
         self.assertEqual(path.parent.stat().st_mode & 0o777, 0o770)
 
+    def test_deleted_unrelated_repo_does_not_block_workspace_status(self):
+        repo, _ = self.repo()
+        path = self.root / 'other-tree'
+        mp = worktree.manifest_path(path)
+        record = dict(repo_path=str(self.root / 'other'), worktree_path=str(path), branch_name='ai-bridge/foo',
+                      state='active', run_id='foo', base_sha='a' * 40)
+        for metadata in (dict(snapshot_refs=[], snapshot_oids={}), dict(snapshot_refs=['refs/ai-bridge-snap/foo/1'])):
+            mp.write_text(json.dumps(dict(record, **metadata)))
+            with self.subTest(metadata=metadata), self.unchanged_state():
+                self.assertEqual(self.status(repo)['state'], 'idle')
+
     def test_corrupt_snapshot_metadata_in_other_manifest_is_unknown(self):
         repo, _ = self.repo()
         path = self.root / 'other-tree'
         mp = worktree.manifest_path(path)
         record = dict(repo_path=str(self.root / 'other'), worktree_path=str(path), branch_name='ai-bridge/foo',
-                      state='active', run_id='foo', snapshot_refs=['refs/ai-bridge-snap/foo/1'], snapshot_oids=[])
-        mp.write_text(json.dumps(record))
-        self.assertEqual(self.status(repo)['state'], 'unknown')
+                      state='active', run_id='foo', base_sha='a' * 40)
+        for metadata in (dict(snapshot_refs=['refs/ai-bridge-snap/foo/1'], snapshot_oids=[]),
+                         dict(snapshot_refs=['invalid']), dict(snapshot_refs={})):
+            mp.write_text(json.dumps(dict(record, **metadata)))
+            with self.subTest(metadata=metadata):
+                row = self.status(repo)
+                self.assertEqual(row['state'], 'unknown')
+                self.assertEqual(row['blocking_items'], ['worktree:' + str(path)])
 
     def test_owned_candidate_and_its_own_repository_are_busy_until_removed(self):
         repo, _ = self.repo()
@@ -325,7 +580,7 @@ class WorkspaceStatusTests(_Fixture):
         bridge.call(2, 'workspace_status', {'repo_path': str(repo)}, threading.Event())
         self.assertFalse(runner.STATE.exists())
         replies = [json.loads(line) for line in sink.getvalue().decode().splitlines()]
-        self.assertEqual(replies[0]['result']['serverInfo']['version'], '1.6.0')
+        self.assertEqual(replies[0]['result']['serverInfo']['version'], '1.7.0')
         payload = json.loads(replies[1]['result']['content'][0]['text'])
         self.assertEqual(payload['state'], 'idle')
 
@@ -1678,6 +1933,38 @@ else:
         bad_job_to = dict(good_job, timed_out=True, ok=True)
         self.assertFalse(jobs._job_meta_valid(bad_job_to))
         self.assertFalse(jobs._receipt_pair_valid(bad_job_to, {'ok': True, 'terminal_status': 'done'}))
+
+    def test_tab_residuals_match_four_column_stops_for_containers_and_fences(self):
+        for text, is_open in (
+                ('- paragraph\n\n\t  ```\n\t  TARGET\n', False),
+                ('- > \t```\n', False), ('>\t  ```\n', False), ('>\t ```\n', True),
+                ('- \n  - \n\t  ```\n', True), ('- a\n  - b\n\t  ```\n', True),
+                ('- a\n\t  > ```\n', False), ('- a\n\t  - ```\n', False),
+                ('-\t  ```\n', False), ('- a\n  > b\n\t  > ```\n', False),
+                ('>\t- a\n>\t  ```\n', True), ('- ```\n\t  ```\n', True),
+                ('- ```\n\t ```\n', False), ('> ```\n>\t  ```\n', True)):
+            with self.subTest(text=text):
+                tagged, opened = jobs._scan_fences(text)
+                expanded, expected = jobs._scan_fences(text.expandtabs(4))
+                self.assertEqual(opened, expected)
+                self.assertEqual(opened is not None, is_open)
+                self.assertEqual([r[3] for r in tagged], [r[3] for r in expanded])
+                for line, start, end, _ in tagged:
+                    self.assertEqual(line, text[start:end])
+
+    def test_tabbed_preamble_preserves_exact_receipt_span_and_compaction(self):
+        fields = '\r\n'.join(f'{k}: ok' for k in server.RECEIPT_FIELDS)
+        prefix = '- paragraph\n\n\t  ```\n\t  TARGET\n'
+        for preamble in (prefix, prefix + '\t  long preamble\r\n' * 800):
+            text = preamble + fields + '\r\n'
+            pub, _, start, end = jobs._parse_host_receipt_detail(text)
+            self.assertTrue(pub['receipt_valid'])
+            self.assertEqual((start, end), (len(preamble), len(preamble) + len(fields)))
+            result, truncated, lost = jobs._compact_summary(text, preserve_tail=True, receipt_span=(start, end))
+            self.assertEqual(truncated, len(text) > jobs.SUMMARY_LIMIT)
+            self.assertFalse(lost)
+            self.assertTrue(result.rstrip().endswith(fields))
+            self.assertTrue(jobs.parse_host_receipt(result)['receipt_valid'])
 
     def test_r7_list_indentation_compaction_receipt_invariants_and_unhashable(self):
         fields = '\n'.join(f'{k}: ok' for k in server.RECEIPT_FIELDS)

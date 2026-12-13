@@ -109,6 +109,50 @@ class ResumeTests(Fixture):
         self.assertEqual(worktree.git(repo, 'for-each-ref', '--format=%(refname)', 'refs/ai-bridge-snap/'), '')
         self.assertTrue(path.exists())
 
+    def test_orphan_cleanup_requires_explicit_unmerged_mode_and_absent_snapshots(self):
+        repo, git, record, path = self.candidate()
+        snap = self.resumed(record)
+        ref = snap['snapshot_ref']
+        mp = worktree.manifest_path(path)
+        sidecar = worktree._checkout_sidecar_path(mp)
+        sidecar.write_bytes(b'fixture')
+        args = (str(repo), str(path), record['branch_name'])
+
+        def refused(**kwargs):
+            before = mp.read_bytes()
+            with self.assertRaises(runner.BridgeError):
+                worktree.cleanup(*args, **kwargs)
+            self.assertEqual(mp.read_bytes(), before)
+            self.assertTrue(sidecar.exists())
+
+        git('worktree', 'remove', '--force', str(path))
+        refused()
+        git('branch', '-D', record['branch_name'])
+        refused()
+        legacy = json.loads(mp.read_text())
+        legacy.pop('snapshot_oids')
+        mp.write_text(json.dumps(legacy))
+        refused()
+        git('update-ref', '-d', ref)
+        git('symbolic-ref', ref, 'refs/heads/missing')
+        refused()
+        git('symbolic-ref', '--delete', ref)
+        refused(merged_only=True)
+        path.mkdir()
+        refused()
+        path.rename(self.root / 'moved')
+        path.symlink_to(self.root / 'missing')
+        refused()
+        path.rename(self.root / 'broken')
+        with worktree.hold_lease(path):
+            refused()
+        result = worktree.cleanup(*args)
+        self.assertEqual(result, dict(ok=True, cleaned=True, worktree_path=str(path), branch_name=args[2]))
+        final = json.loads(mp.read_text())
+        self.assertEqual((final['state'], final['status']), ('removed', 'removed'))
+        self.assertFalse(sidecar.exists())
+        self.assertTrue(worktree.cleanup(*args)['already_clean'])
+
     def test_cleanup_removes_all_snapshots(self):
         repo, _, rec, path = self.candidate()
         self.resumed(rec)

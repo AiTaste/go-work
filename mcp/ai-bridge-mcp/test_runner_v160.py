@@ -198,10 +198,16 @@ class DiagnosticTests(unittest.TestCase):
         temp = tempfile.TemporaryDirectory(prefix='ai-bridge-diag-')
         self.addCleanup(temp.cleanup)
         state = Path(temp.name).resolve() / 'state'
-        for patch in (mock.patch.object(runner, 'STATE', state),
+        for patch in (mock.patch.dict(os.environ, {'AI_BRIDGE_DEPTH': '0'}),
+                      mock.patch.object(runner, 'STATE', state),
                       mock.patch.object(worktree, 'STATE', state)):
             patch.start()
             self.addCleanup(patch.stop)
+
+    def test_depth_isolated_and_recursive_execution_refused(self):
+        self.assertEqual(runner.depth(), 0)
+        with mock.patch.dict(os.environ, {'AI_BRIDGE_DEPTH': '1'}), self.assertRaises(runner.BridgeError):
+            runner.depth()
 
     def test_contract_only_echoes_without_prompt_preserve_following_diagnostics(self):
         for contract in (server.CONTRACT, server.LAND_CONTRACT, server.VERIFY_CONTRACT):
