@@ -11,6 +11,7 @@ import selectors
 import stat
 import subprocess
 import tempfile
+import threading
 import time
 import uuid
 from runner import BridgeError, STATE, _pgroup_live_members, _sanitize_path, cwd_path, depth, private_dir
@@ -22,6 +23,9 @@ DIGEST_PATTERN = re.compile(r'sha256:[a-f0-9]{64}\Z')
 MAX_DIGEST_BYTES = 128 * 1024 * 1024
 MAX_REPORTED_FILES = 200
 MAX_IGNORED_REPORTED = 20
+DEFAULT_REWORK_CAP = 1
+HARD_REWORK_CAP = 2
+EXTRA_REWORK_REASON_LIMIT = 500
 SAFE_GIT_CONFIG = (
     '-c', 'core.hooksPath=/dev/null',
     '-c', 'core.fsmonitor=false',
@@ -364,18 +368,37 @@ def acquire_ancestor_leases(paths, *, missing_target=False):
         raise
 
 
+_HELD_EXCLUSIVE_ANCESTORS = threading.local()
+
+
+def thread_holds_exclusive_ancestor_lease(path):
+    held = getattr(_HELD_EXCLUSIVE_ANCESTORS, 'counts', None)
+    if not held:
+        return False
+    return held.get(Path(path).resolve(), 0) > 0
+
+
 @contextlib.contextmanager
 def hold_ancestor_leases(path, exclusive=True, nonblocking=True, readonly=False, *, missing_target=False):
     """Lease a target and every owned ancestor, and revalidate the ancestry."""
+    resolved = Path(path).resolve()
     if exclusive and nonblocking:
         streams = acquire_ancestor_leases([path], missing_target=missing_target)
+        held = getattr(_HELD_EXCLUSIVE_ANCESTORS, 'counts', None)
+        if held is None:
+            held = {}
+            _HELD_EXCLUSIVE_ANCESTORS.counts = held
+        held[resolved] = held.get(resolved, 0) + 1
         try:
             yield
         finally:
+            if held.get(resolved, 0) <= 1:
+                held.pop(resolved, None)
+            else:
+                held[resolved] -= 1
             for stream in reversed(streams):
                 release_lease(stream)
         return
-    resolved = Path(path).resolve()
     owned = owned_worktree_paths(path, create=not readonly)
     with contextlib.ExitStack() as leases:
         for target in sorted(set(owned + [resolved])):
@@ -383,7 +406,21 @@ def hold_ancestor_leases(path, exclusive=True, nonblocking=True, readonly=False,
         if owned_worktree_paths(path, create=not readonly) != owned:
             raise BridgeError('worktree ownership changed while acquiring leases')
         _assert_owned_manifests_idle(owned, exclude=[resolved], create=not readonly)
-        yield
+        if exclusive:
+            held = getattr(_HELD_EXCLUSIVE_ANCESTORS, 'counts', None)
+            if held is None:
+                held = {}
+                _HELD_EXCLUSIVE_ANCESTORS.counts = held
+            held[resolved] = held.get(resolved, 0) + 1
+            try:
+                yield
+            finally:
+                if held.get(resolved, 0) <= 1:
+                    held.pop(resolved, None)
+                else:
+                    held[resolved] -= 1
+        else:
+            yield
 
 
 def verify_registered_branch(repo, path, name):
@@ -1751,18 +1788,67 @@ def owned_manifest(repo, raw_path, *, create=True):
     return record
 
 
+def rework_cap_warning(resume_count, *, override=False):
+    if type(resume_count) is not int or resume_count < HARD_REWORK_CAP:
+        return None
+    if override:
+        return (f'extra rework override active (resume_count={resume_count}, '
+                f'hard cap={HARD_REWORK_CAP}): escalate or stop rework loop')
+    if resume_count > HARD_REWORK_CAP:
+        return (f'rework cap exceeded on this worktree (resume_count={resume_count}, '
+                f'hard cap={HARD_REWORK_CAP}): further rework requires '
+                'allow_extra_rework=true with extra_rework_reason')
+    return (f'2nd rework on this worktree (resume_count={resume_count}): '
+            'reserved for unresolved security/data-loss P0; further rework requires '
+            'allow_extra_rework=true with extra_rework_reason')
+
+
+def normalize_extra_rework_reason(value):
+    if not isinstance(value, str) or '\x00' in value:
+        raise BridgeError('extra_rework_reason must be a non-empty string')
+    if len(value) > EXTRA_REWORK_REASON_LIMIT:
+        raise BridgeError(f'extra_rework_reason exceeds {EXTRA_REWORK_REASON_LIMIT} characters')
+    if any(not c.isprintable() and c not in '\r\n\t' for c in value):
+        raise BridgeError('extra_rework_reason must contain printable text only')
+    cleaned = value.strip()
+    if not cleaned:
+        raise BridgeError('extra_rework_reason must contain printable non-whitespace text')
+    return cleaned
+
+
 def validate_resume_args(arguments):
     resume = 'resume_worktree' in arguments
     if resume != ('expected_digest' in arguments):
         raise BridgeError('resume_worktree and expected_digest must be supplied together')
-    if resume:
-        if any(key in arguments for key in ('base_ref', 'branch_name', 'worktree_root')):
-            raise BridgeError('resume_worktree forbids base_ref, branch_name and worktree_root')
-        if arguments.get('keep_worktree', True) is not True:
-            raise BridgeError('resumed worktrees must be kept')
+    has_override = 'allow_extra_rework' in arguments
+    has_reason = 'extra_rework_reason' in arguments
+    if has_override and not isinstance(arguments['allow_extra_rework'], bool):
+        raise BridgeError('allow_extra_rework must be a boolean')
+    allow_extra = bool(arguments.get('allow_extra_rework', False))
+    if not resume:
+        if allow_extra or has_reason:
+            raise BridgeError('allow_extra_rework and extra_rework_reason require resume_worktree')
+        return
+    if any(key in arguments for key in ('base_ref', 'branch_name', 'worktree_root')):
+        raise BridgeError('resume_worktree forbids base_ref, branch_name and worktree_root')
+    if arguments.get('keep_worktree', True) is not True:
+        raise BridgeError('resumed worktrees must be kept')
+    if allow_extra:
+        if not has_reason:
+            raise BridgeError('allow_extra_rework=true requires extra_rework_reason')
+        normalize_extra_rework_reason(arguments['extra_rework_reason'])
+    elif has_reason:
+        raise BridgeError('extra_rework_reason requires allow_extra_rework=true')
 
 
-def prepare_resume(repo_path, worktree_path, expected_digest, allowed_paths=None):
+def prepare_resume(repo_path, worktree_path, expected_digest, allowed_paths=None,
+                   allow_extra_rework=False, extra_rework_reason=None):
+    if not isinstance(allow_extra_rework, bool):
+        raise BridgeError('allow_extra_rework must be a boolean')
+    if allow_extra_rework:
+        normalize_extra_rework_reason(extra_rework_reason)
+    elif extra_rework_reason is not None:
+        raise BridgeError('extra_rework_reason requires allow_extra_rework=true')
     repo = repository(repo_path)
     record = owned_manifest(repo, worktree_path)
     path = record['worktree_path']
@@ -1781,6 +1867,11 @@ def prepare_resume(repo_path, worktree_path, expected_digest, allowed_paths=None
     table = dict(record.get('scope_table', {}))
     scopes = dict(record.get('snapshot_scopes', {}))
     seq = len(meta['refs']) + 1
+    if seq > HARD_REWORK_CAP and not allow_extra_rework:
+        raise BridgeError(
+            f'rework cap exceeded (current resume_count={len(meta["refs"])}, hard cap={HARD_REWORK_CAP}); '
+            'escalate or stop rework loop, or pass allow_extra_rework=true with extra_rework_reason'
+        )
     prev_oid = meta['oids'][meta['refs'][-1]] if meta['refs'] else None
     key = _snapshot_key(record)
     snap = capture_snapshot(repo, path, key, seq, scope_id=sid,
@@ -1812,9 +1903,16 @@ def prepare_resume(repo_path, worktree_path, expected_digest, allowed_paths=None
     except Exception:
         remove_snapshot_ref(repo, ref, snap['snapshot_sha'])
         raise
-    return dict(record, resumed=True, prior_digest=before['candidate_digest'],
-                prior_content_digest=before['content_digest'],
-                snapshot_ref=ref, snapshot_sha=snap['snapshot_sha'], snapshot_head=snap['snapshot_head'])
+    out = dict(record, resumed=True, prior_digest=before['candidate_digest'],
+               prior_content_digest=before['content_digest'],
+               snapshot_ref=ref, snapshot_sha=snap['snapshot_sha'], snapshot_head=snap['snapshot_head'])
+    override_active = bool(allow_extra_rework and seq > HARD_REWORK_CAP)
+    warning = rework_cap_warning(seq, override=override_active)
+    if warning:
+        out['rework_cap_warning'] = warning
+    if override_active:
+        out['extra_rework_override'] = True
+    return out
 
 
 def rollback_resume_snapshot(repo_root, worktree_path, snapshot_ref):

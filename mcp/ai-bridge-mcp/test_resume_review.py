@@ -1249,11 +1249,13 @@ class ResumeScopeTests(Fixture):
                     with self.assertRaisesRegex(runner.BridgeError, error):
                         jobs._verify_land_candidates(str(repo), [str(path)], [approval['expected_digest']])
                     # Second resume (narrowed OR unrestricted) without restoring a.py MUST NOT erase the violation.
-                    self.resumed(rec, allowed_paths=['b.py'])
+                    self.resumed(rec, allowed_paths=['b.py'], allow_extra_rework=True,
+                                 extra_rework_reason='test multi-resume scope persistence')
                     self.assertFalse(jobs.inspect_candidate(candidate)['resume_scope_ok'])
                     with self.assertRaisesRegex(runner.BridgeError, error):
                         jobs.approve_candidate(approval)
-                    self.resumed(rec)
+                    self.resumed(rec, allow_extra_rework=True,
+                                 extra_rework_reason='test multi-resume scope persistence')
                     inspected2 = jobs.inspect_candidate(candidate)
                     self.assertNotIn('resume_allowed_paths', inspected2)
                     self.assertFalse(inspected2['resume_scope_ok'])
@@ -1327,8 +1329,9 @@ class ResumeScopeTests(Fixture):
             rec2 = worktree.create(str(repo), worktree_root=str(self.root / 'trees'))
         path2 = Path(rec2['worktree_path'])
         big_scope = [f'dir_{i}_' + ('ä' * 100) for i in range(64)]
-        for _ in range(6):
-            self.resumed(rec2, allowed_paths=big_scope)
+        for idx in range(6):
+            extra = dict(allow_extra_rework=True, extra_rework_reason='test scope dedup') if idx >= 2 else {}
+            self.resumed(rec2, allowed_paths=big_scope, **extra)
         raw = worktree.manifest_path(path2).read_bytes()
         self.assertLess(len(raw), worktree.MAX_STATE_BYTES // 10)
         self.assertEqual(len(json.loads(raw)['scope_table']), 1)
@@ -1341,7 +1344,7 @@ class ResumeScopeTests(Fixture):
         (path / 'a.py').write_text('B')
         self.resumed(rec, allowed_paths=['b.py'])
         (path / 'a.py').write_text('A')
-        self.resumed(rec)
+        self.resumed(rec, allow_extra_rework=True, extra_rework_reason='test multi-resume scope replay')
         candidate = dict(repo_path=str(repo), worktree_path=str(path))
         self.assertTrue(jobs.inspect_candidate(candidate)['resume_scope_ok'])
         # Case 2: Narrow (A->B) -> Unrestricted (B->A) -> Unrestricted (A->C) -> Narrow (C->A) => REJECT!
@@ -1353,9 +1356,10 @@ class ResumeScopeTests(Fixture):
         (path2 / 'a.py').write_text('B')
         self.resumed(rec2)
         (path2 / 'a.py').write_text('A')
-        self.resumed(rec2)
+        self.resumed(rec2, allow_extra_rework=True, extra_rework_reason='test multi-resume scope replay')
         (path2 / 'a.py').write_text('C')
-        self.resumed(rec2, allowed_paths=['b.py'])
+        self.resumed(rec2, allowed_paths=['b.py'], allow_extra_rework=True,
+                     extra_rework_reason='test multi-resume scope replay')
         (path2 / 'a.py').write_text('A')
         cand2 = dict(repo_path=str(repo), worktree_path=str(path2))
         self.assertFalse(jobs.inspect_candidate(cand2)['resume_scope_ok'])
@@ -2722,6 +2726,317 @@ class AsyncReviewTests(Fixture):
         self.assertEqual(failed_recs[0]['state'], 'create_failed')
         self.assertFalse(Path(failed_recs[0]['worktree_path']).exists())
         self.assertEqual(git('branch', '--list', 'ai-bridge/r9-sidecar-cap').strip(), '')
+
+    def test_rework_cap_schema_and_arg_validation(self):
+        repo, _, rec, path = self.candidate()
+        digest = self.digest(rec)
+        # Every engine exposes allow_extra_rework + extra_rework_reason on both _task and _task_start.
+        for engine in runner.ENGINES:
+            for suffix in ('_task', '_task_start'):
+                props = next(t for t in server.TOOLS if t['name'] == engine + suffix)['inputSchema']['properties']
+                self.assertEqual(props['allow_extra_rework']['type'], 'boolean')
+                self.assertIs(props['allow_extra_rework']['default'], False)
+                self.assertEqual(props['extra_rework_reason']['type'], 'string')
+                self.assertEqual(props['extra_rework_reason']['minLength'], 1)
+                self.assertEqual(props['extra_rework_reason']['maxLength'], worktree.EXTRA_REWORK_REASON_LIMIT)
+        # Materializing schema default allow_extra_rework=False on a fresh task is allowed.
+        worktree.validate_resume_args({'repo_path': str(repo), 'prompt': 'fresh', 'allow_extra_rework': False})
+        # Reject invalid combinations on fresh and resumed tasks.
+        bad_args = [
+            {'repo_path': str(repo), 'allow_extra_rework': True, 'extra_rework_reason': 'no resume'},
+            {'repo_path': str(repo), 'extra_rework_reason': 'no resume'},
+            {'resume_worktree': str(path), 'expected_digest': digest, 'allow_extra_rework': 'yes', 'extra_rework_reason': 'x'},
+            {'resume_worktree': str(path), 'expected_digest': digest, 'allow_extra_rework': 1, 'extra_rework_reason': 'x'},
+            {'resume_worktree': str(path), 'expected_digest': digest, 'allow_extra_rework': True},
+            {'resume_worktree': str(path), 'expected_digest': digest, 'allow_extra_rework': True, 'extra_rework_reason': '   \n\t '},
+            {'resume_worktree': str(path), 'expected_digest': digest, 'allow_extra_rework': True, 'extra_rework_reason': 'a\x00b'},
+            {'resume_worktree': str(path), 'expected_digest': digest, 'allow_extra_rework': True, 'extra_rework_reason': 'ok\x1bbad'},
+            {'resume_worktree': str(path), 'expected_digest': digest, 'allow_extra_rework': True, 'extra_rework_reason': 'ok\x07bad'},
+            {'resume_worktree': str(path), 'expected_digest': digest, 'allow_extra_rework': True,
+             'extra_rework_reason': 'x' * (worktree.EXTRA_REWORK_REASON_LIMIT + 1)},
+            {'resume_worktree': str(path), 'expected_digest': digest, 'extra_rework_reason': 'missing flag'},
+            {'resume_worktree': str(path), 'expected_digest': digest, 'allow_extra_rework': False, 'extra_rework_reason': 'flag false'},
+        ]
+        for args in bad_args:
+            with self.subTest(args=args), self.assertRaises(runner.BridgeError):
+                worktree.validate_resume_args(args)
+        # Defense in depth when prepare_resume is called directly without validate_resume_args.
+        for kw in (
+            dict(allow_extra_rework='yes', extra_rework_reason='x'),
+            dict(allow_extra_rework=True),
+            dict(allow_extra_rework=True, extra_rework_reason='  '),
+            dict(allow_extra_rework=False, extra_rework_reason='unused'),
+        ):
+            with self.subTest(direct_kw=kw), self.assertRaises(runner.BridgeError):
+                worktree.prepare_resume(str(repo), str(path), digest, **kw)
+
+    def test_rework_cap_lifecycle_inspect_async_sync_and_privacy(self):
+        repo, _, rec, path = self.candidate()
+        cand = dict(repo_path=str(repo), worktree_path=str(path))
+        # Fresh candidate reports resume_count=0 with no warning.
+        insp0 = jobs.inspect_candidate(cand)
+        self.assertEqual(insp0['resume_count'], 0)
+        self.assertNotIn('rework_cap_warning', insp0)
+
+        # 1st rework (async jobs.start + worker + view): resume_count=1, zero warning.
+        launched = {}
+        def capture_launch(job_id, data, payload, engine):
+            jobs.atomic(jobs.job_path(job_id), data)
+            launched['job_id'] = job_id
+            launched['payload'] = payload
+        with mock.patch.object(jobs, 'running_count', return_value=0), \
+             mock.patch.object(jobs, 'active_job_for_worktree', return_value=None), \
+             mock.patch.object(jobs, '_launch_worker', side_effect=capture_launch):
+            r1 = jobs.start('codex', dict(repo_path=str(repo), prompt='rework1',
+                                          resume_worktree=str(path), expected_digest=self.digest(rec)), '')
+        self.assertEqual(r1['resume_count'], 1)
+        self.assertNotIn('rework_cap_warning', r1)
+        self.assertNotIn('extra_rework_override', r1)
+        def run_ok(*a, **kw):
+            kw['on_spawn'](123456)
+            (path / 'original.txt').write_text('edit-' + str(time.time_ns()) + '\n')
+            return dict(ok=True, answer='done')
+        with mock.patch.object(runner, 'run_engine', side_effect=run_ok), \
+             mock.patch.object(jobs, 'identity', return_value='fixture'), \
+             mock.patch.object(jobs, 'cli_group_state', return_value='dead'):
+            jobs.worker(launched['job_id'], launched['payload'], threading.Event())
+        v1 = jobs.view(jobs.load(launched['job_id']))
+        self.assertEqual(v1['status'], 'done')
+        self.assertEqual(v1['resume_count'], 1)
+        self.assertNotIn('rework_cap_warning', v1)
+        insp1 = jobs.inspect_candidate(cand)
+        self.assertEqual(insp1['resume_count'], 1)
+        self.assertNotIn('rework_cap_warning', insp1)
+
+        # Pre-spawn failure on 2nd rework rolls back resume_count to 1 and clears warning on inspect.
+        with mock.patch.object(jobs, 'active_job_for_worktree', return_value=None), \
+             mock.patch.object(runner, 'run_engine', side_effect=OSError('pre-spawn fail')):
+            pre_fail = server.execute('codex_task', dict(repo_path=str(repo), prompt='rework2-fail',
+                                                         resume_worktree=str(path), expected_digest=self.digest(rec)))
+        self.assertFalse(pre_fail['ok'])
+        insp_after_rb = jobs.inspect_candidate(cand)
+        self.assertEqual(insp_after_rb['resume_count'], 1)
+        self.assertNotIn('rework_cap_warning', insp_after_rb)
+
+        # 2nd rework (sync server.execute): allowed without override, returns resume_count=2 + rework_cap_warning.
+        with mock.patch.object(jobs, 'active_job_for_worktree', return_value=None), \
+             mock.patch.object(runner, 'run_engine', side_effect=run_ok):
+            r2 = server.execute('codex_task', dict(repo_path=str(repo), prompt='rework2-p0',
+                                                   resume_worktree=str(path), expected_digest=self.digest(rec)))
+        self.assertTrue(r2['ok'])
+        self.assertEqual(r2['resume_count'], 2)
+        self.assertIn('reserved for unresolved security/data-loss P0', r2['rework_cap_warning'])
+        self.assertIn('allow_extra_rework=true', r2['rework_cap_warning'])
+        self.assertNotIn('extra_rework_override', r2)
+        insp2 = jobs.inspect_candidate(cand)
+        self.assertEqual(insp2['resume_count'], 2)
+        self.assertIn('resume_count=2', insp2['rework_cap_warning'])
+
+        # 3rd rework WITHOUT allow_extra_rework fails closed BEFORE creating any snapshot ref or mutating manifest.
+        refs_before = worktree.git(repo, 'for-each-ref', '--format=%(refname)', 'refs/ai-bridge-snap/')
+        manifest_before = worktree.manifest_path(path).read_bytes()
+        for call in (
+            lambda: jobs.start('codex', dict(repo_path=str(repo), prompt='rework3-blocked',
+                                             resume_worktree=str(path), expected_digest=self.digest(rec)), ''),
+            lambda: server.execute('codex_task', dict(repo_path=str(repo), prompt='rework3-blocked',
+                                                      resume_worktree=str(path), expected_digest=self.digest(rec))),
+        ):
+            with mock.patch.object(jobs, 'running_count', return_value=0), \
+                 mock.patch.object(jobs, 'active_job_for_worktree', return_value=None):
+                with self.assertRaisesRegex(runner.BridgeError, 'rework cap exceeded'):
+                    call()
+        self.assertEqual(worktree.git(repo, 'for-each-ref', '--format=%(refname)', 'refs/ai-bridge-snap/'), refs_before)
+        self.assertEqual(worktree.manifest_path(path).read_bytes(), manifest_before)
+
+        # 3rd rework WITH explicit override + reason succeeds, survives compact_result/view, and NEVER persists raw reason.
+        sentinel = 'SECRET_OVERRIDE_RATIONALE_987654'
+        with mock.patch.object(jobs, 'running_count', return_value=0), \
+             mock.patch.object(jobs, 'active_job_for_worktree', return_value=None), \
+             mock.patch.object(jobs, '_launch_worker', side_effect=capture_launch):
+            r3 = jobs.start('codex', dict(repo_path=str(repo), prompt='rework3-override',
+                                          resume_worktree=str(path), expected_digest=self.digest(rec),
+                                          allow_extra_rework=True, extra_rework_reason=sentinel), '')
+        self.assertEqual(r3['resume_count'], 3)
+        self.assertIs(r3['extra_rework_override'], True)
+        self.assertIn('extra rework override active', r3['rework_cap_warning'])
+        with mock.patch.object(runner, 'run_engine', side_effect=run_ok), \
+             mock.patch.object(jobs, 'identity', return_value='fixture'), \
+             mock.patch.object(jobs, 'cli_group_state', return_value='dead'):
+            jobs.worker(launched['job_id'], launched['payload'], threading.Event())
+        v3 = jobs.view(jobs.load(launched['job_id']))
+        self.assertEqual(v3['status'], 'done')
+        self.assertEqual(v3['resume_count'], 3)
+        self.assertIs(v3['extra_rework_override'], True)
+        self.assertIn('extra rework override active', v3['rework_cap_warning'])
+        insp3 = jobs.inspect_candidate(cand)
+        self.assertEqual(insp3['resume_count'], 3)
+        self.assertIn('rework cap exceeded on this worktree', insp3['rework_cap_warning'])
+        # Privacy check: raw extra_rework_reason must not appear anywhere under runner.STATE (manifest, job, result, logs).
+        for state_file in runner.STATE.rglob('*'):
+            if state_file.is_file():
+                self.assertNotIn(sentinel, state_file.read_text(errors='ignore'), f'Leaked reason into {state_file}')
+        # Pass 1 P1 #1: Corrupt or mismatched rework receipt fields fail closed on job, result, and pair validation.
+        good_job = jobs.load(launched['job_id'])
+        good_res = json.loads(jobs.job_path(launched['job_id']).with_suffix('.result.json').read_text())
+        self.assertTrue(jobs._receipt_pair_valid(good_job, good_res))
+        for bad_job in (
+            dict(good_job, extra_rework_override='yes'),
+            dict(good_job, resume_count='3'),
+            dict(good_job, resume_count=True),
+            dict(good_job, resume_count=0),
+            dict(good_job, resume_count=2),  # extra_rework_override=True requires resume_count > HARD_REWORK_CAP
+            dict(good_job, resumed=False),  # rework metadata with resumed=False
+            {k: v for k, v in good_job.items() if k != 'extra_rework_override'},  # resume_count=3 missing override
+            {k: v for k, v in good_job.items() if k != 'rework_cap_warning'},  # resume_count=3 missing warning
+            dict(good_job, rework_cap_warning=''),
+            dict(good_job, rework_cap_warning=123),
+        ):
+            self.assertFalse(jobs._job_meta_valid(bad_job), f'Expected invalid job meta: {bad_job}')
+        # Warning injected on fresh job without resume_count or on resume_count=1 must fail closed.
+        fresh_base = {k: v for k, v in good_job.items()
+                      if k not in ('resumed', 'resume_count', 'extra_rework_override', 'rework_cap_warning')}
+        self.assertFalse(jobs._job_meta_valid(dict(fresh_base, rework_cap_warning='injected')))
+        self.assertFalse(jobs._job_meta_valid(dict(fresh_base, resumed=True, resume_count=1, rework_cap_warning='bogus')))
+        for bad_res in (
+            dict(good_res, extra_rework_override='yes'),
+            dict(good_res, resume_count=0),
+            dict(good_res, resume_count=True),
+            dict(good_res, resumed=False),
+            {k: v for k, v in good_res.items() if k != 'extra_rework_override'},
+            {k: v for k, v in good_res.items() if k != 'rework_cap_warning'},
+            dict(good_res, rework_cap_warning=''),
+        ):
+            self.assertFalse(jobs._result_self_consistent(bad_res), f'Expected invalid result: {bad_res}')
+        # Stripping warning from a failed result that carries rework metadata must fail pair validation too.
+        failed_job = dict(good_job, status='failed', ok=False)
+        failed_res = dict(good_res, ok=False, terminal_status='failed')
+        self.assertTrue(jobs._receipt_pair_valid(failed_job, failed_res))
+        stripped_failed_res = {k: v for k, v in failed_res.items() if k != 'rework_cap_warning'}
+        self.assertFalse(jobs._receipt_pair_valid(failed_job, stripped_failed_res))
+        # Mismatch between job.json and .result.json (e.g. resume_count=3 vs 1, stripped warning, or injected field) fails closed in view().
+        tampered_res = dict(good_res, resume_count=1)
+        tampered_res.pop('extra_rework_override', None)
+        self.assertFalse(jobs._receipt_pair_valid(good_job, tampered_res))
+        res_path = jobs.job_path(launched['job_id']).with_suffix('.result.json')
+        orig_res_bytes = res_path.read_bytes()
+        try:
+            res_path.write_text(json.dumps(tampered_res))
+            corrupted_view = jobs.view(good_job)
+            self.assertFalse(corrupted_view['ok'])
+            self.assertTrue(corrupted_view.get('result_unverified'))
+            stripped_res = dict(good_res)
+            stripped_res.pop('rework_cap_warning', None)
+            res_path.write_text(json.dumps(stripped_res))
+            self.assertFalse(jobs.view(good_job)['ok'])
+            self.assertTrue(jobs.view(good_job).get('result_unverified'))
+        finally:
+            res_path.write_bytes(orig_res_bytes)
+        fresh_job = {k: v for k, v in good_job.items()
+                     if k not in ('resumed', 'resume_count', 'extra_rework_override', 'rework_cap_warning')}
+        fresh_res = {k: v for k, v in good_res.items()
+                     if k not in ('resumed', 'resume_count', 'extra_rework_override', 'rework_cap_warning')}
+        self.assertTrue(jobs._receipt_pair_valid(fresh_job, fresh_res))
+        self.assertFalse(jobs._receipt_pair_valid(fresh_job, dict(fresh_res, resume_count=0)))
+
+    def test_reconciled_prelaunch_supervisor_crash_rolls_back_resume_count(self):
+        repo, _, rec, path = self.candidate()
+        cand = dict(repo_path=str(repo), worktree_path=str(path))
+        # First resume completes normally -> resume_count=1.
+        self.resumed(rec)
+        (path / 'original.txt').write_text('after rework 1\n')
+        self.assertEqual(jobs.inspect_candidate(cand)['resume_count'], 1)
+        # Second resume dispatches, then supervisor dies during startup BEFORE spawning CLI (cli_pid absent, launch_pending absent).
+        launched = {}
+        def crash_launch(job_id, data, payload, engine):
+            data.update(worker_pid=999991, worker_identity='dead-init-supervisor')
+            jobs.atomic(jobs.job_path(job_id), data)
+            launched['job_id'] = job_id
+        with mock.patch.object(jobs, 'running_count', return_value=0), \
+             mock.patch.object(jobs, 'active_job_for_worktree', return_value=None), \
+             mock.patch.object(jobs, '_launch_worker', side_effect=crash_launch):
+            r2 = jobs.start('codex', dict(repo_path=str(repo), prompt='rework2-init-crash',
+                                          resume_worktree=str(path), expected_digest=self.digest(rec)), '')
+        self.assertEqual(r2['resume_count'], 2)
+        # Reconcile while another reader holds a shared lease -> sets resume_rollback_pending, then retries cleanly once idle.
+        with mock.patch.object(jobs, 'worker_state', return_value='dead'), \
+             mock.patch.object(jobs, 'worker_group_state', return_value='dead'), \
+             mock.patch.object(jobs, 'cli_group_state', return_value='dead'):
+            with worktree.hold_lease(path, exclusive=False, nonblocking=True):
+                st_busy = jobs.status(launched['job_id'], wait_sec=0)
+            self.assertEqual(st_busy['status'], 'failed')
+            self.assertTrue(jobs.load(launched['job_id']).get('resume_rollback_pending'))
+            # Once the transient shared lease releases, reconcile() drains resume_rollback_pending and restores resume_count=1.
+            reconciled = jobs.reconcile(launched['job_id'])
+            self.assertEqual(reconciled['status'], 'failed')
+            self.assertFalse(reconciled.get('resume_rollback_pending'))
+        insp = jobs.inspect_candidate(cand)
+        self.assertEqual(insp['resume_count'], 1)
+        self.assertNotIn('rework_cap_warning', insp)
+        # Because the crashed 2nd resume was rolled back, the real 2nd rework retry succeeds WITHOUT needing allow_extra_rework!
+        with mock.patch.object(jobs, 'running_count', return_value=0), \
+             mock.patch.object(jobs, 'active_job_for_worktree', return_value=None), \
+             mock.patch.object(jobs, '_launch_worker', side_effect=crash_launch):
+            retry2 = jobs.start('codex', dict(repo_path=str(repo), prompt='rework2-retry',
+                                              resume_worktree=str(path), expected_digest=self.digest(rec)), '')
+        self.assertEqual(retry2['resume_count'], 2)
+        self.assertNotIn('extra_rework_override', retry2)
+        # R3 Pass 1 P1: Unrelated repo read-only review/running_count MUST NOT mutate Repo A's snapshot ref or manifest;
+        # only explicit status/cancel/reconcile on the job or next resume dispatch on Repo A drains the rollback.
+        repo_b = self.root / 'repo_b'
+        repo_b.mkdir()
+        subprocess.run(['git', 'init'], cwd=repo_b, check=True, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+        worktree.begin_run(path)
+        self.assertEqual(json.loads(worktree.manifest_path(path).read_text())['state'], 'in_use')
+        refs_before_b = worktree.git(repo, 'for-each-ref', '--format=%(refname)', 'refs/ai-bridge-snap/')
+        manifest_before_b = worktree.manifest_path(path).read_bytes()
+        with mock.patch.object(jobs, 'worker_state', return_value='dead'), \
+             mock.patch.object(jobs, 'worker_group_state', return_value='dead'), \
+             mock.patch.object(jobs, 'cli_group_state', return_value='dead'):
+            self.assertEqual(jobs.running_count(), 0)
+            self.assertIsNone(jobs.active_job_for_worktree(repo_b))
+            self.assertTrue(jobs.load(retry2['job_id']).get('resume_rollback_pending'))
+            self.assertEqual(worktree.git(repo, 'for-each-ref', '--format=%(refname)', 'refs/ai-bridge-snap/'), refs_before_b)
+            self.assertEqual(worktree.manifest_path(path).read_bytes(), manifest_before_b)
+            # Now explicit drain under already-held exclusive ancestor leases (as in jobs.start / server.execute) succeeds with zero deadlock,
+            # INCLUDING when begin_run() moved the manifest state to 'in_use' before the supervisor died (R2 Pass 1 P1-01).
+            with worktree.hold_ancestor_leases(path):
+                self.assertIsNone(jobs.active_job_for_worktree(path))
+                jobs.drain_worktree_resume_rollbacks(path)
+        self.assertEqual(json.loads(worktree.manifest_path(path).read_text())['state'], 'active')
+        self.assertEqual(jobs.inspect_candidate(cand)['resume_count'], 1)
+        self.assertFalse(jobs.load(retry2['job_id']).get('resume_rollback_pending'))
+
+        # R2 Pass 1 P1-02 & R3 P2: Hard cancel() and graceful terminal cancel() both drain unused pre-launch snapshots.
+        with mock.patch.object(jobs, 'running_count', return_value=0), \
+             mock.patch.object(jobs, 'active_job_for_worktree', return_value=None), \
+             mock.patch.object(jobs, '_launch_worker', side_effect=crash_launch):
+            retry3 = jobs.start('codex', dict(repo_path=str(repo), prompt='rework2-cancel-before-status',
+                                              resume_worktree=str(path), expected_digest=self.digest(rec)), '')
+        self.assertEqual(retry3['resume_count'], 2)
+        worktree.begin_run(path)
+        with mock.patch.object(jobs, 'worker_state', return_value='dead'), \
+             mock.patch.object(jobs, 'worker_group_state', return_value='dead'), \
+             mock.patch.object(jobs, 'cli_group_state', return_value='dead'):
+            cancelled = jobs.cancel(retry3['job_id'])
+        self.assertEqual(cancelled['status'], 'failed')
+        self.assertEqual(json.loads(worktree.manifest_path(path).read_text())['state'], 'active')
+        self.assertEqual(jobs.inspect_candidate(cand)['resume_count'], 1)
+        self.assertFalse(jobs.load(retry3['job_id']).get('resume_rollback_pending'))
+        # Graceful cancel on an already-terminal job with resume_rollback_pending also drains rollback cleanly.
+        with mock.patch.object(jobs, 'running_count', return_value=0), \
+             mock.patch.object(jobs, 'active_job_for_worktree', return_value=None), \
+             mock.patch.object(jobs, '_launch_worker', side_effect=crash_launch):
+            retry4 = jobs.start('codex', dict(repo_path=str(repo), prompt='rework2-graceful-terminal-drain',
+                                              resume_worktree=str(path), expected_digest=self.digest(rec)), '')
+        with mock.patch.object(jobs, 'worker_state', return_value='dead'), \
+             mock.patch.object(jobs, 'worker_group_state', return_value='dead'), \
+             mock.patch.object(jobs, 'cli_group_state', return_value='dead'):
+            jobs.reconcile(retry4['job_id'], _rollback=False)
+            self.assertTrue(jobs.load(retry4['job_id']).get('resume_rollback_pending'))
+            g_res = jobs.cancel(retry4['job_id'], graceful=True, drain_sec=0)
+        self.assertEqual(g_res['status'], 'failed')
+        self.assertEqual(jobs.inspect_candidate(cand)['resume_count'], 1)
+        self.assertFalse(jobs.load(retry4['job_id']).get('resume_rollback_pending'))
 
 
 if __name__ == '__main__':

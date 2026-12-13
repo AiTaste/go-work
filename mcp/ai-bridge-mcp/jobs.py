@@ -33,7 +33,8 @@ TERMINAL = {'done', 'failed', 'timed_out', 'cancelled'}
 ACTIVE_OR_UNSETTLED = {'running', 'unsettled'}
 JOB_ID = re.compile(r'[a-f0-9]{32}\Z')
 SUMMARY_LIMIT = 8000
-RESUME_FIELDS = ('resumed', 'prior_digest', 'prior_content_digest', 'snapshot_ref', 'snapshot_sha')
+RESUME_FIELDS = ('resumed', 'prior_digest', 'prior_content_digest', 'snapshot_ref', 'snapshot_sha', 'resume_count')
+RESUME_OPTIONAL_FIELDS = ('rework_cap_warning', 'extra_rework_override')
 REVIEW_FIELDS = ('since_snapshot', 'snapshot_sha', 'delta_files_count', 'candidate_mutated',
                  'candidate_digest_before', 'candidate_digest_after', 'content_digest_before',
                  'content_digest_after', 'candidate_scope', 'candidate_base_sha', 'candidate_head_sha',
@@ -522,10 +523,30 @@ def _has_active_ownership(data):
 
 def _reconcile_for_dispatch(job_id):
     try:
-        return reconcile(job_id)
+        return reconcile(job_id, _rollback=False)
     except Exception as exc:
         raise runner.BridgeError('corrupt or unreadable job receipt (' + job_id +
                                  '); manual reconciliation required before cleanup or dispatch') from exc
+
+
+def drain_worktree_resume_rollbacks(worktree_path):
+    """Drain pending pre-launch resume rollbacks strictly for the target worktree."""
+    target = Path(worktree_path).resolve()
+    jobs_dir = runner.STATE / 'jobs'
+    if not jobs_dir.is_dir():
+        return
+    for path in jobs_dir.glob('*.json'):
+        if not JOB_ID.fullmatch(path.stem):
+            continue
+        try:
+            with locked(path.stem):
+                data = load(path.stem)
+        except Exception:
+            continue
+        wt = data.get('worktree_path')
+        if (data.get('resume_rollback_pending') and isinstance(wt, str) and wt
+                and Path(wt).resolve() == target):
+            _finish_reconcile_rollback(path.stem, data)
 
 
 def active_job_for_worktree(worktree_path, exclude_job_id=None, exclude_modes=()):
@@ -1058,8 +1079,11 @@ def start(engine, arguments, contract):
             leases.enter_context(worktree.hold_ancestor_leases(path))
             if active_job_for_worktree(path):
                 raise runner.BridgeError('worktree has active or unsettled job')
+            drain_worktree_resume_rollbacks(path)
             record = worktree.prepare_resume(arguments['repo_path'], path, arguments['expected_digest'],
-                                             allowed_paths=arguments.get('allowed_paths'))
+                                             allowed_paths=arguments.get('allowed_paths'),
+                                             allow_extra_rework=arguments.get('allow_extra_rework', False),
+                                             extra_rework_reason=arguments.get('extra_rework_reason'))
         else:
             record = worktree.create(arguments['repo_path'], arguments.get('base_ref', 'HEAD'),
                                      arguments.get('branch_name'), arguments.get('worktree_root'),
@@ -1082,7 +1106,7 @@ def start(engine, arguments, contract):
             payload = dict(record=record, prompt=contract + '\n' + arguments['prompt'] +
                            '\nOnly edit this isolated worktree: ' + record['worktree_path'] + scope_note,
                            keep_worktree=arguments.get('keep_worktree', True))
-            data.update({key: record[key] for key in RESUME_FIELDS if key in record})
+            data.update({key: record[key] for key in RESUME_FIELDS + RESUME_OPTIONAL_FIELDS if key in record})
             _launch_worker(job_id, data, payload, engine)
         except Exception:
             if record.get('resumed'):
@@ -1096,7 +1120,7 @@ def start(engine, arguments, contract):
                'branch_name', 'base_sha', 'model', 'reasoning_effort', 'started_at')})
     if data.get('allowed_paths'):
         ret['allowed_paths'] = data['allowed_paths']
-    ret.update({key: data[key] for key in RESUME_FIELDS if key in data})
+    ret.update({key: data[key] for key in RESUME_FIELDS + RESUME_OPTIONAL_FIELDS if key in data})
     return ret
 
 
@@ -1478,7 +1502,35 @@ def _workspace_sync_reviews(state_fd, targets, errors, active_paths=None):
 
 
 _BOOL_RECEIPT_MARKERS = ('launch_pending', 'settled_from_unsettled', 'reconciled_crash',
-                         'timed_out', 'unsettled', 'ok')
+                         'timed_out', 'unsettled', 'ok', 'extra_rework_override',
+                         'resume_rollback_pending')
+
+
+def _rework_fields_valid(obj):
+    if 'resumed' in obj and type(obj['resumed']) is not bool:
+        return False
+    if 'extra_rework_override' in obj and type(obj['extra_rework_override']) is not bool:
+        return False
+    if 'rework_cap_warning' in obj and (not isinstance(obj['rework_cap_warning'], str) or not obj['rework_cap_warning']):
+        return False
+    has_rework_meta = any(k in obj for k in ('resume_count', 'extra_rework_override', 'rework_cap_warning'))
+    if has_rework_meta and obj.get('resumed') is not True:
+        return False
+    if 'resume_count' in obj:
+        rc = obj['resume_count']
+        if type(rc) is not int or rc < 1:
+            return False
+        if rc > worktree.HARD_REWORK_CAP and obj.get('extra_rework_override') is not True:
+            return False
+        if rc <= worktree.HARD_REWORK_CAP and obj.get('extra_rework_override') is True:
+            return False
+        if rc >= worktree.HARD_REWORK_CAP and 'rework_cap_warning' not in obj:
+            return False
+        if rc < worktree.HARD_REWORK_CAP and 'rework_cap_warning' in obj:
+            return False
+    elif obj.get('extra_rework_override') is True or 'rework_cap_warning' in obj:
+        return False
+    return True
 
 
 def _job_meta_valid(data):
@@ -1491,6 +1543,8 @@ def _job_meta_valid(data):
     for key in _BOOL_RECEIPT_MARKERS:
         if key in data and type(data[key]) is not bool:
             return False
+    if not _rework_fields_valid(data):
+        return False
     if st in TERMINAL and data.get('launch_pending') is True:
         return False
     if data.get('timed_out') is True and (st == 'done' or data.get('ok') is True):
@@ -1512,9 +1566,11 @@ def _result_self_consistent(result_data):
     rok = result_data.get('ok')
     if type(rok) is not bool:
         return False
-    for key in ('launch_pending', 'settled_from_unsettled', 'reconciled_crash'):
+    for key in ('launch_pending', 'settled_from_unsettled', 'reconciled_crash', 'extra_rework_override'):
         if key in result_data and type(result_data[key]) is not bool:
             return False
+    if not _rework_fields_valid(result_data):
+        return False
     term = result_data.get('terminal_status')
     if term is not None and (not isinstance(term, str) or term not in TERMINAL | {'unsettled'}):
         return False
@@ -1547,6 +1603,17 @@ def _receipt_pair_valid(job_data, result_data):
     if not _job_meta_valid(job_data) or not _result_self_consistent(result_data):
         return False
     st = job_data['status']
+    rework_keys = ('resumed', 'resume_count', 'extra_rework_override', 'rework_cap_warning')
+    res_has_rework = any(k in result_data for k in rework_keys)
+    for key in rework_keys:
+        in_job = key in job_data
+        in_res = key in result_data
+        if in_job and in_res and job_data[key] != result_data[key]:
+            return False
+        if in_res and not in_job:
+            return False
+        if in_job and not in_res and (st == 'done' or res_has_rework):
+            return False
     rok = result_data['ok']
     term = result_data.get('terminal_status')
     res_unsettled = result_data.get('unsettled')
@@ -2145,9 +2212,14 @@ def inspect_candidate(arguments):
               'changed_files_count', 'changed_files_truncated', 'ignored_new_entries',
               'ignored_new_count', 'ignored_new_entries_truncated', 'allowed_paths',
               'out_of_scope_files', 'out_of_scope_count', 'out_of_scope_files_truncated', 'scope_ok')
+    rc = record.get('resume_count', 0)
     out = dict(ok=True, repo_path=repo, worktree_path=path,
                branch_name=record['branch_name'], base_sha=record['base_sha'],
-               candidate_scope='base', **resume, **{key: snapshot[key] for key in fields if key in snapshot})
+               candidate_scope='base', resume_count=rc, **resume,
+               **{key: snapshot[key] for key in fields if key in snapshot})
+    cap_warn = worktree.rework_cap_warning(rc)
+    if cap_warn:
+        out['rework_cap_warning'] = cap_warn
     if paginated:
         out['list_offset'] = list_offset
         out['list_limit'] = list_limit if list_limit is not None else worktree.MAX_REPORTED_FILES
@@ -2956,14 +3028,14 @@ def _enforce_result_byte_budget(output):
 
 def compact_result(result):
     limits = {'diff_stat': 4000, 'status_short': 4000}
-    str_caps = {'error': 1000, 'cleanup_error': 1000, 'log_path': 1024}
+    str_caps = {'error': 1000, 'cleanup_error': 1000, 'log_path': 1024, 'rework_cap_warning': 500}
     output = {key: result[key] for key in ('head_sha', 'log_path', 'cleaned', 'cleanup_error',
               'error', 'error_kind', 'exit_code', 'timed_out', 'unsettled', 'unsettled_pgid',
               'candidate_digest', 'content_digest', 'changed_files_count', 'ignored_new_count',
               'out_of_scope_count', 'delta_out_of_scope_count', 'scope_ok', 'resume_scope_ok', 'ok', 'terminal_status',
               'changed_files_truncated', 'ignored_new_entries_truncated', 'out_of_scope_files_truncated',
               'delta_files_truncated', 'delta_out_of_scope_files_truncated')
-              + RESUME_FIELDS + REVIEW_FIELDS + VERIFY_FIELDS
+              + RESUME_FIELDS + RESUME_OPTIONAL_FIELDS + REVIEW_FIELDS + VERIFY_FIELDS
               + GRACEFUL_FIELDS + HOST_RECEIPT_FIELDS if key in result}
     for sk, cap in str_caps.items():
         if isinstance(output.get(sk), str) and len(output[sk]) > cap:
@@ -3205,7 +3277,7 @@ def worker(job_id, payload, stop):
             except Exception:
                 result.update(ok=False, error='snapshot rollback failed; owned worktree retained')
                 terminal = 'failed'
-        result.update({key: record[key] for key in RESUME_FIELDS if key in record})
+        result.update({key: record[key] for key in RESUME_FIELDS + RESUME_OPTIONAL_FIELDS if key in record})
         update(job_id, phase='finishing')
         try:
             result.update(worktree.stats(record))
@@ -3473,11 +3545,62 @@ def land_worker(job_id, payload, stop):
         _finish(job_id, result, terminal, stop)
 
 
-def reconcile(job_id, engine=None, _locked=False):
+def _rollback_reconciled_unused_resume(data):
+    """Best-effort rollback of an unused resume snapshot after supervisor death or cancel before CLI launch."""
+    if not (data.get('resumed') and data.get('status') in ('failed', 'cancelled')
+            and not data.get('cli_pid') and not data.get('launch_pending')
+            and isinstance(data.get('snapshot_ref'), str) and data['snapshot_ref']
+            and isinstance(data.get('snapshot_sha'), str) and data['snapshot_sha']
+            and isinstance(data.get('repo_path'), str) and data['repo_path']
+            and isinstance(data.get('worktree_path'), str) and data['worktree_path']):
+        return False
+    wt = data['worktree_path']
+    ref = data['snapshot_ref']
+    sha = data['snapshot_sha']
+    try:
+        with contextlib.ExitStack() as leases:
+            if not worktree.thread_holds_exclusive_ancestor_lease(wt):
+                leases.enter_context(worktree.hold_ancestor_leases(wt))
+            mp = worktree.manifest_path(wt, create=False)
+            manifest = worktree._read_manifest_file(mp)
+            if not isinstance(manifest, dict):
+                return True
+            refs = manifest.get('snapshot_refs', [])
+            if not isinstance(refs, list) or ref not in refs:
+                return True
+            if (manifest.get('state') not in ('active', 'in_use')
+                    or manifest.get('repo_path') != data['repo_path']
+                    or manifest.get('worktree_path') != wt
+                    or refs[-1] != ref
+                    or manifest.get('snapshot_oids', {}).get(ref) != sha):
+                return False
+            _rollback_unused_resume(data)
+            return True
+    except Exception:
+        return False
+
+
+def _finish_reconcile_rollback(job_id, data):
+    if not data.get('resume_rollback_pending'):
+        return data
+    if _rollback_reconciled_unused_resume(data):
+        with locked(job_id):
+            cur = load(job_id)
+            if cur.get('resume_rollback_pending'):
+                cur.pop('resume_rollback_pending', None)
+                atomic(job_path(job_id), cur)
+                return cur
+    return data
+
+
+def reconcile(job_id, engine=None, _locked=False, _rollback=True):
     if _locked:
         return _reconcile_locked(job_id, engine)
     with locked(job_id):
-        return _reconcile_locked(job_id, engine)
+        data = _reconcile_locked(job_id, engine)
+    if not _rollback:
+        return data
+    return _finish_reconcile_rollback(job_id, data)
 
 
 def _reconcile_locked(job_id, engine=None):
@@ -3510,6 +3633,9 @@ def _reconcile_locked(job_id, engine=None):
                     updated_at=time.time())
         if new_status == 'failed':
             data['finished_epoch'] = time.time()
+            if (data.get('resumed') and not data.get('cli_pid')
+                    and not data.get('launch_pending') and data.get('snapshot_ref')):
+                data['resume_rollback_pending'] = True
         if data.get('mode') == 'review':
             data.update(ok=False, error=note)
         atomic(job_path(job_id), data)
@@ -3518,6 +3644,8 @@ def _reconcile_locked(job_id, engine=None):
           and worker_group_state(data) == 'dead' and cli_group_state(data) == 'dead'):
         data.update(status='failed', phase='failed', settled_from_unsettled=True,
                     finished_epoch=time.time(), updated_at=time.time())
+        if data.get('resumed') and not data.get('cli_pid') and data.get('snapshot_ref'):
+            data['resume_rollback_pending'] = True
         atomic(job_path(job_id), data)
     if data['status'] in TERMINAL:
         _clear_signals(job_id)
@@ -3542,7 +3670,7 @@ def view(data):
     else:
         result['elapsed_sec'] = 0.0
     result['recent_events'] = data['recent_events'][-5:]
-    result.update({key: data[key] for key in RESUME_FIELDS if key in data})
+    result.update({key: data[key] for key in RESUME_FIELDS + RESUME_OPTIONAL_FIELDS if key in data})
     progress = read_progress_file(data['job_id']) if data['status'] == 'running' else {}
     stored_stage = data.get('stage')
     if not isinstance(stored_stage, str) or not STAGE_RE.fullmatch(stored_stage):
@@ -3613,8 +3741,13 @@ def status(job_id, wait_sec=0, engine=None, request_cancel=None):
         with locked(job_id):
             data = reconcile(job_id, engine, _locked=True)
             if data['status'] != 'running' or time.monotonic() >= deadline or (request_cancel and request_cancel.is_set()):
-                return view(data)
+                res = view(data)
+                pending_rb = bool(data.get('resume_rollback_pending'))
+                break
         time.sleep(min(.2, max(0, deadline - time.monotonic())))
+    if pending_rb:
+        _finish_reconcile_rollback(job_id, data)
+    return res
 
 
 def _settle_pgroup(pgid):
@@ -3654,24 +3787,32 @@ def _settle_cli_group(data):
 
 
 def _graceful_cancel(job_id, engine, drain_sec):
+    pending_terminal = None
     with locked(job_id):
         data = load(job_id, engine)
         if data['status'] in TERMINAL:
-            return view(data)
-        if not _has_active_ownership(data):
-            raise runner.BridgeError('incomplete or corrupt active job receipt (' + job_id +
-                                     '); manual reconciliation required')
-        # Creating the empty flag is atomic; never follow a pre-existing symlink or block on a FIFO.
-        fd = os.open(str(pause_path(job_id)), os.O_WRONLY | os.O_CREAT | os.O_NOFOLLOW |
-                     os.O_NONBLOCK | os.O_CLOEXEC, 0o600)
-        try:
-            if not stat.S_ISREG(os.fstat(fd).st_mode):
-                raise runner.BridgeError('invalid pause file')
-            os.fchmod(fd, 0o600)
-        finally:
-            os.close(fd)
-        data.update(pause_requested=True, graceful_cancel=True, updated_at=time.time())
-        atomic(job_path(job_id), data)
+            res = view(data)
+            if not data.get('resume_rollback_pending'):
+                return res
+            pending_terminal = (data, res)
+        if pending_terminal is None:
+            if not _has_active_ownership(data):
+                raise runner.BridgeError('incomplete or corrupt active job receipt (' + job_id +
+                                         '); manual reconciliation required')
+            # Creating the empty flag is atomic; never follow a pre-existing symlink or block on a FIFO.
+            fd = os.open(str(pause_path(job_id)), os.O_WRONLY | os.O_CREAT | os.O_NOFOLLOW |
+                         os.O_NONBLOCK | os.O_CLOEXEC, 0o600)
+            try:
+                if not stat.S_ISREG(os.fstat(fd).st_mode):
+                    raise runner.BridgeError('invalid pause file')
+                os.fchmod(fd, 0o600)
+            finally:
+                os.close(fd)
+            data.update(pause_requested=True, graceful_cancel=True, updated_at=time.time())
+            atomic(job_path(job_id), data)
+    if pending_terminal is not None:
+        _finish_reconcile_rollback(job_id, pending_terminal[0])
+        return pending_terminal[1]
     deadline = time.monotonic() + drain_sec
     while True:
         data = reconcile(job_id, engine)
@@ -3719,52 +3860,62 @@ def cancel(job_id, engine=None, graceful=False, drain_sec=30):
         raise runner.BridgeError('drain_sec outside allowed range')
     if graceful:
         return _graceful_cancel(job_id, engine, drain_sec)
+    pending_terminal = None
     with locked(job_id):
         data = load(job_id, engine)
         if data['status'] in TERMINAL:
-            return view(data)
-        if not _has_active_ownership(data):
-            raise runner.BridgeError('incomplete or corrupt active job receipt (' + job_id + '); manual reconciliation required')
-        wstate = worker_state(data)
-        if wstate == 'alive':
-            if data['status'] == 'unsettled':
-                data['status'] = 'running'
-            data['cancel_requested'] = True
-            if data.get('worker_ready'):
-                try:
-                    os.kill(data['worker_pid'], signal.SIGTERM)
-                except ProcessLookupError:
-                    pass
-        elif wstate == 'unknown':
-            note = 'supervisor identity temporarily unverified; refusing automatic signal (retry cancel)'
-            data.update(status='unsettled', phase='unsettled',
-                        recent_events=(data['recent_events'] + [note])[-8:])
-        else:
-            wgstate = worker_group_state(data)
-            cstate = cli_group_state(data)
-            settled_any = False
-            if wgstate == 'owned':
-                if _settle_pgroup(data['worker_pid']):
-                    wgstate = 'dead'
-                    settled_any = True
-            if cstate == 'owned':
-                if _settle_cli_group(data):
-                    cstate = 'dead'
-                    settled_any = True
-            if not data.get('launch_pending') and wgstate == 'dead' and cstate == 'dead':
-                final = 'cancelled' if settled_any else 'failed'
+            res = view(data)
+            if not data.get('resume_rollback_pending'):
+                return res
+            pending_terminal = (data, res)
+        if pending_terminal is None:
+            if not _has_active_ownership(data):
+                raise runner.BridgeError('incomplete or corrupt active job receipt (' + job_id + '); manual reconciliation required')
+            wstate = worker_state(data)
+            if wstate == 'alive':
                 if data['status'] == 'unsettled':
-                    data['settled_from_unsettled'] = True
-                data.update(status=final, phase=final, finished_epoch=time.time())
-            elif wgstate == 'unknown' or cstate == 'unknown':
-                # Ownership cannot be verified: refuse automatic signals and keep unsettled (blocks cleanup).
-                note = 'child group ownership unverified; refusing automatic signal (manual settlement required)'
+                    data['status'] = 'running'
+                data['cancel_requested'] = True
+                if data.get('worker_ready'):
+                    try:
+                        os.kill(data['worker_pid'], signal.SIGTERM)
+                    except ProcessLookupError:
+                        pass
+            elif wstate == 'unknown':
+                note = 'supervisor identity temporarily unverified; refusing automatic signal (retry cancel)'
                 data.update(status='unsettled', phase='unsettled',
                             recent_events=(data['recent_events'] + [note])[-8:])
             else:
-                data.update(status='unsettled', phase='unsettled')
-        data['updated_at'] = time.time()
-        atomic(job_path(job_id), data)
+                wgstate = worker_group_state(data)
+                cstate = cli_group_state(data)
+                settled_any = False
+                if wgstate == 'owned':
+                    if _settle_pgroup(data['worker_pid']):
+                        wgstate = 'dead'
+                        settled_any = True
+                if cstate == 'owned':
+                    if _settle_cli_group(data):
+                        cstate = 'dead'
+                        settled_any = True
+                if not data.get('launch_pending') and wgstate == 'dead' and cstate == 'dead':
+                    final = 'cancelled' if settled_any else 'failed'
+                    if data['status'] == 'unsettled':
+                        data['settled_from_unsettled'] = True
+                    data.update(status=final, phase=final, finished_epoch=time.time())
+                    if data.get('resumed') and not data.get('cli_pid') and data.get('snapshot_ref'):
+                        data['resume_rollback_pending'] = True
+                elif wgstate == 'unknown' or cstate == 'unknown':
+                    # Ownership cannot be verified: refuse automatic signals and keep unsettled (blocks cleanup).
+                    note = 'child group ownership unverified; refusing automatic signal (manual settlement required)'
+                    data.update(status='unsettled', phase='unsettled',
+                                recent_events=(data['recent_events'] + [note])[-8:])
+                else:
+                    data.update(status='unsettled', phase='unsettled')
+            data['updated_at'] = time.time()
+            atomic(job_path(job_id), data)
+    if pending_terminal is not None:
+        _finish_reconcile_rollback(job_id, pending_terminal[0])
+        return pending_terminal[1]
     return status(job_id, 10, engine)
 
 

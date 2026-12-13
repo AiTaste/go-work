@@ -84,6 +84,10 @@ TASK = dict(COMMON, repo_path=PATH_PROP, base_ref=prop('string', default='HEAD')
             allowed_paths=prop('array', minItems=1, maxItems=64,
                                items=prop('string', minLength=1, maxLength=256),
                                description='Optional repo-relative file/directory prefixes allowed for edits'),
+            allow_extra_rework=prop('boolean', default=False,
+                                    description='Explicit override required on 3rd+ resume_worktree (resume_count >= 2); requires extra_rework_reason'),
+            extra_rework_reason=prop('string', minLength=1, maxLength=worktree.EXTRA_REWORK_REASON_LIMIT,
+                                     description='Short rationale required when allow_extra_rework=true (validated only, never written to metadata logs)'),
             timeout_sec=prop('number', exclusiveMinimum=0, maximum=1800, default=600))
 ASK = dict(COMMON, cwd=PATH_PROP,
            timeout_sec=prop('number', exclusiveMinimum=0, maximum=900, default=150))
@@ -366,15 +370,18 @@ def execute(name, a, cancel=None):
             leases.enter_context(worktree.hold_ancestor_leases(path))
             if jobs.active_job_for_worktree(path):
                 raise runner.BridgeError('worktree has active or unsettled job')
+            jobs.drain_worktree_resume_rollbacks(path)
             record = worktree.prepare_resume(a['repo_path'], path, a['expected_digest'],
-                                             allowed_paths=a.get('allowed_paths'))
+                                             allowed_paths=a.get('allowed_paths'),
+                                             allow_extra_rework=a.get('allow_extra_rework', False),
+                                             extra_rework_reason=a.get('extra_rework_reason'))
         else:
             record = worktree.create(a['repo_path'], a.get('base_ref', 'HEAD'), a.get('branch_name'),
                                      a.get('worktree_root'), allowed_paths=a.get('allowed_paths'))
             leases.enter_context(worktree.hold_lease(record['worktree_path']))
         result = dict(ok=False, exit_code=None, timed_out=False, duration_ms=0,
                       worktree_path=record['worktree_path'], branch_name=record['branch_name'], base_sha=record['base_sha'])
-        result.update({key: record[key] for key in jobs.RESUME_FIELDS if key in record})
+        result.update({key: record[key] for key in jobs.RESUME_FIELDS + jobs.RESUME_OPTIONAL_FIELDS if key in record})
         if record.get('allowed_paths'):
             result['allowed_paths'] = record['allowed_paths']
         allowed = record.get('resume_allowed_paths', record.get('allowed_paths'))
@@ -592,7 +599,7 @@ class Server:
                                        'offered': params['protocolVersion'], 'negotiated': version}
             self.initialized = True
             self.reply(rid, {'protocolVersion': version, 'capabilities': {'tools': {'listChanged': False}},
-                             'serverInfo': {'name': 'ai-bridge-mcp', 'version': '1.7.0'},
+                             'serverInfo': {'name': 'ai-bridge-mcp', 'version': '1.7.1'},
                              'instructions': 'Local isolated multi-agent bridge. Never invoke recursively.'})
         elif method == 'server/discover':
             self.error(rid, -32601, 'method not found')
