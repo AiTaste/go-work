@@ -1,4 +1,5 @@
 """Real stdio, process-group, Git lifecycle tests; model calls are mocked in unit tests."""
+import contextlib
 import io
 import json
 import os
@@ -14,10 +15,68 @@ from unittest import mock
 
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 import jobs
+import platform_compat as pc
 import runner
 import server
 import watch
 import worktree
+
+
+@contextlib.contextmanager
+def deny_group_settlement(marker):
+    if pc.IS_WINDOWS:
+        real = pc.settle_process_tree
+
+        def deny_cli(*args, **kwargs):
+            # Let git reset finish first. The runner's final Job handle still kills the fixture.
+            return 'unknown' if marker.exists() else real(*args, **kwargs)
+        with mock.patch.object(pc, 'settle_process_tree', side_effect=deny_cli):
+            yield
+    else:
+        with mock.patch.object(runner.os, 'killpg', side_effect=PermissionError(1, 'EPERM')), \
+                mock.patch.object(runner.os, 'kill', side_effect=PermissionError(1, 'EPERM')):
+            yield
+
+
+def fixture_cli(script):
+    """Run an owned Python fixture through the same batch path as Windows tools."""
+    if not pc.IS_WINDOWS:
+        return script
+    shim = script.with_name(script.name + '.cmd')
+    shim.write_bytes(f'@echo off\r\n"{sys.executable}" -X utf8 "%~dp0{script.name}" %*\r\n'.encode())
+    return shim
+
+
+def codex_fixture(script, answer, body=''):
+    script.write_text('#!' + sys.executable + '\n'
+                      'import os, sys, time\nfrom pathlib import Path\n'
+                      'def arg(key): return sys.argv[sys.argv.index(key) + 1]\n'
+                      'prompt = sys.stdin.buffer.read()\n' + body + '\n'
+                      f'Path(arg("-o")).write_text({answer!r}, encoding="utf-8")\n', encoding='utf-8')
+    script.chmod(0o755)
+    return fixture_cli(script)
+
+
+def directory_link(link, target):
+    if pc.IS_WINDOWS:
+        subprocess.run([os.environ['COMSPEC'], '/d', '/c', 'mklink', '/J', str(link), str(target)],
+                       check=True, stdout=subprocess.PIPE)
+    else:
+        link.symlink_to(target, target_is_directory=True)
+
+
+def file_link(link, target):
+    try:
+        link.symlink_to(target)
+    except OSError as exc:
+        if getattr(exc, 'winerror', None) == 1314:
+            raise unittest.SkipTest('file symlink privilege unavailable') from exc
+        raise
+
+
+def cli_settings(args):
+    value = args[args.index('--settings') + 1]
+    return json.loads(Path(value).read_bytes() if pc.IS_WINDOWS else value)
 
 
 class BridgeTests(unittest.TestCase):
@@ -227,6 +286,15 @@ class BridgeTests(unittest.TestCase):
                 self.assertEqual(path.read_text(), raw)
 
     def test_wave22_required_process_literal_argv_and_option_rejection(self):
+        if pc.IS_WINDOWS:
+            with mock.patch.object(pc, 'process_name_running', return_value=True) as probe:
+                with mock.patch.dict(os.environ, {'AI_BRIDGE_REQUIRED_PROCESS': 'proxy.agent-1'}):
+                    runner.check_required_process()
+                with mock.patch.dict(os.environ, {'AI_BRIDGE_REQUIRED_PROCESS': '--evil'}):
+                    with self.assertRaises(runner.BridgeError):
+                        runner.check_required_process()
+                probe.assert_called_once_with('proxy.agent-1')
+            return
         with mock.patch.object(runner.shutil, 'which', return_value='/usr/bin/pgrep'), \
              mock.patch.object(runner.subprocess, 'run') as run:
             run.return_value.returncode = 0
@@ -427,7 +495,7 @@ class BridgeTests(unittest.TestCase):
 
     def setUp(self):
         self.temp = tempfile.TemporaryDirectory(prefix='ai-bridge-unit-')
-        self.root = Path(self.temp.name)
+        self.root = Path(self.temp.name).resolve() if pc.IS_WINDOWS else Path(self.temp.name)
         clean_env = {'AI_BRIDGE_DEPTH': '0', 'AI_BRIDGE_STATE_DIR': str(self.root / 'state')}
         for key in ('AI_BRIDGE_CODEX_MODEL', 'AI_BRIDGE_AGY_MODEL', 'AI_BRIDGE_CLAUDE_MODEL',
                     'AI_BRIDGE_OPENCODE_MODEL', 'AI_BRIDGE_DEEPSEEK_MODEL',
@@ -444,10 +512,13 @@ class BridgeTests(unittest.TestCase):
                     'AI_BRIDGE_ALLOW_FULL_ACCESS', 'AI_BRIDGE_FULL_ACCESS_PASS_ENV',
                     'SSH_AUTH_SOCK', 'SSH_AGENT_PID'):
             clean_env[key] = ''
+        if pc.IS_WINDOWS:
+            # Isolate Git for Windows from host autocrlf, hooks and user config.
+            clean_env.update(GIT_CONFIG_NOSYSTEM='1', GIT_CONFIG_GLOBAL=pc.DEVNULL_PATH)
         self.env = mock.patch.dict(os.environ, clean_env, clear=False)
         self.env.start()
         for key in clean_env:
-            if key not in ('AI_BRIDGE_DEPTH', 'AI_BRIDGE_STATE_DIR'):
+            if key not in ('AI_BRIDGE_DEPTH', 'AI_BRIDGE_STATE_DIR', 'GIT_CONFIG_NOSYSTEM', 'GIT_CONFIG_GLOBAL'):
                 os.environ.pop(key, None)
         self.patches = [mock.patch.object(runner, 'STATE', self.root / 'state'),
                         mock.patch.object(worktree, 'STATE', self.root / 'state')]
@@ -471,7 +542,7 @@ class BridgeTests(unittest.TestCase):
         git('config', 'user.email', 'test@localhost')
         git('config', 'user.name', 'Bridge Test')
         (repo / '.gitignore').write_text('ignored/\n')
-        (repo / 'original.txt').write_text('main unchanged\n')
+        (repo / 'original.txt').write_bytes(b'main unchanged\n')
         git('add', '.')
         git('commit', '-m', 'base')
         return repo, git
@@ -487,7 +558,7 @@ class BridgeTests(unittest.TestCase):
         for version in ('2025-11-25', '2025-06-18'):
             s, sink = self.handshake(version=version)
             self.assertEqual(json.loads(sink.getvalue())['result']['protocolVersion'], version)
-            self.assertEqual(json.loads(sink.getvalue())['result']['serverInfo']['version'], '1.7.3')
+            self.assertEqual(json.loads(sink.getvalue())['result']['serverInfo']['version'], '1.7.4')
             self.assertTrue(s.ready)
 
     def test_version_fallback(self):
@@ -565,6 +636,8 @@ class BridgeTests(unittest.TestCase):
 
         def fake(engine, args, cwd, timeout, stdin='', cancel=None, **kw):
             captured.update(engine=engine, args=args, kw=kw)
+            if pc.IS_WINDOWS and '--settings' in args:
+                captured['settings'] = cli_settings(args)
             if '-o' in args:
                 Path(args[args.index('-o') + 1]).write_text('done')
             return {'ok': True}, {'stdout': json.dumps({'result': 'ok'}), 'stderr': ''}
@@ -596,7 +669,10 @@ class BridgeTests(unittest.TestCase):
             args = captured['args']
             self.assertEqual(args[args.index('--permission-mode') + 1], 'bypassPermissions')
             self.assertNotIn('--restricted', args)
-            self.assertIn('disableAllHooks', args[args.index('--settings') + 1])
+            if pc.IS_WINDOWS:
+                self.assertTrue(captured['settings']['disableAllHooks'])
+            else:
+                self.assertIn('disableAllHooks', args[args.index('--settings') + 1])
         for bad in ('AI_BRIDGE_DEPTH', 'bad-name', 'lower'):
             with mock.patch.dict(os.environ, dict(env, AI_BRIDGE_FULL_ACCESS_PASS_ENV=bad)):
                 with self.assertRaises(runner.BridgeError):
@@ -849,7 +925,7 @@ class BridgeTests(unittest.TestCase):
             self.assertIn('--strict-mcp-config', args)
             self.assertIn('--disable-slash-commands', args)
             self.assertIn('--restricted', args)
-            self.assertTrue(json.loads(args[args.index('--settings') + 1])['disableAllHooks'])
+            self.assertTrue(cli_settings(args)['disableAllHooks'])
             self.assertEqual(args[args.index('--tools') + 1], 'Read,Glob,Grep')
             self.assertEqual(args[args.index('--permission-mode') + 1], 'dontAsk')
             self.assertEqual(args[args.index('--permission-prompts') + 1], 'none')
@@ -863,7 +939,7 @@ class BridgeTests(unittest.TestCase):
         def fake_claude_rw(engine, args, cwd, timeout, stdin='', cancel=None, **kw):
             self.assertIn('--strict-mcp-config', args)
             self.assertEqual(args[args.index('--setting-sources') + 1], '')
-            settings = json.loads(args[args.index('--settings') + 1])
+            settings = cli_settings(args)
             self.assertTrue(settings['disableAllHooks'])
             self.assertTrue(settings['sandbox']['enabled'])
             self.assertTrue(settings['sandbox']['failIfUnavailable'])
@@ -949,7 +1025,7 @@ class BridgeTests(unittest.TestCase):
         outside.mkdir()
         link = repo / 'ignored' / 'escape'
         (repo / 'ignored').mkdir()
-        link.symlink_to(outside)
+        directory_link(link, outside)
         with self.assertRaises(runner.BridgeError):
             worktree.create(str(repo), worktree_root=str(link))
 
@@ -963,7 +1039,7 @@ class BridgeTests(unittest.TestCase):
         self.assertFalse(run.call_args.kwargs['write'])
 
     def test_codex_explicit_config_arguments_and_answer(self):
-        def fake(engine, args, cwd, timeout, stdin='', cancel=None):
+        def fake(engine, args, cwd, timeout, stdin='', cancel=None, **kw):
             self.assertEqual(engine, 'codex')
             self.assertEqual(args[0], 'exec')
             self.assertIn('model="example-codex"', args)
@@ -1022,7 +1098,7 @@ class BridgeTests(unittest.TestCase):
         outside = self.root / 'outside-state'
         outside.mkdir()
         bad_state = self.root / 'bad-state'
-        bad_state.symlink_to(outside)
+        directory_link(bad_state, outside)
         with mock.patch.object(runner, 'STATE', bad_state):
             s2.dispatch({'jsonrpc': '2.0', 'id': 11, 'method': 'initialize', 'params': {'protocolVersion': '2025-11-25'}})
         resp2 = json.loads(sink2.getvalue())
@@ -1043,7 +1119,7 @@ class BridgeTests(unittest.TestCase):
 
     def test_ask_and_custom_review_remain_readonly_without_network_override(self):
         repo, _ = self.repo()
-        def fake(engine, args, cwd, timeout, stdin='', cancel=None):
+        def fake(engine, args, cwd, timeout, stdin='', cancel=None, **kw):
             self.assertEqual(args[args.index('-s') + 1], 'read-only')
             self.assertFalse(any(arg.startswith('sandbox_workspace_write.network_access=') for arg in args))
             Path(args[args.index('-o') + 1]).write_text('read-only result')
@@ -1053,12 +1129,16 @@ class BridgeTests(unittest.TestCase):
             self.assertTrue(server.execute('codex_review', {'cwd': str(repo), 'instructions': 'inspect'})['ok'])
 
     def test_agy_arguments_defaults_and_readonly_deny(self):
-        def fake(engine, args, cwd, timeout, stdin='', cancel=None):
+        def fake(engine, args, cwd, timeout, stdin='', cancel=None, **kw):
             self.assertEqual(engine, 'agy')
-            self.assertIn('-p=hello', args)
+            if pc.IS_WINDOWS:
+                self.assertIn('-p=', args)
+                self.assertEqual(json.loads(kw['stdin_text'])['message']['content'], 'hello')
+            else:
+                self.assertIn('-p=hello', args)
             self.assertEqual(args[args.index('--model') + 1], 'example-agy')
             self.assertEqual(args[args.index('--effort') + 1], 'high')
-            settings = json.loads(args[args.index('--settings') + 1])
+            settings = cli_settings(args)
             self.assertIn('write_file(*)', settings['permissions']['deny'])
             self.assertIn('command(*)', settings['permissions']['deny'])
             self.assertEqual(settings['toolPermission'], 'proceed-in-sandbox')
@@ -1075,7 +1155,7 @@ class BridgeTests(unittest.TestCase):
             self.assertEqual(args[args.index('--effort') + 1], 'low')
             self.assertEqual(args[args.index('--mode') + 1], 'accept-edits')
             self.assertIn('--sandbox', args)
-            settings = json.loads(args[args.index('--settings') + 1])
+            settings = cli_settings(args)
             self.assertFalse(settings['allowNonWorkspaceAccess'])
             self.assertEqual(settings['toolPermission'], 'proceed-in-sandbox')
             self.assertNotIn('write_file(*)', settings['permissions']['deny'])
@@ -1090,8 +1170,9 @@ class BridgeTests(unittest.TestCase):
 
     def test_binary_resolution_depth_and_minimal_environment(self):
         fake_bin = self.root / 'fake-codex'
-        fake_bin.write_text('#!/bin/sh\nexit 0\n')
+        fake_bin.write_text('#!' + sys.executable + '\npass\n')
         fake_bin.chmod(0o755)
+        fake_bin = fixture_cli(fake_bin)
         with mock.patch.dict(os.environ, {'AI_BRIDGE_CODEX_BIN': str(fake_bin), 'GITHUB_TOKEN': 'secret'}), \
              mock.patch.object(runner, '_execute') as execute:
             execute.return_value = ({'ok': True, 'exit_code': 0}, {'stdout': '', 'stderr': ''})
@@ -1103,21 +1184,31 @@ class BridgeTests(unittest.TestCase):
 
     def test_optional_required_process_guard(self):
         fake_bin = self.root / 'fake-agy'
-        fake_bin.write_text('#!/bin/sh\nexit 0\n')
+        fake_bin.write_text('#!' + sys.executable + '\npass\n')
         fake_bin.chmod(0o755)
+        fake_bin = fixture_cli(fake_bin)
+        probe = (mock.patch.object(pc, 'process_name_running', return_value=False)
+                 if pc.IS_WINDOWS else mock.patch.object(runner.subprocess, 'run'))
         with mock.patch.dict(os.environ, {'AI_BRIDGE_AGY_BIN': str(fake_bin),
                                           'AI_BRIDGE_REQUIRED_PROCESS': 'my-proxy'}), \
-             mock.patch.object(runner.subprocess, 'run') as check, \
+             probe as check, \
              mock.patch.object(runner, '_execute') as execute:
-            check.return_value.returncode = 1
+            if not pc.IS_WINDOWS:
+                check.return_value.returncode = 1
             with self.assertRaises(runner.BridgeError):
                 runner.run_cli('agy', [], str(self.root), 10)
+            if pc.IS_WINDOWS:
+                check.assert_called_once_with('my-proxy')
             execute.assert_not_called()
 
     def test_log_permissions_and_no_payload(self):
         path = Path(runner.metadata('test', {'ok': True}))
-        self.assertEqual(path.stat().st_mode & 0o777, 0o600)
-        self.assertEqual(path.parent.stat().st_mode & 0o777, 0o700)
+        if not pc.IS_WINDOWS:
+            self.assertEqual(path.stat().st_mode & 0o777, 0o600)
+            self.assertEqual(path.parent.stat().st_mode & 0o777, 0o700)
+        else:
+            pc.verify_owner(path, is_dir=False)
+            pc.verify_owner(path.parent, is_dir=True)
         self.assertEqual(json.loads(path.read_text()), {'ok': True})
 
     def test_review_conflicts_and_injection(self):
@@ -1128,7 +1219,7 @@ class BridgeTests(unittest.TestCase):
     def test_review_explicit_config_and_custom_fallback(self):
         repo, git = self.repo()
         sha = git('rev-parse', 'HEAD')
-        def fake_review(engine, args, cwd, timeout, stdin='', cancel=None):
+        def fake_review(engine, args, cwd, timeout, stdin='', cancel=None, **kw):
             self.assertEqual(engine, 'codex')
             self.assertEqual(args[0], 'exec')
             self.assertEqual(args[args.index('-s') + 1], 'read-only')
@@ -1262,6 +1353,12 @@ class BridgeTests(unittest.TestCase):
         self.assertTrue(worktree.cleanup(str(repo), r['worktree_path'], r['branch_name'])['cleaned'])
 
     def assert_stopped(self, pid):
+        if pc.IS_WINDOWS:
+            deadline = time.monotonic() + 3
+            while jobs.pid_alive(pid) and time.monotonic() < deadline:
+                time.sleep(.05)
+            self.assertEqual(pc.process_identity(pid)[0], 'dead')
+            return
         state = subprocess.run(['ps', '-o', 'stat=', '-p', str(pid)], text=True, stdout=subprocess.PIPE).stdout.strip()
         self.assertTrue(not state or state.startswith('Z'), state)
 
@@ -1352,7 +1449,7 @@ class BridgeTests(unittest.TestCase):
         real_dir = repo / 'ignored' / 'real'
         real_dir.mkdir(parents=True)
         link = repo / 'ignored' / 'midlink'
-        link.symlink_to(real_dir)
+        directory_link(link, real_dir)
         # Intermediate symlink pointing back inside ignored/ must be refused before resolve().
         with self.assertRaises(runner.BridgeError):
             worktree.create(str(repo), worktree_root=str(link / 'nested'))
@@ -1368,14 +1465,14 @@ class BridgeTests(unittest.TestCase):
     def test_git_environment_and_config_hardening(self):
         repo, _ = self.repo()
         marker = self.root / 'pwned-git-hook'
-        evil_cmd = f'touch {marker}'
+        evil_cmd = f'touch {marker.as_posix()}'
         subprocess.run(['git', '-C', str(repo), 'config', 'diff.external', evil_cmd], check=True)
         subprocess.run(['git', '-C', str(repo), 'config', 'core.fsmonitor', evil_cmd], check=True)
         with mock.patch.dict(os.environ, {
             'GIT_SSH_COMMAND': evil_cmd,
             'GIT_EXTERNAL_DIFF': evil_cmd,
             'GITHUB_TOKEN': 'secret',
-            'PATH': '.:./bin::' + os.environ.get('PATH', '/usr/bin:/bin'),
+            'PATH': os.pathsep.join(('.', './bin', '', '')) + os.environ.get('PATH', '/usr/bin:/bin'),
         }):
             env = worktree.safe_git_env()
             self.assertNotIn('GIT_SSH_COMMAND', env)
@@ -1403,24 +1500,21 @@ class BridgeTests(unittest.TestCase):
         inc_cfg = self.root / 'inc.gitconfig'
         inc_cfg.write_text(
             f'[filter "my.evil"]\n'
-            f'\tsmudge = touch {marker_inc}_smudge\n'
-            f'\tclean = touch {marker_inc}_clean\n'
-            f'\tprocess = touch {marker_inc}_proc\n'
+            f'\tsmudge = touch {marker_inc.as_posix()}_smudge\n'
+            f'\tclean = touch {marker_inc.as_posix()}_clean\n'
+            f'\tprocess = touch {marker_inc.as_posix()}_proc\n'
             f'\trequired = true\n'
         )
         global_cfg = self.root / 'global.gitconfig'
         global_cfg.write_text(
             f'[filter "global.evil"]\n'
-            f'\tsmudge = touch {marker_global}_smudge\n'
+            f'\tsmudge = touch {marker_global.as_posix()}_smudge\n'
             f'\trequired = true\n'
         )
-        subprocess.run(['git', '-C', str(repo), 'config', 'filter.my.evil.smudge', f'touch {marker_local}'], check=True)
+        subprocess.run(['git', '-C', str(repo), 'config', 'filter.my.evil.smudge', f'touch {marker_local.as_posix()}'], check=True)
         subprocess.run(['git', '-C', str(repo), 'config', 'include.path', str(inc_cfg)], check=True)
         fake_codex = self.root / 'fake-codex-filter'
-        fake_codex.write_text('#!/bin/sh\nout=""\nwhile [ $# -gt 0 ]; do\n'
-                              '  if [ "$1" = "-o" ]; then out="$2"; shift 2; continue; fi\n'
-                              '  shift\ndone\ncat >/dev/null\nprintf "FILTER_SAFE" > "$out"\n')
-        fake_codex.chmod(0o755)
+        fake_codex = codex_fixture(fake_codex, 'FILTER_SAFE')
         with mock.patch.dict(os.environ, {'GIT_CONFIG_GLOBAL': str(global_cfg),
                                           'AI_BRIDGE_CODEX_BIN': str(fake_codex)}):
             # Sync worktree create + stats
@@ -1445,7 +1539,7 @@ class BridgeTests(unittest.TestCase):
         cond_cfg = self.root / 'cond-branch.gitconfig'
         cond_cfg.write_text(
             f'[filter "cond.evil"]\n'
-            f'\tsmudge = sh -c "touch {marker}; printf CONDITIONAL_EXECUTED"\n'
+            f'\tsmudge = sh -c "touch {marker.as_posix()}; printf CONDITIONAL_EXECUTED"\n'
             f'\tclean = cat\n'
             f'\trequired = true\n'
         )
@@ -1466,7 +1560,7 @@ class BridgeTests(unittest.TestCase):
         git('add', '.')
         git('commit', '-m', 'add src/auth')
 
-        for bad in ([], ['/abs/path'], ['../escape'], ['src/../etc'], ['a\\b'], ['bad\x00path'], ['line\nbreak']):
+        for bad in ([], ['/abs/path'], ['../escape'], ['src/../etc'], (['a:b'] if pc.IS_WINDOWS else ['a\\b']), ['bad\x00path'], ['line\nbreak']):
             with self.assertRaises(runner.BridgeError, msg=f'expected reject for {bad!r}'):
                 worktree.normalize_allowed_paths(bad)
         self.assertEqual(worktree.normalize_allowed_paths(['./src/auth/', 'src/auth']), ['src/auth'])
@@ -1512,8 +1606,11 @@ class BridgeTests(unittest.TestCase):
         clean = worktree.content_digest(str(repo), base)
         (repo / 'original.txt').write_bytes(b'modified\x00bytes')
         (repo / 'new.txt').write_bytes(b'new\xffbytes')
-        (repo / 'executable').chmod(0o755)
-        (repo / 'symlink').symlink_to('new.txt')
+        if pc.IS_WINDOWS:
+            git('update-index', '--chmod=+x', 'executable')
+        else:
+            (repo / 'executable').chmod(0o755)
+            (repo / 'symlink').symlink_to('new.txt')
         (repo / 'deleted').unlink()
         (repo / 'file_to_dir').unlink()
         (repo / 'file_to_dir').mkdir()
@@ -1534,11 +1631,12 @@ class BridgeTests(unittest.TestCase):
                 path.write_bytes(original + b'changed')
                 self.assertNotEqual(worktree.content_digest(str(repo), base), expected)
                 path.write_bytes(original)
-        (repo / 'symlink').unlink()
-        (repo / 'symlink').symlink_to('original.txt')
-        self.assertNotEqual(worktree.content_digest(str(repo), base), expected)
-        (repo / 'symlink').unlink()
-        (repo / 'symlink').symlink_to('new.txt')
+        if not pc.IS_WINDOWS:
+            (repo / 'symlink').unlink()
+            (repo / 'symlink').symlink_to('original.txt')
+            self.assertNotEqual(worktree.content_digest(str(repo), base), expected)
+            (repo / 'symlink').unlink()
+            (repo / 'symlink').symlink_to('new.txt')
         (repo / 'deleted').write_bytes(b'base\x00bytes')
         self.assertNotEqual(worktree.content_digest(str(repo), base), expected)
         (repo / 'deleted').unlink()
@@ -1560,7 +1658,10 @@ class BridgeTests(unittest.TestCase):
         path.chmod(0o644)
         base = git('rev-parse', 'HEAD')
         before = worktree.candidate_digest(str(repo), ref=base)
-        path.chmod(0o755)
+        if pc.IS_WINDOWS:
+            git('update-index', '--chmod=+x', 'original.txt')
+        else:
+            path.chmod(0o755)
         for target in ('base', 'uncommitted'):
             with self.subTest(target=target):
                 after = worktree.candidate_digest(str(repo), target=target, ref=base)
@@ -1570,6 +1671,10 @@ class BridgeTests(unittest.TestCase):
         self.assertEqual(snapshot['changed_files'], ['original.txt'])
         self.assertFalse(snapshot['scope_ok'])
         # The cached diff must use the same forced setting, even with the working file reverted.
+        if pc.IS_WINDOWS:
+            git('update-index', '--chmod=-x', 'original.txt')
+            self.assertEqual(worktree.candidate_digest(str(repo), ref=base), before)
+            return
         git('-c', 'core.fileMode=true', 'add', 'original.txt')
         path.chmod(0o644)
         cached = worktree.candidate_digest(str(repo), ref=base)
@@ -1588,10 +1693,13 @@ class BridgeTests(unittest.TestCase):
         (outside / 'tracked').write_text('outside')
         (repo / 'parent' / 'tracked').unlink()
         (repo / 'parent').rmdir()
-        (repo / 'parent').symlink_to(outside)
+        directory_link(repo / 'parent', outside)
         with self.assertRaisesRegex(runner.BridgeError, 'symlink'):
             worktree.content_digest(str(repo), base)
-        (repo / 'parent').unlink()
+        if pc.IS_WINDOWS:
+            (repo / 'parent').rmdir()
+        else:
+            (repo / 'parent').unlink()
         # A missing parent is a deletion; an absent new path must fail closed.
         self.assertRegex(worktree.content_digest(str(repo), base), worktree.DIGEST_PATTERN)
         original_read = worktree._git_bytes
@@ -1606,7 +1714,7 @@ class BridgeTests(unittest.TestCase):
         (repo / 'original.txt').unlink()
         (repo / 'original.txt').mkdir()
         (repo / 'original.txt' / '.git').write_text('gitdir: elsewhere')
-        with self.assertRaisesRegex(runner.BridgeError, 'nested git repository unsupported'):
+        with self.assertRaisesRegex(runner.BridgeError, r'nested \.git directory/file' if pc.IS_WINDOWS else 'nested git repository unsupported'):
             worktree.content_digest(str(repo), base)
 
     def test_content_digest_rejects_special_files_and_enforces_byte_budget(self):
@@ -1615,21 +1723,23 @@ class BridgeTests(unittest.TestCase):
         # Git omits untracked FIFOs from ls-files; replace a tracked path so it is enumerated.
         fifo = repo / 'original.txt'
         fifo.unlink()
-        os.mkfifo(str(fifo))
-        for digest in (lambda: worktree.content_digest(str(repo), base),
-                       lambda: worktree.candidate_digest(str(repo), ref=base)):
-            with self.assertRaises(runner.BridgeError):
-                digest()
-        fifo.unlink()
+        if not pc.IS_WINDOWS:
+            os.mkfifo(str(fifo))
+            for digest in (lambda: worktree.content_digest(str(repo), base),
+                           lambda: worktree.candidate_digest(str(repo), ref=base)):
+                with self.assertRaises(runner.BridgeError):
+                    digest()
+            fifo.unlink()
         (repo / 'new').write_bytes(b'12345')
         with mock.patch.object(worktree, 'MAX_DIGEST_BYTES', 4):
             with self.assertRaisesRegex(runner.BridgeError, 'maximum digest size'):
                 worktree.content_digest(str(repo), base)
         (repo / 'new').unlink()
-        (repo / 'link').symlink_to('12345')
-        with mock.patch.object(worktree, 'MAX_DIGEST_BYTES', 4):
-            with self.assertRaisesRegex(runner.BridgeError, 'maximum digest size'):
-                worktree.content_digest(str(repo), base)
+        if not pc.IS_WINDOWS:
+            (repo / 'link').symlink_to('12345')
+            with mock.patch.object(worktree, 'MAX_DIGEST_BYTES', 4):
+                with self.assertRaisesRegex(runner.BridgeError, 'maximum digest size'):
+                    worktree.content_digest(str(repo), base)
 
     def test_candidate_inspect_identity_scope_commit_and_readonly_exposure(self):
         repo, _ = self.repo()
@@ -1682,7 +1792,7 @@ class BridgeTests(unittest.TestCase):
             with self.assertRaisesRegex(runner.BridgeError, 'manifest mismatch'):
                 jobs.inspect_candidate(args)
         link = self.root / 'candidate-link'
-        link.symlink_to(wt)
+        directory_link(link, wt)
         with self.assertRaisesRegex(runner.BridgeError, 'symlink'):
             jobs.inspect_candidate(dict(args, worktree_path=str(link)))
         with mock.patch.object(jobs, 'active_job_for_worktree', return_value='a' * 32):
@@ -1785,14 +1895,17 @@ class BridgeTests(unittest.TestCase):
             self.assertNotEqual(d_changed_u, d_stats)
 
             # Mode change in untracked file changes digest.
-            (wt / 'sub' / 'u.txt').chmod(0o755)
+            if pc.IS_WINDOWS:
+                worktree.git(wt, 'add', '--chmod=+x', 'sub/u.txt')
+            else:
+                (wt / 'sub' / 'u.txt').chmod(0o755)
             d_changed_mode = worktree.candidate_digest(str(wt), target='base', ref=record['base_sha'])['candidate_digest']
             self.assertNotEqual(d_changed_mode, d_changed_u)
 
             # Staged index change reverted in working tree still changes digest (diff-idx).
             (wt / 'original.txt').write_text('staged-only\n')
             subprocess.run(['git', '-C', str(wt), 'add', 'original.txt'], check=True)
-            (wt / 'original.txt').write_text('main unchanged\n')
+            (wt / 'original.txt').write_bytes(b'main unchanged\n')
             d_staged_only = worktree.candidate_digest(str(wt), target='base', ref=record['base_sha'])['candidate_digest']
             self.assertNotEqual(d_staged_only, d_changed_mode)
 
@@ -1800,17 +1913,23 @@ class BridgeTests(unittest.TestCase):
             outside = self.root / 'outside-secret.txt'
             outside.write_text('secret-v1')
             link = wt / 'ext_link'
-            link.symlink_to(outside)
-            d_sym1 = worktree.candidate_digest(str(wt), target='base', ref=record['base_sha'])['candidate_digest']
-            # Mutating outside target content must NOT change digest (symlink target is hashed, never followed).
-            outside.write_text('secret-v2-different-length')
-            d_sym2 = worktree.candidate_digest(str(wt), target='base', ref=record['base_sha'])['candidate_digest']
-            self.assertEqual(d_sym1, d_sym2)
-            (wt / 'original.txt').unlink()
-            os.mkfifo(str(wt / 'original.txt'))
-            with self.assertRaises(runner.BridgeError):
-                worktree.candidate_digest(str(wt), target='base', ref=record['base_sha'])
+            if not pc.IS_WINDOWS:
+                link.symlink_to(outside)
+                d_sym1 = worktree.candidate_digest(str(wt), target='base', ref=record['base_sha'])['candidate_digest']
+                # Mutating outside target content must NOT change digest (symlink target is hashed, never followed).
+                outside.write_text('secret-v2-different-length')
+                d_sym2 = worktree.candidate_digest(str(wt), target='base', ref=record['base_sha'])['candidate_digest']
+                self.assertEqual(d_sym1, d_sym2)
+                (wt / 'original.txt').unlink()
+                os.mkfifo(str(wt / 'original.txt'))
+                with self.assertRaises(runner.BridgeError):
+                    worktree.candidate_digest(str(wt), target='base', ref=record['base_sha'])
 
+            else:
+                directory_link(link, self.root)
+                with self.assertRaisesRegex(runner.BridgeError, 'symlink|junction'):
+                    worktree.candidate_digest(str(wt), target='base', ref=record['base_sha'])
+                link.rmdir()
             # Exceeding MAX_DIGEST_BYTES fails closed.
             with mock.patch.object(worktree, 'MAX_DIGEST_BYTES', 4):
                 with self.assertRaises(runner.BridgeError):
@@ -1879,7 +1998,7 @@ class BridgeTests(unittest.TestCase):
 
             # Clear assume-unchanged and revert, then test mid-review assume-unchanged bypass attempt.
             subprocess.run(['git', '-C', str(wt), 'update-index', '--no-assume-unchanged', 'original.txt'], check=True)
-            (wt / 'original.txt').write_text('main unchanged\n')
+            (wt / 'original.txt').write_bytes(b'main unchanged\n')
             clean_digest = worktree.candidate_digest(str(wt), target='base', ref=record['base_sha'])['candidate_digest']
             def mid_review_assume_unchanged(*args, **kwargs):
                 subprocess.run(['git', '-C', str(wt), 'update-index', '--assume-unchanged', 'original.txt'], check=True)
@@ -1921,6 +2040,11 @@ class BridgeTests(unittest.TestCase):
                     server.execute('claude_review', {'cwd': str(wt), 'base': record['base_sha']})
                 self.assertFalse(run_eng.called)
         finally:
+            if pc.IS_WINDOWS:
+                # Windows cleanup refuses even ignored nested repositories.
+                with self.assertRaisesRegex(runner.BridgeError, r'nested \.git'):
+                    worktree.cleanup(str(repo), record['worktree_path'], record['branch_name'])
+                nested.rename(self.root / 'retained-nested')
             worktree.cleanup(str(repo), record['worktree_path'], record['branch_name'])
 
     def test_stats_fails_closed_on_snapshot_mutation_race(self):
@@ -1946,6 +2070,7 @@ class BridgeTests(unittest.TestCase):
         finally:
             worktree.cleanup(str(repo), record['worktree_path'], record['branch_name'])
 
+    @unittest.skipIf(pc.IS_WINDOWS, 'POSIX dir_fd anchoring')
     def test_untracked_parent_symlink_toctou_anchored_by_dir_fd(self):
         repo, _ = self.repo()
         record = worktree.create(str(repo))
@@ -2019,6 +2144,11 @@ class BridgeTests(unittest.TestCase):
                     server.execute('claude_review', {'cwd': str(wt), 'base': record['base_sha']})
                 self.assertFalse(run_eng.called)
         finally:
+            if pc.IS_WINDOWS:
+                # Windows cleanup refuses even ignored nested repositories.
+                with self.assertRaisesRegex(runner.BridgeError, r'nested \.git'):
+                    worktree.cleanup(str(repo), record['worktree_path'], record['branch_name'])
+                nested.rename(self.root / 'retained-nested')
             worktree.cleanup(str(repo), record['worktree_path'], record['branch_name'])
 
         # 2. Pre-existing committed gitlink that stays empty (uninitialized) in a fresh worktree passes;
@@ -2070,6 +2200,7 @@ class BridgeTests(unittest.TestCase):
         finally:
             worktree.cleanup(str(repo), rec2['worktree_path'], rec2['branch_name'])
 
+    @unittest.skipIf(pc.IS_WINDOWS, 'POSIX killpg EPERM')
     def test_stop_group_eperm_with_live_child_after_leader_exit(self):
         child_pidfile = self.root / 'eperm-child.pid'
         leader_script = self.root / 'eperm-leader.py'
@@ -2144,11 +2275,11 @@ class BridgeTests(unittest.TestCase):
             'sys.exit(0)\n'
         )
         fake_codex.chmod(0o755)
+        fake_codex = fixture_cli(fake_codex)
         real_stop = runner.stop_group
         try:
             with mock.patch.dict(os.environ, {'AI_BRIDGE_CODEX_BIN': str(fake_codex)}), \
-                 mock.patch.object(runner.os, 'killpg', side_effect=PermissionError(1, 'EPERM')), \
-                 mock.patch.object(runner.os, 'kill', side_effect=PermissionError(1, 'EPERM')):
+                 deny_group_settlement(child_pidfile):
                 res = server.execute('codex_task', {
                     'prompt': 'sync unsettled test', 'repo_path': str(repo),
                     'keep_worktree': False, 'timeout_sec': 10,
@@ -2159,7 +2290,10 @@ class BridgeTests(unittest.TestCase):
             self.assertTrue(Path(res['worktree_path']).exists())
             self.assertTrue(child_pidfile.exists())
             cpid = int(child_pidfile.read_text().strip())
-            self.assertEqual(os.kill(cpid, 0), None)
+            if pc.IS_WINDOWS:
+                self.assert_stopped(cpid)
+            else:
+                self.assertEqual(os.kill(cpid, 0), None)
             # Manual cleanup MUST also be refused while the unsettled process group still has live members.
             with self.assertRaises(runner.BridgeError):
                 server.execute('worktree_cleanup', {
@@ -2168,13 +2302,16 @@ class BridgeTests(unittest.TestCase):
                     'branch_name': res['branch_name'],
                 })
         finally:
-            if child_pidfile.exists():
+            if not pc.IS_WINDOWS and child_pidfile.exists():
                 cpid = int(child_pidfile.read_text().strip())
                 try:
                     os.kill(cpid, jobs.signal.SIGKILL)
                 except ProcessLookupError:
                     pass
                 self.assert_stopped(cpid)
+        # Windows has no PGID recovery in worktree.py. Verify the Job exited before clearing the fixture.
+        if pc.IS_WINDOWS:
+            worktree.end_run(res['worktree_path'])
         # Once the process group has actually exited, cleanup succeeds cleanly.
         cleaned = server.execute('worktree_cleanup', {
             'repo_path': str(repo),
@@ -2212,6 +2349,7 @@ class BridgeTests(unittest.TestCase):
             'sys.exit(0)\n'
         )
         fake_codex.chmod(0o755)
+        fake_codex = fixture_cli(fake_codex)
         real_write = worktree._write_manifest
         writes = {'n': 0}
         def fail_after_begin_run(mp, rec):
@@ -2222,8 +2360,7 @@ class BridgeTests(unittest.TestCase):
         try:
             with mock.patch.dict(os.environ, {'AI_BRIDGE_CODEX_BIN': str(fake_codex)}), \
                  mock.patch.object(worktree, '_write_manifest', side_effect=fail_after_begin_run), \
-                 mock.patch.object(runner.os, 'killpg', side_effect=PermissionError(1, 'EPERM')), \
-                 mock.patch.object(runner.os, 'kill', side_effect=PermissionError(1, 'EPERM')):
+                 deny_group_settlement(child_pidfile):
                 res = server.execute('codex_task', {
                     'prompt': 'enospc post-launch', 'repo_path': str(repo),
                     'keep_worktree': False, 'timeout_sec': 10,
@@ -2238,7 +2375,10 @@ class BridgeTests(unittest.TestCase):
             self.assertNotEqual(manifest_state, 'active')
             self.assertTrue(child_pidfile.exists())
             cpid = int(child_pidfile.read_text().strip())
-            self.assertEqual(os.kill(cpid, 0), None)
+            if pc.IS_WINDOWS:
+                self.assert_stopped(cpid)
+            else:
+                self.assertEqual(os.kill(cpid, 0), None)
             # Manual cleanup MUST be refused even after ENOSPC clears while child lives (or without pgid).
             with self.assertRaises(runner.BridgeError):
                 server.execute('worktree_cleanup', {
@@ -2248,7 +2388,7 @@ class BridgeTests(unittest.TestCase):
                 })
             self.assertTrue(Path(res['worktree_path']).exists())
         finally:
-            if child_pidfile.exists():
+            if not pc.IS_WINDOWS and child_pidfile.exists():
                 cpid = int(child_pidfile.read_text().strip())
                 try:
                     os.kill(cpid, jobs.signal.SIGKILL)
@@ -2271,13 +2411,25 @@ class BridgeTests(unittest.TestCase):
         outside.mkdir()
         (outside / 'secret.txt').write_text('OUTSIDE_ROOT_SECRET')
         link_root = self.root / 'symlinked-root'
-        link_root.symlink_to(outside)
-        with self.assertRaises(runner.BridgeError):
-            worktree._open_untracked_parent_dir(link_root, [])
+        directory_link(link_root, outside)
+        if pc.IS_WINDOWS:
+            with self.assertRaises(OSError):
+                pc.open_pinned_dir(link_root)
+        else:
+            with self.assertRaises(runner.BridgeError):
+                worktree._open_untracked_parent_dir(link_root, [])
         with self.assertRaises(runner.BridgeError):
             worktree._hash_untracked_entry(link_root, b'secret.txt', worktree.hashlib.sha256(), [0])
 
     def test_default_path_filters_relative_and_empty_entries(self):
+        if pc.IS_WINDOWS:
+            for key in ('PATH', 'AI_BRIDGE_PATH'):
+                with mock.patch.dict(os.environ, {key: r'.;.\rel;;C:\Work\bin;D:\Tools'}):
+                    self.assertEqual(runner.default_path(), r'C:\Work\bin;D:\Tools')
+            with mock.patch.dict(os.environ, {'AI_BRIDGE_PATH': r'.;.\bin;;'}):
+                with self.assertRaises(runner.BridgeError):
+                    runner.default_path()
+            return
         with mock.patch.dict(os.environ, {'PATH': '.:./rel::/usr/bin:/bin', 'AI_BRIDGE_PATH': ''}, clear=False):
             os.environ.pop('AI_BRIDGE_PATH', None)
             self.assertEqual(runner.default_path(), '/usr/bin:/bin')
@@ -2361,9 +2513,9 @@ class BridgeTests(unittest.TestCase):
 
         def check_dispatch():
             # Inspect the dispatch flock nonblockingly through an independent descriptor.
-            with (jobs.directory() / '.dispatch.lock').open('a') as stream:
+            with os.fdopen(pc.open_lock_file(jobs.directory() / '.dispatch.lock'), 'r+b') as stream:
                 with self.assertRaises(BlockingIOError):
-                    jobs.fcntl.flock(stream, jobs.fcntl.LOCK_EX | jobs.fcntl.LOCK_NB)
+                    pc.lock_file(stream, nonblocking=True)
 
         def acquire(target):
             check_dispatch()
@@ -2401,7 +2553,7 @@ class BridgeTests(unittest.TestCase):
         with jobs.dispatch_locked():
             pass
         alias = self.root / 'candidate-alias'
-        alias.symlink_to(path)
+        directory_link(alias, path)
         with mock.patch.dict(os.environ, {'AI_BRIDGE_ALLOW_FULL_ACCESS': '1'}):
             with self.assertRaisesRegex(runner.BridgeError, 'symlink'):
                 self._approve(repo, dict(rec, worktree_path=str(alias)), digest)
@@ -2516,7 +2668,7 @@ class BridgeTests(unittest.TestCase):
         with mock.patch.object(worktree, '_git_bytes', side_effect=list_leaf):
             for digest in (lambda: worktree.candidate_digest(str(repo), ref=base),
                            lambda: worktree.content_digest(str(repo), base)):
-                with self.assertRaisesRegex(runner.BridgeError, 'nested git repository unsupported'):
+                with self.assertRaisesRegex(runner.BridgeError, r'nested \.git directory/file' if pc.IS_WINDOWS else 'nested git repository unsupported'):
                     digest()
 
     def test_f03_tools_call_ignores_unrelated_or_overridden_bad_defaults(self):
@@ -2633,7 +2785,7 @@ class BridgeTests(unittest.TestCase):
 
     def test_f29_git_init_fixtures_use_compatible_branch_checkout(self):
         import ast
-        tree = ast.parse(Path(__file__).read_text())
+        tree = ast.parse(Path(__file__).read_text(encoding='utf-8'))
         for node in ast.walk(tree):
             if isinstance(node, ast.Call):
                 for arg in node.args:
@@ -2728,7 +2880,9 @@ payload=json.load(sys.stdin)
 def fake(prompt,cwd,timeout,**kw):
     if 'error-test' in prompt:raise RuntimeError('secret should never escape')
     script="import time,json,signal,os;print(json.dumps({'type':'item.started','item':{'type':'command_execution','command':'TOKEN=private-secret curl example'}}),flush=True);time.sleep(60 if 'slow-test' in "+repr(prompt)+" else .7)"
-    r,o=runner._execute([sys.executable,'-c',script],cwd,timeout,dict(os.environ),cancel=kw['cancel'],progress=kw.get('progress'))
+    options={k:kw.get(k) for k in ('on_spawn','job_name')} if jobs.pc.IS_WINDOWS else {}
+    r,o=runner._execute([sys.executable,'-c',script],cwd,timeout,dict(os.environ),
+                        cancel=kw['cancel'],progress=kw.get('progress'),**options)
     r['answer']='ASYNC_OK' if r['ok'] else ''
     r['log_path']=runner.metadata('stub',{'ok':r['ok']})
     return r
@@ -2759,7 +2913,7 @@ jobs.worker(sys.argv[3],payload,stop)
 
     def test_async_start_status_persistence_and_done(self):
         start, latency, repo, git = self.launch()
-        self.assertLess(latency, 1)
+        self.assertLess(latency, 5 if pc.IS_WINDOWS else 1)
         self.assertEqual(start['status'], 'running')
         self.assertEqual(start['reasoning_effort'], 'high')
         jid = start['job_id']
@@ -2771,9 +2925,14 @@ jobs.worker(sys.argv[3],payload,stop)
         self.assertEqual(final['summary'], 'ASYNC_OK')
         self.assertEqual(git('status', '--porcelain'), '')
         disk = jobs.job_path(jid)
-        self.assertEqual(disk.stat().st_mode & 0o777, 0o600)
-        self.assertEqual(disk.parent.stat().st_mode & 0o777, 0o700)
-        self.assertEqual(disk.parent.parent.stat().st_mode & 0o777, 0o700)
+        if not pc.IS_WINDOWS:
+            self.assertEqual(disk.stat().st_mode & 0o777, 0o600)
+            self.assertEqual(disk.parent.stat().st_mode & 0o777, 0o700)
+            self.assertEqual(disk.parent.parent.stat().st_mode & 0o777, 0o700)
+        else:
+            pc.verify_owner(disk, is_dir=False)
+            pc.verify_owner(disk.parent, is_dir=True)
+            pc.verify_owner(disk.parent.parent, is_dir=True)
         self.assertTrue(json.loads(disk.read_text())['title'].startswith('codex-task-'))
         self.assertNotIn('dry run', disk.read_text())
         self.assertNotIn('title', start)
@@ -2931,6 +3090,238 @@ server.Server('codex',server.Transport(sys.stdin.buffer,sys.stdout.buffer)).serv
                 jobs.cancel(start['job_id'])
                 worktree.cleanup(str(repo), start['worktree_path'], start['branch_name'])
 
+    def test_windows_worker_environment_filters_path_and_forwards_essentials(self):
+        keys = ('SYSTEMROOT WINDIR COMSPEC PATHEXT USERPROFILE LOCALAPPDATA APPDATA TEMP TMP '
+                'HTTP_PROXY HTTPS_PROXY ALL_PROXY NO_PROXY').split()
+        values = {key: 'fixture-' + key for key in keys}
+        with mock.patch.object(pc, 'IS_WINDOWS', True), mock.patch.object(os, 'pathsep', ';'), \
+                mock.patch.dict(os.environ, dict(values, PATH=r'.;C:\Work\bin;;relative;D:\Git',
+                                                 UNRELATED='private'), clear=True):
+            env = jobs.worker_env()
+        self.assertEqual(env['PATH'], r'C:\Work\bin;D:\Git')
+        self.assertEqual({k: env[k] for k in keys}, values)
+        self.assertNotIn('UNRELATED', env)
+
+    def test_windows_job_identity_and_reuse(self):
+        jid = 'e' * 32
+        info = dict(pid=81, uid='S-1-5-21-12', started='win:133812345678901234')
+        data = dict(job_id=jid, cli_pid=81, worker_pid=81)
+        with mock.patch.object(pc, 'IS_WINDOWS', True), \
+                mock.patch.object(pc, 'process_identity', return_value=('alive', info)) as process, \
+                mock.patch.object(pc, 'query_job_object_pids', return_value=('alive', [81, 82])) as group, \
+                mock.patch.object(pc, 'settle_process_tree') as settle:
+            birth = jobs.identity(81)
+            self.assertEqual(birth, 'win:S-1-5-21-12:win:133812345678901234')
+            data.update(cli_identity=birth, worker_identity=birth)
+            self.assertEqual(jobs.cli_group_state(data), 'owned')
+            group.assert_called_once_with(pc.job_object_name(jid))
+            self.assertEqual(jobs.worker_group_state(data), 'owned')
+            process.return_value = 'alive', dict(info, started='win:133812345678901235')
+            self.assertEqual(jobs.cli_group_state(data), 'unknown')
+            self.assertFalse(jobs._settle_cli_group(data))
+            self.assertEqual(jobs.worker_state(data), 'dead')
+            jobs._settle_windows_worker(data)
+            settle.assert_not_called()
+            group.return_value = 'dead', []
+            self.assertEqual(jobs.cli_group_state(data), 'dead')
+            process.return_value = 'unknown', None
+            self.assertEqual(jobs.cli_group_state(data), 'unknown')
+            self.assertEqual(jobs.worker_state(data), 'unknown')
+            self.assertFalse(jobs.owned(data))
+            with self.assertRaises(runner.BridgeError):
+                jobs.identity(81)
+            process.return_value = 'dead', None
+            group.return_value = 'unknown', []
+            self.assertEqual(jobs.cli_group_state(data), 'unknown')
+            group.return_value = 'alive', [82]
+            self.assertEqual(jobs.cli_group_state(data), 'owned')
+            with mock.patch.object(pc, 'terminate_job_object', return_value=True) as terminate:
+                group.side_effect = [('alive', [82]), ('dead', []), ('dead', [])]
+                self.assertTrue(jobs._settle_cli_group(data))
+                terminate.assert_called_once_with(pc.job_object_name(jid))
+
+    def test_windows_graceful_cancel_settles_cli_and_supervisor_by_birth(self):
+        jid = 'e' * 32
+        processes = {pid: dict(pid=pid, uid='S-1-5-21-12', started='win:' + str(pid)) for pid in (81, 82)}
+        live = set(processes)
+        # Only replace process APIs. Keep real host receipt locking, pause and cleanup.
+        win = mock.Mock(wraps=pc, IS_WINDOWS=True)
+        win.process_identity.side_effect = lambda pid: ('alive', processes[pid]) if pid in live else ('dead', None)
+        win.query_job_object_pids.side_effect = lambda name: ('alive', [82]) if 82 in live else ('dead', [])
+        def settle(pid, **kwargs):
+            self.assertTrue(jobs.pause_path(jid).exists())
+            live.remove(pid)
+            return 'dead'
+        win.settle_process_tree.side_effect = settle
+        with mock.patch.object(jobs, 'pc', win):
+            data = dict(job_id=jid, engine='codex', status='running', phase='thinking', recent_events=[],
+                        worker_pid=81, worker_identity=jobs.identity(81), cli_pid=82, cli_identity=jobs.identity(82),
+                        worktree_path=str(self.root), branch_name='ai-bridge/cancel', changed_files_count=0)
+            jobs.atomic(jobs.job_path(jid), data)
+            result = jobs.cancel(jid, graceful=True, drain_sec=0)
+        self.assertEqual(result['status'], 'cancelled')
+        self.assertFalse(result['graceful_drained'])
+        self.assertFalse(jobs.pause_path(jid).exists())
+        self.assertEqual(win.settle_process_tree.call_args_list, [
+            mock.call(82, job_name=pc.job_object_name(jid), expected_identity=processes[82], grace_sec=3.0),
+            mock.call(81, expected_identity=processes[81], grace_sec=3.0)])
+
+    def test_windows_pending_launch_requires_dead_named_job_even_without_cli_pid(self):
+        jid = 'd' * 32
+        win = mock.Mock(wraps=pc, IS_WINDOWS=True)
+        win.process_identity.return_value = ('dead', None)
+        with mock.patch.object(jobs, 'pc', win):
+            for settle in (jobs.reconcile, jobs.cancel):
+                for initial in ('running', 'unsettled'):
+                    with self.subTest(settle=settle.__name__, status=initial):
+                        data = dict(job_id=jid, engine='codex', status=initial, phase='thinking',
+                                    worker_pid=81, launch_pending=True, recent_events=[], changed_files_count=0,
+                                    mode='review', cwd=str(self.root), worktree_path='', branch_name='review')
+                        jobs.atomic(jobs.job_path(jid), data)
+                        win.query_job_object_pids.return_value = ('unknown', [])
+                        self.assertEqual(settle(jid)['status'], 'unsettled')
+                        self.assertTrue(jobs.load(jid)['launch_pending'])
+                        win.query_job_object_pids.assert_called_with(pc.job_object_name(jid))
+                        win.query_job_object_pids.return_value = ('dead', [])
+                        jobs.atomic(jobs.job_path(jid), data)
+                        self.assertEqual(settle(jid)['status'], 'failed')
+                        self.assertIs(jobs.load(jid)['launch_pending'], False)
+            win.terminate_job_object.assert_not_called()
+            win.settle_process_tree.assert_not_called()
+
+    def test_settled_candidate_releases_only_its_own_manifest(self):
+        repo, _ = self.repo()
+        record = worktree.create(str(repo))
+        wt = record['worktree_path']
+        self.addCleanup(worktree.cleanup, str(repo), wt, record['branch_name'])
+        jid, other = 'a' * 32, 'b' * 32
+        data = dict(job_id=jid, engine='codex', status='running', phase='preparing',
+                    worker_pid=81, recent_events=[], changed_files_count=0,
+                    **{k: record[k] for k in ('worktree_path', 'repo_path', 'base_sha', 'branch_name')})
+        def state():
+            return worktree._read_manifest_file(worktree.manifest_path(wt))['state']
+        worktree.begin_run(wt)
+        jobs.atomic(jobs.job_path(jid), data)
+        jobs.atomic(jobs.job_path(other), dict(data, job_id=other, status='unsettled'))
+        with mock.patch.object(jobs, 'worker_state', return_value='dead'), \
+             mock.patch.object(jobs, 'worker_group_state', return_value='dead'), \
+             mock.patch.object(jobs, 'cli_group_state', return_value='dead'):
+            self.assertEqual(jobs.reconcile(jid)['status'], 'failed')
+            self.assertEqual(state(), 'in_use')
+            jobs.atomic(jobs.job_path(other), dict(data, job_id=other, status='failed'))
+            with worktree.hold_lease(wt):
+                self.assertEqual(jobs.cancel(jid)['status'], 'failed')
+                self.assertEqual(state(), 'in_use')
+            self.assertEqual(jobs.status(jid)['status'], 'failed')
+            self.assertEqual(state(), 'active')
+            for settle in (jobs.reconcile, jobs.cancel):
+                worktree.begin_run(wt)
+                jobs.atomic(jobs.job_path(jid), data)
+                self.assertEqual(settle(jid)['status'], 'failed')
+                self.assertEqual(state(), 'active')
+
+    def test_windows_reconcile_releases_unsettled_manifest_only_after_job_exit(self):
+        repo, _ = self.repo()
+        record = worktree.create(str(repo))
+        wt = record['worktree_path']
+        self.addCleanup(worktree.cleanup, str(repo), wt, record['branch_name'])
+        jid = 'e' * 32
+        worktree.begin_run(wt)
+        worktree.mark_unsettled(wt, pgid=82)
+        jobs.atomic(jobs.job_path(jid), dict(job_id=jid, engine='codex', status='unsettled', phase='unsettled',
+                    worker_pid=81, cli_pid=82, recent_events=[], changed_files_count=0,
+                    **{k: record[k] for k in ('worktree_path', 'repo_path', 'base_sha', 'branch_name')}))
+        jobs.atomic(jobs.job_path(jid).with_suffix('.result.json'),
+                    dict(ok=False, terminal_status='unsettled', unsettled=True, unsettled_pgid=82))
+        win = mock.Mock(wraps=pc, IS_WINDOWS=True)
+        win.process_identity.return_value = ('dead', None)
+        with mock.patch.object(jobs, 'pc', win):
+            win.query_job_object_pids.return_value = ('alive', [83])
+            self.assertEqual(jobs.reconcile(jid)['status'], 'unsettled')
+            self.assertEqual(worktree._read_manifest_file(worktree.manifest_path(wt))['state'], 'unsettled')
+            win.query_job_object_pids.return_value = ('dead', [])
+            self.assertEqual(jobs.reconcile(jid)['status'], 'failed')
+        self.assertEqual(worktree.owned_manifest(record['repo_path'], wt)['state'], 'active')
+
+    def test_windows_forced_cancel_pending_launch_keeps_resume_snapshot(self):
+        repo, _ = self.repo()
+        record = worktree.create(str(repo))
+        wt = record['worktree_path']
+        self.addCleanup(worktree.cleanup, str(repo), wt, record['branch_name'])
+        digest = worktree.candidate_digest(wt, 'base', record['base_sha'])['candidate_digest']
+        resume = worktree.prepare_resume(str(repo), wt, digest)
+        worktree.begin_run(wt)
+        jid = 'd' * 32
+        win = mock.Mock(wraps=pc, IS_WINDOWS=True)
+        info = dict(pid=81, uid='S-1-5-21-12', started='win:123')
+        win.process_identity.return_value = ('alive', info)
+        win.query_job_object_pids.return_value = ('dead', [])
+        def terminate(pid, **kwargs):
+            self.assertEqual(pid, 81)
+            win.process_identity.return_value = ('dead', None)
+            return 'dead'
+        win.settle_process_tree.side_effect = terminate
+        with mock.patch.object(jobs, 'pc', win):
+            jobs.atomic(jobs.job_path(jid), dict(job_id=jid, engine='codex', status='running', phase='thinking',
+                        worker_pid=81, worker_identity=jobs.identity(81), recent_events=[], changed_files_count=0,
+                        launch_pending=True, **{k: resume[k] for k in jobs.RESUME_FIELDS +
+                                                ('worktree_path', 'repo_path', 'branch_name', 'base_sha')}))
+            self.assertEqual(jobs.cancel(jid)['status'], 'cancelled')
+            self.assertIs(jobs.load(jid)['launch_pending'], False)
+            self.assertFalse(jobs.load(jid).get('resume_rollback_pending'))
+        manifest = worktree.owned_manifest(record['repo_path'], wt)
+        self.assertEqual(manifest['snapshot_oids'][resume['snapshot_ref']], resume['snapshot_sha'])
+        self.assertEqual(worktree.git(repo, 'rev-parse', resume['snapshot_ref']), resume['snapshot_sha'])
+
+    def test_windows_cancel_does_not_clear_unverified_job_after_worker_exit(self):
+        jid = 'b' * 32
+        info = dict(pid=81, uid='S-1-5-21-12', started='win:123')
+        win = mock.Mock(wraps=pc, IS_WINDOWS=True)
+        win.process_identity.return_value = ('alive', info)
+        win.query_job_object_pids.return_value = ('unknown', [])
+        def exit_worker(pid, **kwargs):
+            self.assertEqual(pid, info['pid'])
+            # Worker publishes its terminal receipt while the server is waiting.
+            jobs.update(jid, status='cancelled', phase='cancelled', finished_epoch=time.time())
+            win.process_identity.return_value = ('dead', None)
+            return 'dead'
+        win.settle_process_tree.side_effect = exit_worker
+        with mock.patch.object(jobs, 'pc', win):
+            jobs.atomic(jobs.job_path(jid), dict(job_id=jid, engine='codex', status='running',
+                        phase='thinking', worker_pid=81, worker_identity=jobs.identity(81),
+                        worktree_path=str(self.root), branch_name='ai-bridge/cancel', recent_events=[],
+                        changed_files_count=0))
+            self.assertEqual(jobs.cancel(jid)['status'], 'unsettled')
+            self.assertNotIn('finished_epoch', jobs.load(jid))
+            win.terminate_job_object.assert_not_called()
+            win.settle_process_tree.assert_called_once_with(81, expected_identity=info, grace_sec=3.0)
+
+    def test_windows_launch_failure_blocks_cleanup_until_supervisor_is_dead(self):
+        jid = 'c' * 32
+        proc = mock.Mock(pid=81)
+        proc.poll.return_value = None
+        win = mock.Mock(wraps=pc, IS_WINDOWS=True)
+        processes = {pid: dict(pid=pid, uid='S-1-5-21-12', started='win:' + str(pid)) for pid in (81, 82)}
+        win.process_identity.side_effect = lambda pid: ('alive', processes[pid]) if pid in processes else ('dead', None)
+        win.query_job_object_pids.side_effect = lambda name: ('alive', [82]) if 82 in processes else ('dead', [])
+        def settle(pid, **kwargs):
+            self.assertTrue(jobs.load(jid)['cancel_requested'])
+            self.assertEqual(kwargs['expected_identity'], processes[pid])
+            if pid == proc.pid:
+                return 'unknown'
+            self.assertEqual(kwargs['job_name'], pc.job_object_name(jid))
+            processes.pop(pid)
+            return 'dead'
+        win.settle_process_tree.side_effect = settle
+        with mock.patch.object(jobs, 'pc', win):
+            jobs.atomic(jobs.job_path(jid), dict(job_id=jid, status='running', recent_events=[],
+                                                cli_pid=82, cli_identity=jobs.identity(82)))
+            jobs._settle_launch_failure(jid, proc, jobs.identity(proc.pid))
+            current = jobs.load(jid)
+            self.assertEqual(current['status'], 'unsettled')
+            self.assertEqual(current['worker_identity'], jobs.identity(proc.pid))
+            self.assertEqual([c.args[0] for c in win.settle_process_tree.call_args_list], [82, 81])
+
     def test_cancel_recycled_pid_refuses_signal(self):
         jid = 'b' * 32
         data = dict(job_id=jid, engine='codex', status='running', phase='thinking', started_epoch=time.time(),
@@ -2966,7 +3357,11 @@ server.Server('codex',server.Transport(sys.stdin.buffer,sys.stdout.buffer)).serv
         jobs.cancel(jid)
         # Simulate supervisor loss with live CLI child -> status becomes unsettled and still blocks cleanup.
         jid2 = 'c' * 32
-        p = subprocess.Popen([sys.executable, '-c', 'import time;time.sleep(30)'], start_new_session=True)
+        p, job = pc.spawn_isolated_popen([sys.executable, '-c', 'import time;time.sleep(30)'],
+                cwd=self.root, env=dict(os.environ), stdin=subprocess.DEVNULL,
+                stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, job_name=pc.job_object_name(jid2))
+        if job:
+            self.addCleanup(pc.close_handle, job)
         self.addCleanup(lambda: (p.kill(), p.wait()) if p.poll() is None else None)
         data = dict(job_id=jid2, engine='codex', status='running', phase='thinking', started_epoch=time.time(),
                     worker_pid=999999, worker_identity='dead', cli_pid=p.pid, cli_identity=jobs.identity(p.pid),
@@ -3019,8 +3414,11 @@ server.Server('codex',server.Transport(sys.stdin.buffer,sys.stdout.buffer)).serv
         )
         jid = 'd' * 32
         # Launch leader in its own new session with AI_BRIDGE_JOB_ID; leader spawns SIGTERM-ignoring descendant then exits.
-        leader = subprocess.Popen([sys.executable, '-c', leader_code], start_new_session=True,
-                                  env=dict(os.environ, AI_BRIDGE_JOB_ID=jid))
+        leader, job = pc.spawn_isolated_popen([sys.executable, '-c', leader_code], cwd=self.root,
+                stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL,
+                job_name=pc.job_object_name(jid), env=dict(os.environ, AI_BRIDGE_JOB_ID=jid))
+        if job:
+            self.addCleanup(pc.close_handle, job)
         deadline = time.monotonic() + 5
         while (not leader_pidfile.exists() or not child_pidfile.exists()) and time.monotonic() < deadline:
             time.sleep(0.05)
@@ -3061,7 +3459,7 @@ server.Server('codex',server.Transport(sys.stdin.buffer,sys.stdout.buffer)).serv
                     worktree_path='/owned/path', branch_name='ai-bridge/stale')
         jobs.atomic(jobs.job_path(jid), data)
         self.assertEqual(jobs.cli_group_state(data), 'dead')
-        with mock.patch.object(jobs.os, 'killpg', wraps=os.killpg) as killpg:
+        with mock.patch.object(jobs.os, 'killpg', wraps=getattr(os, 'killpg', None), create=True) as killpg:
             res = jobs.cancel(jid)
             self.assertEqual(res['status'], 'failed')
             # Must NEVER send any non-zero signal to the recycled unrelated process group.
@@ -3069,6 +3467,7 @@ server.Server('codex',server.Transport(sys.stdin.buffer,sys.stdout.buffer)).serv
             self.assertEqual(nonzero, [])
         self.assertIsNone(unrelated.poll())
 
+    @unittest.skipIf(pc.IS_WINDOWS, 'POSIX orphan and ps ownership probe')
     def test_unverified_descendant_and_ps_failure_stay_unsettled_and_refuse_signal(self):
         repo, _ = self.repo()
         record = worktree.create(str(repo), worktree_root=str(repo / 'ignored'))
@@ -3106,7 +3505,7 @@ server.Server('codex',server.Transport(sys.stdin.buffer,sys.stdout.buffer)).serv
         self.assertEqual(jobs.reconcile(jid)['status'], 'unsettled')
         with self.assertRaises(runner.BridgeError):
             worktree.cleanup(str(repo), record['worktree_path'], record['branch_name'])
-        with mock.patch.object(jobs.os, 'killpg', wraps=os.killpg) as killpg:
+        with mock.patch.object(jobs.os, 'killpg', wraps=getattr(os, 'killpg', None), create=True) as killpg:
             res = jobs.cancel(jid)
             self.assertEqual(res['status'], 'unsettled')
             nonzero = [call for call in killpg.call_args_list if len(call.args) >= 2 and call.args[1] != 0]
@@ -3122,6 +3521,7 @@ server.Server('codex',server.Transport(sys.stdin.buffer,sys.stdout.buffer)).serv
         self.assertEqual(jobs.reconcile(jid)['status'], 'failed')
         self.assertTrue(worktree.cleanup(str(repo), record['worktree_path'], record['branch_name'])['cleaned'])
 
+    @unittest.skipIf(pc.IS_WINDOWS, 'POSIX kernel environment marker')
     def test_argv_only_job_marker_is_rejected_and_refuses_signal(self):
         repo, _ = self.repo()
         record = worktree.create(str(repo), worktree_root=str(repo / 'ignored'))
@@ -3160,7 +3560,7 @@ server.Server('codex',server.Transport(sys.stdin.buffer,sys.stdout.buffer)).serv
         self.assertEqual(jobs.reconcile(jid)['status'], 'unsettled')
         with self.assertRaises(runner.BridgeError):
             worktree.cleanup(str(repo), record['worktree_path'], record['branch_name'])
-        with mock.patch.object(jobs.os, 'killpg', wraps=os.killpg) as killpg:
+        with mock.patch.object(jobs.os, 'killpg', wraps=getattr(os, 'killpg', None), create=True) as killpg:
             res = jobs.cancel(jid)
             self.assertEqual(res['status'], 'unsettled')
             nonzero = [call for call in killpg.call_args_list if len(call.args) >= 2 and call.args[1] != 0]
@@ -3190,7 +3590,7 @@ server.Server('codex',server.Transport(sys.stdin.buffer,sys.stdout.buffer)).serv
         self.assertEqual(jobs.reconcile(jid)['status'], 'unsettled')
         with self.assertRaises(runner.BridgeError):
             worktree.cleanup(str(repo), record['worktree_path'], record['branch_name'])
-        with mock.patch.object(jobs.os, 'killpg', wraps=os.killpg) as killpg:
+        with mock.patch.object(jobs.os, 'killpg', wraps=getattr(os, 'killpg', None), create=True) as killpg:
             res = jobs.cancel(jid)
             self.assertEqual(res['status'], 'unsettled')
             nonzero = [call for call in killpg.call_args_list if len(call.args) >= 2 and call.args[1] != 0]
@@ -3211,7 +3611,9 @@ server.Server('codex',server.Transport(sys.stdin.buffer,sys.stdout.buffer)).serv
                     recent_events=[], changed_files_count=0,
                     worktree_path='/owned/path', branch_name='ai-bridge/prep')
         jobs.atomic(jobs.job_path(jid), data)
-        with mock.patch.object(jobs, 'identity', return_value=''):
+        probe = (mock.patch.object(pc, 'process_identity', return_value=('unknown', None))
+                 if pc.IS_WINDOWS else mock.patch.object(jobs, 'identity', return_value=''))
+        with probe:
             self.assertEqual(jobs.worker_state(data), 'unknown')
             self.assertEqual(jobs.reconcile(jid)['status'], 'running')
             with mock.patch.object(jobs.os, 'kill', wraps=os.kill) as kill_mock:
@@ -3281,10 +3683,7 @@ server.Server('codex',server.Transport(sys.stdin.buffer,sys.stdout.buffer)).serv
     def test_async_large_payload_uses_private_file_and_settles_on_launch_failure(self):
         repo, _ = self.repo()
         fake = self.root / 'fake-codex-large'
-        fake.write_text('#!/bin/sh\nout=""\nwhile [ $# -gt 0 ]; do\n'
-                        '  if [ "$1" = "-o" ]; then out="$2"; shift 2; continue; fi\n'
-                        '  shift\ndone\ncat >/dev/null\nprintf "LARGE_OK" > "$out"\n')
-        fake.chmod(0o755)
+        fake = codex_fixture(fake, 'LARGE_OK')
         big_prompt = 'A' * 110000
         with mock.patch.dict(os.environ, {'AI_BRIDGE_CODEX_BIN': str(fake)}):
             started = jobs.start('codex', {'prompt': big_prompt, 'repo_path': str(repo),
@@ -3300,7 +3699,7 @@ server.Server('codex',server.Transport(sys.stdin.buffer,sys.stdout.buffer)).serv
             def spawn_and_sigkill(argv, *args, **kwargs):
                 p = real_popen(argv, *args, **kwargs)
                 if isinstance(argv, (list, tuple)) and '--worker' in argv:
-                    os.kill(p.pid, jobs.signal.SIGKILL)
+                    p.kill()
                     p.wait(timeout=5)
                 return p
             with mock.patch.object(jobs.subprocess, 'Popen', side_effect=spawn_and_sigkill):
@@ -3312,6 +3711,7 @@ server.Server('codex',server.Transport(sys.stdin.buffer,sys.stdout.buffer)).serv
                     pass
             self.assertEqual(list(runner.STATE.rglob('*payload*')), [])
 
+    @unittest.skipIf(pc.IS_WINDOWS, 'POSIX SIGKILL and surviving independent PGID')
     def test_async_launch_failure_settles_sigterm_ignoring_cli_and_preserves_unsettled(self):
         repo, _ = self.repo()
         pidfile = self.root / 'stubborn-cli.pid'
@@ -3412,6 +3812,12 @@ server.Server('codex',server.Transport(sys.stdin.buffer,sys.stdout.buffer)).serv
 
     def test_payload_fd_permissions_short_writes_and_error_cleanup(self):
         payload = {'record': {'k': 'v'}, 'prompt': 'hello-' * 500}
+        if pc.IS_WINDOWS:
+            with jobs._payload_fd(payload) as stream:
+                self.assertTrue(os.get_inheritable(stream.fileno()))
+                self.assertEqual(json.load(stream), payload)
+            self.assertTrue(stream.closed)
+            return
         real_write = os.write
         # 1. Permissions (0600), unlinked (st_nlink == 0), and short-write loop integrity.
         def short_write(fd, data):
@@ -3434,9 +3840,10 @@ server.Server('codex',server.Transport(sys.stdin.buffer,sys.stdout.buffer)).serv
         # 2. Mid-write OSError must close FD and leave zero files behind.
         opened = {}
         real_open = os.open
-        def track_open(path, flags, mode=0o777):
-            f = real_open(path, flags, mode)
-            opened['fd'] = f
+        def track_open(path, flags, mode=0o777, **kwargs):
+            f = real_open(path, flags, mode, **kwargs)
+            if Path(path).name.startswith('payload-'):
+                opened['fd'] = f
             return f
         calls = {'n': 0}
         def fail_second_write(fd, data):
@@ -3452,6 +3859,7 @@ server.Server('codex',server.Transport(sys.stdin.buffer,sys.stdout.buffer)).serv
             os.fstat(opened['fd'])
         self.assertEqual(list((runner.STATE / 'runtime').glob('*payload*')), [])
 
+    @unittest.skipIf(pc.IS_WINDOWS, 'POSIX supervisor PGID and shell git wrapper')
     def test_launch_failure_leader_exited_with_live_group_child_and_prep_registration(self):
         repo, _ = self.repo()
         # Part 1: Supervisor leader exits immediately after spawning a stubborn Python child in its own PGID.
@@ -3563,8 +3971,7 @@ server.Server('codex',server.Transport(sys.stdin.buffer,sys.stdout.buffer)).serv
     def test_launch_empty_identity_persists_worker_pid_and_reconcile_keeps_unsettled(self):
         repo, _ = self.repo()
         fake_codex = self.root / 'fake-codex-empty-ident'
-        fake_codex.write_text('#!/bin/sh\nsleep 60\n')
-        fake_codex.chmod(0o755)
+        fake_codex = codex_fixture(fake_codex, '', 'time.sleep(60)')
         spawned = {}
         real_popen = jobs.subprocess.Popen
 
@@ -3605,7 +4012,10 @@ server.Server('codex',server.Transport(sys.stdin.buffer,sys.stdout.buffer)).serv
             self.assertIsNone(proc.poll())
         finally:
             if 'proc' in spawned:
-                runner.stop_group(spawned['proc'], grace=0)
+                if pc.IS_WINDOWS:
+                    spawned['proc'].kill()
+                else:
+                    runner.stop_group(spawned['proc'], grace=0)
                 spawned['proc'].wait(timeout=5)
         # Once the process group is actually dead, reconcile() converges to failed and unblocks cleanup.
         self.assertEqual(jobs.reconcile(spawned['job_id'])['status'], 'failed')
@@ -3648,12 +4058,7 @@ server.Server('codex',server.Transport(sys.stdin.buffer,sys.stdout.buffer)).serv
 
         # 2. Async task with allowed_paths staying in scope -> scope_ok True & candidate_digest in status.
         fake_bin = self.root / 'fake-codex-scoped'
-        fake_bin.write_text('#!/bin/sh\nout=""\nwhile [ $# -gt 0 ]; do\n'
-                            '  if [ "$1" = "-o" ]; then out="$2"; shift 2; continue; fi\n'
-                            '  shift\ndone\ncat >/dev/null\n'
-                            'printf "v = 3\\n" > pkg/mod.py\n'
-                            'printf "ASYNC_SCOPED_OK" > "$out"\n')
-        fake_bin.chmod(0o755)
+        fake_bin = codex_fixture(fake_bin, 'ASYNC_SCOPED_OK', "Path('pkg/mod.py').write_bytes(b'v = 3\\n')")
         with mock.patch.dict(os.environ, {'AI_BRIDGE_CODEX_BIN': str(fake_bin)}):
             started = server.execute('codex_task_start', {
                 'prompt': 'edit pkg async', 'repo_path': str(repo),
@@ -3693,6 +4098,7 @@ server.Server('codex',server.Transport(sys.stdin.buffer,sys.stdout.buffer)).serv
             'sys.exit(0)\n'
         )
         fake_codex.chmod(0o755)
+        fake_codex = fixture_cli(fake_codex)
         record = worktree.create(str(repo), checkout=False)
         jid = 'c' * 32
         jobs.atomic(jobs.job_path(jid), dict(
@@ -3704,8 +4110,7 @@ server.Server('codex',server.Transport(sys.stdin.buffer,sys.stdout.buffer)).serv
         payload = dict(record=record, prompt='async unsettled test', keep_worktree=False)
         try:
             with mock.patch.dict(os.environ, {'AI_BRIDGE_CODEX_BIN': str(fake_codex)}), \
-                 mock.patch.object(runner.os, 'killpg', side_effect=PermissionError(1, 'EPERM')), \
-                 mock.patch.object(runner.os, 'kill', side_effect=PermissionError(1, 'EPERM')):
+                 deny_group_settlement(child_pidfile):
                 jobs.worker(jid, payload, threading.Event())
             saved = jobs.load(jid)
             self.assertEqual(saved['status'], 'unsettled')
@@ -3713,7 +4118,19 @@ server.Server('codex',server.Transport(sys.stdin.buffer,sys.stdout.buffer)).serv
             self.assertTrue(Path(record['worktree_path']).exists())
             self.assertTrue(child_pidfile.exists())
             cpid = int(child_pidfile.read_text().strip())
-            self.assertEqual(os.kill(cpid, 0), None)
+            if pc.IS_WINDOWS:
+                self.assert_stopped(cpid)
+            else:
+                self.assertEqual(os.kill(cpid, 0), None)
+            # Windows closes the last Job handle in runner even when settlement fails.
+            if pc.IS_WINDOWS:
+                self.assertEqual(jobs.cli_group_state(saved), 'dead')
+                with self.assertRaises(runner.BridgeError):
+                    worktree.cleanup(str(repo), record['worktree_path'], record['branch_name'])
+                self.assertEqual(jobs.reconcile(jid)['status'], 'failed')
+                self.assertEqual(worktree.owned_manifest(record['repo_path'], record['worktree_path'])['state'], 'active')
+                self.assertTrue(worktree.cleanup(str(repo), record['worktree_path'], record['branch_name'])['cleaned'])
+                return
             # Reconcile must stay unsettled and cleanup must be refused while child lives.
             self.assertEqual(jobs.reconcile(jid)['status'], 'unsettled')
             with self.assertRaises(runner.BridgeError):
@@ -3723,7 +4140,7 @@ server.Server('codex',server.Transport(sys.stdin.buffer,sys.stdout.buffer)).serv
             self.assertEqual(cancelled['status'], 'cancelled')
             self.assert_stopped(cpid)
         finally:
-            if child_pidfile.exists():
+            if not pc.IS_WINDOWS and child_pidfile.exists():
                 cpid = int(child_pidfile.read_text().strip())
                 try:
                     os.kill(cpid, jobs.signal.SIGKILL)
@@ -3742,21 +4159,11 @@ server.Server('codex',server.Transport(sys.stdin.buffer,sys.stdout.buffer)).serv
         digest = worktree.stats(rec)['candidate_digest']
         record = self.root / 'land-record.txt'
         fake = self.root / 'fake-codex-land'
-        fake.write_text(
-            '#!/bin/sh\nout=""; sb=""; cdir=""\n'
-            'while [ $# -gt 0 ]; do\n'
-            '  case "$1" in\n'
-            '    -o) out="$2"; shift 2; continue;;\n'
-            '    -s) sb="$2"; shift 2; continue;;\n'
-            '    -C) cdir="$2"; shift 2; continue;;\n'
-            '  esac\n'
-            '  shift\n'
-            'done\n'
-            f'cat > "{record}.prompt"\n'
-            f'printf "%s\\n%s\\n%s\\n%s\\n" "$sb" "$cdir" "${{SSH_AUTH_SOCK:-unset}}" "${{GITHUB_TOKEN:-unset}}" > "{record}"\n'
-            'sleep 2\n'
-            'printf "landing_status: landed\\nnew_base_sha: n/a" > "$out"\n')
-        fake.chmod(0o755)
+        fake = codex_fixture(fake, 'landing_status: landed\nnew_base_sha: n/a',
+            f"Path({str(record) + '.prompt'!r}).write_bytes(prompt)\n"
+            "lines = [arg('-s'), arg('-C'), os.getenv('SSH_AUTH_SOCK', 'unset'), os.getenv('GITHUB_TOKEN', 'unset')]\n"
+            f"Path({str(record)!r}).write_text('\\n'.join(lines), encoding='utf-8')\n"
+            "time.sleep(2)")
         args = {'prompt': 'land these candidates', 'repo_path': str(repo),
                 'candidate_worktrees': [rec['worktree_path']], 'expected_digests': [digest],
                 'authorized_actions': ['push'], 'timeout_sec': 60}
@@ -3782,12 +4189,12 @@ server.Server('codex',server.Transport(sys.stdin.buffer,sys.stdout.buffer)).serv
             self.assertIn('landing_status: landed', done['summary'])
             self.assertEqual(done['head_sha'], git('rev-parse', 'HEAD'))
             self.assertIn('[FULL-ACCESS]', watch.render())
-        lines = record.read_text().splitlines()
+        lines = record.read_text(encoding='utf-8').splitlines()
         self.assertEqual(lines[0], 'danger-full-access')
         self.assertEqual(Path(lines[1]).resolve(), repo.resolve())
         self.assertEqual(lines[2], '/tmp/test-agent.sock')
         self.assertEqual(lines[3], 'unset')
-        prompt_text = Path(str(record) + '.prompt').read_text()
+        prompt_text = Path(str(record) + '.prompt').read_text(encoding='utf-8')
         self.assertIn('FULL-ACCESS HOST LANDING', prompt_text)
         self.assertIn('landing_status, acceptance_verdict, block_cause', prompt_text)
         self.assertIn('remote_failed', prompt_text)
@@ -3813,6 +4220,7 @@ server.Server('codex',server.Transport(sys.stdin.buffer,sys.stdout.buffer)).serv
                         'with open(%r, "a") as f: f.write(json.dumps(sys.argv[1:]) + "\\n")\n'
                         'print(json.dumps({"type": "text", "text": "ok"}))\n' % str(argv_log))
         fake.chmod(0o755)
+        fake = fixture_cli(fake)
         env = {'AI_BRIDGE_OPENCODE_BIN': str(fake),
                'AI_BRIDGE_OPENCODE_OMIT_STANDALONE': '1',
                'AI_BRIDGE_ALLOW_UNSANDBOXED_WRITE': '1',
@@ -4007,6 +4415,15 @@ class DashboardTests(unittest.TestCase):
         self.assertEqual(sum(1 for line in beyond_index.splitlines() if 'topic-' in line), 80)
         self.assertIn('topic-20', beyond_index)
         self.assertNotIn('topic-19', beyond_index)
+
+    def test_windows_title_redaction(self):
+        for drive, suffix in (('D:' + '\\', r'Users\demo\folder\file'), ('d:' + '/', 'users/demo/file')):
+            self.assertEqual(jobs.sanitize_title('inspect ' + drive + suffix), 'inspect [path]')
+        profile = 'D:' + '\\' + r'Users\Demo User'
+        self.assertEqual(jobs.sanitize_title('inspect ' + profile + r'\folder\file now'), 'inspect [path] now')
+        for quote in ('"', "'"):
+            title = 'inspect ' + quote + profile + r'\folder name\private file' + quote + ' now'
+            self.assertEqual(jobs.sanitize_title(title), 'inspect [path] now')
 
     def test_title_redaction_and_bounds(self):
         text = 'fix login /Users/alice/secret 10.0.0.1 \x1b[31mAPI_TOKEN="private secret" password=hunter2 Basic dXNlcjpwYXNz Bearer abcdef https://user:pass@example.com/foo sk-abcdef123456'

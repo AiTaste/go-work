@@ -20,8 +20,10 @@ import unittest
 from unittest import mock
 
 import jobs
+import platform_compat as pc
 import runner
 import server
+import test_bridge
 import watch
 import worktree
 
@@ -36,6 +38,10 @@ class _Fixture(unittest.TestCase):
                'HOME': str(self.root), 'TMPDIR': str(self.root), 'AI_BRIDGE_DEPTH': '0',
                'AI_BRIDGE_STATE_DIR': str(self.root / 'state'),
                'AI_BRIDGE_ALLOW_FULL_ACCESS': '1'}
+        if pc.IS_WINDOWS:
+            env.update({k: v for k, v in pc.windows_essential_env().items() if not k.endswith('_PROXY')})
+            env.update(PATH=runner.default_path(), TEMP=str(self.root), TMP=str(self.root),
+                       USERPROFILE=str(self.root), GIT_CONFIG_NOSYSTEM='1', GIT_CONFIG_GLOBAL=pc.DEVNULL_PATH)
         patch = mock.patch.dict(os.environ, env, clear=True)
         patch.start()
         self.addCleanup(patch.stop)
@@ -55,7 +61,7 @@ class _Fixture(unittest.TestCase):
         git('checkout', '-b', 'main')
         git('config', 'user.email', 'fixture@localhost')
         git('config', 'user.name', 'Stage Fixture')
-        (repo / 'tracked.txt').write_text('base\n')
+        (repo / 'tracked.txt').write_bytes(b'base\n')
         (repo / '.gitignore').write_text('local/\n')
         git('add', '.')
         git('commit', '-m', 'base')
@@ -80,8 +86,15 @@ class WorkspaceStatusTests(_Fixture):
     @contextlib.contextmanager
     def unchanged_state(self):
         def inventory():
-            return {p: (p.stat().st_mtime_ns, p.stat().st_mode, p.read_bytes() if p.is_file() else None)
-                    for p in [runner.STATE, *runner.STATE.rglob('*')]}
+            entries = {}
+            for p in [runner.STATE, *runner.STATE.rglob('*')]:
+                st = p.stat()
+                content = None
+                if p.is_file():
+                    # Win32 mandatory locks prevent reading even from this process.
+                    content = ('lock', st.st_size) if pc.IS_WINDOWS and p.suffix == '.lock' else p.read_bytes()
+                entries[p] = (st.st_mtime_ns, st.st_mode, st.st_size, content)
+            return entries
         before = inventory()
         with mock.patch.object(jobs, 'reconcile', side_effect=AssertionError('unexpected reconcile')), \
                 mock.patch.object(runner, 'private_dir', side_effect=AssertionError('unexpected private_dir')):
@@ -169,8 +182,8 @@ class WorkspaceStatusTests(_Fixture):
                 row = self.status(repo)
             self.assertEqual(row['state'], 'unknown')
             self.assertEqual(row['blocking_items'], ['worktree:' + path])
-        Path(path).symlink_to(self.root / 'missing')
-        self.assertEqual(self.status(repo)['state'], 'busy')
+        test_bridge.directory_link(Path(path), self.root / 'missing')
+        self.assertEqual(self.status(repo)['state'], 'unknown' if pc.IS_WINDOWS else 'busy')
         self.assertEqual(json.loads(worktree.manifest_path(path).read_text())['state'], 'active')
 
     def test_orphan_activity_keeps_external_target_owned_and_blocks_cleanup(self):
@@ -227,8 +240,12 @@ class WorkspaceStatusTests(_Fixture):
             self.assertEqual(self.status(repo)['blocking_items'], ['repo:' + str(repo)])
         with mock.patch.object(jobs, '_landing_lock_status', side_effect=PermissionError('secret')):
             self.assertEqual(self.status(repo)['blocking_items'], ['landing_lock:main'])
-        for directory, filename in (('worktrees', 'bad\nfile.json'), ('jobs', 'bad\tfile.json'),
-                                    ('sync-reviews', 'bad\rfile.json')):
+        for directory, kind, control in (('worktrees', 'manifest', '\n'), ('jobs', 'job', '\t'),
+                                         ('sync-reviews', 'sync_review', '\r')):
+            filename = 'bad' + control + 'file.json'
+            self.assertEqual(jobs._blocking_item(kind, filename), kind + ':badfile.json')
+            if pc.IS_WINDOWS:
+                filename = 'bad_' + kind + '.json'
             (runner.private_dir(runner.STATE / directory) / filename).write_text('secret')
         row = self.status(repo)
         items = row['blocking_items']
@@ -379,11 +396,12 @@ class WorkspaceStatusTests(_Fixture):
             path.write_bytes(raw)
             self.assertEqual(self.status(repo)['state'], 'unknown')
         path.rename(self.root / 'old')
-        os.mkfifo(path)
-        self.assertEqual(self.status(repo)['state'], 'unknown')
-        path.rename(self.root / 'pipe')
+        if not pc.IS_WINDOWS:
+            os.mkfifo(path)
+            self.assertEqual(self.status(repo)['state'], 'unknown')
+            path.rename(self.root / 'pipe')
         (self.root / 'old').write_bytes(valid)
-        path.symlink_to(self.root / 'old')
+        test_bridge.file_link(path, self.root / 'old')
         self.assertEqual(self.status(repo)['state'], 'unknown')
         self.assertTrue(path.is_symlink())
 
@@ -397,17 +415,23 @@ class WorkspaceStatusTests(_Fixture):
         self.assertEqual(row['state'], 'unknown')
         self.assertIn('needs_reconcile', row['reasons'])
         self.receipt(status='done')
-        real_open = os.open
-        def unreadable(name, flags, *args, **kwargs):
-            if name == path.name:
-                raise PermissionError
-            return real_open(name, flags, *args, **kwargs)
-        with mock.patch.object(os, 'open', side_effect=unreadable):
+        if not pc.IS_WINDOWS:
+            real_open = os.open
+            def unreadable(name, flags, *args, **kwargs):
+                if name == path.name:
+                    raise PermissionError
+                return real_open(name, flags, *args, **kwargs)
+            with mock.patch.object(os, 'open', side_effect=unreadable):
+                self.assertEqual(self.status(repo)['state'], 'unknown')
+            path.parent.chmod(0o770)
             self.assertEqual(self.status(repo)['state'], 'unknown')
-        path.parent.chmod(0o770)
-        self.assertEqual(self.status(repo)['state'], 'unknown')
-        self.assertEqual(path.parent.stat().st_mode & 0o777, 0o770)
+            self.assertEqual(path.parent.stat().st_mode & 0o777, 0o770)
 
+        else:
+            with mock.patch.object(pc.PinnedDir, 'read_regular_file', side_effect=PermissionError):
+                self.assertEqual(self.status(repo)['state'], 'unknown')
+            with mock.patch.object(pc, 'verify_owner', side_effect=PermissionError):
+                self.assertEqual(self.status(repo)['state'], 'unknown')
     def test_deleted_unrelated_repo_does_not_block_workspace_status(self):
         repo, _ = self.repo()
         path = self.root / 'other-tree'
@@ -458,15 +482,15 @@ class WorkspaceStatusTests(_Fixture):
             with self.subTest(name=name):
                 root = self.root / name
                 if name == 'parent':
-                    root.symlink_to(outside)
+                    test_bridge.directory_link(root, outside)
                     state = root / 'sub'
                 elif name == 'state':
-                    root.symlink_to(outside)
+                    test_bridge.directory_link(root, outside)
                     state = root
                 else:
                     state = root
                     state.mkdir(mode=0o700)
-                    (state / name).symlink_to(outside)
+                    test_bridge.directory_link(state / name, outside)
                 with mock.patch.object(runner, 'STATE', state), mock.patch.object(worktree, 'STATE', state):
                     self.assertEqual(self.status(repo)['state'], 'unknown')
         self.assertEqual(list(outside.iterdir()), [])
@@ -479,7 +503,7 @@ class WorkspaceStatusTests(_Fixture):
             self.assertEqual(self.status(repo)['state'], 'unknown')
         real = self.root / 'manifest'
         mp.rename(real)
-        mp.symlink_to(real)
+        test_bridge.file_link(mp, real)
         self.assertEqual(self.status(repo)['state'], 'unknown')
         self.assertTrue(mp.is_symlink())
 
@@ -514,6 +538,31 @@ class WorkspaceStatusTests(_Fixture):
         self.assertEqual((row['branch'], row['state'], row['landing_lock_present']), (None, 'busy', True))
         self.assertTrue(lock.is_dir())
         self.assertFalse(runner.STATE.exists())
+
+    @unittest.skipIf(pc.IS_WINDOWS, 'POSIX ownership and permission bits')
+    def test_landing_lock_owner_with_shared_group_umask(self):
+        lock = self.root / 'landing.lock'
+        owner = lock / 'owner'
+        old_mask = os.umask(0o002)
+        try:
+            lock.mkdir()
+            owner.write_bytes(b'owner_token=shared\n')
+        finally:
+            os.umask(old_mask)
+        self.assertEqual(lock.stat().st_mode & 0o777, 0o775)
+        self.assertEqual(owner.stat().st_mode & 0o777, 0o664)
+        self.assertEqual(jobs._read_lock_owner(lock), 'shared')
+        with mock.patch.object(os, 'getuid', return_value=os.getuid() + 1):
+            self.assertIsNone(jobs._read_lock_owner(lock))
+        owner.chmod(0o666)
+        self.assertIsNone(jobs._read_lock_owner(lock))
+        owner.chmod(0o664)
+        owner.write_bytes(b'owner_token=shared\n' + b'x' * 4096)
+        self.assertIsNone(jobs._read_lock_owner(lock))
+        owner.rename(lock / 'target')
+        (lock / 'target').write_bytes(b'owner_token=shared\n')
+        owner.symlink_to('target')
+        self.assertIsNone(jobs._read_lock_owner(lock))
 
     def test_under_lock_owner_token_and_ambiguous_bare_branch_hashing(self):
         repo, git = self.repo()
@@ -586,6 +635,49 @@ class WorkspaceStatusTests(_Fixture):
         mp.write_text(json.dumps(m))
         self.assertEqual(self.status(repo)['state'], 'busy')
 
+    def test_binary_stdio_crlf_handshake_tools_and_workspace(self):
+        repo, _ = self.repo()
+        for framing in ('ndjson', 'content-length'):
+            with self.subTest(framing=framing):
+                requests = io.BytesIO()
+                transport = server.Transport(io.BytesIO(), requests)
+                transport.framing = framing
+                transport.send(dict(jsonrpc='2.0', id=1, method='initialize',
+                                    params=dict(protocolVersion=server.VERSIONS[0])))
+                transport.send(dict(jsonrpc='2.0', method='notifications/initialized'))
+                transport.send(dict(jsonrpc='2.0', id=2, method='tools/list'))
+                transport.send(dict(jsonrpc='2.0', id='检查', method='tools/call',
+                                    params=dict(name='workspace_status', arguments=dict(repo_path=str(repo)))))
+                payload = requests.getvalue()
+                if framing == 'ndjson':
+                    payload = payload.replace(b'\n', b'\r\n')
+                proc = subprocess.run([sys.executable, server.__file__, '--mode', 'codex'],
+                                      input=payload, capture_output=True, check=True, timeout=30)
+                self.assertNotIn(b'\r\r\n', proc.stdout)
+                if framing == 'ndjson':
+                    self.assertNotIn(b'\r', proc.stdout)
+                response = server.Transport(io.BytesIO(proc.stdout), io.BytesIO())
+                self.assertEqual(response.read()['result']['serverInfo']['version'], '1.7.4')
+                self.assertIn('workspace_status', [t['name'] for t in response.read()['result']['tools']])
+                reply = response.read()
+                self.assertEqual(reply['id'], '检查')
+                self.assertEqual(json.loads(reply['result']['content'][0]['text'])['state'], 'idle')
+                self.assertIs(response.read(), server.EOF)
+                self.assertFalse(runner.STATE.exists())
+
+    def test_readonly_inspection_rejects_redirected_workspace_and_candidate(self):
+        repo, _, path, _ = self.external_candidate()
+        alias = self.root / 'redirect'
+        test_bridge.directory_link(alias, Path(path))
+        with self.unchanged_state():
+            self.assertTrue(jobs.inspect_candidate(dict(repo_path=str(repo), worktree_path=path))['ok'])
+            with self.assertRaises(runner.BridgeError):
+                jobs.inspect_candidate(dict(repo_path=str(repo), worktree_path=str(alias)))
+            if pc.IS_WINDOWS:
+                self.assertEqual(self.status(alias)['state'], 'unknown')
+                self.assertTrue(jobs._paths_same_entry(path, path.swapcase()))
+                self.assertTrue(jobs._paths_overlap(Path(path) / 'child', path.swapcase()))
+
     def test_end_to_end_initialize_then_workspace_status_writes_zero_state(self):
         repo, _ = self.repo()
         sink = io.BytesIO()
@@ -595,15 +687,27 @@ class WorkspaceStatusTests(_Fixture):
         bridge.call(2, 'workspace_status', {'repo_path': str(repo)}, threading.Event())
         self.assertFalse(runner.STATE.exists())
         replies = [json.loads(line) for line in sink.getvalue().decode().splitlines()]
-        self.assertEqual(replies[0]['result']['serverInfo']['version'], '1.7.3')
+        self.assertEqual(replies[0]['result']['serverInfo']['version'], '1.7.4')
         payload = json.loads(replies[1]['result']['content'][0]['text'])
         self.assertEqual(payload['state'], 'idle')
+
+    def test_sync_review_lock_probe_is_nonblocking_and_read_only(self):
+        repo, _ = self.repo()
+        with jobs.active_sync_review(str(repo), 'codex') as tracker:
+            rec = tracker.rec.copy()
+            with mock.patch.object(jobs, '_ACTIVE_SYNC_REVIEWS', set()), self.unchanged_state():
+                self.assertEqual(self.status(repo)['state'], 'busy')
+        base = runner.STATE / 'sync-reviews' / rec['review_id']
+        os.close(pc.open_lock_file(base.with_suffix('.lock')))
+        jobs.atomic(base.with_suffix('.json'), rec)
+        with self.unchanged_state():
+            self.assertEqual(self.status(repo)['state'], 'idle')
 
     def test_r3_workspace_aliases_sync_review_receipt_pairs_and_strict_tokens(self):
         repo, _ = self.repo()
         # Case-insensitive filesystem alias check (when OS treats repo and REPO as samefile).
         alt_case = repo.parent / repo.name.upper()
-        if alt_case != repo and alt_case.exists() and os.path.samefile(repo, alt_case):
+        if str(alt_case) != str(repo) and alt_case.exists() and os.path.samefile(repo, alt_case):
             self.receipt(mode='review', repo_path=None, worktree_path='', cwd=str(alt_case))
             ws = self.status(repo)
             self.assertEqual(ws['state'], 'busy')
@@ -674,16 +778,22 @@ class StageVerifyTests(_Fixture):
         target = self.root / 'outside'
         target.mkdir(mode=0o700)
         redirected = runner.STATE / 'progress' / ('b' * 32)
-        redirected.symlink_to(target, target_is_directory=True)
+        test_bridge.directory_link(redirected, target)
         with mock.patch.dict(os.environ, {'AI_BRIDGE_PROGRESS_FILE': str(redirected / 'progress.json')}):
             self.assertIsNone(runner._validated_progress_dir())
-        good.parent.chmod(0o755)
-        with mock.patch.dict(os.environ, {'AI_BRIDGE_PROGRESS_FILE': str(good)}):
-            self.assertIsNone(runner._validated_progress_dir())
-        good.parent.chmod(0o700)
-        good.symlink_to(target / 'secret')
-        with mock.patch.dict(os.environ, {'AI_BRIDGE_PROGRESS_FILE': str(good)}):
-            self.assertIsNone(runner._validated_progress_dir())
+        if not pc.IS_WINDOWS:
+            good.parent.chmod(0o755)
+            with mock.patch.dict(os.environ, {'AI_BRIDGE_PROGRESS_FILE': str(good)}):
+                self.assertIsNone(runner._validated_progress_dir())
+            good.parent.chmod(0o700)
+            good.symlink_to(target / 'secret')
+            with mock.patch.dict(os.environ, {'AI_BRIDGE_PROGRESS_FILE': str(good)}):
+                self.assertIsNone(runner._validated_progress_dir())
+        else:
+            with self.subTest('reparse progress file'):
+                test_bridge.file_link(good, target / 'secret')
+                with mock.patch.dict(os.environ, {'AI_BRIDGE_PROGRESS_FILE': str(good)}):
+                    self.assertIsNone(runner._validated_progress_dir())
         for engine in ('codex', 'claude'):
             with mock.patch.dict(os.environ, {'AI_BRIDGE_PROGRESS_FILE': str(redirected / 'progress.json')}), \
                     mock.patch.object(runner, 'run_cli', return_value=(
@@ -698,11 +808,15 @@ class StageVerifyTests(_Fixture):
         nested = directory / 'nested' / 'deep'
         nested.mkdir(parents=True)
         (nested / 'file').write_text('leftover')
-        os.mkfifo(str(directory / 'fifo'))
+        if not pc.IS_WINDOWS:
+            os.mkfifo(str(directory / 'fifo'))
         target = self.root / 'keep'
         target.mkdir()
         (target / 'data').write_text('untouched')
-        (directory / 'link').symlink_to(target, target_is_directory=True)
+        if pc.IS_WINDOWS:
+            (directory / 'leftover').touch()
+        else:
+            (directory / 'link').symlink_to(target, target_is_directory=True)
         jobs._finish(self.jid, dict(ok=True, summary='done'), 'done', threading.Event())
         self.assertFalse(directory.exists())
         self.assertEqual((target / 'data').read_text(), 'untouched')
@@ -724,6 +838,22 @@ class StageVerifyTests(_Fixture):
         jobs._clear_signals(self.jid)
         self.assertFalse(directory.exists())
 
+    def test_snapshot_binds_nested_bytes_and_refuses_directory_redirect(self):
+        repo, git = self.repo()
+        folder = repo / 'nested'
+        folder.mkdir()
+        path = folder / 'data.bin'
+        path.write_bytes(b'one\0')
+        git('add', '.')
+        git('commit', '-m', 'tracked bytes')
+        before = jobs.tracked_tree_snapshot(repo)
+        path.write_bytes(b'two\0')
+        self.assertNotEqual(before, jobs.tracked_tree_snapshot(repo))
+        folder.rename(self.root / 'moved')
+        test_bridge.directory_link(folder, self.root / 'moved')
+        with self.assertRaises(runner.BridgeError):
+            jobs.tracked_tree_snapshot(repo)
+
     def test_snapshot_hashes_raw_crlf_even_when_git_normalizes_it(self):
         repo, git = self.repo()
         (repo / '.gitattributes').write_text('tracked.txt text\n')
@@ -741,17 +871,21 @@ class StageVerifyTests(_Fixture):
         (repo / 'dir' / 'file').write_text('tracked')
         git('add', '.')
         git('commit', '-m', 'directory')
-        (repo / 'tracked.txt').unlink()
-        os.mkfifo(str(repo / 'tracked.txt'))
-        with self.assertRaisesRegex(runner.BridgeError, 'special file'):
-            jobs.tracked_tree_snapshot(repo)
-        (repo / 'tracked.txt').unlink()
-        (repo / 'tracked.txt').write_text('base\n')
+        if not pc.IS_WINDOWS:
+            (repo / 'tracked.txt').unlink()
+            os.mkfifo(str(repo / 'tracked.txt'))
+            with self.assertRaisesRegex(runner.BridgeError, 'special file'):
+                jobs.tracked_tree_snapshot(repo)
+            (repo / 'tracked.txt').unlink()
+            (repo / 'tracked.txt').write_bytes(b'base\n')
         (repo / 'dir').rename(repo / 'saved')
-        (repo / 'dir').symlink_to(repo / 'saved', target_is_directory=True)
+        test_bridge.directory_link(repo / 'dir', repo / 'saved')
         with self.assertRaisesRegex(runner.BridgeError, 'symlink|unsafe parent'):
             jobs.tracked_tree_snapshot(repo)
-        (repo / 'dir').unlink()
+        if pc.IS_WINDOWS:
+            (repo / 'dir').rmdir()
+        else:
+            (repo / 'dir').unlink()
         (repo / 'saved').rename(repo / 'dir')
         with mock.patch.object(worktree, 'MAX_DIGEST_BYTES', 1):
             with self.assertRaisesRegex(runner.BridgeError, 'size limit'):
@@ -792,9 +926,11 @@ class StageVerifyTests(_Fixture):
             current = child
         with self.assertRaisesRegex(runner.BridgeError, 'depth limit'):
             jobs.tracked_tree_snapshot(repo)
-        st = repo.stat()
+        with pc.open_pinned_dir(repo) as pin:
+            st = repo.stat()
+            fid = pin.identity if pc.IS_WINDOWS else (st.st_dev, st.st_ino)
         with self.assertRaisesRegex(runner.BridgeError, 'cycle'):
-            jobs._tracked_tree_snapshot(repo, seen={(st.st_dev, st.st_ino)})
+            jobs._tracked_tree_snapshot(repo, seen={fid})
 
     def test_snapshot_gitlink_empty_missing_nonempty_and_tracked_type_changes(self):
         repo, git = self.repo()
@@ -816,12 +952,17 @@ class StageVerifyTests(_Fixture):
         directory = jobs.tracked_tree_snapshot(repo)
         self.assertNotEqual(deleted, directory)
         (repo / 'tracked.txt').rmdir()
-        (repo / 'tracked.txt').symlink_to('first')
-        first = jobs.tracked_tree_snapshot(repo)
-        (repo / 'tracked.txt').unlink()
-        (repo / 'tracked.txt').symlink_to('other')
-        self.assertNotEqual(first, jobs.tracked_tree_snapshot(repo))
+        if not pc.IS_WINDOWS:
+            (repo / 'tracked.txt').symlink_to('first')
+            first = jobs.tracked_tree_snapshot(repo)
+            (repo / 'tracked.txt').unlink()
+            (repo / 'tracked.txt').symlink_to('other')
+            self.assertNotEqual(first, jobs.tracked_tree_snapshot(repo))
 
+        else:
+            test_bridge.directory_link(repo / 'tracked.txt', repo / 'sub')
+            with self.assertRaisesRegex(runner.BridgeError, 'junction'):
+                jobs.tracked_tree_snapshot(repo)
     def test_snapshot_binds_raw_bytes_despite_clean_git_stat_cache(self):
         repo, git = self.repo()
         path = repo / 'tracked.txt'
@@ -883,21 +1024,28 @@ class StageVerifyTests(_Fixture):
         path = jobs.progress_path(self.jid)
         target = self.root / 'target.json'
         target.write_text('{"stage":"secret"}')
-        path.symlink_to(target)
-        self.assertEqual(jobs.read_progress_file(self.jid), {})
-        self.assertEqual(target.read_text(), '{"stage":"secret"}')
+        with self.subTest('symlink progress file'):
+            test_bridge.file_link(path, target)
+            self.assertEqual(jobs.read_progress_file(self.jid), {})
+            self.assertEqual(target.read_text(), '{"stage":"secret"}')
         # Use distinct job IDs so no removal is needed to exercise file kinds.
-        fifo = jobs.progress_path('b' * 32)
-        os.mkfifo(str(fifo))
-        started = time.monotonic()
-        self.assertEqual(jobs.read_progress_file('b' * 32), {})
-        self.assertLess(time.monotonic() - started, .5)
+        if not pc.IS_WINDOWS:
+            fifo = jobs.progress_path('b' * 32)
+            os.mkfifo(str(fifo))
+            started = time.monotonic()
+            self.assertEqual(jobs.read_progress_file('b' * 32), {})
+            self.assertLess(time.monotonic() - started, .5)
         jobs.progress_path('c' * 32).mkdir()
         self.assertEqual(jobs.read_progress_file('c' * 32), {})
 
     def test_progress_reader_open_flags_and_bound(self):
         path = jobs.progress_path(self.jid)
         path.write_text('{"stage":"test"}')
+        if pc.IS_WINDOWS:
+            with mock.patch.object(pc, '_read_windows', wraps=pc._read_windows) as read:
+                self.assertEqual(jobs.read_progress_file(self.jid), {'stage': 'test'})
+            self.assertEqual(read.call_args.args[1], jobs.PROGRESS_FILE_MAX_BYTES)
+            return
         real_open = os.open
         with mock.patch.object(jobs.os, 'open', wraps=real_open) as opened:
             self.assertEqual(jobs.read_progress_file(self.jid), {'stage': 'test'})
@@ -991,6 +1139,66 @@ class StageVerifyTests(_Fixture):
         self.assertFalse(jobs.progress_path(self.jid).exists())
         self.assertFalse(jobs.pause_path(self.jid).exists())
 
+    def test_missing_verify_snapshot_is_flagged_on_crash_or_cancel(self):
+        with mock.patch.object(jobs, 'worker_state', return_value='dead'), \
+             mock.patch.object(jobs, 'worker_group_state', return_value='dead'), \
+             mock.patch.object(jobs, 'cli_group_state', return_value='dead'):
+            for i, settle in enumerate((jobs.reconcile, jobs.cancel)):
+                for j, initial in enumerate(('running', 'unsettled')):
+                    self.jid = '%032x' % (10 * i + j)
+                    self.receipt(status=initial)
+                    row = settle(self.jid)
+                    self.assertEqual(row['status'], 'failed')
+                    result = jobs.status(self.jid)
+                    audit = json.loads(Path(result['log_path']).read_bytes())
+                    for receipt in (row, jobs.load(self.jid), result, audit):
+                        self.assertIs(receipt['ok'], False)
+                        self.assertIs(receipt['verify_mutation_detected'], True)
+                        self.assertIs(receipt['tracked_tree_mutated'], True)
+                        self.assertEqual(receipt['error'], 'verify-only run terminated before post-verify '
+                                         'snapshot completed; mutation could not be ruled out')
+
+    def test_windows_cancel_waits_for_post_verify_publication(self):
+        win = mock.Mock(wraps=pc, IS_WINDOWS=True)
+        win.process_identity.return_value = ('alive', dict(pid=81, uid='fixture', started='win:1'))
+        win.query_job_object_pids.return_value = ('dead', [])
+        def publish(delay):
+            self.assertEqual(delay, .05)
+            self.assertTrue(jobs.load(self.jid)['cancel_requested'])
+            jobs._finish(self.jid, dict(ok=False, verify_mutation_detected=False, tracked_tree_mutated=False,
+                                        post_verify_head='b' * 40), 'cancelled', threading.Event())
+        with mock.patch.object(jobs, 'pc', win), mock.patch.object(time, 'sleep', side_effect=publish) as sleep:
+            self.receipt(worker_pid=81, worker_identity=jobs._win_birth(win.process_identity.return_value[1]))
+            row = jobs.cancel(self.jid)
+        sleep.assert_called_once()
+        win.settle_process_tree.assert_not_called()
+        self.assertEqual(row['status'], 'cancelled')
+        self.assertIs(row['verify_mutation_detected'], False)
+        self.assertEqual(row['post_verify_head'], 'b' * 40)
+
+    def test_windows_verify_grace_timeout_fails_closed(self):
+        win = mock.Mock(wraps=pc, IS_WINDOWS=True)
+        win.process_identity.return_value = ('alive', dict(pid=81, uid='fixture', started='win:1'))
+        win.query_job_object_pids.return_value = ('dead', [])
+        elapsed = [0.]
+        def tick(delay):
+            elapsed[0] += delay
+        def terminate(pid, **kwargs):
+            self.assertGreaterEqual(elapsed[0], 30)
+            win.process_identity.return_value = ('dead', None)
+            return 'dead'
+        win.settle_process_tree.side_effect = terminate
+        with mock.patch.object(jobs, 'pc', win), mock.patch.object(time, 'monotonic', side_effect=lambda: elapsed[0]), \
+             mock.patch.object(time, 'sleep', side_effect=tick):
+            self.receipt(worker_pid=81, worker_identity=jobs._win_birth(win.process_identity.return_value[1]))
+            row = jobs.cancel(self.jid)
+        self.assertEqual(row['status'], 'cancelled')
+        self.assertIs(row['ok'], False)
+        self.assertIs(row['verify_mutation_detected'], True)
+        self.assertIs(row['tracked_tree_mutated'], True)
+        self.assertIn('mutation could not be ruled out', row['error'])
+        self.assertEqual(jobs.load(self.jid)['error'], row['error'])
+
     def test_cancel_schema_validation_and_route(self):
         for engine in runner.ENGINES:
             spec = next(t for t in server.TOOLS if t['name'] == engine + '_task_cancel')
@@ -1031,7 +1239,10 @@ class StageVerifyTests(_Fixture):
             current = jobs.load(self.jid)
             self.assertTrue(current['pause_requested'])
             self.assertNotIn('cancel_requested', current)
-            self.assertEqual(jobs.pause_path(self.jid).stat().st_mode & 0o777, 0o600)
+            if pc.IS_WINDOWS:
+                pc.verify_owner(jobs.pause_path(self.jid), is_dir=False)
+            else:
+                self.assertEqual(jobs.pause_path(self.jid).stat().st_mode & 0o777, 0o600)
             jobs._finish(self.jid, {'ok': True, 'summary': 'paused safely'}, 'done', threading.Event())
             return jobs.load(self.jid)
         with mock.patch.object(jobs, 'reconcile', side_effect=finish), \
@@ -1045,18 +1256,21 @@ class StageVerifyTests(_Fixture):
     def test_graceful_cancel_fallback_preserves_hard_cancel(self):
         self.receipt(worker_ready=True)
         with mock.patch.object(jobs, 'reconcile', side_effect=lambda *a: jobs.load(self.jid)), \
-             mock.patch.object(jobs, 'worker_state', return_value='alive'), \
+             mock.patch.object(jobs, 'worker_state', side_effect=['alive', 'dead', 'dead', 'dead']), \
              mock.patch.object(jobs, 'status', side_effect=lambda *a: jobs.view(jobs.load(self.jid))), \
              mock.patch.object(jobs.os, 'kill') as kill:
             row = jobs.cancel(self.jid, 'codex', graceful=True, drain_sec=0)
         self.assertTrue(jobs.load(self.jid)['cancel_requested'])
-        kill.assert_called_once_with(999999, signal.SIGTERM)
+        if pc.IS_WINDOWS:
+            kill.assert_not_called()
+        else:
+            kill.assert_called_once_with(999999, signal.SIGTERM)
         self.assertTrue(row['graceful_cancel'])
         self.assertFalse(row['graceful_drained'])
 
     def test_immediate_cancel_never_writes_pause(self):
         self.receipt(worker_ready=True)
-        with mock.patch.object(jobs, 'worker_state', return_value='alive'), \
+        with mock.patch.object(jobs, 'worker_state', side_effect=['alive', 'dead', 'dead', 'dead']), \
              mock.patch.object(jobs, 'status', return_value={}), mock.patch.object(jobs.os, 'kill'):
             jobs.cancel(self.jid, 'codex')
         self.assertTrue(jobs.load(self.jid)['cancel_requested'])
@@ -1066,7 +1280,7 @@ class StageVerifyTests(_Fixture):
         self.receipt()
         target = self.root / 'do-not-touch'
         target.write_text('unchanged')
-        jobs.pause_path(self.jid).symlink_to(target)
+        test_bridge.file_link(jobs.pause_path(self.jid), target)
         with self.assertRaises((OSError, runner.BridgeError)):
             jobs.cancel(self.jid, 'codex', graceful=True, drain_sec=0)
         self.assertEqual(target.read_text(), 'unchanged')
@@ -1164,7 +1378,10 @@ class StageVerifyTests(_Fixture):
         self.assertNotEqual(jobs.tracked_tree_snapshot(repo), committed)
         git('config', 'core.fileMode', 'false')
         before_mode = jobs.tracked_tree_snapshot(repo)
-        (repo / 'tracked.txt').chmod(0o755)
+        if pc.IS_WINDOWS:
+            git('update-index', '--chmod=+x', 'tracked.txt')
+        else:
+            (repo / 'tracked.txt').chmod(0o755)
         self.assertNotEqual(jobs.tracked_tree_snapshot(repo), before_mode)
 
     def test_snapshot_rejects_assume_unchanged_and_skip_worktree(self):
@@ -1189,7 +1406,7 @@ class StageVerifyTests(_Fixture):
         diffs = [args for args in calls if 'diff' in args]
         self.assertEqual(len(diffs), 4)
         for args in diffs:
-            for option in ('core.fileMode=true', '--ignore-submodules=untracked', '--no-ext-diff', '--no-textconv'):
+            for option in ('core.fileMode=false' if pc.IS_WINDOWS else 'core.fileMode=true', '--ignore-submodules=untracked', '--no-ext-diff', '--no-textconv'):
                 self.assertIn(option, args)
         def altered(root, args, **kw):
             data = real(root, args, **kw)
@@ -1412,7 +1629,7 @@ class StageVerifyTests(_Fixture):
         worktree.begin_run(wt)
         self.receipt(status='running', repo_path=str(repo), worktree_path=wt,
                      worker_pid=999999, worker_identity='dead-ident', cli_pid=22222, cli_identity='prep-ident')
-        # Transitioning to launch_pending clears stale prep PID and marks unsettled if supervisor dies before CLI starts.
+        # POSIX cannot rule out an unpublished child. Windows can query the named Job.
         jobs._set_launch_pending(self.jid)
         worktree.begin_run(wt)
         cur = jobs.load(self.jid)
@@ -1421,7 +1638,11 @@ class StageVerifyTests(_Fixture):
         with mock.patch.object(jobs, 'worker_state', return_value='dead'), \
              mock.patch.object(jobs, 'worker_group_state', return_value='dead'), \
              mock.patch.object(jobs, 'cli_group_state', return_value='dead'):
-            self.assertEqual(jobs.reconcile(self.jid)['status'], 'unsettled')
+            self.assertEqual(jobs.reconcile(self.jid)['status'], 'failed' if pc.IS_WINDOWS else 'unsettled')
+            if not pc.IS_WINDOWS:
+                self.assertEqual(jobs.cancel(self.jid)['status'], 'unsettled')
+                self.assertTrue(jobs.load(self.jid)['launch_pending'])
+                self.assertEqual(worktree._read_manifest_file(worktree.manifest_path(wt))['state'], 'in_use')
         # _publish_cli_pid MUST persist cli_pid + manifest pgid BEFORE identity() executes.
         self.receipt(status='running', repo_path=str(repo), worktree_path=wt,
                      worker_pid=os.getpid(), worker_identity='uid pgid birth', launch_pending=True)
@@ -1541,7 +1762,7 @@ class CorePrerequisiteContractTests(_Fixture):
                 with self.assertRaisesRegex(runner.BridgeError, 'git >= 2.20 is required; found'):
                     worktree.create(str(self.root))
                 run.assert_called_once()
-                self.assertEqual(run.call_args.args[0], ['git', '--version'])
+                self.assertEqual(run.call_args.args[0], [worktree._git_binary(), '--version'])
                 repo.assert_not_called()
                 allocate.assert_not_called()
         worktree._ensure_min_git_version.cache_clear()
@@ -1656,7 +1877,7 @@ time.sleep(.5)
 Path(args[args.index('-o') + 1]).write_text('sandboxed fixture completed')
 ''')
         fixture.chmod(0o700)
-        os.environ['AI_BRIDGE_CODEX_BIN'] = str(fixture)
+        os.environ['AI_BRIDGE_CODEX_BIN'] = str(test_bridge.fixture_cli(fixture))
         with mock.patch.object(worktree, 'uid_tmp_root', return_value=self.root), \
                 mock.patch.object(worktree, 'default_worktree_root', return_value=self.root / 'trees'):
             row = server.execute('codex_task_start', dict(prompt='owned fixture only', repo_path=str(repo),
@@ -1703,7 +1924,7 @@ else:
         time.sleep(.05)
 '''.replace('BEHAVIOR', repr(behavior)))
         fixture.chmod(0o700)
-        os.environ['AI_BRIDGE_CODEX_BIN'] = str(fixture)
+        os.environ['AI_BRIDGE_CODEX_BIN'] = str(test_bridge.fixture_cli(fixture))
         row = server.execute('codex_land_full_access', dict(prompt='fixture only', repo_path=str(repo),
                                                           run_kind='verify', timeout_sec=45))
         self.jid = row['job_id']
@@ -1746,7 +1967,10 @@ else:
         self.assertEqual(row['status'], 'cancelled', row)
         self.assertTrue(row['graceful_cancel'])
         self.assertFalse(row['graceful_drained'])
-        self.assertTrue((repo / 'local' / 'term').exists())
+        if pc.IS_WINDOWS:
+            self.assertEqual(pc.query_job_object_pids(pc.job_object_name(self.jid)), ('dead', []))
+        else:
+            self.assertTrue((repo / 'local' / 'term').exists())
         self.assertFalse(jobs.pid_alive(pid))
 
     def test_detached_graceful_fallback_ignores_sigterm_until_sigkill(self):
@@ -1759,7 +1983,7 @@ else:
         self.assertEqual(row['status'], 'cancelled', row)
         self.assertTrue(row['graceful_cancel'])
         self.assertFalse(row['graceful_drained'])
-        self.assertEqual(row['exit_code'], -signal.SIGKILL)
+        self.assertEqual(row['exit_code'], 1 if pc.IS_WINDOWS else -signal.SIGKILL)
         self.assertFalse(jobs.pid_alive(pid))
         self.assertFalse(jobs.pause_path(self.jid).exists())
 
@@ -1767,6 +1991,8 @@ else:
         repo, pid = self.launch()
         row = jobs.cancel(self.jid, 'codex')
         self.assertEqual(row['status'], 'cancelled', row)
+        self.assertIs(row['verify_mutation_detected'], False)
+        self.assertIs(row['tracked_tree_mutated'], False)
         self.assertFalse((repo / 'local' / 'observed_pause').exists())
         self.assertFalse(jobs.pid_alive(pid))
 
@@ -1819,9 +2045,10 @@ else:
         self.assertEqual(jobs.workspace_status({'repo_path': str(repo)})['state'], 'unknown')
         ext = self.root / 'ext-res.json'
         ext.write_text(json.dumps({'ok': True, 'terminal_status': 'done', 'summary': 'ok'}))
-        rpath2.symlink_to(ext)
-        self.assertIs(jobs.view(done_rec)['ok'], False)
-        rpath2.unlink()
+        with self.subTest('symlinked result'):
+            test_bridge.file_link(rpath2, ext)
+            self.assertIs(jobs.view(done_rec)['ok'], False)
+            rpath2.unlink()
         for jd, rd in (
             (dict(done_rec, status='cancelled', settled_from_unsettled='false'), {'ok': False, 'terminal_status': 'unsettled'}),
             (dict(done_rec, status='failed', reconciled_crash='false'), {'ok': False, 'terminal_status': 'unsettled'}),
