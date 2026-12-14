@@ -2276,7 +2276,6 @@ class BridgeTests(unittest.TestCase):
         )
         fake_codex.chmod(0o755)
         fake_codex = fixture_cli(fake_codex)
-        real_stop = runner.stop_group
         try:
             with mock.patch.dict(os.environ, {'AI_BRIDGE_CODEX_BIN': str(fake_codex)}), \
                  deny_group_settlement(child_pidfile):
@@ -2291,16 +2290,16 @@ class BridgeTests(unittest.TestCase):
             self.assertTrue(child_pidfile.exists())
             cpid = int(child_pidfile.read_text().strip())
             if pc.IS_WINDOWS:
+                # Closing the runner's final Job handle already stopped the fixture.
                 self.assert_stopped(cpid)
             else:
                 self.assertEqual(os.kill(cpid, 0), None)
-            # Manual cleanup MUST also be refused while the unsettled process group still has live members.
-            with self.assertRaises(runner.BridgeError):
-                server.execute('worktree_cleanup', {
-                    'repo_path': str(repo),
-                    'worktree_path': res['worktree_path'],
-                    'branch_name': res['branch_name'],
-                })
+                with self.assertRaises(runner.BridgeError):
+                    server.execute('worktree_cleanup', {
+                        'repo_path': str(repo),
+                        'worktree_path': res['worktree_path'],
+                        'branch_name': res['branch_name'],
+                    })
         finally:
             if not pc.IS_WINDOWS and child_pidfile.exists():
                 cpid = int(child_pidfile.read_text().strip())
@@ -2309,9 +2308,6 @@ class BridgeTests(unittest.TestCase):
                 except ProcessLookupError:
                     pass
                 self.assert_stopped(cpid)
-        # Windows has no PGID recovery in worktree.py. Verify the Job exited before clearing the fixture.
-        if pc.IS_WINDOWS:
-            worktree.end_run(res['worktree_path'])
         # Once the process group has actually exited, cleanup succeeds cleanly.
         cleaned = server.execute('worktree_cleanup', {
             'repo_path': str(repo),
@@ -2372,13 +2368,17 @@ class BridgeTests(unittest.TestCase):
             mp = worktree.manifest_path(Path(res['worktree_path']).resolve())
             manifest_state = json.loads(mp.read_text())['state']
             self.assertEqual(manifest_state, 'in_use')
-            self.assertNotEqual(manifest_state, 'active')
             self.assertTrue(child_pidfile.exists())
             cpid = int(child_pidfile.read_text().strip())
             if pc.IS_WINDOWS:
                 self.assert_stopped(cpid)
-            else:
-                self.assertEqual(os.kill(cpid, 0), None)
+                # Only begin_run reached disk. Its named Job still proves exit without a PID.
+                cleanup_args = dict(repo_path=str(repo), worktree_path=res['worktree_path'],
+                                    branch_name=res['branch_name'])
+                self.assertTrue(server.execute('worktree_cleanup', cleanup_args)['cleaned'])
+                self.assertFalse(Path(res['worktree_path']).exists())
+                return
+            self.assertEqual(os.kill(cpid, 0), None)
             # Manual cleanup MUST be refused even after ENOSPC clears while child lives (or without pgid).
             with self.assertRaises(runner.BridgeError):
                 server.execute('worktree_cleanup', {
