@@ -14,6 +14,7 @@ import signal
 import sys
 import threading
 import time
+import uuid
 import jobs
 import platform_compat as pc
 import runner
@@ -387,22 +388,24 @@ def execute(name, a, cancel=None):
             result['allowed_paths'] = record['allowed_paths']
         allowed = record.get('resume_allowed_paths', record.get('allowed_paths'))
         scope_note = ('\nAllowed write paths: ' + ', '.join(allowed) if allowed else '')
-        spawned = {'pid': None}
+        sync_job_name = pc.job_object_name(uuid.uuid4().hex) if pc.IS_WINDOWS else None
+        spawned = {'pid': None, 'identity': None}
         run_unsettled = False
         began = False
         try:
-            worktree.begin_run(record['worktree_path'])
+            worktree.begin_run(record['worktree_path'], job_name=sync_job_name)
             began = True
+            run_unsettled = pc.IS_WINDOWS  # Keep the Job name on interruption during launch.
 
-            def _on_spawn(pid):
-                spawned['pid'] = pid
-                worktree.record_run_pgid(record['worktree_path'], pid)
+            def _on_spawn(pid, identity=None):
+                spawned.update(pid=pid, identity=identity)
+                worktree.record_run_pgid(record['worktree_path'], pid, job_name=sync_job_name, identity=identity)
 
             try:
                 result.update(runner.run_engine(
                     engine, prompt + '\nOnly edit this isolated worktree: ' + record['worktree_path'] + scope_note,
                     record['worktree_path'], a.get('timeout_sec', 600),
-                    model=model, effort=effort, write=True, cancel=cancel, on_spawn=_on_spawn))
+                    model=model, effort=effort, write=True, cancel=cancel, on_spawn=_on_spawn, job_name=sync_job_name))
                 result['summary'] = result.pop('answer', '')
                 run_unsettled = bool(result.get('unsettled'))
             except Exception:
@@ -416,7 +419,8 @@ def execute(name, a, cancel=None):
             try:
                 if began:
                     worktree.end_run(record['worktree_path'], unsettled=run_unsettled,
-                                     pgid=result.get('unsettled_pgid') or spawned['pid'])
+                                     pgid=result.get('unsettled_pgid') or spawned['pid'],
+                                     job_name=sync_job_name, identity=spawned['identity'])
                 if record.get('resumed') and spawned['pid'] is None and not run_unsettled:
                     jobs._rollback_unused_resume(record)
             except Exception:

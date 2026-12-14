@@ -727,7 +727,7 @@ def _stream_git_into_hash(repo, args, tag, hasher, budget, timeout=30):
 
 
 def _assert_clean_index_flags(root, timeout=15):
-    """Fail closed if any tracked index entry carries --assume-unchanged or --skip-worktree."""
+    """Return ls-files -v output after rejecting --assume-unchanged and --skip-worktree."""
     out = _git_bytes(root, ['ls-files', '-v', '-z'], timeout=timeout)
     for entry in out.split(b'\x00'):
         if not entry:
@@ -738,6 +738,22 @@ def _assert_clean_index_flags(root, timeout=15):
                 'repository index contains assume-unchanged or skip-worktree flags; '
                 'cannot verify scope or candidate digest'
             )
+    return out
+
+
+def _check_digest_paths(root, timeout=15):
+    """Check Windows paths before Git diff can descend through a junction."""
+    index = _assert_clean_index_flags(root, timeout=timeout)
+    if pc.IS_WINDOWS:
+        # Even an ignored directory can have tracked descendants. Only ask
+        # Git about directories that are outside the index.
+        tracked_dirs = set()
+        for entry in index.split(b'\0'):
+            parent = os.fsdecode(entry[2:]).rpartition('/')[0]
+            while parent and parent not in tracked_dirs:
+                tracked_dirs.add(parent)
+                parent = parent.rpartition('/')[0]
+        _check_worktree_dirs(Path(root), tracked_dirs=tracked_dirs)
 
 
 def _parse_tree_gitlinks(out):
@@ -844,8 +860,8 @@ def _windows_entry(root, parts, limit, limit_error, *, gitlink=False):
         raise BridgeError('unsafe or inaccessible path during digest computation') from exc
 
 
-def _check_worktree_dirs(root):
-    """Check nested repositories and refuse Windows reparse points before Git scans."""
+def _check_worktree_dirs(root, *, tracked_dirs=None):
+    """Scan strictly for snapshots and cleanup. Digests may prune ignored directories."""
     if not pc.IS_WINDOWS:
         for cur_root, dirs, files in os.walk(str(root), followlinks=False):
             if Path(cur_root) == root:
@@ -854,31 +870,39 @@ def _check_worktree_dirs(root):
                 raise BridgeError('nested .git directory/file is unsupported')
         return
 
-    def walk(pin, top=False):
+    def walk(pin, prefix=''):
         for name in pin.listdir():
             if pc.is_reparse_point(Path(pin.final_path) / name):
                 raise BridgeError('worktree must not contain symlinks or junctions')
             if name.lower() == '.git':
-                if top:
+                if not prefix:
                     continue
                 raise BridgeError('nested .git directory/file is unsupported')
             if stat.S_ISDIR(pin.lstat(name).st_mode):
+                rel = prefix + name
+                if tracked_dirs is not None and rel not in tracked_dirs:
+                    check = subprocess.run([_git_binary(), *SAFE_GIT_CONFIG, '-C', str(root),
+                                            'check-ignore', '-q', '--', rel],
+                                           stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL,
+                                           stderr=subprocess.DEVNULL, env=safe_git_env(), timeout=10)
+                    if check.returncode == 0:
+                        continue
+                    if check.returncode != 1:
+                        raise BridgeError('unable to verify ignored worktree directory')
                 with pin.open_subdir(name) as sub:
-                    walk(sub)
+                    walk(sub, rel + '/')
 
     try:
         with pc.open_pinned_dir(root) as pin:
-            walk(pin, top=True)
+            walk(pin)
     except BridgeError:
         raise
-    except (OSError, ValueError, RecursionError) as exc:
+    except (OSError, ValueError, RecursionError, subprocess.TimeoutExpired) as exc:
         raise BridgeError('unsafe or inaccessible worktree directory') from exc
 
 
 def _assert_no_unsupported_gitlinks(root, base_sha, changed_names=None, timeout=15, head_sha=None):
     """Fail closed on any added, removed, SHA-changed, dirty, or populated mode 160000 gitlink."""
-    if pc.IS_WINDOWS:
-        _check_worktree_dirs(Path(root))
     idx_links = _index_gitlinks(root, timeout=timeout)
     base_raw = _git_bytes(root, ['ls-tree', '-r', '-z', base_sha], timeout=timeout)
     base_links = _parse_tree_gitlinks(base_raw)
@@ -931,7 +955,7 @@ def _assert_no_unsupported_gitlinks(root, base_sha, changed_names=None, timeout=
 
 def _changed_files_at_root(root, base_sha, timeout=15):
     """Return sorted repo-relative paths covering committed, staged, unstaged, deleted, and untracked changes."""
-    _assert_clean_index_flags(root, timeout=timeout)
+    _check_digest_paths(root, timeout=timeout)
     raw_diff_names = set()
     names = set()
     diff_cmds = (
@@ -1278,7 +1302,7 @@ def record_checkout_baseline(worktree_path, base_sha):
 def _compute_content_digest(root, base_sha, *, prechecked=False, untracked=None, base_raw=None):
     """Internal raw-byte content digest relative to base_sha, immune to Git text/stat normalization."""
     if not prechecked:
-        _assert_clean_index_flags(root)
+        _check_digest_paths(root)
         base_raw = _assert_no_unsupported_gitlinks(root, base_sha)
     h = hashlib.sha256(b'ai-bridge-content-v1\x00')
     _hash_record(h, b'base', base_sha.encode('ascii'))
@@ -1412,7 +1436,7 @@ def candidate_digest(cwd, target='base', ref=None):
         }
     if target not in ('base', 'uncommitted'):
         raise BridgeError('invalid candidate digest target')
-    _assert_clean_index_flags(root)
+    _check_digest_paths(root)
     head_sha = git(root, 'rev-parse', '--verify', 'HEAD^{commit}')
     base_sha = head_sha if target == 'uncommitted' else git(
         root, 'rev-parse', '--verify', '--end-of-options', ref + '^{commit}')
@@ -1743,9 +1767,8 @@ def _raw_worktree_manifest(path):
     """Compute exact raw working-file fingerprints independent of Git CRLF/text/filter normalization."""
     root = Path(_git_root(path))
     _assert_clean_index_flags(root)
+    _check_worktree_dirs(root)
     _assert_no_unsupported_gitlinks(root, 'HEAD')
-    if not pc.IS_WINDOWS:
-        _check_worktree_dirs(root)
     modes = _windows_index_modes(root) if pc.IS_WINDOWS else None
     tracked = {p for p in _git_bytes(root, ['ls-files', '-z']).split(b'\x00') if p}
     untracked = {p for p in _git_bytes(root, ['ls-files', '--others', '--exclude-standard', '-z']).split(b'\x00') if p}
@@ -1895,11 +1918,11 @@ def _snapshot_tree_env(path, *, read_only=False):
     """Snapshot working tree with a disposable index (and disposable object DB when read_only=True)."""
     path = Path(_git_root(path))
     _assert_clean_index_flags(path)
+    _check_worktree_dirs(path)
     _assert_no_unsupported_gitlinks(path, 'HEAD')
     if pc.IS_WINDOWS:
         staged = _git_bytes(path, ['ls-files', '--stage', '-z'])
     else:
-        _check_worktree_dirs(path)
         tracked = _git_bytes(path, ['ls-files', '-z']).split(b'\x00')
     real_obj = _repo_objects_dir(path) if read_only else None
     with tempfile.TemporaryDirectory(prefix='ai-bridge-index-') as tmp:
@@ -2480,7 +2503,28 @@ def _write_manifest(mp, record):
             pass
 
 
-def begin_run(worktree_path):
+def _reset_run_group(record):
+    for key in ('unsettled_pgid', 'unsettled_job_name', 'unsettled_identity'):
+        record.pop(key, None)
+
+
+def _record_run_group(record, pgid, job_name, identity):
+    if isinstance(pgid, int) and pgid > 1:
+        if record.get('unsettled_pgid') not in (None, pgid):
+            record.pop('unsettled_identity', None)
+        record['unsettled_pgid'] = pgid
+    if job_name is not None:
+        record['unsettled_job_name'] = job_name
+    if identity is not None:
+        record['unsettled_identity'] = identity
+
+
+def _restore_idle(record):
+    record.update(state='active', status='idle')
+    _reset_run_group(record)
+
+
+def begin_run(worktree_path, job_name=None, identity=None):
     """Persist conservative 'in_use' state BEFORE spawning any subprocess; fails closed on write error."""
     path = _resolved(worktree_path)
     mp = manifest_path(path)
@@ -2489,11 +2533,12 @@ def begin_run(worktree_path):
     record = _read_json(mp, MAX_STATE_BYTES, owned=True)
     record['state'] = 'in_use'
     record['status'] = 'running'
-    record.pop('unsettled_pgid', None)
+    _reset_run_group(record)
+    _record_run_group(record, None, job_name, identity)
     _write_manifest(mp, record)
 
 
-def clear_run_pgid(worktree_path):
+def clear_run_pgid(worktree_path, job_name=None, identity=None):
     """Invalidate any prior process-group ID before spawning a new child while keeping manifest 'in_use'."""
     path = _resolved(worktree_path)
     mp = manifest_path(path)
@@ -2501,11 +2546,12 @@ def clear_run_pgid(worktree_path):
         raise BridgeError('no ownership manifest; refusing to spawn subprocess')
     record = _read_json(mp, MAX_STATE_BYTES, owned=True)
     if record.get('state') in ('in_use', 'unsettled'):
-        record.pop('unsettled_pgid', None)
+        _reset_run_group(record)
+        _record_run_group(record, None, job_name, identity)
         _write_manifest(mp, record)
 
 
-def record_run_pgid(worktree_path, pgid):
+def record_run_pgid(worktree_path, pgid, job_name=None, identity=None):
     """Best-effort record of spawned process-group ID while manifest already holds conservative 'in_use'."""
     if not isinstance(pgid, int) or pgid <= 1:
         return
@@ -2516,13 +2562,13 @@ def record_run_pgid(worktree_path, pgid):
             return
         record = _read_json(mp, MAX_STATE_BYTES, owned=True)
         if record.get('state') in ('in_use', 'unsettled'):
-            record['unsettled_pgid'] = pgid
+            _record_run_group(record, pgid, job_name, identity)
             _write_manifest(mp, record)
     except (OSError, BridgeError, ValueError):
         pass
 
 
-def end_run(worktree_path, unsettled=False, pgid=None):
+def end_run(worktree_path, unsettled=False, pgid=None, job_name=None, identity=None):
     """Transition manifest out of 'in_use': restore 'active' ONLY when settled, else persist 'unsettled'."""
     path = _resolved(worktree_path)
     mp = manifest_path(path)
@@ -2532,18 +2578,41 @@ def end_run(worktree_path, unsettled=False, pgid=None):
     if unsettled:
         record['state'] = 'unsettled'
         record['status'] = 'unsettled'
-        if isinstance(pgid, int) and pgid > 1:
-            record['unsettled_pgid'] = pgid
+        _record_run_group(record, pgid, job_name, identity)
     else:
-        record['state'] = 'active'
-        record['status'] = 'idle'
-        record.pop('unsettled_pgid', None)
+        _restore_idle(record)
     _write_manifest(mp, record)
 
 
-def mark_unsettled(worktree_path, pgid=None):
+def mark_unsettled(worktree_path, pgid=None, job_name=None, identity=None):
     """Persist unsettled subprocess-group state on an owned worktree manifest to block cleanup."""
-    end_run(worktree_path, unsettled=True, pgid=pgid)
+    end_run(worktree_path, unsettled=True, pgid=pgid, job_name=job_name, identity=identity)
+
+
+def _assert_run_exited(record):
+    pgid = record.get('unsettled_pgid')
+    if not pc.IS_WINDOWS:
+        if not isinstance(pgid, int) or pgid <= 1:
+            raise BridgeError('worktree has unsettled or in_use state without verified pgid; manual reconciliation required')
+        if _pgroup_live_members(pgid) != []:
+            raise BridgeError('worktree has unsettled subprocess group (pgid ' + str(pgid) + '); confirm exit before cleanup')
+        return
+
+    name = record.get('unsettled_job_name')
+    if not isinstance(name, str) or not re.fullmatch(r'Local\\ai-bridge-mcp-job-[0-9a-fA-F]{32}', name):
+        raise BridgeError('worktree has unsettled subprocess group without a valid Windows Job name')
+    group_state, _ = pc.query_job_object_pids(name)
+    if group_state != 'dead':
+        raise BridgeError('worktree has unsettled subprocess group; confirm Windows Job exit before cleanup')
+    # An interrupted launch may have persisted the Job name alone.
+    if pgid is not None:
+        if type(pgid) is not int or pgid <= 1:
+            raise BridgeError('worktree has unsettled subprocess group with invalid leader PID')
+        state, current = pc.process_identity(pgid)
+        saved = record.get('unsettled_identity')
+        reused = state == 'alive' and isinstance(saved, dict) and isinstance(current, dict) and current != saved
+        if state != 'dead' and not reused:
+            raise BridgeError('worktree has unsettled subprocess group; confirm leader exit before cleanup')
 
 
 def _worktree_missing(path):
@@ -2619,14 +2688,8 @@ def cleanup(repo_path, worktree_path, branch_name, allow_active_job=False, exclu
         _reject_symlink_components(raw)
         record = read_owned()
         if record.get('state') in ('unsettled', 'in_use'):
-            pgid = record.get('unsettled_pgid')
-            if not isinstance(pgid, int) or pgid <= 1:
-                raise BridgeError('worktree has unsettled or in_use state without verified pgid; manual reconciliation required')
-            if _pgroup_live_members(pgid) != []:
-                raise BridgeError('worktree has unsettled subprocess group (pgid ' + str(pgid) + '); confirm exit before cleanup')
-            record['state'] = 'active'
-            record['status'] = 'idle'
-            record.pop('unsettled_pgid', None)
+            _assert_run_exited(record)
+            _restore_idle(record)
             _write_manifest(mp, record)
         elif record.get('state') not in ('active', 'removing'):
             raise BridgeError('worktree not active; manual reconciliation required')

@@ -1,5 +1,6 @@
 """Local Git fixtures for worktree portability. No CLI workers or network services."""
 import ast
+import contextlib
 from concurrent.futures import ThreadPoolExecutor
 import hashlib
 import os
@@ -13,6 +14,7 @@ from unittest import mock
 
 import platform_compat as pc
 import runner
+import server
 import worktree as wt
 
 
@@ -237,25 +239,159 @@ sys.exit(1)
         self.assertEqual(actual['content_digest'], expected)
         self.assertEqual(actual['candidate_digest'], 'sha256:' + hashlib.sha256(candidate).hexdigest())
 
-    def test_windows_index_snapshot_with_pinned_reads(self):
+    @contextlib.contextmanager
+    def windows_git(self):
         # Exercise the Windows Git path on POSIX too, with real pinned file reads.
-        (self.repo / 'base.txt').write_bytes(b'changed\r\n')
-        wt.git(self.repo, 'update-index', '--chmod=+x', 'base.txt')
-        (self.repo / 'new').write_bytes(b'new\r\n')
         binary = wt._git_binary()
-        platform = pc
+        platform = mock.Mock(wraps=pc, IS_WINDOWS=True, DEVNULL_PATH=pc.DEVNULL_PATH)
         if not pc.IS_WINDOWS:
-            platform = mock.Mock(wraps=pc, IS_WINDOWS=True, DEVNULL_PATH=pc.DEVNULL_PATH)
+            def set_path(pin, path):
+                pin.final_path = str(path)
+                open_child = pin.open_subdir
+                pin.open_subdir = lambda name: set_path(open_child(name), Path(path) / name)
+                return pin
 
             def open_pin(path, **kwargs):
-                pin = pc.open_pinned_dir(path, **kwargs)
-                pin.final_path = str(path)
-                return pin
+                return set_path(pc.open_pinned_dir(path, **kwargs), path)
 
             platform.open_pinned_dir.side_effect = open_pin
 
         with mock.patch.object(wt, 'pc', platform), mock.patch.object(wt, '_git_binary', return_value=binary), \
                 mock.patch.object(wt, '_FILE_MODE', 'core.fileMode=false'):
+            yield platform
+
+    def test_ignored_owned_worktree_does_not_change_main_review(self):
+        repo = str(self.repo)
+        (self.repo / '.gitignore').write_bytes(b'local/\ncache/\n')
+        wt.git(repo, 'add', '.gitignore')
+        base = advance_head(repo, self.base)
+
+        def digests():
+            return (wt.candidate_digest(repo, target='base', ref=base),
+                    wt.candidate_digest(repo, target='uncommitted'))
+
+        expected = digests()
+        root = self.repo / 'local/worktrees.noindex'
+        candidate = wt.create(repo, worktree_root=str(root))
+        self.assertTrue((Path(candidate['worktree_path']) / '.git').is_file())
+        cache = self.repo / 'cache'
+        cache.mkdir()
+        wt.git(cache, 'init')
+        self.assertEqual(digests(), expected)
+        with self.windows_git():
+            self.assertEqual(digests(), expected)
+            self.assertEqual(wt.changed_files(repo, base), [])
+        nested = self.repo / 'nested'
+        nested.mkdir()
+        wt.git(nested, 'init')
+        (nested / 'file').write_bytes(b'x')
+        for context in (contextlib.nullcontext(), self.windows_git()):
+            with context:
+                for target in ('base', 'uncommitted'):
+                    with self.assertRaises(wt.BridgeError):
+                        wt.candidate_digest(repo, target=target, ref=base)
+
+    def test_windows_digest_rejects_reparse_before_descent(self):
+        (self.repo / 'junction').mkdir()
+        with self.windows_git() as platform:
+            platform.is_reparse_point.side_effect = lambda p: Path(p).name == 'junction'
+            with self.assertRaisesRegex(wt.BridgeError, 'junction'):
+                wt.candidate_digest(str(self.repo), ref=self.base)
+
+    def test_windows_sync_task_preserves_job_and_identity_on_interruption(self):
+        identity = dict(pid=81, pgid=81, uid='S-1-5-21-12', started='win:100')
+        observed = []
+
+        def interrupt(engine, prompt, cwd, timeout, *, on_spawn, job_name, **kwargs):
+            mp = wt.manifest_path(cwd)
+            observed.append(wt._read_manifest_file(mp))
+            on_spawn(81, identity)
+            observed.append(wt._read_manifest_file(mp))
+            raise KeyboardInterrupt
+
+        win = mock.Mock(wraps=pc, IS_WINDOWS=True)
+        with mock.patch.object(server, 'pc', win), mock.patch.object(runner, 'run_engine', side_effect=interrupt) as run:
+            with self.assertRaises(KeyboardInterrupt):
+                server.execute('codex_task', dict(repo_path=str(self.repo), prompt='fixture',
+                                                  worktree_root=str(wt.uid_tmp_root() / 'trees')))
+        name = run.call_args.kwargs['job_name']
+        self.assertEqual(name, pc.job_object_name(win.job_object_name.call_args.args[0]))
+        before, spawned = observed
+        self.assertEqual(before['state'], 'in_use')
+        self.assertEqual(before['unsettled_job_name'], name)
+        path = before['worktree_path']
+        interrupted = wt._read_manifest_file(wt.manifest_path(path))
+        self.assertEqual(interrupted['state'], 'unsettled')
+        for record in (spawned, interrupted):
+            self.assertEqual(record['unsettled_pgid'], 81)
+            self.assertEqual(record['unsettled_job_name'], name)
+            self.assertEqual(record['unsettled_identity'], identity)
+        with self.windows_git() as platform:
+            platform.query_job_object_pids.return_value = 'dead', []
+            platform.process_identity.return_value = 'dead', None
+            result = server.execute('worktree_cleanup', dict(repo_path=str(self.repo), worktree_path=path,
+                                                           branch_name=before['branch_name']))
+            self.assertTrue(result['cleaned'])
+            platform.query_job_object_pids.assert_called_once_with(name)
+
+    def test_windows_cleanup_requires_dead_job_and_settled_leader(self):
+        rec = self.create()
+        path = rec['worktree_path']
+        args = str(self.repo), path, rec['branch_name']
+        mp = wt.manifest_path(path)
+        name = pc.job_object_name('a' * 32)
+        identity = dict(pid=81, pgid=81, uid='S-1-5-21-12', started='win:100')
+        with self.windows_git() as platform:
+            group = platform.query_job_object_pids
+            process = platform.process_identity
+            for invalid in (None, 'invalid'):
+                wt.begin_run(path, job_name=invalid)
+                with self.assertRaisesRegex(wt.BridgeError, 'unsettled'):
+                    wt.cleanup(*args)
+            group.assert_not_called()
+            wt.begin_run(path, job_name=name)
+            self.assertEqual(wt._read_manifest_file(mp)['unsettled_job_name'], name)
+            wt.record_run_pgid(path, 81, identity=identity)
+            wt.mark_unsettled(path, pgid=81)
+            saved = wt._read_manifest_file(mp)
+            self.assertEqual(saved['unsettled_identity'], identity)
+            for state in ('alive', 'unknown'):
+                group.return_value = state, [81] if state == 'alive' else []
+                with self.assertRaisesRegex(wt.BridgeError, 'unsettled subprocess group'):
+                    wt.cleanup(*args)
+                group.assert_called_with(name)
+            process.assert_not_called()
+            group.return_value = 'dead', []
+            for probe in (('unknown', None), ('alive', None), ('alive', identity)):
+                process.return_value = probe
+                with self.assertRaisesRegex(wt.BridgeError, 'unsettled subprocess group'):
+                    wt.cleanup(*args)
+                process.assert_called_with(81)
+                self.assertEqual(wt._read_manifest_file(mp), saved)
+            process.return_value = 'dead', None
+            self.assertTrue(wt.cleanup(*args)['cleaned'])
+            self.assertFalse(any(k.startswith('unsettled_') for k in wt._read_manifest_file(mp)))
+
+    def test_windows_in_use_cleanup_after_pid_reuse_or_missing_spawn_write(self):
+        for pid in (None, 81):
+            rec = self.create()
+            path = rec['worktree_path']
+            name = pc.job_object_name('b' * 32)
+            wt.begin_run(path, job_name=name)
+            if pid:
+                wt.record_run_pgid(path, pid, identity=dict(pid=pid, started='win:100'))
+            with self.subTest(pid=pid), self.windows_git() as platform:
+                platform.query_job_object_pids.return_value = 'dead', []
+                platform.process_identity.return_value = 'alive', dict(pid=pid, started='win:101')
+                self.assertTrue(wt.cleanup(str(self.repo), path, rec['branch_name'])['cleaned'])
+                platform.query_job_object_pids.assert_called_once_with(name)
+                self.assertEqual(platform.process_identity.call_count, int(pid is not None))
+
+    def test_windows_index_snapshot_with_pinned_reads(self):
+        (self.repo / 'base.txt').write_bytes(b'changed\r\n')
+        wt.git(self.repo, 'update-index', '--chmod=+x', 'base.txt')
+        (self.repo / 'new').write_bytes(b'new\r\n')
+        with self.windows_git():
             raw = wt._raw_worktree_manifest(self.repo)
             self.assertTrue(raw[b'base.txt'].startswith('file:1:'))
             self.assertTrue(raw[b'new'].startswith('file:0:'))

@@ -44,6 +44,8 @@ FENCE_RE = re.compile(
     r'^[ \t]*```([\w-]*)[ \t]*\n(.*?)^[ \t]*```[ \t]*$',
     re.MULTILINE | re.DOTALL,
 )
+BASH_ENV_PIN = '${GO_WORK_SHA:?Set GO_WORK_SHA to the verified v1.7.4 release commit SHA}'
+POWERSHELL_ENV_PIN = '[string]$env:GO_WORK_SHA'
 
 
 def _probe_env():
@@ -710,9 +712,7 @@ for index, (branch, digest) in enumerate(json.loads(sys.argv[2]).items()):
                     self.assertEqual(commands[-1], ')')
                     assignments = [c for c in commands if 'EXPECTED_SHA=' in c]
                     self.assertEqual(len(assignments), 1)
-                    self.assertRegex(assignments[0],
-                                     r'^EXPECTED_SHA="(?:\$\{GO_WORK_SHA:\?Set GO_WORK_SHA to the '
-                                     r'verified v1\.7\.4 release commit SHA\}|[0-9a-f]{40})"$')
+                    self.assertRegex(assignments[0], rf'^EXPECTED_SHA="(?:{re.escape(BASH_ENV_PIN)}|[0-9a-f]{{40}})"$')
                     pins.add(assignments[0])
                     self.assertEqual(commands.count(check), 1)
                     self.assertEqual([c for c in commands if ' checkout ' in c], [checkout])
@@ -750,11 +750,26 @@ for index, (branch, digest) in enumerate(json.loads(sys.argv[2]).items()):
                                                   shells=[('bash', ['/bin/bash', '-s'])])
 
     def test_windows_powershell_install_upgrade_fences(self):
+        self._check_powershell_fences(self.readmes)
+        # Exercise the release follow-up commit without rewriting either README.
+        if POWERSHELL_ENV_PIN in self.readmes['README.md']:
+            sha = '0123456789abcdef' * 2 + '01234567'
+            pinned = {}
+            for name, text in self.readmes.items():
+                quote = "'" if name == 'README.md' else '"'
+                pinned[name] = text.replace(BASH_ENV_PIN, sha).replace(POWERSHELL_ENV_PIN, quote + sha + quote)
+            self._check_powershell_fences(pinned)
+
+    def _check_powershell_fences(self, readmes):
         register = (r'agy mcp add ai-codex -- py -3 "$env:LOCALAPPDATA\go-work'
                     r'\mcp\ai-bridge-mcp\server.py" --mode codex')
         opt_in = register.replace('add ', 'add --env AI_BRIDGE_ALLOW_FULL_ACCESS=1 ')
         scripts = []
-        for name, text in self.readmes.items():
+        bash_pins = []
+        for name, text in readmes.items():
+            for lang, body in FENCE_RE.findall(text):
+                if lang in ('sh', 'bash', 'shell'):
+                    bash_pins.extend(re.findall(r'(?m)^\s*EXPECTED_SHA="([^"\n]+)"\s*$', body))
             blocks = [body for lang, body in FENCE_RE.findall(text) if lang == 'powershell']
             overview = name == 'README.md'
             self.assertEqual(len(blocks), 1 if overview else 4)
@@ -767,8 +782,13 @@ for index, (branch, digest) in enumerate(json.loads(sys.argv[2]).items()):
                 lines = [line.strip() for line in body.splitlines()]
                 self.assertEqual(lines[:2], ['& {', "$ErrorActionPreference = 'Stop'"])
                 self.assertEqual(lines[-1], '}')
+                assignments = [line for line in lines if re.match(r'(?i)^\$expectedSha\s*=', line)]
+                self.assertEqual(len(assignments), 1)
+                pin = re.fullmatch(r"""\$expectedSha = (?:\[string\]\$env:GO_WORK_SHA|(['"])([0-9a-f]{40})\1)""",
+                                   assignments[0])
+                self.assertIsNotNone(pin, assignments[0])
                 ordered = [
-                    '$expectedSha = [string]$env:GO_WORK_SHA',
+                    assignments[0],
                     r"if ($expectedSha -cnotmatch '\A[0-9a-f]{40}\z') { throw ",
                     r'$repo = "$env:LOCALAPPDATA\go-work"',
                 ]
@@ -777,13 +797,13 @@ for index, (branch, digest) in enumerate(json.loads(sys.argv[2]).items()):
                                 'if ($LASTEXITCODE -ne 0 -or $dirty) { throw ',
                                 'git -C $repo fetch --tags --depth 1 origin tag v1.7.4']
                 else:
-                    ordered.append('git clone --no-checkout --branch v1.7.4 --depth 1 '
+                    ordered.append('git clone -c core.autocrlf=false --no-checkout --branch v1.7.4 --depth 1 '
                                    r'https://github.com/AiTaste/go-work.git "$env:LOCALAPPDATA\go-work"')
                 ordered += [
                     'if ($LASTEXITCODE -ne 0) { throw ',
                     "$actualSha = git -C $repo rev-parse 'v1.7.4^{commit}'",
                     'if ($LASTEXITCODE -ne 0 -or $actualSha -cne $expectedSha) { throw ',
-                    'git -C $repo checkout --detach $expectedSha',
+                    'git -C $repo -c core.autocrlf=false checkout --detach $expectedSha',
                     'if ($LASTEXITCODE -ne 0) { throw ',
                     r'$bin = "$env:LOCALAPPDATA\go-work\bin"',
                     '[void][IO.Directory]::CreateDirectory($bin)',
@@ -800,17 +820,23 @@ for index, (branch, digest) in enumerate(json.loads(sys.argv[2]).items()):
                     self.assertTrue(found, f'{name}: missing or out of order: {command}')
                 self.assertEqual(body.count('checkout --detach'), 1)
                 self.assertEqual(body.count('agy mcp add'), int(overview))
-                scripts.append((name, body, upgrade))
+                scripts.append((name, body, upgrade, pin[2]))
+        self.assertEqual(len(scripts), 3)
+        self.assertEqual(len(bash_pins), 3)
+        pins = set(bash_pins) | {sha or BASH_ENV_PIN for _, _, _, sha in scripts}
+        self.assertEqual(len(pins), 1, 'All Bash and PowerShell blocks must use the same release pin')
         if sys.platform == 'win32':
-            for name, body, upgrade in scripts:
-                self._verify_powershell_block(name, body, upgrade)
+            for name, body, upgrade, sha in scripts:
+                self._verify_powershell_block(name, body, upgrade, sha)
 
-    def _verify_powershell_block(self, name, body, upgrade):
+    def _verify_powershell_block(self, name, body, upgrade, sha):
         # Console writes stay out of the pipeline assigned to $dirty and $actualSha.
         stubs = r"""
 function git {
     $global:LASTEXITCODE = 0
-    $op = if ($args[0] -eq '-C') { $args[2] } else { $args[0] }
+    $i = 0
+    while ($args[$i] -ceq '-C' -or $args[$i] -ceq '-c') { $i += 2 }
+    $op = $args[$i]
     [Console]::WriteLine($op)
     if ($op -eq 'status' -and $env:CASE -eq 'dirty') { ' M file' }
     if ($op -eq 'rev-parse') { $env:STUB_SHA }
@@ -826,14 +852,18 @@ function agy {
         initial = ['status', 'fetch'] if upgrade else ['clone']
         checked = initial + ['rev-parse']
         success = checked + ['checkout'] + (['agy'] if name == 'README.md' else [])
-        cases = {'ok': success, 'sha-mismatch': checked, 'missing-sha': [], 'uppercase-sha': [],
-                 'short-sha': [], 'rev-parse-fail': checked, 'checkout-fail': checked + ['checkout']}
+        target_sha = sha or 'a' * 40
+        mismatch = 'b' * 40 if target_sha != 'b' * 40 else 'a' * 40
+        cases = {'ok': success, 'sha-mismatch': checked, 'rev-parse-fail': checked,
+                 'checkout-fail': checked + ['checkout']}
+        if sha is None:
+            cases.update({'missing-sha': [], 'uppercase-sha': [], 'short-sha': []})
         if upgrade:
             cases.update({'dirty': ['status'], 'status-fail': ['status'], 'fetch-fail': initial})
         else:
             cases['clone-fail'] = initial
         for case, expected_calls in cases.items():
-            with self.subTest(document=name, upgrade=upgrade, case=case), \
+            with self.subTest(document=name, upgrade=upgrade, pinned=sha is not None, case=case), \
                     tempfile.TemporaryDirectory(prefix='go-work ps ') as tmp:
                 repo = Path(tmp) / 'go-work'
                 if upgrade:
@@ -844,9 +874,9 @@ function agy {
                         (repo / 'bin' / f'ai-bridge-{tool}.cmd').write_bytes(b'old')
                 env = _probe_env()
                 env.update(LOCALAPPDATA=tmp, USERPROFILE=tmp, CASE=case,
-                           STUB_SHA=('b' if case == 'sha-mismatch' else 'a') * 40)
-                if case != 'missing-sha':
-                    env['GO_WORK_SHA'] = {'uppercase-sha': 'A' * 40, 'short-sha': 'a' * 39}.get(case, 'a' * 40)
+                           STUB_SHA=mismatch if case == 'sha-mismatch' else target_sha)
+                if sha is None and case != 'missing-sha':
+                    env['GO_WORK_SHA'] = {'uppercase-sha': 'A' * 40, 'short-sha': 'a' * 39}.get(case, target_sha)
                 proc = subprocess.run([str(powershell), '-NoProfile', '-NonInteractive', '-EncodedCommand', encoded],
                                       cwd=tmp, env=env, capture_output=True, timeout=30)
                 self.assertEqual(proc.returncode == 0, case == 'ok', proc.stderr)
@@ -877,6 +907,8 @@ function agy {
         for system in ('ubuntu-latest', 'windows-latest'):
             self.assertIn(f'- os: {system}\n            python: "3.9"', workflow)
         self.assertIn('PYTHONDONTWRITEBYTECODE: "1"', workflow)
+        self.assertIn('- name: Compile sources without writing bytecode', workflow)
+        self.assertRegex(workflow, r'(?m)^ +compile\(')
         self.assertIn('unset AI_BRIDGE_PROGRESS_FILE AI_BRIDGE_PAUSE_FILE', workflow)
         for key in ('AI_BRIDGE_PROGRESS_FILE', 'AI_BRIDGE_PAUSE_FILE'):
             self.assertRegex(workflow, rf'(?m)^ +{key}: \S+')
@@ -931,7 +963,6 @@ function agy {
         if shells is None:
             shells = [('bash', ['/bin/bash', '-s'])]
         good_sha = 'a' * 40
-        bad_sha = 'b' * 40
         stub_header = (
             'log="$STUB_LOG"\n'
             'git() {\n'
@@ -960,6 +991,7 @@ function agy {
             for name, body, is_upgrade in install_blocks:
                 m = re.search(r'EXPECTED_SHA="([0-9a-f]{40})"', body)
                 target_sha = m.group(1) if m else good_sha
+                bad_sha = 'b' * 40 if target_sha != 'b' * 40 else 'a' * 40
                 for shell_name, argv in shells:
                     cases = [('ok', target_sha, 0, '', True), ('sha-mismatch', bad_sha, 0, '', False)]
                     if not m:
