@@ -2,13 +2,15 @@
 
 Inspect source without importing the bridge into the test process. Subprocesses
 are launched only under owned temporary directories or inert shell/module probes
-(mkdir-lock mutual exclusion, copyable bash/zsh fence execution, and isolated
+(mkdir-lock mutual exclusion, copyable bash/zsh/PowerShell fence execution, and isolated
 child-process checks of runtime tool inventory and minimal_env forwarding), with
 no repository state mutations.
 """
 import ast
+import base64
 import hashlib
 import json
+import os
 from pathlib import Path
 import re
 import shlex
@@ -42,6 +44,17 @@ FENCE_RE = re.compile(
     r'^[ \t]*```([\w-]*)[ \t]*\n(.*?)^[ \t]*```[ \t]*$',
     re.MULTILINE | re.DOTALL,
 )
+
+
+def _probe_env():
+    """Keep probes isolated from the host CLI configuration on both platforms."""
+    if sys.platform == 'win32':
+        system = Path(os.environ['SYSTEMROOT'])
+        return {'SYSTEMROOT': str(system), 'WINDIR': str(system), 'PATH': str(system / 'System32'),
+                'USERPROFILE': str(Path.home()), 'TEMP': tempfile.gettempdir(),
+                'TMP': tempfile.gettempdir(), 'PYTHONDONTWRITEBYTECODE': '1'}
+    return {'PATH': '/usr/bin:/bin', 'HOME': str(Path.home()), 'TMPDIR': '/tmp',
+            'PYTHONDONTWRITEBYTECODE': '1'}
 
 
 def _constant_values(filename, names):
@@ -241,7 +254,7 @@ class SkillConsistencyTests(unittest.TestCase):
         for path, text in self.markdown.items():
             with self.subTest(document=path):
                 self.assertNotRegex(text, r'(?i)workflow-templates|ask-matt|mattpocock|'
-                                          r'host-integrator\.md|\bv1\.(?:7\.[012]|5\.[01]|4\.2)\b')
+                                          r'host-integrator\.md|\bv1\.(?:7\.[0123]|5\.[01]|4\.2)\b')
 
                 # Only the legacy migration paragraph may refer to the previous release.
                 if path == BRIDGE_DIR / 'README.md':
@@ -448,7 +461,7 @@ for index, (branch, digest) in enumerate(json.loads(sys.argv[2]).items()):
         if jobs._landing_lock_status(str(root), branch) != (True, False):
             raise AssertionError(f'{branch} did not match {lock.name}')
 """
-        with tempfile.TemporaryDirectory(dir='/tmp', prefix='go-work-slugs-') as tmp:
+        with tempfile.TemporaryDirectory(prefix='go-work-slugs-') as tmp:
             subprocess.run(python + ['-c', probe, str(BRIDGE_DIR), json.dumps(branches)],
                            cwd=tmp, check=True, timeout=15)
 
@@ -475,7 +488,7 @@ for index, (branch, digest) in enumerate(json.loads(sys.argv[2]).items()):
     def test_python_and_posix_sh_mkdir_lock_mutual_exclusion(self):
         rounds = 12
         slug = hashlib.sha256(b'refs/heads/foo').hexdigest()
-        with tempfile.TemporaryDirectory(dir='/tmp', prefix='go-work-lock-') as tmp:
+        with tempfile.TemporaryDirectory(prefix='go-work-lock-') as tmp:
             root = Path(tmp)
             counter = root / 'counter'
             counter.write_text('0\n')
@@ -487,12 +500,15 @@ for index, (branch, digest) in enumerate(json.loads(sys.argv[2]).items()):
             children = {}
             deadline = time.monotonic() + 15
             try:
-                for worker in ('python1', 'sh1', 'python2', 'sh2'):
+                # Native Windows has no /bin/sh. Still contend with four independent processes.
+                workers = (('python1', 'python2', 'python3', 'python4') if sys.platform == 'win32'
+                           else ('python1', 'sh1', 'python2', 'sh2'))
+                for worker in workers:
                     cmd = ([sys.executable, '-I', '-B', '-c', PYTHON_WORKER]
                            if worker.startswith('python') else ['/bin/sh', '-c', SHELL_WORKER, 'sh'])
                     children[worker] = subprocess.Popen(
                         cmd + [worker, lock.name, str(rounds)], cwd=root,
-                        env={'PATH': '/usr/bin:/bin'}, stderr=subprocess.PIPE, text=True)
+                        env=_probe_env(), stderr=subprocess.PIPE, text=True)
                 while not all((root / f'{key}.ready').exists() for key in children):
                     for key, child in children.items():
                         if child.poll() is not None:
@@ -573,7 +589,8 @@ for index, (branch, digest) in enumerate(json.loads(sys.argv[2]).items()):
 
     def test_release_and_mode_a_capabilities(self):
         for text in (*self.readmes.values(), self.skill, self.setup):
-            self.assertRegex(text, r'\bv1\.7\.3\b')
+            self.assertRegex(text, r'\bv1\.7\.4\b')
+        self.assertClauses(self.bridge, 'serverInfo.version >= 1.7.4', 'Tool Parameters & v1.7.4')
         tools = {'<engine>_' + name for name in (
             'ask', 'task_start', 'task_status', 'task_cancel', 'review', 'review_start'
         )} | {'candidate_inspect', 'worktree_cleanup', 'workspace_status'}
@@ -581,7 +598,7 @@ for index, (branch, digest) in enumerate(json.loads(sys.argv[2]).items()):
             self.assertRegex(_flow(section), r'\b9 (?:loaded )?tools\b')
             self.assertEqual(set(re.findall(r'`(<engine>_\w+|candidate_inspect|worktree_cleanup|'
                                            r'workspace_status)`', section)), tools)
-            self.assertClauses(section, 'serverInfo.version >= 1.7.3', 'worktree_cleanup.merged_only',
+            self.assertClauses(section, 'serverInfo.version >= 1.7.4', 'worktree_cleanup.merged_only',
                                '<engine>_task_start.allow_extra_rework')
         self.assertClauses(_body(self.skill, 'Step 4'), 'resume_scope_ok', 'review_truncated')
         # Verify actual server.py AST parity for serverInfo version, named tool schemas, and selection tuple.
@@ -641,7 +658,7 @@ for index, (branch, digest) in enumerate(json.loads(sys.argv[2]).items()):
              'import json, sys; sys.path.insert(0, sys.argv[1]); import runner, server; '
              'print(json.dumps({"engines": list(runner.ENGINES), "tools": [t["name"] for t in server.tools_for("all")]}))',
              str(BRIDGE_DIR)],
-            env={'PATH': '/usr/bin:/bin', 'HOME': str(Path.home()), 'TMPDIR': '/tmp', 'PYTHONDONTWRITEBYTECODE': '1'},
+            env=_probe_env(),
             stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True, timeout=15, check=True)
         inv = json.loads(probe.stdout)
         expected_engines = ['codex', 'agy', 'claude', 'opencode', 'deepseek']
@@ -652,7 +669,7 @@ for index, (branch, digest) in enumerate(json.loads(sys.argv[2]).items()):
         self.assertEqual(set(inv['tools']), expected_tools, 'Default all tool inventory mismatch')
         server_info = re.search(r"'serverInfo'\s*:\s*\{[^}]*\}", self.server_source)
         self.assertIsNotNone(server_info)
-        self.assertRegex(server_info[0], r"'version'\s*:\s*'1\.7\.3'")
+        self.assertRegex(server_info[0], r"'version'\s*:\s*'1\.7\.4'")
         self.assertIn("('worktree_cleanup', 'candidate_inspect', 'workspace_status')", self.server_source)
         # Verify TASK exposes allow_extra_rework and extra_rework_reason across engines.
         task_node = next(
@@ -669,7 +686,7 @@ for index, (branch, digest) in enumerate(json.loads(sys.argv[2]).items()):
 
     def test_install_upgrade_subshells_verify_pinned_sha_before_checkout(self):
         repo = '"$HOME/.local/share/go-work"'
-        check = f'''test "$(git -C {repo} rev-parse 'v1.7.3^{{commit}}')" = "$EXPECTED_SHA"'''
+        check = f'''test "$(git -C {repo} rev-parse 'v1.7.4^{{commit}}')" = "$EXPECTED_SHA"'''
         checkout = f'git -C {repo} checkout --detach "$EXPECTED_SHA"'
         pins = set()
         install_blocks = []
@@ -695,7 +712,7 @@ for index, (branch, digest) in enumerate(json.loads(sys.argv[2]).items()):
                     self.assertEqual(len(assignments), 1)
                     self.assertRegex(assignments[0],
                                      r'^EXPECTED_SHA="(?:\$\{GO_WORK_SHA:\?Set GO_WORK_SHA to the '
-                                     r'verified v1\.7\.3 release commit SHA\}|[0-9a-f]{40})"$')
+                                     r'verified v1\.7\.4 release commit SHA\}|[0-9a-f]{40})"$')
                     pins.add(assignments[0])
                     self.assertEqual(commands.count(check), 1)
                     self.assertEqual([c for c in commands if ' checkout ' in c], [checkout])
@@ -707,7 +724,7 @@ for index, (branch, digest) in enumerate(json.loads(sys.argv[2]).items()):
                             self.assertGreater(i, commands.index(checkout))
                         if line.startswith('git clone '):
                             actions.append('clone')
-                            self.assertRegex(line, r'--no-checkout\b.*--branch v1\.7\.3\b')
+                            self.assertRegex(line, r'--no-checkout\b.*--branch v1\.7\.4\b')
                             self.assertTrue(line.endswith(repo))
                             self.assertLess(i, commands.index(check))
                         if ' fetch ' in line:
@@ -717,7 +734,7 @@ for index, (branch, digest) in enumerate(json.loads(sys.argv[2]).items()):
                             self.assertIn('test -z "$dirty"', commands[:i])
                             self.assertLess(commands.index(f'dirty="$(git -C {repo} status --short)"'),
                                             commands.index('test -z "$dirty"'))
-                            self.assertTrue(line.endswith('origin tag v1.7.3'))
+                            self.assertTrue(line.endswith('origin tag v1.7.4'))
                             self.assertLess(i, commands.index(check))
                     install_blocks.append((name, body, is_upgrade))
             self.assertCountEqual(actions, ['clone'] if name == 'README.md' else ['clone', 'fetch'])
@@ -726,8 +743,145 @@ for index, (branch, digest) in enumerate(json.loads(sys.argv[2]).items()):
         # Verify ALL shell blocks across README.md, mcp/ai-bridge-mcp/README.md, and AGENTS.md
         # contain zero `#` comments or `<...>` redirects, and execute cleanly under bash.
         copyable_shell_blocks = self._collect_all_copyable_shell_blocks()
-        self._verify_install_blocks_in_shells(install_blocks, copyable_shell_blocks,
-                                              shells=[('bash', ['/bin/bash', '-s'])])
+        with self.subTest(shell='bash'):
+            if sys.platform == 'win32' and not Path('/bin/bash').is_file():
+                self.skipTest('Native Windows lacks /bin/bash. All shell fences were checked statically.')
+            self._verify_install_blocks_in_shells(install_blocks, copyable_shell_blocks,
+                                                  shells=[('bash', ['/bin/bash', '-s'])])
+
+    def test_windows_powershell_install_upgrade_fences(self):
+        register = (r'agy mcp add ai-codex -- py -3 "$env:LOCALAPPDATA\go-work'
+                    r'\mcp\ai-bridge-mcp\server.py" --mode codex')
+        opt_in = register.replace('add ', 'add --env AI_BRIDGE_ALLOW_FULL_ACCESS=1 ')
+        scripts = []
+        for name, text in self.readmes.items():
+            blocks = [body for lang, body in FENCE_RE.findall(text) if lang == 'powershell']
+            overview = name == 'README.md'
+            self.assertEqual(len(blocks), 1 if overview else 4)
+            for body in blocks:
+                self.assertNotRegex(body, r'(?i)<v[^>\n]*>')
+            if not overview:
+                self.assertEqual([block.strip() for block in blocks[2:]], [register, opt_in])
+            for index, body in enumerate(blocks[:2]):
+                upgrade = index == 1
+                lines = [line.strip() for line in body.splitlines()]
+                self.assertEqual(lines[:2], ['& {', "$ErrorActionPreference = 'Stop'"])
+                self.assertEqual(lines[-1], '}')
+                ordered = [
+                    '$expectedSha = [string]$env:GO_WORK_SHA',
+                    r"if ($expectedSha -cnotmatch '\A[0-9a-f]{40}\z') { throw ",
+                    r'$repo = "$env:LOCALAPPDATA\go-work"',
+                ]
+                if upgrade:
+                    ordered += ['$dirty = git -C $repo status --short',
+                                'if ($LASTEXITCODE -ne 0 -or $dirty) { throw ',
+                                'git -C $repo fetch --tags --depth 1 origin tag v1.7.4']
+                else:
+                    ordered.append('git clone --no-checkout --branch v1.7.4 --depth 1 '
+                                   r'https://github.com/AiTaste/go-work.git "$env:LOCALAPPDATA\go-work"')
+                ordered += [
+                    'if ($LASTEXITCODE -ne 0) { throw ',
+                    "$actualSha = git -C $repo rev-parse 'v1.7.4^{commit}'",
+                    'if ($LASTEXITCODE -ne 0 -or $actualSha -cne $expectedSha) { throw ',
+                    'git -C $repo checkout --detach $expectedSha',
+                    'if ($LASTEXITCODE -ne 0) { throw ',
+                    r'$bin = "$env:LOCALAPPDATA\go-work\bin"',
+                    '[void][IO.Directory]::CreateDirectory($bin)',
+                ]
+                for tool in ('wait', 'watch'):
+                    self.assertIn(f"'/bin/ai-bridge-{tool}.cmd'", body)
+                    ordered.append(rf'Set-Content -LiteralPath "$bin\ai-bridge-{tool}.cmd" '
+                                   rf"""-Encoding Ascii -Value '@py -3 "%~dp0..\mcp\ai-bridge-mcp\{tool}.py" %*'""")
+                if overview:
+                    ordered.append(register)
+                remaining = body
+                for command in ordered:
+                    _, found, remaining = remaining.partition(command)
+                    self.assertTrue(found, f'{name}: missing or out of order: {command}')
+                self.assertEqual(body.count('checkout --detach'), 1)
+                self.assertEqual(body.count('agy mcp add'), int(overview))
+                scripts.append((name, body, upgrade))
+        if sys.platform == 'win32':
+            for name, body, upgrade in scripts:
+                self._verify_powershell_block(name, body, upgrade)
+
+    def _verify_powershell_block(self, name, body, upgrade):
+        # Console writes stay out of the pipeline assigned to $dirty and $actualSha.
+        stubs = r"""
+function git {
+    $global:LASTEXITCODE = 0
+    $op = if ($args[0] -eq '-C') { $args[2] } else { $args[0] }
+    [Console]::WriteLine($op)
+    if ($op -eq 'status' -and $env:CASE -eq 'dirty') { ' M file' }
+    if ($op -eq 'rev-parse') { $env:STUB_SHA }
+    if ($env:CASE -eq "$op-fail") { $global:LASTEXITCODE = 1 }
+}
+function agy {
+    $global:LASTEXITCODE = 0
+    [Console]::WriteLine('agy')
+}
+"""
+        powershell = Path(os.environ['SYSTEMROOT']) / 'System32/WindowsPowerShell/v1.0/powershell.exe'
+        encoded = base64.b64encode((stubs + body).encode('utf-16le')).decode('ascii')
+        initial = ['status', 'fetch'] if upgrade else ['clone']
+        checked = initial + ['rev-parse']
+        success = checked + ['checkout'] + (['agy'] if name == 'README.md' else [])
+        cases = {'ok': success, 'sha-mismatch': checked, 'missing-sha': [], 'uppercase-sha': [],
+                 'short-sha': [], 'rev-parse-fail': checked, 'checkout-fail': checked + ['checkout']}
+        if upgrade:
+            cases.update({'dirty': ['status'], 'status-fail': ['status'], 'fetch-fail': initial})
+        else:
+            cases['clone-fail'] = initial
+        for case, expected_calls in cases.items():
+            with self.subTest(document=name, upgrade=upgrade, case=case), \
+                    tempfile.TemporaryDirectory(prefix='go-work ps ') as tmp:
+                repo = Path(tmp) / 'go-work'
+                if upgrade:
+                    (repo / '.git/info').mkdir(parents=True)
+                    (repo / '.git/info/exclude').write_bytes(b'/bin/ai-bridge-wait.cmd\n')
+                    (repo / 'bin').mkdir()
+                    for tool in ('wait', 'watch'):
+                        (repo / 'bin' / f'ai-bridge-{tool}.cmd').write_bytes(b'old')
+                env = _probe_env()
+                env.update(LOCALAPPDATA=tmp, USERPROFILE=tmp, CASE=case,
+                           STUB_SHA=('b' if case == 'sha-mismatch' else 'a') * 40)
+                if case != 'missing-sha':
+                    env['GO_WORK_SHA'] = {'uppercase-sha': 'A' * 40, 'short-sha': 'a' * 39}.get(case, 'a' * 40)
+                proc = subprocess.run([str(powershell), '-NoProfile', '-NonInteractive', '-EncodedCommand', encoded],
+                                      cwd=tmp, env=env, capture_output=True, timeout=30)
+                self.assertEqual(proc.returncode == 0, case == 'ok', proc.stderr)
+                self.assertEqual(proc.stdout.decode('ascii').splitlines(), expected_calls, proc.stderr)
+                for tool in ('wait', 'watch'):
+                    shim = repo / 'bin' / f'ai-bridge-{tool}.cmd'
+                    if case == 'ok':
+                        self.assertEqual(shim.read_text(encoding='ascii').strip(),
+                                         rf'@py -3 "%~dp0..\mcp\ai-bridge-mcp\{tool}.py" %*')
+                        exclusions = (repo / '.git/info/exclude').read_text(encoding='ascii').splitlines()
+                        self.assertEqual(exclusions.count('/bin/' + shim.name), 1)
+                    elif upgrade:
+                        self.assertEqual(shim.read_bytes(), b'old')
+                    else:
+                        self.assertFalse(shim.exists())
+
+    def test_ci_workflow_covers_three_os_matrix(self):
+        path = ROOT / '.github/workflows/ci.yml'
+        self.assertTrue(path.is_file())
+        workflow = path.read_text(encoding='utf-8')
+        self.assertRegex(workflow, r'(?m)^permissions:\n  contents: read\n+jobs:')
+        self.assertIn('runs-on: ${{ matrix.os }}', workflow)
+        self.assertIn('fail-fast: false', workflow)
+        matrix = re.search(r'(?m)^      matrix:\n        os: \[([^\]]+)\]', workflow)
+        self.assertIsNotNone(matrix)
+        self.assertCountEqual(matrix[1].split(', '), ['ubuntu-latest', 'macos-latest', 'windows-latest'])
+        self.assertIn('python: ["3.11"]', workflow)
+        for system in ('ubuntu-latest', 'windows-latest'):
+            self.assertIn(f'- os: {system}\n            python: "3.9"', workflow)
+        self.assertIn('PYTHONDONTWRITEBYTECODE: "1"', workflow)
+        self.assertIn('unset AI_BRIDGE_PROGRESS_FILE AI_BRIDGE_PAUSE_FILE', workflow)
+        for key in ('AI_BRIDGE_PROGRESS_FILE', 'AI_BRIDGE_PAUSE_FILE'):
+            self.assertRegex(workflow, rf'(?m)^ +{key}: \S+')
+        self.assertIn('python -m unittest discover -s mcp/ai-bridge-mcp -p "test_*.py"', workflow)
+        self.assertIn('run: python -m unittest -v test_skill_consistency', workflow)
 
     def _collect_all_copyable_shell_blocks(self):
         agents_text = self.markdown[ROOT / 'AGENTS.md']
@@ -784,7 +938,7 @@ for index, (branch, digest) in enumerate(json.loads(sys.argv[2]).items()):
             '  printf "git %s\\n" "$*" >> "$log"\n'
             '  case "$*" in\n'
             '    *"status --short"*) [ "${STUB_STATUS_RC:-0}" -eq 0 ] || return "$STUB_STATUS_RC"; printf "%s" "${STUB_STATUS_OUT:-}"; return 0 ;;\n'
-            '    *"rev-parse v1.7.3^{commit}"*) printf "%s\\n" "${STUB_REV_SHA:-}" ; return 0 ;;\n'
+            '    *"rev-parse v1.7.4^{commit}"*) printf "%s\\n" "${STUB_REV_SHA:-}" ; return 0 ;;\n'
             '    *) return 0 ;;\n'
             '  esac\n'
             '}\n'
@@ -802,7 +956,7 @@ for index, (branch, digest) in enumerate(json.loads(sys.argv[2]).items()):
             'ln() { printf "ln %s\\n" "$*" >> "$log"; return 0; }\n'
             'mkdir() { printf "mkdir %s\\n" "$*" >> "$log"; return 0; }\n'
         )
-        with tempfile.TemporaryDirectory(dir='/tmp', prefix='go-work-shell-') as tmp:
+        with tempfile.TemporaryDirectory(prefix='go-work-shell-') as tmp:
             for name, body, is_upgrade in install_blocks:
                 m = re.search(r'EXPECTED_SHA="([0-9a-f]{40})"', body)
                 target_sha = m.group(1) if m else good_sha
@@ -821,7 +975,7 @@ for index, (branch, digest) in enumerate(json.loads(sys.argv[2]).items()):
                                 'PATH': '/usr/bin:/bin',
                                 'HOME': tmp,
                                 'GO_WORK_SHA': target_sha,
-                                'PREV_TAG': 'v1.7.2',
+                                'PREV_TAG': 'v1.7.3',
                                 'STUB_LOG': str(log_file),
                                 'STUB_REV_SHA': rev_sha,
                                 'STUB_STATUS_RC': str(st_rc),
@@ -852,7 +1006,7 @@ for index, (branch, digest) in enumerate(json.loads(sys.argv[2]).items()):
                         env = {
                             'PATH': '/usr/bin:/bin',
                             'HOME': tmp,
-                            'PREV_TAG': 'v1.7.2',
+                            'PREV_TAG': 'v1.7.3',
                             'STUB_LOG': str(log_file),
                         }
                         proc = subprocess.run(argv, input=stub_header + body + '\n', env=env,
@@ -928,7 +1082,7 @@ for index, (branch, digest) in enumerate(json.loads(sys.argv[2]).items()):
         )
         for doc in (*self.documents.values(), overview, bridge_without_migration_note):
             self.assertNotRegex(doc, r'(?i)\b(?:five|5)-table|\btables? [1-5]\b|五表')
-        self.assertClauses(overview, 'v1.7.3 Highlights', 'v1.7.3 亮点',
+        self.assertClauses(overview, 'v1.7.4 Highlights', 'v1.7.4 亮点',
                            '3 项核心记录 + 3 个可选插件', '插件 A', '插件 B', '插件 C',
                            '20–30m', '3600s', '7200s', 'resume_count', 'rework_cap_warning',
                            'allow_extra_rework=true', 'extra_rework_reason', 'Review 2-Strike')
@@ -1488,8 +1642,12 @@ for index, (branch, digest) in enumerate(json.loads(sys.argv[2]).items()):
         names = set()
         # Literal names include env keys stored in constants, kwargs and runtime markers.
         # Engine keys are composed from a prefix and suffix in runner and jobs.
-        for module in ('runner', 'jobs', 'worktree', 'server', 'watch', 'wait'):
-            source = (BRIDGE_DIR / f'{module}.py').read_text(encoding='utf-8')
+        fixture_names = set()
+        for module in BRIDGE_DIR.glob('*.py'):
+            source = module.read_text(encoding='utf-8')
+            if module.name.startswith('test_'):
+                fixture_names.update(_environment_names(source, engines))
+                continue
             names.update(_environment_names(source, engines))
             if 'AI_BRIDGE_' in source and '.upper()' in source:
                 for suffix in re.findall(r"""['"]_(BIN|MODEL|EFFORT)['"]""", source):
@@ -1502,6 +1660,7 @@ for index, (branch, digest) in enumerate(json.loads(sys.argv[2]).items()):
         # Require the reference section itself to be complete. Also reject unknown
         # variables introduced in examples elsewhere in the README.
         reference = _body(self.bridge, 'Optional Environment Variables', 3)
+        self.assertLessEqual(fixture_names, names | injected)
         self.assertEqual(names | injected, _environment_names(reference, engines))
         self.assertEqual(names | injected, _environment_names(self.bridge, engines))
         # Verify exact per-engine allowlist rows, proxy forwarding in minimal_env, and generated settings via AST.
@@ -1525,11 +1684,24 @@ for index, (branch, digest) in enumerate(json.loads(sys.argv[2]).items()):
         self.assertEqual(proxy_in_code, expected_proxies)
         for proxy_var in expected_proxies:
             self.assertIn(f'`{proxy_var}`', reference)
+        # Check the Win32 allowlist even on POSIX, where minimal_env takes the other branch.
+        compat = ast.parse((BRIDGE_DIR / 'platform_compat.py').read_text(encoding='utf-8'))
+        essential = next(n.value for n in compat.body if isinstance(n, ast.Assign)
+                         and any(isinstance(t, ast.Name) and t.id == '_ESSENTIAL' for t in n.targets))
+        windows_keys = {key for node in ast.walk(essential) if isinstance(node, ast.Constant)
+                        and isinstance(node.value, str) for key in node.value.split()}
+        self.assertEqual({k for k in windows_keys if k.endswith('_PROXY')},
+                         {k.upper() for k in expected_proxies})
+        runtime = next(line for line in reference.splitlines() if 'Win32 runtime variables' in line)
+        self.assertEqual(set(re.findall(r'`([A-Z0-9_()]+)`', runtime)),
+                         windows_keys - expected_proxies)
         # Behaviorally verify minimal_env forwards all 8 proxy variables without importing bridge into this process.
-        synth_env = {'PATH': '/usr/bin:/bin', 'HOME': str(Path.home()), 'TMPDIR': '/tmp', 'PYTHONDONTWRITEBYTECODE': '1',
-                     'UNRELATED_SECRET': 'do-not-forward'}
+        synth_env = _probe_env()
+        synth_env['UNRELATED_SECRET'] = 'do-not-forward'
         for proxy_var in expected_proxies:
-            synth_env[proxy_var] = f'http://{proxy_var.lower()}.invalid:8080'
+            # Windows exposes a single case-insensitive entry for each pair.
+            key = proxy_var.lower() if sys.platform == 'win32' else proxy_var
+            synth_env[key] = f'http://{proxy_var.lower()}.invalid:8080'
         probe = subprocess.run(
             [sys.executable, '-c',
              'import json, sys; sys.path.insert(0, sys.argv[1]); import runner; '
@@ -1537,7 +1709,10 @@ for index, (branch, digest) in enumerate(json.loads(sys.argv[2]).items()):
             env=synth_env, stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True, timeout=15, check=True)
         forwarded = json.loads(probe.stdout)
         for proxy_var in expected_proxies:
-            self.assertEqual(forwarded.get(proxy_var), synth_env[proxy_var])
+            if sys.platform == 'win32':
+                self.assertEqual(forwarded.get(proxy_var.upper()), synth_env[proxy_var.lower()])
+            else:
+                self.assertEqual(forwarded.get(proxy_var), synth_env[proxy_var])
         self.assertNotIn('UNRELATED_SECRET', forwarded)
         for generated in ('OPENCODE_CONFIG_CONTENT', 'DEEPSEEK_MODEL', 'DEEPSEEK_EFFORT'):
             self.assertIn(f"'{generated}'", self.runner_source)
@@ -1578,7 +1753,7 @@ for index, (branch, digest) in enumerate(json.loads(sys.argv[2]).items()):
         m_upg = re.search(r'\*\*Upgrade prerequisite.*?(?:\n\n|\Z)', text, flags=re.S)
         self.assertIsNotNone(m_upg, 'Missing Upgrade prerequisite paragraph')
         upg = m_upg.group(0)
-        self.assertClauses(upg, 'pre-v1.6.0 → v1.7.3', 'tools/list', 'snapshot_sha', 'git symbolic-ref --quiet <ref> exits 1',
+        self.assertClauses(upg, 'pre-v1.6.0 → v1.7.4', 'tools/list', 'snapshot_sha', 'git symbolic-ref --quiet <ref> exits 1',
                            'git rev-parse --verify --end-of-options', 'stopping and preserving any mismatched, symbolic, or unverifiable ref',
                            'initial 1.5 release', 'lacks merged_only', 'stop before destructive removal',
                            'preserve unmerged work', 'restart the bridge server process so it reloads that previous code')
@@ -1633,14 +1808,16 @@ for index, (branch, digest) in enumerate(json.loads(sys.argv[2]).items()):
         self.assertClauses(self.vcs, 'Effort-suffixed model IDs', 'rewrites known family suffixes to match --effort')
         self.assertNotIn('conflicts with separate --effort', _flow(self.vcs))
 
-    def test_seven_documented_suites(self):
+    def test_nine_documented_suites(self):
         section = _body(self.bridge, 'Run Unit Tests')
         expected = {'test_bridge', 'test_wait', 'test_resume_review', 'test_stage_verify',
-                    'test_watch', 'test_runner_v160', 'test_skill_consistency'}
-        self.assertEqual(set(re.findall(r'`(test_\w+)\.py`', section)), expected)
+                    'test_watch', 'test_runner_v160', 'test_platform_compat', 'test_worktree_win',
+                    'test_skill_consistency'}
+        self.assertEqual({p.stem for p in BRIDGE_DIR.glob('test_*.py')}, expected)
+        self.assertCountEqual(re.findall(r'`(test_\w+)\.py`', section), expected)
         commands = [body for _, body in FENCE_RE.findall(section) if 'unittest test_' in body]
         self.assertEqual(len(commands), 1)
-        self.assertEqual(set(re.findall(r'\btest_\w+', commands[0])), expected)
+        self.assertCountEqual(re.findall(r'\btest_\w+', commands[0]), expected)
 
 
 if __name__ == '__main__':

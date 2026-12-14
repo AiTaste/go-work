@@ -48,10 +48,10 @@ description: >-
    - Git: `git rev-parse --show-toplevel` and `git status -sb && git log -n 6 --oneline --decorate HEAD && git worktree list`.
 3. Before any `local/` write verify ignored and untracked via `git check-ignore -q local/ && tracked=$(git ls-files local/) && [ -z "$tracked" ]` or SVN equivalent. Stop on failure.
 
-### Mode A — Git with ai-bridge-mcp v1.7.3
+### Mode A — Git with ai-bridge-mcp v1.7.4
 
 - Require 9 loaded tools: `<engine>_ask`, `<engine>_task_start`, `<engine>_task_status`, `<engine>_task_cancel`, `<engine>_review`, `<engine>_review_start`, `candidate_inspect`, `worktree_cleanup` and `workspace_status`.
-- Require `serverInfo.version >= 1.7.3` when exposed. Verify `worktree_cleanup.merged_only`, `workspace_status` and `<engine>_task_start.allow_extra_rework` schemas.
+- Require `serverInfo.version >= 1.7.4` when exposed. Verify `worktree_cleanup.merged_only`, `workspace_status` and `<engine>_task_start.allow_extra_rework` schemas.
 - On any gap stop Mode A per [setup.md](./references/setup.md) §3; never download code, edit host MCP config or silently downgrade.
 - Outside direct edits Leader reviews read-only; Workers edit code; Host runs heavy builds, remote work and large logs.
 - Bounded Leader probe (1 call, ≤2m, ≤50 filtered lines): disposable copy outside repo or read-only on Plugin B approved host; apply trust/mutex gates; never edit code.
