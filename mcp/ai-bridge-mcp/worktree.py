@@ -95,7 +95,7 @@ def git_config_args(repo=None):
             [_git_binary(), *SAFE_GIT_CONFIG, '-C', str(repo), 'config', '--includes', '--name-only',
              '--get-regexp', UNSAFE_GIT_EXEC_KEYS],
             text=True, encoding='utf-8' if pc.IS_WINDOWS else None,
-            stdout=subprocess.PIPE, stderr=subprocess.PIPE,
+            stdin=subprocess.DEVNULL, stdout=subprocess.PIPE, stderr=subprocess.PIPE,
             env=safe_git_env(), timeout=10)
     except (OSError, subprocess.TimeoutExpired):
         raise BridgeError('unable to inspect repository git config safely')
@@ -110,7 +110,7 @@ def git_config_args(repo=None):
 def git(repo, *args):
     result = subprocess.run([_git_binary(), *git_config_args(repo), '-C', str(repo)] + list(args),
                             text=True, encoding='utf-8' if pc.IS_WINDOWS else None,
-                            stdout=subprocess.PIPE, stderr=subprocess.PIPE,
+                            stdin=subprocess.DEVNULL, stdout=subprocess.PIPE, stderr=subprocess.PIPE,
                             env=safe_git_env(), timeout=30)
     if result.returncode:
         raise BridgeError('git ' + args[0] + ' failed (exit ' + str(result.returncode) + ')')
@@ -138,7 +138,7 @@ def branch(value):
     if not isinstance(value, str) or not SAFE_BRANCH.fullmatch(value) or '..' in value or '@{' in value:
         raise BridgeError('branch must use owned ai-bridge/ or ai-bridge- prefix and safe characters')
     if subprocess.run([_git_binary(), *SAFE_GIT_CONFIG, 'check-ref-format', '--branch', value],
-                      stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL,
+                      stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL,
                       env=safe_git_env(), timeout=10).returncode:
         raise BridgeError('invalid branch_name')
     return value
@@ -538,6 +538,7 @@ def default_worktree_root(repo):
     if pc.IS_WINDOWS:
         _reject_symlink_components(candidate)
     if subprocess.run([_git_binary(), *SAFE_GIT_CONFIG, '-C', repo, 'check-ignore', '-q', '--', str(candidate)],
+                      stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL,
                       env=safe_git_env(), timeout=10).returncode == 0:
         return candidate
     return uid_tmp_root()
@@ -601,7 +602,7 @@ def normalize_allowed_paths(values):
             raise BridgeError('allowed_paths entries must not contain ..')
         clean_parts = [p for p in raw_parts if p != '.']
         clean = '/'.join(clean_parts) if clean_parts else '.'
-        if re.match(r'^[a-zA-Z]:', clean) or (pc.IS_WINDOWS and ':' in clean):
+        if re.match(r'^[a-zA-Z]:(?:/|$)', clean) or (pc.IS_WINDOWS and ':' in clean):
             raise BridgeError('allowed_paths entries must be repo-relative, not absolute')
         normalized.add(clean)
     return sorted(normalized)
@@ -647,7 +648,7 @@ def path_in_allowed(rel_path, allowed_paths):
 
 def _git_bytes(repo, args, timeout=30, env=None):
     result = subprocess.run([_git_binary(), *git_config_args(repo), '-C', str(repo)] + list(args),
-                            stdout=subprocess.PIPE, stderr=subprocess.PIPE,
+                            stdin=subprocess.DEVNULL, stdout=subprocess.PIPE, stderr=subprocess.PIPE,
                             env=env if env is not None else safe_git_env(), timeout=timeout)
     if result.returncode:
         raise BridgeError('git ' + args[0] + ' failed (exit ' + str(result.returncode) + ')')
@@ -1453,7 +1454,7 @@ def _assert_not_symbolic_ref(repo_root, ref):
     # symbolic-ref also detects dangling symrefs omitted by for-each-ref.
     proc = subprocess.run([_git_binary(), *git_config_args(repo_root), '-C', str(repo_root),
                            'symbolic-ref', '--quiet', ref], env=safe_git_env(),
-                          stdout=subprocess.PIPE, stderr=subprocess.PIPE, timeout=30)
+                          stdin=subprocess.DEVNULL, stdout=subprocess.PIPE, stderr=subprocess.PIPE, timeout=30)
     if proc.returncode == 0:
         raise BridgeError('symbolic snapshot ref is forbidden')
     if proc.returncode != 1:
@@ -1714,7 +1715,7 @@ def _cleanup_snapshots(repo, record):
         _assert_not_symbolic_ref(repo, ref)
         proc = subprocess.run([_git_binary(), *git_config_args(repo), '-C', repo, 'rev-parse', '--verify',
                                '--quiet', '--end-of-options', ref], env=safe_git_env(),
-                              stdout=subprocess.PIPE, stderr=subprocess.PIPE, timeout=30)
+                              stdin=subprocess.DEVNULL, stdout=subprocess.PIPE, stderr=subprocess.PIPE, timeout=30)
         if proc.returncode == 1:
             continue
         if proc.returncode or proc.stdout.strip() != oids[ref].encode('ascii'):
@@ -1911,7 +1912,8 @@ def _snapshot_tree_env(path, *, read_only=False):
             escaped_alt = str(real_obj).replace('\\', '\\\\').replace('"', '\\"')
             env['GIT_ALTERNATE_OBJECT_DIRECTORIES'] = '"' + escaped_alt + '"'
 
-        def index_git(*args, input_bytes=None):
+        # input=None would inherit the busy MCP stdin pipe on Windows.
+        def index_git(*args, input_bytes=b''):
             proc = subprocess.run([_git_binary(), *git_config_args(path), '-C', str(path), *args],
                                   env=env, input=input_bytes, stdout=subprocess.PIPE, stderr=subprocess.PIPE, timeout=30)
             if proc.returncode:
@@ -1962,11 +1964,13 @@ def _index_tree(worktree_path):
             tmp_idx.write_bytes(real_idx.read_bytes())
         else:
             proc = subprocess.run([_git_binary(), *git_config_args(path), '-C', str(path), 'read-tree', '--empty'],
-                                  env=env, stdout=subprocess.PIPE, stderr=subprocess.PIPE, timeout=30)
+                                  env=env, stdin=subprocess.DEVNULL,
+                                  stdout=subprocess.PIPE, stderr=subprocess.PIPE, timeout=30)
             if proc.returncode:
                 raise BridgeError('snapshot index read-tree failed')
         proc = subprocess.run([_git_binary(), *git_config_args(path), '-C', str(path), 'write-tree'],
-                              env=env, stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True, timeout=30)
+                              env=env, stdin=subprocess.DEVNULL,
+                              stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True, timeout=30)
         if proc.returncode:
             raise BridgeError('snapshot index write-tree failed')
         return proc.stdout.strip()
@@ -1983,7 +1987,8 @@ def capture_snapshot(repo_root, worktree_path, snap_key, seq, scope_id=None, *,
     idx_tree = _index_tree(worktree_path)
     idx_proc = subprocess.run([_git_binary(), *git_config_args(worktree_path), '-C', str(worktree_path),
                                '-c', 'commit.gpgsign=false', 'commit-tree', idx_tree, '-m', 'AI Bridge index snapshot'],
-                              env=env, stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True, timeout=30)
+                              env=env, stdin=subprocess.DEVNULL,
+                              stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True, timeout=30)
     if idx_proc.returncode:
         raise BridgeError('snapshot index commit failed')
     idx_oid = idx_proc.stdout.strip()
@@ -2003,7 +2008,8 @@ def capture_snapshot(repo_root, worktree_path, snap_key, seq, scope_id=None, *,
     raw_commit_proc = subprocess.run([_git_binary(), *git_config_args(worktree_path), '-C', str(worktree_path),
                                       '-c', 'commit.gpgsign=false', 'commit-tree', raw_tree_oid,
                                       '-m', 'AI Bridge raw manifest snapshot'],
-                                     env=env, stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True, timeout=30)
+                                     env=env, stdin=subprocess.DEVNULL,
+                                     stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True, timeout=30)
     if raw_commit_proc.returncode:
         raise BridgeError('snapshot raw manifest commit failed')
     raw_commit_oid = raw_commit_proc.stdout.strip()
@@ -2023,7 +2029,8 @@ def capture_snapshot(repo_root, worktree_path, snap_key, seq, scope_id=None, *,
         proc = subprocess.run([_git_binary(), *git_config_args(worktree_path), '-C', str(worktree_path),
                                '-c', 'commit.gpgsign=false', 'commit-tree', tree, '-p', idx_oid,
                                '-p', raw_commit_oid, '-m', snap_msg],
-                              env=env, stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True, timeout=30)
+                              env=env, stdin=subprocess.DEVNULL,
+                              stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True, timeout=30)
         if proc.returncode:
             raise BridgeError('snapshot commit failed')
         oid = proc.stdout.strip()
@@ -2290,8 +2297,8 @@ def delta_files(worktree_path, snapshot_ref, limit=200, allowed_paths=None, expe
 def _ensure_min_git_version():
     """Read-only prerequisite probe; cache_clear() resets it for tests or a Git upgrade."""
     try:
-        proc = subprocess.run([_git_binary(), '--version'], text=True, stdout=subprocess.PIPE,
-                              stderr=subprocess.PIPE, env=safe_git_env(), timeout=10)
+        proc = subprocess.run([_git_binary(), '--version'], text=True, stdin=subprocess.DEVNULL,
+                              stdout=subprocess.PIPE, stderr=subprocess.PIPE, env=safe_git_env(), timeout=10)
     except (OSError, subprocess.TimeoutExpired) as exc:
         raise BridgeError('git >= 2.20 is required; unable to run git --version') from exc
     found = proc.stdout.strip()
@@ -2328,6 +2335,7 @@ def create(repo_path, base_ref='HEAD', branch_name=None, worktree_root=None, che
         path.relative_to(Path(repo))
         _reject_symlink_suffix(Path(repo), root)
         ignored = subprocess.run([_git_binary(), *SAFE_GIT_CONFIG, '-C', repo, 'check-ignore', '-q', '--', str(path)],
+                                 stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL,
                                  env=safe_git_env(), timeout=10).returncode == 0
         if not ignored:
             raise BridgeError('worktree target inside repo must be ignored')
@@ -2561,7 +2569,8 @@ def _branch_and_snapshots_absent(repo, name, record):
         validate_snapshot_ref(ref)
         for args in (('symbolic-ref', '--quiet'), ('rev-parse', '--verify', '--quiet', '--end-of-options')):
             probe = subprocess.run([_git_binary(), *git_config_args(repo), '-C', str(repo), *args, ref],
-                                   env=safe_git_env(), stdout=subprocess.PIPE, stderr=subprocess.PIPE, timeout=30)
+                                   env=safe_git_env(), stdin=subprocess.DEVNULL,
+                                   stdout=subprocess.PIPE, stderr=subprocess.PIPE, timeout=30)
             if probe.returncode == 0:
                 return False
             if probe.returncode != 1:

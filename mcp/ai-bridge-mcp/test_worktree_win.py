@@ -1,4 +1,6 @@
 """Local Git fixtures for worktree portability. No CLI workers or network services."""
+import ast
+from concurrent.futures import ThreadPoolExecutor
 import hashlib
 import os
 from pathlib import Path
@@ -48,6 +50,43 @@ class WorktreeTests(unittest.TestCase):
     def create(self):
         return wt.create(str(self.repo), worktree_root=str(wt.uid_tmp_root() / 'trees'),
                          allowed_paths=['base.txt', 'src'])
+
+    def test_git_with_blocked_stdin(self):
+        child = """
+import sys
+import threading
+import worktree as wt
+
+reading = threading.Event()
+
+def read_stdin():
+    reading.set()
+    sys.stdin.buffer.readline()
+
+reader = threading.Thread(target=read_stdin)
+reader.start()
+reading.wait()
+wt._ensure_min_git_version()
+# An inherited pipe would also block this command on POSIX.
+oid = wt.git(sys.argv[1], 'hash-object', '--stdin')
+if not reader.is_alive():
+    raise RuntimeError('stdin closed before Git finished')
+print(oid, flush=True)
+reader.join()
+"""
+        # Keep stdin open until Git reports success, then release the reader.
+        with ThreadPoolExecutor(max_workers=1) as executor, subprocess.Popen(
+                [sys.executable, '-B', '-c', child, str(self.repo)],
+                cwd=Path(__file__).resolve().parent, env=wt.safe_git_env(),
+                stdin=subprocess.PIPE, stdout=subprocess.PIPE, text=True) as proc:
+            try:
+                result = executor.submit(proc.stdout.readline).result(timeout=20)
+                proc.stdin.close()
+                self.assertEqual(proc.wait(timeout=5), 0)
+                self.assertEqual(result.strip(), hashlib.sha1(b'blob 0\0').hexdigest())
+            finally:
+                if proc.poll() is None:
+                    proc.kill()
 
     def test_lease_resume_and_merged_cleanup(self):
         record = self.create()
@@ -259,6 +298,29 @@ sys.exit(1)
 
 
 class PathTests(unittest.TestCase):
+    def test_git_subprocesses_isolate_stdin(self):
+        tree = ast.parse(Path(wt.__file__).read_text(encoding='utf-8'))
+        calls = [node for node in ast.walk(tree) if isinstance(node, ast.Call)
+                 and isinstance(node.func, ast.Attribute) and node.func.attr == 'run'
+                 and isinstance(node.func.value, ast.Name) and node.func.value.id == 'subprocess']
+        self.assertTrue(calls)
+        for call in calls:
+            with self.subTest(line=call.lineno):
+                self.assertTrue({'stdin', 'input'} & {kw.arg for kw in call.keywords},
+                                'subprocess.run must not inherit the MCP stdin pipe')
+
+    def test_allowed_paths_colons(self):
+        for windows in (False, True):
+            with self.subTest(windows=windows), mock.patch.object(pc, 'IS_WINDOWS', windows):
+                for value in ('C:/foo', 'C:', 'c:/bar'):
+                    with self.assertRaises(wt.BridgeError):
+                        wt.normalize_allowed_paths([value])
+                if windows:
+                    with self.assertRaises(wt.BridgeError):
+                        wt.normalize_allowed_paths(['a:notes'])
+                else:
+                    self.assertEqual(wt.normalize_allowed_paths(['a:notes']), ['a:notes'])
+
     def test_reparse_point_refused_before_descent(self):
         root = Path('C:/Work')
         with mock.patch.object(pc, 'IS_WINDOWS', True), \
