@@ -1,0 +1,334 @@
+"""Local Git fixtures for worktree portability. No CLI workers or network services."""
+import hashlib
+import os
+from pathlib import Path
+import subprocess
+import sys
+import tempfile
+import threading
+import unittest
+from unittest import mock
+
+import platform_compat as pc
+import runner
+import worktree as wt
+
+
+def advance_head(repo, parent=None):
+    """Create a real fixture commit directly from the staged tree."""
+    tree = wt.git(repo, 'write-tree')
+    parents = ['-p', parent] if parent else []
+    oid = wt.git(repo, 'commit-tree', tree, *parents, '-m', 'fixture')
+    wt.git(repo, 'update-ref', 'HEAD', oid, parent or '0' * 40)
+    return oid
+
+
+class WorktreeTests(unittest.TestCase):
+    def setUp(self):
+        tmp = tempfile.TemporaryDirectory(prefix='wt-')
+        self.addCleanup(tmp.cleanup)
+        self.root = Path(tmp.name).resolve()
+        self.state = self.root / 'state'
+        for patch in (mock.patch.dict(os.environ, AI_BRIDGE_DEPTH='0'),
+                      mock.patch.object(wt, 'STATE', self.state),
+                      mock.patch.object(runner, 'STATE', self.state),
+                      mock.patch.object(tempfile, 'tempdir', str(self.root))):
+            patch.start()
+            self.addCleanup(patch.stop)
+        self.repo = self.root / 'repo'
+        self.repo.mkdir()
+        wt.git(self.repo, 'init')
+        wt.git(self.repo, 'config', 'user.name', 'Bridge Fixture')
+        wt.git(self.repo, 'config', 'user.email', 'fixture@localhost')
+        wt.git(self.repo, 'config', 'core.autocrlf', 'true')
+        (self.repo / 'base.txt').write_bytes(b'base\n')
+        wt.git(self.repo, 'add', '.')
+        self.base = advance_head(self.repo)
+
+    def create(self):
+        return wt.create(str(self.repo), worktree_root=str(wt.uid_tmp_root() / 'trees'),
+                         allowed_paths=['base.txt', 'src'])
+
+    def test_lease_resume_and_merged_cleanup(self):
+        record = self.create()
+        path = Path(record['worktree_path'])
+        self.assertIn(pc.normalize_path_key(path), wt.registered_worktrees(self.repo))
+        child = """
+from pathlib import Path
+import sys
+import worktree as wt
+wt.STATE = Path(sys.argv[1])
+with wt.hold_lease(sys.argv[2], readonly=True, nonblocking=True):
+    pass
+try:
+    with wt.hold_lease(sys.argv[2], exclusive=True):
+        pass
+except wt.BridgeError as exc:
+    if 'leased' in str(exc):
+        sys.exit(0)
+    raise
+sys.exit(1)
+"""
+        with wt.hold_lease(path), wt.hold_lease(path, readonly=True, nonblocking=True):
+            with self.assertRaisesRegex(wt.BridgeError, 'leased'):
+                with wt.hold_lease(path, exclusive=True):
+                    self.fail('exclusive lease acquired over shared lease')
+            subprocess.run([sys.executable, '-B', '-c', child, str(self.state), str(path)],
+                           cwd=Path(__file__).resolve().parent, env=wt.safe_git_env(),
+                           check=True, timeout=20)
+        with wt.hold_lease(path, exclusive=True):
+            with self.assertRaisesRegex(wt.BridgeError, 'leased'):
+                with wt.hold_lease(path, readonly=True, nonblocking=True):
+                    self.fail('shared lease acquired over exclusive lease')
+
+        (path / 'base.txt').write_bytes(b'staged\n')
+        wt.git(path, 'add', 'base.txt')
+        (path / 'base.txt').write_bytes(b'dirty\r\n')
+        (path / 'src').mkdir()
+        (path / 'src' / 'new.txt').write_bytes(b'new\r\n')
+        stats = wt.stats(record)
+        self.assertEqual(stats['changed_files'], ['base.txt', 'src/new.txt'])
+        self.assertTrue(stats['scope_ok'])
+        before = wt.candidate_digest(path, 'base', self.base)
+        self.assertEqual(stats['candidate_digest'], before['candidate_digest'])
+        self.assertEqual(stats['content_digest'], wt.content_digest(path, self.base))
+        index = Path(wt.git(path, 'rev-parse', '--git-path', 'index'))
+        saved = index.read_bytes()
+        snap = wt.prepare_resume(str(self.repo), str(path), before['candidate_digest'], ['src'])
+        ref = snap['snapshot_ref']
+        self.assertEqual(wt.verify_snapshot_history(path, snap)['refs'], [ref])
+        for name in ('base.txt', 'src/new.txt'):
+            self.assertEqual(wt._git_bytes(path, ['show', ref + ':' + name]), (path / name).read_bytes())
+        self.assertEqual(wt._git_bytes(path, ['show', ref + '^1:base.txt']), b'staged\n')
+        self.assertEqual(wt.delta_files(path, ref)['delta_files_count'], 0)
+        self.assertEqual(index.read_bytes(), saved)
+        self.assertEqual(before, wt.candidate_digest(path, 'base', self.base))
+        self.assertFalse(list(self.root.glob('ai-bridge-idx-*')))
+        self.assertFalse(list(self.root.glob('ai-bridge-index-*')))
+
+        args = str(self.repo), str(path), record['branch_name']
+        # The separate jobs track still imports fcntl on the Wave 2 baseline.
+        # Supply only its idle lookup when that module is unavailable on Windows.
+        try:
+            import jobs
+        except ModuleNotFoundError as exc:
+            if not pc.IS_WINDOWS or exc.name != 'fcntl':
+                raise
+            jobs = mock.Mock(spec=['active_job_for_worktree'])
+            jobs.active_job_for_worktree.return_value = None
+        with mock.patch.dict(sys.modules, jobs=jobs):
+            with self.assertRaisesRegex(wt.BridgeError, 'clean working tree'):
+                wt.cleanup(*args, merged_only=True)
+            wt.git(path, 'add', '.')
+            wt.git(path, 'reset', '--hard', 'HEAD')
+            result = wt.cleanup(*args, merged_only=True)
+        self.assertEqual(result['removed_snapshot_refs'], [ref])
+        self.assertFalse(path.exists())
+        self.assertFalse(wt.git(self.repo, 'for-each-ref', ref))
+        self.assertFalse(wt.git(self.repo, 'branch', '--list', record['branch_name']))
+
+    def test_content_digest_lf_crlf_stage_and_commit(self):
+        self.assertEqual(wt.git(self.repo, 'config', '--local', 'core.autocrlf'), 'true')
+        files = {'base.txt': b'changed\r\n', 'crlf.txt': b'a\r\nb\r\n', 'lf.txt': b'a\nb\n'}
+        for name, data in files.items():
+            (self.repo / name).write_bytes(data)
+        before = wt.content_digest(self.repo, self.base)
+        wt.git(self.repo, 'add', '.')
+        self.assertEqual(wt.content_digest(self.repo, self.base), before)
+        advance_head(self.repo, self.base)
+        self.assertEqual(wt.content_digest(self.repo, self.base), before)
+        for name, data in files.items():
+            self.assertEqual(wt._git_bytes(self.repo, ['show', 'HEAD:' + name]), data)
+        (self.repo / 'crlf.txt').write_bytes(files['lf.txt'])
+        self.assertNotEqual(wt.content_digest(self.repo, self.base), before)
+
+    def test_executable_mode_in_snapshot_and_digest(self):
+        path = self.repo / 'base.txt'
+        before = wt.content_digest(self.repo, self.base)
+        if not pc.IS_WINDOWS:
+            path.chmod(0o755)
+        wt.git(self.repo, 'update-index', '--chmod=+x', 'base.txt')
+        after = wt.content_digest(self.repo, self.base)
+        self.assertNotEqual(after, before)
+        with wt._snapshot_tree_env(self.repo, read_only=True) as (tree, env):
+            entry = wt._git_bytes(self.repo, ['ls-tree', tree, 'base.txt'], env=env)
+            self.assertTrue(entry.startswith(b'100755 '))
+            temp_index = Path(env['GIT_INDEX_FILE'])
+            self.assertTrue(temp_index.is_file())
+        self.assertFalse(temp_index.exists())
+        self.assertTrue(wt._raw_worktree_manifest(self.repo)[b'base.txt'].startswith('file:1:'))
+        advance_head(self.repo, self.base)
+        self.assertEqual(wt.content_digest(self.repo, self.base), after)
+
+    def test_readonly_state_and_lock(self):
+        with wt.hold_lease(self.repo, readonly=True):
+            self.assertFalse(self.state.exists())
+        mp = wt.manifest_path(self.repo)
+        wt._write_manifest(mp, {'value': 1})
+        expected = {p: (p.stat().st_mtime_ns, p.read_bytes()) for p in mp.parent.iterdir()}
+        with pc.open_pinned_dir(mp.parent) as pin, wt.hold_lease(self.repo, readonly=True):
+            for base in [pin, mp.parent, str(mp.parent)] + ([] if pc.IS_WINDOWS else [pin.fd]):
+                self.assertEqual(wt.read_state_json(mp.name, dir_fd=base), {'value': 1})
+            self.assertEqual(wt.read_state_json(mp), {'value': 1})
+            with mock.patch.object(wt, 'MAX_STATE_BYTES', 1), self.assertRaises(OSError):
+                wt.read_state_json(mp)
+        self.assertEqual(expected, {p: (p.stat().st_mtime_ns, p.read_bytes()) for p in mp.parent.iterdir()})
+
+    def test_digest_byte_format(self):
+        payload = b'abc\r\n\x00\xff'
+        new = self.repo / 'new'
+        new.write_bytes(payload)
+        if not pc.IS_WINDOWS:
+            new.chmod(0o644)
+
+        def record(tag, value):
+            return b'\0'.join((tag, str(len(value)).encode('ascii'), value, b''))
+
+        base = self.base.encode('ascii')
+        body = b'content\0' + payload + b'\0len=7\0'
+        content = (b'ai-bridge-content-v1\0' + record(b'base', base) + record(b'path', b'new')
+                   + record(b'kind', b'file') + record(b'executable', b'0') + body)
+        expected = 'sha256:' + hashlib.sha256(content).hexdigest()
+        candidate = (b'ai-bridge-candidate-v1\0' + record(b'mode', b'worktree')
+                     + record(b'base', base) + record(b'head', base)
+                     + b'diff-wt\0\0len=0\0diff-idx\0\0len=0\0'
+                     + record(b'untracked-file', b'new') + record(b'mode', b'0o644') + body
+                     + record(b'raw-content', expected.encode('ascii')))
+        actual = wt.candidate_digest(self.repo, ref=self.base)
+        self.assertEqual(actual['content_digest'], expected)
+        self.assertEqual(actual['candidate_digest'], 'sha256:' + hashlib.sha256(candidate).hexdigest())
+
+    def test_windows_index_snapshot_with_pinned_reads(self):
+        # Exercise the Windows Git path on POSIX too, with real pinned file reads.
+        (self.repo / 'base.txt').write_bytes(b'changed\r\n')
+        wt.git(self.repo, 'update-index', '--chmod=+x', 'base.txt')
+        (self.repo / 'new').write_bytes(b'new\r\n')
+        binary = wt._git_binary()
+        platform = pc
+        if not pc.IS_WINDOWS:
+            platform = mock.Mock(wraps=pc, IS_WINDOWS=True, DEVNULL_PATH=pc.DEVNULL_PATH)
+
+            def open_pin(path, **kwargs):
+                pin = pc.open_pinned_dir(path, **kwargs)
+                pin.final_path = str(path)
+                return pin
+
+            platform.open_pinned_dir.side_effect = open_pin
+
+        with mock.patch.object(wt, 'pc', platform), mock.patch.object(wt, '_git_binary', return_value=binary), \
+                mock.patch.object(wt, '_FILE_MODE', 'core.fileMode=false'):
+            raw = wt._raw_worktree_manifest(self.repo)
+            self.assertTrue(raw[b'base.txt'].startswith('file:1:'))
+            self.assertTrue(raw[b'new'].startswith('file:0:'))
+            digest = wt.content_digest(self.repo, self.base)
+            with wt._snapshot_tree(self.repo) as tree:
+                self.assertTrue(wt.git(self.repo, 'ls-tree', tree, 'base.txt').startswith('100755 '))
+                self.assertEqual(wt._git_bytes(self.repo, ['show', tree + ':new']), b'new\r\n')
+            wt.git(self.repo, '-c', 'core.fileMode=false', 'add', '.')
+            self.assertEqual(digest, wt.content_digest(self.repo, self.base))
+
+    def test_bounded_binary_git_stream(self):
+        data = bytes(range(256)) * 1024
+        (self.repo / 'binary').write_bytes(data)
+        wt.git(self.repo, 'add', 'binary')
+        args = ['show', ':binary']
+        digest, budget = hashlib.sha256(), [7]
+        wt._stream_git_into_hash(self.repo, args, b'raw', digest, budget)
+        self.assertEqual(budget[0], len(data) + 7)
+        self.assertEqual(digest.digest(), hashlib.sha256(b'raw\0' + data + b'\0len=262144\0').digest())
+        with mock.patch.object(wt, 'MAX_DIGEST_BYTES', 100), self.assertRaisesRegex(wt.BridgeError, 'limit'):
+            wt._stream_git_into_hash(self.repo, args, b'raw', hashlib.sha256(), [0])
+        spawn = pc.spawn_isolated_popen
+
+        def sleeping_child(argv, **kwargs):
+            return spawn([sys.executable, '-c', 'import time; time.sleep(20)'], **kwargs)
+
+        with mock.patch.object(pc, 'spawn_isolated_popen', sleeping_child), self.assertRaisesRegex(wt.BridgeError, 'timed out'):
+            wt._stream_git_into_hash(self.repo, args, b'raw', hashlib.sha256(), [0], timeout=0.1)
+        self.assertFalse(any(t.name == 'git-digest' for t in threading.enumerate()))
+
+    def test_nested_repository_refused(self):
+        nested = self.repo / 'child'
+        nested.mkdir()
+        wt.git(nested, 'init')
+        (nested / 'file').write_bytes(b'x')
+        with self.assertRaises(wt.BridgeError):
+            wt._hash_untracked_entry(self.repo, b'child/file', hashlib.sha256(), [0])
+        with self.assertRaises(wt.BridgeError):
+            wt._raw_worktree_manifest(self.repo)
+
+
+class PathTests(unittest.TestCase):
+    def test_reparse_point_refused_before_descent(self):
+        root = Path('C:/Work')
+        with mock.patch.object(pc, 'IS_WINDOWS', True), \
+                mock.patch.object(pc, 'is_reparse_point', side_effect=lambda p: p.name == 'junction'):
+            with self.assertRaisesRegex(wt.BridgeError, 'junction'):
+                wt._reject_symlink_components(root / 'junction' / 'child')
+            pin = mock.MagicMock(final_path=str(root))
+            pin.__enter__.return_value = pin
+            pin.listdir.return_value = ['junction']
+            with mock.patch.object(pc, 'open_pinned_dir', return_value=pin):
+                with self.assertRaisesRegex(wt.BridgeError, 'junction'):
+                    wt._check_worktree_dirs(root)
+                pin.open_subdir.assert_not_called()
+                pin.__exit__.assert_called_once()
+
+    def test_windows_git_identity(self):
+        repo = r'C:\Work\Repo'
+        path = r'C:\Work\Tree'
+        listing = 'worktree c:/work/REPO\nHEAD abc\n\nworktree C:/WORK/tree\nbranch refs/heads/ai-bridge/test'
+        with mock.patch.object(pc, 'IS_WINDOWS', True), mock.patch.object(wt, 'cwd_path', return_value=repo), \
+                mock.patch.object(pc, 'is_reparse_point', return_value=False), \
+                mock.patch.object(wt, 'git', side_effect=['c:/work/Repo', listing, listing,
+                                                        'C:/WORK/Tree', 'refs/heads/ai-bridge/test']):
+            self.assertEqual(wt.repository(repo), repo)
+            self.assertIn(pc.normalize_path_key(path), wt.registered_worktrees(repo))
+            wt.verify_registered_branch(repo, path, 'ai-bridge/test')
+            with mock.patch.object(wt, '_existing_worktrees_dir', return_value=Path('state')):
+                self.assertEqual(wt.manifest_path(path, create=False), wt.manifest_path('c:/work/TREE', create=False))
+
+    def test_windows_config_and_environment(self):
+        essentials = {key: r'C:\Work' for key in ('SYSTEMROOT', 'WINDIR', 'COMSPEC', 'USERPROFILE',
+                                                 'LOCALAPPDATA', 'APPDATA', 'TEMP', 'TMP')}
+        fallback = r'C:\Windows\System32;C:\Program Files\Git\cmd'
+        with mock.patch.dict(os.environ, essentials, PATH='', GIT_DIR='forbidden'), \
+                mock.patch.object(pc, 'IS_WINDOWS', True), mock.patch.object(pc, 'DEVNULL_PATH', 'nul'), \
+                mock.patch.object(pc, 'default_system_path', return_value=fallback):
+            env = wt.safe_git_env()
+            self.assertEqual(env['GIT_CONFIG_GLOBAL'], 'nul')
+            self.assertNotIn('GIT_DIR', env)
+            self.assertEqual(env['PATH'], fallback)
+            for key, value in essentials.items():
+                self.assertEqual(env[key], value)
+            for setting in ('core.hooksPath=nul', 'core.attributesFile=nul', 'core.sshCommand=false',
+                            'core.askPass=false', 'core.autocrlf=false'):
+                self.assertIn(setting, wt._safe_git_config())
+        self.assertEqual(wt.SAFE_GIT_CONFIG, wt._safe_git_config())
+
+    def test_scope_and_raw_path_encoding(self):
+        for value in ('/root', r'\root', 'D:/work', r'D:\work', r'\\share\dir', '../bad', 'src/../bad'):
+            with self.assertRaises(wt.BridgeError):
+                wt.normalize_allowed_paths([value])
+        with mock.patch.object(pc, 'IS_WINDOWS', True):
+            rules = wt.normalize_allowed_paths([r'.\Src\Pkg'])
+            self.assertEqual(rules, ['Src/Pkg'])
+            self.assertTrue(wt.path_in_allowed_bytes(rb'src\pkg\file', rules))
+            self.assertTrue(wt.path_in_allowed('src/PKG/file', rules))
+            self.assertFalse(wt.path_in_allowed('src/pkg2/file', rules))
+            with self.assertRaises(wt.BridgeError):
+                wt.normalize_allowed_paths([r'src\..\bad'])
+        if not pc.IS_WINDOWS:
+            raw = b'src/\xff'
+            encoded = wt.encode_path_json(raw)
+            self.assertEqual(encoded, 'non-utf8:hex:7372632fff')
+            self.assertNotEqual(wt.encode_path_json(encoded.encode()), encoded)
+            self.assertFalse(wt.path_in_allowed_bytes(raw, [encoded]))
+            self.assertFalse(wt.path_in_allowed_bytes(raw, ['src/\ufffd']))
+            self.assertFalse(wt.path_in_allowed_bytes(b'Src/file', ['src']))
+            with self.assertRaises(wt.BridgeError):
+                wt.normalize_allowed_paths([r'src\file'])
+
+
+if __name__ == '__main__':
+    unittest.main()
