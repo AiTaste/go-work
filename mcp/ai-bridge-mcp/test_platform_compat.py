@@ -1,0 +1,998 @@
+"""Native bridge boundary tests plus Win32 API doubles usable on POSIX."""
+import ctypes as ct
+from contextlib import nullcontext
+import errno
+import os
+from pathlib import Path
+import signal
+import stat
+import subprocess
+import sys
+import tempfile
+import time
+import unittest
+from unittest import mock
+import uuid
+
+import platform_compat as pc
+
+
+_BATCH_FLAGS = ['-c', 'model_reasoning_effort="high"', r'C:\Program Files (x86)\demo',
+                '--settings', '{"permissions":{"deny":["mcp(*)"]}}',
+                '--settings', '{"disableAllHooks":true,"sandbox":{"enabled":true}}']
+
+
+class NativeFiles(unittest.TestCase):
+    def setUp(self):
+        tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(tmp.cleanup)
+        self.root = Path(tmp.name).resolve()
+
+    def test_defaults(self):
+        home = self.root
+        self.assertEqual(pc.DEVNULL_PATH, os.devnull)
+        self.assertEqual(pc.default_state_dir({'AI_BRIDGE_STATE_DIR': str(home)}), home)
+        self.assertEqual(pc.default_worktree_base(home), home / ('ai-bridge-worktrees-' + pc.current_user_id()))
+        if pc.IS_WINDOWS:
+            self.assertTrue(pc.current_user_id().startswith('S-1-'))
+            self.assertEqual(pc.default_state_dir({}, home), home / 'AppData/Local/ai-bridge-mcp')
+            self.assertTrue(all(pc.is_abs_path(p) for p in pc.default_system_path().split(';')))
+        else:
+            self.assertEqual(pc.current_user_id(), str(os.getuid()))
+            self.assertEqual(pc.default_state_dir({}, home), home / '.local/state/ai-bridge-mcp')
+            self.assertEqual(pc.default_system_path(home),
+                             str(home / '.local/bin') + ':/usr/local/bin:/usr/bin:/bin:/usr/sbin:/sbin')
+            self.assertEqual(pc.windows_essential_env({'TEMP': '/x'}), {})
+            self.assertFalse(pc.paths_equal('A', 'a'))
+            self.assertEqual(pc.prepare_windows_command(['a.cmd', '%x%']), (['a.cmd', '%x%'], None))
+            self.assertIsNone(pc.find_executable('sh', ':.:bin'))
+            self.assertEqual(pc.find_executable('sh', ':.:/bin'), '/bin/sh')
+
+    def test_lock_contention(self):
+        path = self.root / 'test.lock'
+        with self.assertRaises(FileNotFoundError):
+            pc.open_lock_file(path, readonly=True, create=False)
+        with os.fdopen(pc.open_lock_file(path), 'r+b') as first, \
+                os.fdopen(pc.open_lock_file(path, readonly=True, create=False), 'rb') as reader, \
+                os.fdopen(pc.open_lock_file(path), 'r+b') as second:
+            pc.lock_file(first, exclusive=False)
+            pc.lock_file(reader.fileno(), exclusive=False, nonblocking=True)
+            with self.assertRaises(BlockingIOError):
+                pc.lock_file(second, nonblocking=True)
+            pc.unlock_file(first)
+            pc.unlock_file(reader.fileno())
+            pc.lock_file(second, nonblocking=True)
+            with self.assertRaises(BlockingIOError):
+                pc.lock_file(first, nonblocking=True)
+            pc.unlock_file(second)
+            pc.lock_file(first, nonblocking=True)
+            pc.unlock_file(first)
+
+    def test_lock_cross_process(self):
+        program = """
+import os, sys, platform_compat as pc
+fd = pc.open_lock_file(sys.argv[1])
+try:
+    pc.lock_file(fd, exclusive=sys.argv[2]=='ex', nonblocking=True)
+except BlockingIOError:
+    sys.exit(42)
+finally:
+    os.close(fd)
+"""
+        path = self.root / 'test.lock'
+        with os.fdopen(pc.open_lock_file(path), 'r+b') as parent:
+            for exclusive, child, expected in [(False, 'sh', 0), (False, 'ex', 42), (True, 'ex', 42)]:
+                pc.lock_file(parent, exclusive=exclusive)
+                result = subprocess.run([sys.executable, '-B', '-c', program, str(path), child],
+                                        cwd=Path(__file__).parent, timeout=10)
+                pc.unlock_file(parent)
+                self.assertEqual(result.returncode, expected)
+
+    def test_private_owner_and_atomic(self):
+        directory = pc.ensure_private_dir(self.root / 'storage' / 'nested')
+        pc.verify_owner(directory, is_dir=True)
+        self.assertFalse(pc.is_reparse_point(directory))
+        path = directory / 'receipt'
+        pc.atomic_write_bytes(path, b'first')
+        with path.open('rb') as stream:
+            pc.verify_owner(stream.fileno(), is_dir=False)
+        with self.assertRaises(PermissionError):
+            pc.verify_owner(path, is_dir=True)
+        pc.atomic_write_bytes(path, b'second')
+        self.assertEqual(path.read_bytes(), b'second')
+        with mock.patch.object(os, 'replace', side_effect=PermissionError()):
+            with self.assertRaises(PermissionError):
+                pc.atomic_write_bytes(path, b'third')
+        self.assertEqual(path.read_bytes(), b'second')
+        self.assertEqual(list(directory.iterdir()), [path])
+        with pc.open_pinned_dir(directory, verify_owner_check=True) as pin:
+            self.assertEqual(pin.read_regular_file(path.name, max_bytes=6), b'second')
+        for unsafe in (Path('relative'), self.root / '..' / 'other'):
+            with self.assertRaises(ValueError):
+                pc.ensure_private_dir(unsafe)
+            with self.assertRaises(ValueError):
+                pc.open_pinned_dir(unsafe)
+
+    @unittest.skipIf(pc.IS_WINDOWS, 'POSIX modes and raw paths')
+    def test_posix_permissions_and_raw_bytes(self):
+        directory = self.root / 'dir'
+        directory.mkdir()
+        directory.chmod(0o755)
+        with self.assertRaises(PermissionError):
+            pc.verify_owner(directory)
+        pc.verify_owner(directory, allow_group_read=True)
+        directory.chmod(0o775)
+        with self.assertRaises(PermissionError):
+            pc.open_pinned_dir(directory, verify_owner_check=True)
+        pc.ensure_private_dir(directory)
+        self.assertEqual(stat.S_IMODE(directory.stat().st_mode), 0o700)
+        with mock.patch.object(os, 'getuid', return_value=os.getuid() + 1):
+            with self.assertRaises(PermissionError):
+                pc.verify_owner(directory)
+        raw = b'non-utf8:hex:\xff'
+        self.assertEqual(os.fsencode(pc.normalize_path_key(raw)), raw)
+        path = directory / os.fsdecode(raw)
+        try:
+            pc.atomic_write_bytes(path, b'raw')
+        except OSError as exc:
+            if exc.errno != errno.EILSEQ:
+                raise
+            # APFS enforces UTF-8. Check the actual dir_fd call still receives the bytes.
+            with pc.open_pinned_dir(directory) as pin, mock.patch.object(os, 'open', side_effect=exc) as call:
+                with self.assertRaises(OSError):
+                    pin.read_regular_file(raw, max_bytes=3)
+                self.assertEqual(os.fsencode(call.call_args.args[0]), raw)
+            raw = b'non-utf8:hex:ff'
+            path = directory / os.fsdecode(raw)
+            pc.atomic_write_bytes(path, b'raw')
+        self.assertEqual(stat.S_IMODE(path.stat().st_mode), 0o600)
+        with pc.open_pinned_dir(directory) as pin:
+            self.assertEqual(pin.read_regular_file(raw, max_bytes=3), b'raw')
+            os.mkfifo(directory / 'fifo')
+            with self.assertRaises(OSError):
+                pin.read_regular_file('fifo', max_bytes=1)
+
+    def test_pinned_read_only(self):
+        sub = self.root / 'sub'
+        sub.mkdir()
+        (sub / 'data').write_bytes(b'abc')
+        (sub / 'empty').touch()
+
+        def snapshot():
+            return [(p, p.stat().st_mode, p.stat().st_mtime_ns, p.stat().st_size)
+                    for p in [self.root, *sorted(self.root.rglob('*'))]]
+
+        before = snapshot()
+        with pc.open_pinned_dir(self.root) as pin, pin.open_subdir('sub') as child:
+            self.assertEqual(set(child.listdir()), {'data', 'empty'})
+            self.assertEqual(child.lstat('data').st_size, 3)
+            for base in (child, sub, str(sub)):
+                self.assertEqual(pc.open_regular_readonly(base, 'data', max_bytes=3), b'abc')
+                with self.assertRaises(ValueError):
+                    pc.open_regular_readonly(base, 'data', max_bytes=2)
+            self.assertEqual(child.read_regular_file('data', max_bytes=3), b'abc')
+            self.assertEqual(child.read_regular_file('empty', max_bytes=0), b'')
+            with self.assertRaises(ValueError):
+                child.read_regular_file('data', max_bytes=2)
+            with self.assertRaises(OSError):
+                pin.read_regular_file('sub', max_bytes=10)
+            for bad in ('', '.', '..', '../data', '/data', 'a\\b', 'a/b', 'NUL', 'aux.txt',
+                        'CON', 'prN', 'com9', 'LPT1.dat', 'COM1 .log', 'x\0y'):
+                for fn in (child.open_subdir, child.lstat, child.remove_tree_entry,
+                           lambda name: child.read_regular_file(name, max_bytes=10)):
+                    with self.subTest(name=bad), self.assertRaises(ValueError):
+                        fn(bad)
+        child.close()
+        with self.assertRaises(ValueError):
+            child.listdir()
+        with self.assertRaises(FileNotFoundError):
+            pc.open_pinned_dir(self.root / 'missing')
+        self.assertEqual(snapshot(), before)
+
+    def test_pinned_replacement(self):
+        target = self.root / 'dir'
+        target.mkdir()
+        (target / 'data').write_bytes(b'original')
+        with pc.open_pinned_dir(target) as pin:
+            target.rename(self.root / 'old')
+            target.mkdir()
+            (target / 'data').write_bytes(b'new')
+            if pc.IS_WINDOWS:
+                with self.assertRaises(OSError):
+                    pin.read_regular_file('data', max_bytes=10)
+            else:
+                self.assertEqual(pin.read_regular_file('data', max_bytes=10), b'original')
+
+    def test_no_follow(self):
+        data = self.root / 'data'
+        data.write_bytes(b'safe')
+        link = self.root / 'link'
+        try:
+            link.symlink_to(data)
+            (self.root / 'dirlink').symlink_to(self.root, target_is_directory=True)
+        except OSError as exc:
+            if pc.IS_WINDOWS and exc.winerror == 1314:
+                self.skipTest('Windows developer mode or symlink privilege required')
+            raise
+        self.assertTrue(pc.is_reparse_point(link))
+        with self.assertRaises(OSError):
+            pc.open_lock_file(link)
+        with self.assertRaises(OSError):
+            pc.verify_owner(link)
+        with pc.open_pinned_dir(self.root) as pin:
+            with self.assertRaises(OSError):
+                pin.read_regular_file('link', max_bytes=10)
+            with self.assertRaises(OSError):
+                pin.remove_tree_entry('link')
+        for fn in (pc.open_pinned_dir, pc.ensure_private_dir):
+            with self.assertRaises(OSError):
+                fn(self.root / 'dirlink' / 'child')
+        self.assertFalse((self.root / 'child').exists())
+        self.assertEqual(data.read_bytes(), b'safe')
+
+    @unittest.skipUnless(pc.IS_WINDOWS, 'Windows 8.3 aliases')
+    def test_native_short_path(self):
+        target = self.root / 'directory with a long name'
+        target.mkdir()
+        (target / 'data').write_bytes(b'abc')
+        buf = ct.create_unicode_buffer(32768)
+        length = pc._kernel.GetShortPathNameW(str(target), buf, len(buf))
+        if not length or pc.paths_equal(buf.value, target):
+            self.skipTest('8.3 short names unavailable on this volume')
+        self.assertLess(length, len(buf))
+        with pc.open_pinned_dir(buf.value) as pin:
+            self.assertEqual(pin.read_regular_file('data', max_bytes=3), b'abc')
+        with self.assertRaises(PermissionError):
+            pc.open_pinned_dir(buf.value, allow_top_level_alias=False)
+
+    @unittest.skipUnless(pc.IS_WINDOWS, 'NTFS junction')
+    def test_native_junction(self):
+        target = self.root / 'target'
+        target.mkdir()
+        subprocess.run([os.environ['COMSPEC'], '/d', '/c', 'mklink', '/J', 'junction', 'target'],
+                       cwd=self.root, check=True, capture_output=True, timeout=10)
+        junction = self.root / 'junction'
+        self.assertTrue(pc.is_reparse_point(junction))
+        with self.assertRaises(OSError):
+            pc.open_pinned_dir(junction)
+        with self.assertRaises(OSError):
+            pc.ensure_private_dir(junction)
+        with pc.open_pinned_dir(self.root) as pin:
+            with self.assertRaises(OSError):
+                pin.open_subdir('junction')
+            with self.assertRaises(OSError):
+                pin.remove_tree_entry('junction')
+        self.assertTrue(target.is_dir())
+
+    def test_remove_tree(self):
+        sub = self.root / 'sub'
+        (sub / 'nested').mkdir(parents=True)
+        (sub / 'nested' / 'item').write_bytes(b'abc')
+        with pc.open_pinned_dir(self.root) as pin:
+            pin.remove_tree_entry('sub')
+            self.assertEqual(pin.listdir(), [])
+
+    def test_anonymous_payload(self):
+        data = b'\x00secret\n' * 10000
+        with mock.patch.object(tempfile, 'gettempdir', return_value=str(self.root)):
+            with pc.open_anonymous_stdin(data) as stream:
+                self.assertEqual(os.get_inheritable(stream.fileno()), pc.IS_WINDOWS)
+                self.assertEqual(stream.read(), data)
+                if not pc.IS_WINDOWS:
+                    self.assertEqual(os.fstat(stream.fileno()).st_nlink, 0)
+            self.assertEqual(list(self.root.iterdir()), [])
+            with pc.open_anonymous_stdin(data) as stream:
+                proc = subprocess.Popen([sys.executable, '-c', 'import sys;sys.stdout.buffer.write(sys.stdin.buffer.read())'],
+                                        stdin=stream, stdout=subprocess.PIPE)
+            with proc:
+                self.assertEqual(proc.communicate(timeout=10)[0], data)
+                self.assertEqual(proc.returncode, 0)
+            self.assertEqual(list(self.root.iterdir()), [])
+
+
+class NativeProcesses(unittest.TestCase):
+    def ps_available(self):
+        if pc.IS_WINDOWS:
+            return True
+        try:
+            pc._ps('-p', str(os.getpid()), '-o', 'stat=')
+        except PermissionError:
+            return False
+        return True
+
+    def test_identity(self):
+        self.assertFalse(pc.identity_matches(None, None))
+        self.assertFalse(pc.identity_matches({}, {}))
+        self.assertEqual(pc.process_identity(-1), ('unknown', None))
+        state, info = pc.process_identity(os.getpid())
+        if not self.ps_available():
+            self.assertEqual((state, info), ('unknown', None))
+            return
+        self.assertEqual(state, 'alive')
+        self.assertEqual(info['uid'], pc.current_user_id())
+        self.assertTrue(pc.identity_matches(info, dict(info)))
+        for field in ('started', 'uid', 'pid', 'pgid'):
+            self.assertEqual(pc.identity_matches(info, dict(info, **{field: 'changed'})),
+                             pc.IS_WINDOWS and field == 'pgid')
+        if not pc.IS_WINDOWS:
+            self.assertEqual(info['pgid'], os.getpgid(os.getpid()))
+
+    def test_process_name(self):
+        if pc.IS_WINDOWS:
+            self.assertTrue(pc.process_name_running(Path(sys.executable).stem))
+        else:
+            with subprocess.Popen(['/bin/sleep', '5']) as sleeper:
+                try:
+                    probe = subprocess.run(['pgrep', '-x', '--', 'sleep'], stdout=subprocess.DEVNULL,
+                                           stderr=subprocess.DEVNULL)
+                    # BSD pgrep returns 3 when process enumeration is sandboxed.
+                    self.assertIn(probe.returncode, (0, 3))
+                    self.assertEqual(pc.process_name_running('sleep'), probe.returncode == 0)
+                except PermissionError:
+                    self.assertFalse(pc.process_name_running('sleep'))
+                finally:
+                    sleeper.terminate()
+        self.assertFalse(pc.process_name_running('.*'))
+        self.assertFalse(pc.process_name_running('no_such_' + uuid.uuid4().hex))
+
+    def test_job_name(self):
+        job_id = uuid.uuid4().hex
+        self.assertEqual(pc.job_object_name(job_id), 'Local\\ai-bridge-mcp-job-' + job_id)
+        for bad in (None, '', 'a' * 31, 'z' * 32, '../' + 'a' * 29, job_id + '\n'):
+            with self.assertRaises(ValueError):
+                pc.job_object_name(bad)
+
+    def _fixture_ps(self, proc, grandchild):
+        # Only for a sandbox denying ps. Use known test children, actual liveness
+        # and a synthetic birth timestamp to exercise real killpg and escalation.
+        def observe(*args):
+            proc.poll()
+            rows = {}
+            for pid in (proc.pid, grandchild):
+                try:
+                    pgid = os.getpgid(pid)
+                except ProcessLookupError:
+                    continue
+                rows[pid] = pgid
+            if args[0] == '-p':
+                pid = int(args[1])
+                if pid not in rows:
+                    if pid == proc.pid:
+                        proc.wait(timeout=1)
+                    return subprocess.CompletedProcess(args, 1, '')
+                data = f'S {os.getuid()} {rows[pid]} Mon Jan 1 00:00:00 2024'
+            else:
+                rows[os.getpid()] = os.getpgrp()
+                data = '\n'.join(f'{p} {g} {os.getuid()} S' for p, g in rows.items())
+            return subprocess.CompletedProcess(args, 0, data)
+        return observe
+
+    def _assert_dead(self, pid):
+        deadline = time.monotonic() + 2
+        while pc.process_identity(pid)[0] == 'unknown' and time.monotonic() < deadline:
+            time.sleep(0.05)
+        self.assertEqual(pc.process_identity(pid), ('dead', None), pid)
+
+    @unittest.skipIf(pc.IS_WINDOWS, 'POSIX orphan process group')
+    def test_settle_after_leader_exit(self):
+        child = ('import os, signal, time; signal.signal(signal.SIGTERM, signal.SIG_IGN); '
+                 'print(os.getpid(), flush=True); time.sleep(20)')
+        leader = f'import subprocess, sys; subprocess.Popen([sys.executable, "-c", {child!r}])'
+        with subprocess.Popen([sys.executable, '-c', leader], start_new_session=True,
+                              stdout=subprocess.PIPE) as proc:
+            try:
+                self.assertEqual(proc.wait(timeout=5), 0)
+                grandchild = int(proc.stdout.readline())
+                self.assertEqual(os.getpgid(grandchild), proc.pid)
+                if not self.ps_available():
+                    fixture = mock.patch.object(pc, '_ps', side_effect=self._fixture_ps(proc, grandchild))
+                    fixture.start()
+                    self.addCleanup(fixture.stop)
+                with mock.patch.object(os, 'killpg', wraps=os.killpg) as send:
+                    self.assertEqual(pc.settle_process_tree(proc.pid, grace_sec=0.1), 'dead')
+                    self.assertEqual([c.args for c in send.call_args_list if c.args[1]],
+                                     [(proc.pid, signal.SIGTERM), (proc.pid, signal.SIGKILL)])
+                self._assert_dead(grandchild)
+            finally:
+                try:
+                    os.killpg(proc.pid, signal.SIGKILL)
+                except ProcessLookupError:
+                    pass
+
+    def test_settle_tree(self):
+        child = ('import signal, time; signal.signal(signal.SIGTERM, signal.SIG_IGN); '
+                 'print("ready", flush=True); time.sleep(20)')
+        parent = f"""
+import subprocess, sys, time
+p = subprocess.Popen([sys.executable, '-c', {child!r}], stdout=subprocess.PIPE)
+assert p.stdout.readline().strip() == b'ready'
+print(p.pid, flush=True)
+time.sleep(20)
+"""
+        name = pc.job_object_name(uuid.uuid4().hex)
+        proc, job = pc.spawn_isolated_popen([sys.executable, '-c', parent], cwd=None, env=None,
+                                            stdin=subprocess.DEVNULL, stdout=subprocess.PIPE,
+                                            stderr=None, job_name=name)
+        try:
+            grandchild = int(proc.stdout.readline())
+            if not self.ps_available():
+                self.assertEqual(pc.settle_process_tree(proc.pid), 'unknown')
+                self.assertIsNone(proc.poll())
+                fixture = mock.patch.object(pc, '_ps', side_effect=self._fixture_ps(proc, grandchild))
+                fixture.start()
+                self.addCleanup(fixture.stop)
+            state, identity = pc.process_identity(proc.pid)
+            self.assertEqual(state, 'alive')
+            self.assertEqual(identity['pgid'], proc.pid)
+            if pc.IS_WINDOWS:
+                for ref in (name, job):
+                    status, pids = pc.query_job_object_pids(ref)
+                    self.assertEqual(status, 'alive')
+                    self.assertTrue({grandchild, proc.pid}.issubset(set(pids)))
+            else:
+                self.assertIsNone(job)
+                self.assertEqual(os.getsid(proc.pid), proc.pid)
+            self.assertEqual(pc.settle_process_tree(proc.pid, job_handle=job,
+                                                    expected_identity=dict(identity, started='reused')), 'unknown')
+            self.assertIsNone(proc.poll())
+            with tempfile.TemporaryDirectory() as tmp:
+                flag = Path(tmp) / 'pause'
+                result = pc.settle_process_tree(proc.pid, job_handle=job, expected_identity=identity,
+                                                graceful_pause_file=flag, drain_sec=0.02, grace_sec=0.1)
+                self.assertEqual(result, 'dead')
+                self.assertEqual(flag.read_bytes(), b'')
+            proc.wait(timeout=3)
+            for pid in (proc.pid, grandchild):
+                self._assert_dead(pid)
+            if pc.IS_WINDOWS:
+                self.assertEqual(pc.query_job_object_pids(job), ('dead', []))
+        finally:
+            if pc.IS_WINDOWS:
+                pc.close_handle(job)
+            else:
+                try:
+                    os.killpg(proc.pid, 9)
+                except ProcessLookupError:
+                    pass
+            proc.stdout.close()
+            proc.wait(timeout=3)
+
+    @unittest.skipUnless(pc.IS_WINDOWS, 'native Windows batch forwarding')
+    def test_cmd_forwarding(self):
+        import json
+        flags = [*_BATCH_FLAGS, 'contains spaces', 'end\\']
+        for ext in ('.cmd', '.bat'):
+            with self.subTest(ext=ext), tempfile.TemporaryDirectory() as tmp:
+                batch = Path(tmp) / ('test wrapper' + ext)
+                batch.write_text('@echo off\n"%BRIDGE_PYTHON%" -c "import sys, json; print(json.dumps(sys.argv[1:]))" %*\n')
+                proc, job = pc.spawn_isolated_popen([str(batch), *flags], cwd=tmp,
+                                                    env=dict(os.environ, BRIDGE_PYTHON=sys.executable),
+                                                    stdin=subprocess.DEVNULL, stdout=subprocess.PIPE, stderr=None)
+                try:
+                    self.assertEqual(json.loads(proc.communicate(timeout=10)[0]), flags)
+                    self.assertEqual(proc.returncode, 0)
+                finally:
+                    pc.close_handle(job)
+                    proc.wait(timeout=3)
+
+
+class PosixLogic(unittest.TestCase):
+    @unittest.skipIf(pc.IS_WINDOWS, 'POSIX')
+    def test_leader_exits_during_graceful_drain(self):
+        leader = dict(pid=42, pgid=42, uid=pc.current_user_id(), started='first')
+        alive = {42: leader, 43: dict(leader, pid=43, started='second')}
+
+        def members(pgid):
+            if flag.exists():
+                alive.pop(42, None)
+            return list(alive)
+
+        def identity(pid):
+            return ('alive', alive[pid]) if pid in alive else ('dead', None)
+
+        def send(pgid, sig):
+            self.assertEqual(list(alive), [43])
+            if sig == signal.SIGKILL:
+                alive.pop(43)
+
+        with tempfile.TemporaryDirectory() as tmp, \
+                mock.patch.object(os, 'getpid', return_value=100), \
+                mock.patch.object(os, 'getpgrp', return_value=100), \
+                mock.patch.object(pc, '_group_members', side_effect=members), \
+                mock.patch.object(pc, 'process_identity', side_effect=identity), \
+                mock.patch.object(os, 'killpg', side_effect=send) as killpg:
+            flag = Path(tmp) / 'pause'
+            result = pc.settle_process_tree(42, expected_identity=leader, graceful_pause_file=flag,
+                                            drain_sec=0.01, grace_sec=0)
+            self.assertEqual(flag.read_bytes(), b'')
+            self.assertEqual(result, 'dead')
+            self.assertEqual(killpg.call_args_list, [mock.call(42, signal.SIGTERM), mock.call(42, signal.SIGKILL)])
+            self.assertFalse(alive)
+
+    @unittest.skipIf(pc.IS_WINDOWS, 'POSIX')
+    def test_orphan_authorization(self):
+        uid = pc.current_user_id()
+        leader = dict(pid=42, pgid=42, uid=uid, started='first')
+        child = dict(leader, pid=43)
+        foreign = str(int(uid) + 1)
+        for expected, allow, mixed, result in (
+                (leader, False, False, 'dead'),
+                (dict(leader, pgid=45), False, False, 'unknown'),
+                (dict(leader, uid=foreign), False, False, 'unknown'),
+                (dict(pid=42), True, False, 'dead'),
+                (leader, True, True, 'unknown')):
+            rows = f'43 42 {uid} S\n'
+            if mixed:
+                rows += f'44 42 {foreign} S\n'
+            listing = subprocess.CompletedProcess([], 0, rows)
+
+            def send(pgid, sig):
+                if sig:
+                    listing.stdout = f'45 45 {uid} S\n'
+
+            def identity(pid):
+                return ('alive', child) if pid == 43 else ('dead', None)
+
+            with self.subTest(expected=expected, mixed=mixed), \
+                    mock.patch.object(os, 'getpid', return_value=100), \
+                    mock.patch.object(os, 'getpgrp', return_value=100), \
+                    mock.patch.object(os, 'killpg', side_effect=send) as killpg, \
+                    mock.patch.object(pc, '_ps', return_value=listing), \
+                    mock.patch.object(pc, 'process_identity', side_effect=identity):
+                self.assertEqual(pc.settle_process_tree(42, expected_identity=expected,
+                                                       allow_orphan_group=allow, grace_sec=0), result)
+                signals = [c.args for c in killpg.call_args_list if c.args[1]]
+                self.assertEqual(signals, [(42, signal.SIGTERM)] if result == 'dead' else [])
+
+    @unittest.skipIf(pc.IS_WINDOWS, 'POSIX')
+    def test_ps_and_pgrep(self):
+        result = subprocess.CompletedProcess([], 0, 'Ss 501 42   Tue Dec  3 01:02:03 2024\n')
+        with mock.patch.object(subprocess, 'run', return_value=result) as run:
+            state, info = pc.process_identity(42)
+            self.assertEqual(run.call_args.args[0][1:], ['-p', '42', '-o', 'stat=,uid=,pgid=,lstart='])
+            self.assertEqual(state, 'alive')
+            self.assertEqual(info, dict(pid=42, uid='501', pgid=42, started='Tue Dec 3 01:02:03 2024'))
+            self.assertTrue(pc.identity_matches(info, dict(info)))
+            self.assertFalse(pc.identity_matches(info, dict(info, pgid=43)))
+            result.stdout = 'Z' + result.stdout
+            self.assertEqual(pc.process_identity(42), ('dead', None))
+            result.stdout = ''
+            self.assertEqual(pc.process_identity(42), ('unknown', None))
+            self.assertTrue(pc.process_name_running('literal.a+'))
+            self.assertEqual(run.call_args.args[0][1:], ['-x', '--', r'literal\.a\+'])
+            run.side_effect = PermissionError()
+            self.assertEqual(pc.process_identity(42), ('unknown', None))
+
+
+class WindowsLogic(unittest.TestCase):
+    HANDLE = 0x123456789 if ct.sizeof(ct.c_void_p) == 8 else 0x1234567
+
+    def setUp(self):
+        self.kernel, self.security = mock.Mock(), mock.Mock()
+        self.kernel.CloseHandle.return_value = 1
+        self.kernel.GetLongPathNameW.side_effect = self._expand_path
+        self.error = mock.Mock(return_value=5)
+        for patch in (mock.patch.object(pc, 'IS_WINDOWS', True),
+                      mock.patch.object(pc, '_kernel', self.kernel),
+                      mock.patch.object(pc, '_security', self.security),
+                      mock.patch.object(pc, '_error', self.error),
+                      mock.patch.object(ct, 'WinError', side_effect=lambda code: OSError(code, 'Win32'), create=True)):
+            patch.start()
+            self.addCleanup(patch.stop)
+
+    @staticmethod
+    def _expand_path(path, buf, size):
+        expanded = path.replace('LONGDI~1', 'longdirectory')
+        if size <= len(expanded):
+            return len(expanded) + 1
+        buf.value = expanded
+        return len(expanded)
+
+    def test_environment(self):
+        home = Path('profile')
+        env = {'LocalAppData': 'local', 'SystemRoot': r'C:\Windows', 'Temp': 't',
+               'HTTP_PROXY': 'a', 'https_proxy': 'b', 'All_Proxy': 'c', 'no_proxy': 'd'}
+        self.assertEqual(pc.windows_essential_env(dict(env, IGNORED='x', PATH='z')), env)
+        self.assertEqual(pc.default_state_dir(env, home), Path('local') / 'ai-bridge-mcp')
+        self.assertEqual(pc.default_state_dir({}, home), home / 'AppData/Local/ai-bridge-mcp')
+        with mock.patch.object(os.path, 'isdir', return_value=True):
+            paths = pc.default_system_path(r'C:\Work', dict(env, **{'ProgramFiles(x86)': r'c:\program files'}))
+        dirs = paths.split(';')
+        self.assertIn(r'C:\Windows\System32', dirs)
+        self.assertIn(r'C:\Program Files\Git\cmd', dirs)
+        self.assertIn(r'C:\Work\.local\bin', dirs)
+        self.assertEqual(len(dirs), len(set(map(str.lower, dirs))))
+        self.assertTrue(all(map(pc.is_abs_path, dirs)))
+
+    def test_paths(self):
+        for name in ('C:/dir', 'd:\\', r'\\server\share', r'\\server\share\dir', '//host/share/dir'):
+            self.assertTrue(pc.is_abs_path(name), name)
+        for name in ('', 'C:foo', 'C:', r'\foo', '/foo', r'\\host', r'\\.\nul', 'dir'):
+            self.assertFalse(pc.is_abs_path(name), name)
+        self.assertTrue(pc.paths_equal('C:/Foo/../BAR/', 'c:\\bar'))
+        self.assertTrue(pc.paths_equal(r'\\Host\SHARE\Dir', '//host/share/dir'))
+        self.assertFalse(pc.paths_equal(r'C:\foo', r'C:foo'))
+        self.assertEqual(pc.normalize_path_key('D:/a/b'), r'd:\a\b')
+
+    def test_find_and_prepare(self):
+        env = {'PATH': r'.;relative;C:bad;\root;C:\tools', 'ComSpec': r'C:\Windows\System32\cmd.exe'}
+        with mock.patch.object(os.path, 'isfile', side_effect=lambda p: p.endswith(('.bat', '.cmd'))) as exists, \
+                mock.patch.object(os, 'access', return_value=True):
+            self.assertEqual(pc.find_executable('cli', env['PATH']), r'C:\tools\cli.cmd')
+            self.assertEqual(exists.call_args_list, [mock.call(r'C:\tools\cli.exe'), mock.call(r'C:\tools\cli.cmd')])
+            command, exe = pc.prepare_windows_command(['cli', '-c', 'model_reasoning_effort="high"'], env)
+            self.assertEqual(exe, env['ComSpec'])
+            self.assertEqual(command, r'"C:\Windows\System32\cmd.exe" /d /e:on /v:off /c ""C:\tools\cli.cmd" "-c" model_reasoning_effort=\"high\""')
+        args = [r'C:\bin\cli.exe', '%var%', 'a|b', '"', 'foo&calc']
+        self.assertEqual(pc.prepare_windows_command(args, env), (args, None))
+
+    def test_batch_settings(self):
+        for ext in ('.cmd', '.bat'):
+            binary = r'C:\Program Files (x86)\cli' + ext
+            command, exe = pc.prepare_windows_command([binary, *_BATCH_FLAGS], {})
+            self.assertEqual(command, f'"{exe}" /d /e:on /v:off /c ""{binary}" '
+                             r'"-c" model_reasoning_effort=\"high\" "C:\Program Files (x86)\demo" '
+                             r'"--settings" {\"permissions\":{\"deny\":[\"mcp(*)\"]}} '
+                             r'"--settings" {\"disableAllHooks\":true,\"sandbox\":{\"enabled\":true}}"')
+
+    def test_batch_rejections(self):
+        for ext in ('.CMD', '.bat'):
+            binary = r'C:\Program Files\cli' + ext
+            for arg in ('\r', 'x\ny', 'x\0y'):
+                with self.assertRaisesRegex(ValueError, 'control characters not allowed for Windows batch wrapper'):
+                    pc.prepare_windows_command([binary, arg], {})
+            for arg in ('foo&calc', 'foo|whoami', '%COMSPEC%', 'foo" & echo pwned', '%', '!var!',
+                        '<a', '>b', 'ab^', '"', 'a="x"&z', 'a="x%var%"', 'a="a b"',
+                        '{"a": true}', '{"a":"two words"}', '{"a":(true)}', '{"a()":true}',
+                        '{"a":{"()":0}}', '{"a":}', '["mcp(*)"]', r'{"a":"b\"c"}', r'{"a":"b\\c"}',
+                        *('{"a":"' + c + '"}' for c in '%!&|<>^')):
+                with self.subTest(arg=arg), self.assertRaises(ValueError):
+                    pc.prepare_windows_command([binary, arg], {})
+            command, exe = pc.prepare_windows_command([binary, 'two words', '', 'end\\'], {})
+            self.assertIn(r'"two words" "" "end\\"', command)
+            self.assertTrue(exe.endswith('cmd.exe'))
+            with self.assertRaises(ValueError):
+                pc.prepare_windows_command([binary], {'COMSPEC': 'cmd.exe'})
+
+    def test_locks(self):
+        with mock.patch.object(pc, '_stream_handle', return_value=self.HANDLE):
+            for exclusive, nonblock, expected in ((False, False, 0), (True, False, 2),
+                                                  (False, True, 1), (True, True, 3)):
+                pc.lock_file(1, exclusive=exclusive, nonblocking=nonblock)
+                args = self.kernel.LockFileEx.call_args.args
+                self.assertEqual(args[:-1], (self.HANDLE, expected, 0, 1, 0))
+                self.assertEqual((args[-1]._obj.offset, args[-1]._obj.offset_high), (0, 0))
+            pc.unlock_file(1)
+            self.assertEqual(self.kernel.UnlockFileEx.call_args.args[:-1], (self.HANDLE, 0, 1, 0))
+            self.kernel.LockFileEx.return_value = 0
+            for code in (33, 997):
+                self.error.return_value = code
+                with self.assertRaises(BlockingIOError):
+                    pc.lock_file(1, nonblocking=True)
+
+    def test_lock_handle_reparse(self):
+        self.kernel.CreateFileW.return_value = self.HANDLE
+        self.kernel.GetFileType.return_value = 1
+        self.kernel.GetFileInformationByHandle.side_effect = self._file_info(0x400)
+        with self.assertRaises(PermissionError):
+            pc.open_lock_file(r'C:\lock', readonly=True, create=False)
+        self.kernel.CloseHandle.assert_called_once_with(self.HANDLE)
+        self.assertEqual(self.kernel.CreateFileW.call_args.args[2:6], (7, None, 3, 0x200000))
+
+    @staticmethod
+    def _file_info(attributes):
+        def populate(handle, info):
+            info._obj.attributes = attributes
+            info._obj.volume = 4
+            info._obj.index_low = 21
+            return 1
+        return populate
+
+    def test_junction(self):
+        self.kernel.GetFileAttributesW.side_effect = [16, 16, 0x410, 0x410]
+        with self.assertRaises(PermissionError):
+            pc.open_pinned_dir(r'C:\app\junction\jobs')
+        self.assertTrue(pc.is_reparse_point(r'C:\app\junction'))
+        self.kernel.CreateFileW.assert_not_called()
+
+    def test_short_path(self):
+        short = r'C:\Work\LONGDI~1\Temp'
+        long = r'C:\Work\longdirectory\Temp'
+        self.kernel.GetFileAttributesW.return_value = 16
+        self.kernel.CreateFileW.return_value = self.HANDLE
+        self.kernel.GetFileType.return_value = 1
+        self.kernel.GetFileInformationByHandle.side_effect = self._file_info(16)
+        with mock.patch.object(pc, '_final_path', return_value='\\\\?\\' + long):
+            with pc.open_pinned_dir(short):
+                self.assertEqual(self.kernel.CreateFileW.call_args.args[0], long)
+                self.assertEqual(self.kernel.GetFileAttributesW.call_args_list,
+                                 [mock.call(p) for p in ('C:\\', r'C:\Work', r'C:\Work\longdirectory', long)])
+            self.kernel.GetLongPathNameW.reset_mock()
+            with self.assertRaises(PermissionError):
+                pc.open_pinned_dir(short, allow_top_level_alias=False)
+            self.kernel.GetLongPathNameW.assert_not_called()
+        self.kernel.GetFileAttributesW.side_effect = [16, 16, 0x410]
+        with self.assertRaises(PermissionError):
+            pc.open_pinned_dir(short)
+
+    def test_private_directory_sharing(self):
+        self.kernel.GetFileAttributesW.return_value = 16
+        self.kernel.CreateFileW.return_value = self.HANDLE
+        self.kernel.GetFileType.return_value = 1
+        self.kernel.GetFileInformationByHandle.side_effect = self._file_info(16)
+        with mock.patch.object(pc, '_private_attributes', return_value=nullcontext(None)), \
+                mock.patch.object(pc, '_verify_handle'), mock.patch.object(pc, '_set_private_dacl'):
+            pc.ensure_private_dir(r'C:\Work\demo\private')
+        self.assertEqual([call.args[2] for call in self.kernel.CreateFileW.call_args_list], [7, 7, 3])
+
+    def test_directory_handle_and_identity(self):
+        self.kernel.GetFileAttributesW.return_value = 16
+        self.kernel.CreateFileW.return_value = self.HANDLE
+        self.kernel.GetFileType.return_value = 1
+        self.kernel.GetFileInformationByHandle.side_effect = self._file_info(16)
+        with mock.patch.object(pc, '_final_path', return_value=r'\\?\C:\state'):
+            with pc.open_pinned_dir(r'C:\state') as pin:
+                self.assertEqual(pin.identity, (4, 21))
+                self.assertEqual(self.kernel.CreateFileW.call_args.args[1:6], (129, 7, None, 3, 0x2200000))
+                pin.identity = (4, 22)
+                with self.assertRaises(PermissionError):
+                    pin.read_regular_file('data', max_bytes=20)
+                self.kernel.ReadFile.assert_not_called()
+        self.assertEqual(self.kernel.CloseHandle.call_count, 2)
+
+    def test_list_by_handle(self):
+        data = 'file.json'.encode('utf-16-le')
+        def populate(handle, kind, buf, size):
+            self.assertEqual(handle, self.HANDLE)
+            if kind == 10:
+                return 0
+            self.assertEqual(kind, 11)
+            pc._DWORD.from_buffer(buf, 60).value = len(data)
+            buf[104:104 + len(data)] = data
+            return 1
+        self.error.return_value = 18
+        self.kernel.GetFileInformationByHandleEx.side_effect = populate
+        with pc.PinnedDir(handle=self.HANDLE) as pin:
+            self.assertEqual(pin.listdir(), ['file.json'])
+
+    def test_delete_refuses_moved_entry(self):
+        self.kernel.GetFileType.return_value = 1
+        self.kernel.GetFileInformationByHandle.side_effect = self._file_info(0)
+        self.kernel.CreateFileW.return_value = self.HANDLE
+        directory = pc.PinnedDir(handle=10, final_path=r'\\?\C:\state')
+        paths = [r'\\?\C:\state\entry', r'\\?\C:\other\entry']
+        with directory, mock.patch.object(directory, '_verify_parent'), \
+                mock.patch.object(pc, '_final_path', side_effect=paths):
+            with self.assertRaises(PermissionError):
+                directory.remove_tree_entry('entry')
+            self.assertEqual(self.kernel.CreateFileW.call_args.args[2], 3)
+            self.kernel.SetFileInformationByHandle.assert_not_called()
+            self.kernel.CloseHandle.assert_called_with(self.HANDLE)
+
+    def test_admin_ownership_requires_elevation_and_membership(self):
+        self.security.EqualSid.return_value = 1
+        def duplicate(handle, level, result):
+            result._obj.value = self.HANDLE
+            return 1
+        self.security.DuplicateToken.side_effect = duplicate
+        with mock.patch.object(pc, '_token', return_value=nullcontext(123)):
+            for elevated, member in [(0, 1), (1, 0), (1, 1)]:
+                def elevation(handle, kind, result, length, size):
+                    self.assertEqual(kind, 20)
+                    result._obj.value = elevated
+                    return 1
+                def membership(handle, sid, result):
+                    self.assertEqual(handle, self.HANDLE)
+                    result._obj.value = member
+                    return 1
+                self.security.GetTokenInformation.side_effect = elevation
+                self.security.CheckTokenMembership.side_effect = membership
+                self.assertEqual(pc._admin_owner(99), bool(elevated and member))
+        self.assertEqual(self.security.CheckTokenMembership.call_count, 2)
+        self.assertEqual(self.kernel.CloseHandle.call_count, 2)
+        self.assertEqual(self.kernel.LocalFree.call_count, 3)
+
+    def test_read_boundaries(self):
+        self.kernel.GetFileType.return_value = 1
+        self.kernel.CreateFileW.return_value = self.HANDLE
+        self.kernel.GetFileInformationByHandle.side_effect = self._file_info(0)
+        directory = pc.PinnedDir(handle=10, final_path=r'\\?\C:\app\jobs', identity=(4, 21))
+        with directory, mock.patch.object(directory, '_verify_parent'):
+            for file_type, attrs, final in [(2, 0, r'\\?\C:\app\jobs\x'),
+                                            (1, 0x400, r'\\?\C:\app\jobs\x'),
+                                            (1, 16, r'\\?\C:\app\jobs\x'),
+                                            (1, 0, r'\\?\C:\app\jobs2\x')]:
+                self.kernel.GetFileType.return_value = file_type
+                self.kernel.GetFileInformationByHandle.side_effect = self._file_info(attrs)
+                with mock.patch.object(pc, '_final_path', return_value=final), self.assertRaises(PermissionError):
+                    directory.read_regular_file('x', max_bytes=3)
+                self.kernel.CloseHandle.assert_called_with(self.HANDLE)
+            self.kernel.ReadFile.assert_not_called()
+            self.assertEqual(self.kernel.CreateFileW.call_args.args[1:6], (0x80000000, 7, None, 3, 0x200000))
+        self.kernel.CloseHandle.assert_called_with(10)
+
+    def test_final_path_and_read(self):
+        expected = r'\\?\C:\root\file'
+        def path(handle, buf, size, flags):
+            if not size:
+                return len(expected) + 1
+            buf.value = expected
+            return len(expected)
+        self.kernel.GetFinalPathNameByHandleW.side_effect = path
+        self.assertEqual(pc._final_path(self.HANDLE), expected)
+
+        def read(handle, buf, length, count, overlapped):
+            count._obj.value = 1
+            buf[0] = b'a'
+            return 1
+        self.kernel.ReadFile.side_effect = read
+        with self.assertRaises(ValueError):
+            pc._read_windows(self.HANDLE, 3)
+        self.assertEqual(self.kernel.ReadFile.call_count, 4)
+
+    def test_creation_identity(self):
+        self.kernel.OpenProcess.return_value = self.HANDLE
+        def status(handle, result):
+            result._obj.value = 259
+            return 1
+        def times(handle, created, *rest):
+            created._obj[0] = (1 << 55) + self.kernel.GetProcessTimes.call_count
+            return 1
+        self.kernel.GetExitCodeProcess.side_effect = status
+        self.kernel.GetProcessTimes.side_effect = times
+        with mock.patch.object(pc, '_sid_string', return_value='S-1-5-21-1'):
+            state, expected = pc.process_identity(78)
+            self.assertEqual(state, 'alive')
+            self.assertEqual(expected, dict(uid='S-1-5-21-1', pid=78, pgid=78, started=f'win:{(1 << 55) + 1}'))
+            self.assertFalse(pc.identity_matches(expected, pc.process_identity(78)[1]))
+            self.assertEqual(pc.settle_process_tree(78, expected_identity=expected), 'unknown')
+        self.kernel.TerminateProcess.assert_not_called()
+        self.kernel.CloseHandle.assert_called_with(self.HANDLE)
+        self.kernel.OpenProcess.return_value = None
+        for error, state in [(87, 'dead'), (5, 'unknown')]:
+            self.error.return_value = error
+            self.assertEqual(pc.process_identity(78), (state, None))
+
+    def test_toolhelp_literal(self):
+        self.kernel.CreateToolhelp32Snapshot.return_value = self.HANDLE
+        def entry(name):
+            def populate(snapshot, ref):
+                ref._obj.exe = name
+                return 1
+            return populate
+        self.kernel.Process32FirstW.side_effect = entry('other.exe')
+        self.kernel.Process32NextW.side_effect = entry('Tool.Exe')
+        self.assertTrue(pc.process_name_running('tool'))
+        self.assertTrue(pc.process_name_running('TOOL.exe'))
+        self.kernel.Process32NextW.side_effect = None
+        self.kernel.Process32NextW.return_value = 0
+        for pattern in ('oth', 'oth.*', 'o.her'):
+            self.assertFalse(pc.process_name_running(pattern))
+        self.kernel.CloseHandle.assert_called_with(self.HANDLE)
+
+    def test_token_sid_and_cleanup(self):
+        sid = ct.create_unicode_buffer('S-1-5-21-123')
+        def token(process, flags, out):
+            out._obj.value = self.HANDLE
+            return 1
+        def query(handle, kind, buf, length, size):
+            size._obj.value = 32
+            if buf is None:
+                return 0
+            ct.c_void_p.from_buffer(buf).value = 1234
+            return 1
+        def convert(pointer, out):
+            self.assertEqual(pointer, 1234)
+            out._obj.value = ct.addressof(sid)
+            return 1
+        self.error.return_value = 122
+        self.security.OpenProcessToken.side_effect = token
+        self.security.GetTokenInformation.side_effect = query
+        self.security.ConvertSidToStringSidW.side_effect = convert
+        self.assertEqual(pc.current_user_id(), sid.value)
+        self.kernel.LocalFree.assert_called_once()
+        self.kernel.CloseHandle.assert_called_once_with(self.HANDLE)
+        self.security.OpenProcessToken.side_effect = None
+        self.security.OpenProcessToken.return_value = 0
+        with self.assertRaises(OSError):
+            pc.current_user_id()
+
+    def test_job_status(self):
+        self.kernel.OpenJobObjectW.return_value = None
+        for error, state in [(2, 'dead'), (5, 'unknown')]:
+            self.error.return_value = error
+            self.assertEqual(pc.query_job_object_pids('test'), (state, []))
+        self.kernel.OpenJobObjectW.return_value = self.HANDLE
+        def query(job, kind, buf, size, returned):
+            (pc._DWORD * 2).from_buffer(buf)[:] = (2, 2)
+            (pc._SIZE * 2).from_buffer(buf, 8)[:] = (123, 456)
+            return 1
+        self.kernel.QueryInformationJobObject.side_effect = query
+        self.assertEqual(pc.query_job_object_pids('test'), ('alive', [123, 456]))
+        self.kernel.CloseHandle.assert_called_once_with(self.HANDLE)
+        self.assertTrue(pc.terminate_job_object(self.HANDLE))
+        self.kernel.TerminateJobObject.assert_called_with(self.HANDLE, 1)
+        self.kernel.CloseHandle.assert_called_once()
+
+    def test_job_limits_and_collision(self):
+        self.kernel.CreateJobObjectW.return_value = self.HANDLE
+        with mock.patch.object(ct, 'set_last_error', create=True), \
+                mock.patch.object(pc, 'current_user_id', return_value='S-1-5-21-123'):
+            self.error.return_value = 0
+            for enabled, flag in [(True, 0x2000), (False, 0)]:
+                job = pc.create_job_object('test', kill_on_close=enabled)
+                args = self.kernel.SetInformationJobObject.call_args.args
+                self.assertEqual(args[0:2], (self.HANDLE, 9))
+                self.assertEqual(args[2]._obj.basic.flags, flag)
+                self.assertEqual(self.security.ConvertStringSecurityDescriptorToSecurityDescriptorW.call_args.args[0],
+                                 'D:P(A;OICI;FA;;;S-1-5-21-123)(A;OICI;FA;;;SY)')
+                pc.close_handle(job)
+            self.error.return_value = 183
+            with self.assertRaises(FileExistsError):
+                pc.create_job_object('test')
+            self.assertEqual(self.kernel.CloseHandle.call_count, 3)
+            self.assertEqual(self.kernel.SetInformationJobObject.call_count, 2)
+
+    def test_spawn_assignment_failure(self):
+        def launch():
+            return pc.spawn_isolated_popen(['cli'], cwd=None, env={'PATH': r'C:\tools'},
+                                           stdin=None, stdout=subprocess.PIPE, stderr=None)
+        with mock.patch.object(subprocess, 'CREATE_NEW_PROCESS_GROUP', 512, create=True), \
+                mock.patch.object(subprocess, 'CREATE_NO_WINDOW', 0x8000000, create=True), \
+                mock.patch.object(subprocess, 'Popen') as popen, \
+                mock.patch.object(pc, 'create_job_object', return_value=self.HANDLE), \
+                mock.patch.object(pc, 'find_executable', return_value=r'C:\tools\cli.exe') as resolve, \
+                mock.patch.object(pc, '_resume_primary_thread') as resume:
+            proc = popen.return_value
+            proc._handle = self.HANDLE + 1
+            proc.stdin = proc.stderr = None
+            self.kernel.AssignProcessToJobObject.return_value = 0
+            with self.assertRaises(OSError):
+                launch()
+            self.kernel.AssignProcessToJobObject.assert_called_with(self.HANDLE, proc._handle)
+            self.kernel.CloseHandle.assert_called_once_with(self.HANDLE)
+            resolve.assert_called_once()
+            resume.assert_not_called()
+            proc.kill.assert_called_once()
+            proc.stdout.close.assert_called_once()
+            self.assertEqual(popen.call_args.kwargs['creationflags'], 0x8000204)
+            self.assertTrue(popen.call_args.kwargs['close_fds'])
+            self.assertFalse(popen.call_args.kwargs.get('shell'))
+            self.kernel.AssignProcessToJobObject.return_value = 1
+            self.assertEqual(launch(), (proc, self.HANDLE))
+            resume.assert_called_once_with(proc.pid)
+
+    def test_windows_settlement_fallback(self):
+        identity = dict(pid=123, uid='S-1-1', pgid=123, started='win:1')
+        self.kernel.OpenProcess.return_value = self.HANDLE
+        def status(h, pid):
+            if self.kernel.TerminateProcess.called:
+                return 'dead', None
+            return 'alive', identity
+        with mock.patch.object(pc, '_win_process_identity', side_effect=status), \
+                mock.patch.object(pc, 'current_user_id', return_value=identity['uid']):
+            self.assertEqual(pc.settle_process_tree(123, expected_identity=identity, grace_sec=0), 'dead')
+            self.kernel.GenerateConsoleCtrlEvent.assert_called_once_with(1, 123)
+            self.kernel.TerminateProcess.assert_called_once_with(self.HANDLE, 1)
+            self.assertEqual(self.kernel.CloseHandle.call_count, 2)
+
+    def test_replace_retries(self):
+        error = PermissionError()
+        error.winerror = 32
+        with tempfile.TemporaryDirectory() as tmp, mock.patch.object(time, 'sleep') as wait:
+            path = Path(tmp) / 'receipt'
+            replace = os.replace
+            calls = []
+            def attempt(src, dst):
+                calls.append(src)
+                if len(calls) < 3:
+                    raise error
+                return replace(src, dst)
+            with mock.patch.object(os, 'replace', side_effect=attempt):
+                pc.atomic_write_bytes(path, b'finished')
+            self.assertEqual(wait.call_count, 2)
+            self.assertEqual(path.read_bytes(), b'finished')
+
+
+if __name__ == '__main__':
+    unittest.main()
