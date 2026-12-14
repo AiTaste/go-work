@@ -241,7 +241,7 @@ class SkillConsistencyTests(unittest.TestCase):
         for path, text in self.markdown.items():
             with self.subTest(document=path):
                 self.assertNotRegex(text, r'(?i)workflow-templates|ask-matt|mattpocock|'
-                                          r'host-integrator\.md|\bv1\.(?:7\.0|5\.[01]|4\.2)\b')
+                                          r'host-integrator\.md|\bv1\.(?:7\.[01]|5\.[01]|4\.2)\b')
 
                 # Only the legacy migration paragraph may refer to the previous release.
                 if path == BRIDGE_DIR / 'README.md':
@@ -573,7 +573,7 @@ for index, (branch, digest) in enumerate(json.loads(sys.argv[2]).items()):
 
     def test_release_and_mode_a_capabilities(self):
         for text in (*self.readmes.values(), self.skill, self.setup):
-            self.assertRegex(text, r'\bv1\.7\.1\b')
+            self.assertRegex(text, r'\bv1\.7\.2\b')
         tools = {'<engine>_' + name for name in (
             'ask', 'task_start', 'task_status', 'task_cancel', 'review', 'review_start'
         )} | {'candidate_inspect', 'worktree_cleanup', 'workspace_status'}
@@ -581,7 +581,7 @@ for index, (branch, digest) in enumerate(json.loads(sys.argv[2]).items()):
             self.assertRegex(_flow(section), r'\b9 (?:loaded )?tools\b')
             self.assertEqual(set(re.findall(r'`(<engine>_\w+|candidate_inspect|worktree_cleanup|'
                                            r'workspace_status)`', section)), tools)
-            self.assertClauses(section, 'serverInfo.version >= 1.7.1', 'worktree_cleanup.merged_only',
+            self.assertClauses(section, 'serverInfo.version >= 1.7.2', 'worktree_cleanup.merged_only',
                                '<engine>_task_start.allow_extra_rework')
         self.assertClauses(_body(self.skill, 'Step 4'), 'resume_scope_ok', 'review_truncated')
         # Verify actual server.py AST parity for serverInfo version, named tool schemas, and selection tuple.
@@ -652,7 +652,7 @@ for index, (branch, digest) in enumerate(json.loads(sys.argv[2]).items()):
         self.assertEqual(set(inv['tools']), expected_tools, 'Default all tool inventory mismatch')
         server_info = re.search(r"'serverInfo'\s*:\s*\{[^}]*\}", self.server_source)
         self.assertIsNotNone(server_info)
-        self.assertRegex(server_info[0], r"'version'\s*:\s*'1\.7\.1'")
+        self.assertRegex(server_info[0], r"'version'\s*:\s*'1\.7\.2'")
         self.assertIn("('worktree_cleanup', 'candidate_inspect', 'workspace_status')", self.server_source)
         # Verify TASK exposes allow_extra_rework and extra_rework_reason across engines.
         task_node = next(
@@ -664,10 +664,12 @@ for index, (branch, digest) in enumerate(json.loads(sys.argv[2]).items()):
         self.assertIn('extra_rework_reason', task_kw)
         self.assertEqual(task_kw['allow_extra_rework'].args[0].value, 'boolean')
         self.assertEqual(task_kw['extra_rework_reason'].args[0].value, 'string')
+        # Verify async task_start defaults to 2700s (45 min) with 3600s max.
+        self.assertIn("timeout_sec=prop('number', exclusiveMinimum=0, maximum=3600, default=2700)", self.server_source)
 
     def test_install_upgrade_subshells_verify_pinned_sha_before_checkout(self):
         repo = '"$HOME/.local/share/go-work"'
-        check = f'''test "$(git -C {repo} rev-parse 'v1.7.1^{{commit}}')" = "$EXPECTED_SHA"'''
+        check = f'''test "$(git -C {repo} rev-parse 'v1.7.2^{{commit}}')" = "$EXPECTED_SHA"'''
         checkout = f'git -C {repo} checkout --detach "$EXPECTED_SHA"'
         pins = set()
         install_blocks = []
@@ -693,7 +695,7 @@ for index, (branch, digest) in enumerate(json.loads(sys.argv[2]).items()):
                     self.assertEqual(len(assignments), 1)
                     self.assertRegex(assignments[0],
                                      r'^EXPECTED_SHA="(?:\$\{GO_WORK_SHA:\?Set GO_WORK_SHA to the '
-                                     r'verified v1\.7\.1 release commit SHA\}|[0-9a-f]{40})"$')
+                                     r'verified v1\.7\.2 release commit SHA\}|[0-9a-f]{40})"$')
                     pins.add(assignments[0])
                     self.assertEqual(commands.count(check), 1)
                     self.assertEqual([c for c in commands if ' checkout ' in c], [checkout])
@@ -705,7 +707,7 @@ for index, (branch, digest) in enumerate(json.loads(sys.argv[2]).items()):
                             self.assertGreater(i, commands.index(checkout))
                         if line.startswith('git clone '):
                             actions.append('clone')
-                            self.assertRegex(line, r'--no-checkout\b.*--branch v1\.7\.1\b')
+                            self.assertRegex(line, r'--no-checkout\b.*--branch v1\.7\.2\b')
                             self.assertTrue(line.endswith(repo))
                             self.assertLess(i, commands.index(check))
                         if ' fetch ' in line:
@@ -715,7 +717,7 @@ for index, (branch, digest) in enumerate(json.loads(sys.argv[2]).items()):
                             self.assertIn('test -z "$dirty"', commands[:i])
                             self.assertLess(commands.index(f'dirty="$(git -C {repo} status --short)"'),
                                             commands.index('test -z "$dirty"'))
-                            self.assertTrue(line.endswith('origin tag v1.7.1'))
+                            self.assertTrue(line.endswith('origin tag v1.7.2'))
                             self.assertLess(i, commands.index(check))
                     install_blocks.append((name, body, is_upgrade))
             self.assertCountEqual(actions, ['clone'] if name == 'README.md' else ['clone', 'fetch'])
@@ -782,7 +784,7 @@ for index, (branch, digest) in enumerate(json.loads(sys.argv[2]).items()):
             '  printf "git %s\\n" "$*" >> "$log"\n'
             '  case "$*" in\n'
             '    *"status --short"*) [ "${STUB_STATUS_RC:-0}" -eq 0 ] || return "$STUB_STATUS_RC"; printf "%s" "${STUB_STATUS_OUT:-}"; return 0 ;;\n'
-            '    *"rev-parse v1.7.1^{commit}"*) printf "%s\\n" "${STUB_REV_SHA:-}" ; return 0 ;;\n'
+            '    *"rev-parse v1.7.2^{commit}"*) printf "%s\\n" "${STUB_REV_SHA:-}" ; return 0 ;;\n'
             '    *) return 0 ;;\n'
             '  esac\n'
             '}\n'
@@ -819,7 +821,7 @@ for index, (branch, digest) in enumerate(json.loads(sys.argv[2]).items()):
                                 'PATH': '/usr/bin:/bin',
                                 'HOME': tmp,
                                 'GO_WORK_SHA': target_sha,
-                                'PREV_TAG': 'v1.7.0',
+                                'PREV_TAG': 'v1.7.1',
                                 'STUB_LOG': str(log_file),
                                 'STUB_REV_SHA': rev_sha,
                                 'STUB_STATUS_RC': str(st_rc),
@@ -850,7 +852,7 @@ for index, (branch, digest) in enumerate(json.loads(sys.argv[2]).items()):
                         env = {
                             'PATH': '/usr/bin:/bin',
                             'HOME': tmp,
-                            'PREV_TAG': 'v1.7.0',
+                            'PREV_TAG': 'v1.7.1',
                             'STUB_LOG': str(log_file),
                         }
                         proc = subprocess.run(argv, input=stub_header + body + '\n', env=env,
@@ -889,7 +891,7 @@ for index, (branch, digest) in enumerate(json.loads(sys.argv[2]).items()):
                            'Validate after merging project overrides', 'warning',
                            'never silently clamp', 'only max_landing_cycles also allows "auto"')
         for key, bounds, default in (
-            ('worker_timeout_sec', '60..3600', '1800'),
+            ('worker_timeout_sec', '60..3600', '2700'),
             ('default_call_cap', '1..100', '15'),
             ('max_landing_cycles', '1..33', '"auto"'),
             ('max_premerge_retries', '0..10', '2'),
@@ -926,10 +928,10 @@ for index, (branch, digest) in enumerate(json.loads(sys.argv[2]).items()):
         )
         for doc in (*self.documents.values(), overview, bridge_without_migration_note):
             self.assertNotRegex(doc, r'(?i)\b(?:five|5)-table|\btables? [1-5]\b|五表')
-        self.assertClauses(overview, 'v1.7.1 Highlights', 'v1.7.1 亮点',
+        self.assertClauses(overview, 'v1.7.2 Highlights', 'v1.7.2 亮点',
                            '3 项核心记录 + 3 个可选插件', '插件 A', '插件 B', '插件 C',
-                           'resume_count', 'rework_cap_warning', 'allow_extra_rework=true',
-                           'extra_rework_reason', 'Review 2-Strike')
+                           '20–30m', '2700s', 'resume_count', 'rework_cap_warning',
+                           'allow_extra_rework=true', 'extra_rework_reason', 'Review 2-Strike')
         core = _section(self.handoff, 1)
         for doc in (core, overview):
             self.assertClauses(doc, 'AGENTS.md', 'Worker Environment', 'local/master-handoff-YYYYMMDD.md',
@@ -1260,18 +1262,20 @@ for index, (branch, digest) in enumerate(json.loads(sys.argv[2]).items()):
         self.assertClauses(_section(self.host, 3), 'host_profile', 'advisory only', 'auto', 'subagent',
                            'candidate_inspect(repo_path, worktree_path)', 'resume_scope_ok',
                            'minimal_env + AI_BRIDGE_DEPTH=1', 'timeout_sec defaults to 3600s',
-                           'default 1800s',
+                           'default 2700s',
                            'After blocked', 'inspect.content_digest == reviewed_content_digest',
                            'missing or different content evidence', 're-review before approval')
         # Async timeout ceilings and slice-only / static contract-aware review rules stay aligned across Skill & README.
-        self.assertClauses(self.skill, 'timeout_sec from worker_timeout_sec (default 1800)', 'slice-targeted tests',
+        self.assertClauses(self.skill, 'timeout_sec from worker_timeout_sec (default 2700)', 'slice-targeted tests',
                            'leave slow full E2E/integration suites for Step 4.5',
                            '1200s default, 1800s max', 'Keep reviews static',
                            'check existing contract tests before flagging behavior changes')
-        self.assertClauses(self.vcs, 'default 1800s, max 3600s', 'slice-targeted tests',
+        self.assertClauses(self.vcs, 'default 2700s, max 3600s', 'slice-targeted tests',
                            'default timeout 1200s (max 1800s)', 'Keep reviews static read-only by default',
                            'inspect existing contract tests')
-        self.assertClauses(self.bridge, '1800 async (max 3600)', '1200 async (max 1800)')
+        self.assertClauses(self.bridge, '2700 async (max 3600)', '1200 async (max 1800)',
+                           'default 2700s, max 3600s')
+        self.assertIn('| `--timeout-sec` | Finite `0 < seconds <= 7200`, default `2700` |', self.bridge)
 
     def test_merged_cleanup_authority_and_lock_handoff(self):
         local = _section(self.host, 1)
@@ -1321,14 +1325,22 @@ for index, (branch, digest) in enumerate(json.loads(sys.argv[2]).items()):
         self.assertIn(anti_leak_cmd, _section(vcs, 1))
         self.assertClauses(_body(skill, 'Pre-Flight'), 'Stop on failure')
         step2 = _body(skill, 'Step 2')
-        self.assertClauses(step2, '2-Strike Premise Check', 'two consecutive identical peripheral blockers or rollbacks',
+        self.assertClauses(step2, 'clarify vague goals/product decisions before slicing',
+                           'challenge inherited test setups/workarounds',
+                           '2-Strike Premise Check', 'two consecutive identical peripheral blockers or rollbacks',
                            'stop before a third patch', 'Check physical limits', 'propose one or two ways',
                            'Never silently weaken gates',
+                           'Aim for cohesive 20–30m slices', 'merge <10m same-module work',
                            'Never edit contract tests during post-merge Host integration so reviewed bytes match landed bytes')
-        self.assertClauses(_body(skill, 'Step 3'), 'never build or install dependency caches inside worktrees')
+        self.assertClauses(_body(skill, 'Step 3'), 'never build or install dependency caches inside worktrees',
+                           'Before finishing, Workers self-audit their full diff + untracked files while context is warm',
+                           'races, handle/resource leaks, error cleanup and edge-case tests',
+                           'denial evidence only, never broken baselines')
         step4 = _body(skill, 'Step 4')
         self.assertClauses(step4, 'Require one independent second review for core protocols',
-                           'concurrency/hot paths', 'security', 'accounting', 'remote/process orchestration',
+                           'concurrency/hot paths', 'security', 'accounting',
+                           'cross-platform contracts', 'remote/process orchestration',
+                           'major architecture/business logic',
                            'Rework unmet criteria, P0', 'or P1',
                            'Verify every Reviewer P0/P1 for practical triggerability',
                            'never rework P2 or nitpicks',
@@ -1340,7 +1352,7 @@ for index, (branch, digest) in enumerate(json.loads(sys.argv[2]).items()):
                            'Pre-launch blocks and zero-edit hesitations consume a call only, not remediation',
                            'Scope since_snapshot delta reviews strictly to prior P0/P1 closure and delta regressions',
                            'never re-audit unchanged code',
-                           'localized rework (≤30 delta lines, excluding every Step 4 high-risk category above plus auth/sandbox/persistence)',
+                           'localized rework (≤30 delta lines, excluding every Step 4 high-risk category above plus auth/sandbox/persistence) with passing tests',
                            'high-risk rework requires 1 independent delta review',
                            '2nd only after a security/data-loss P0 2nd rework',
                            'outages per Step 4',
@@ -1392,6 +1404,8 @@ for index, (branch, digest) in enumerate(json.loads(sys.argv[2]).items()):
             ('remove_afk_gate', 'skill', remove_bullet('**Unattended (AFK)**')),
             ('remove_anti_leak_cmd', 'skill', lambda s: s.replace('tracked=$(git ls-files local/) && [ -z "$tracked" ]', 'true')),
             ('remove_2_strike', 'skill', remove_bullet('**2-Strike Premise Check**')),
+            ('remove_cohesive_slices', 'skill', remove_bullet('Aim for cohesive 20–30m slices')),
+            ('remove_warm_self_audit', 'skill', remove_bullet('Before finishing, Workers self-audit')),
             ('remove_second_review', 'skill', remove_bullet('Require one independent second review')),
             ('remove_p0p1_rework', 'skill', remove_bullet('Rework unmet criteria')),
             ('remove_anti_nitpick_triage', 'skill', remove_bullet('Verify every Reviewer P0/P1')),
@@ -1564,7 +1578,7 @@ for index, (branch, digest) in enumerate(json.loads(sys.argv[2]).items()):
         m_upg = re.search(r'\*\*Upgrade prerequisite.*?(?:\n\n|\Z)', text, flags=re.S)
         self.assertIsNotNone(m_upg, 'Missing Upgrade prerequisite paragraph')
         upg = m_upg.group(0)
-        self.assertClauses(upg, 'pre-v1.6.0 → v1.7.1', 'tools/list', 'snapshot_sha', 'git symbolic-ref --quiet <ref> exits 1',
+        self.assertClauses(upg, 'pre-v1.6.0 → v1.7.2', 'tools/list', 'snapshot_sha', 'git symbolic-ref --quiet <ref> exits 1',
                            'git rev-parse --verify --end-of-options', 'stopping and preserving any mismatched, symbolic, or unverifiable ref',
                            'initial 1.5 release', 'lacks merged_only', 'stop before destructive removal',
                            'preserve unmerged work', 'restart the bridge server process so it reloads that previous code')

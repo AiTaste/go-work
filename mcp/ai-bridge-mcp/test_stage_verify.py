@@ -595,7 +595,7 @@ class WorkspaceStatusTests(_Fixture):
         bridge.call(2, 'workspace_status', {'repo_path': str(repo)}, threading.Event())
         self.assertFalse(runner.STATE.exists())
         replies = [json.loads(line) for line in sink.getvalue().decode().splitlines()]
-        self.assertEqual(replies[0]['result']['serverInfo']['version'], '1.7.1')
+        self.assertEqual(replies[0]['result']['serverInfo']['version'], '1.7.2')
         payload = json.loads(replies[1]['result']['content'][0]['text'])
         self.assertEqual(payload['state'], 'idle')
 

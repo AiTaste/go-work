@@ -49,7 +49,7 @@ def parse_args(argv=None):
     parser = ArgumentParser(prog='ai-bridge-wait', description=__doc__)
     parser.add_argument('--job-id', action='append', nargs='+', required=True)
     parser.add_argument('--mode', choices=('any', 'all'), default='any')
-    parser.add_argument('--timeout-sec', default=1800.0,
+    parser.add_argument('--timeout-sec', default=2700.0,
                         type=lambda value: _number(value, 0, 7200, True))
     parser.add_argument('--poll-interval', default=0.25,
                         type=lambda value: _number(value, 0.05, 0.5))

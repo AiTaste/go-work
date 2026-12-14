@@ -709,7 +709,7 @@ class ReviewTests(Fixture):
             self.assertEqual(props['timeout_sec']['maximum'], 1800)
             self.assertIn('since_snapshot', props)
             task_start_props = next(t for t in server.TOOLS if t['name'] == engine + '_task_start')['inputSchema']['properties']
-            self.assertEqual(task_start_props['timeout_sec']['default'], 1800)
+            self.assertEqual(task_start_props['timeout_sec']['default'], 2700)
             self.assertEqual(task_start_props['timeout_sec']['maximum'], 3600)
             self.assertIn('resume_worktree', next(t for t in server.TOOLS if t['name'] == engine + '_task')['inputSchema']['properties'])
 
@@ -3037,6 +3037,63 @@ class AsyncReviewTests(Fixture):
         self.assertEqual(g_res['status'], 'failed')
         self.assertEqual(jobs.inspect_candidate(cand)['resume_count'], 1)
         self.assertFalse(jobs.load(retry4['job_id']).get('resume_rollback_pending'))
+
+    def test_stale_status_cannot_delete_newer_retry_snapshot_even_on_identical_tree(self):
+        """Regression test for v1.7.1 P1 recovery race: delayed stale status(J1) must NEVER delete J2's snapshot."""
+        repo, _, rec, path = self.candidate()
+        cand = dict(repo_path=str(repo), worktree_path=str(path))
+        self.resumed(rec)
+        (path / 'original.txt').write_text('unchanged between J1 and J2\n')
+        self.assertEqual(jobs.inspect_candidate(cand)['resume_count'], 1)
+
+        launched = {}
+        def crash_launch(job_id, data, payload, engine):
+            data.update(worker_pid=999992, worker_identity='dead-race-supervisor')
+            jobs.atomic(jobs.job_path(job_id), data)
+            launched['job_id'] = job_id
+
+        # 1. J1 dispatches 2nd resume, then supervisor dies pre-launch.
+        with mock.patch.object(jobs, 'running_count', return_value=0), \
+             mock.patch.object(jobs, 'active_job_for_worktree', return_value=None), \
+             mock.patch.object(jobs, '_launch_worker', side_effect=crash_launch):
+            j1 = jobs.start('codex', dict(repo_path=str(repo), prompt='j1-crashed',
+                                          resume_worktree=str(path), expected_digest=self.digest(rec)), '')
+        j1_id = j1['job_id']
+        # 2. Caller A reconciles J1 under locked(J1) and captures stale_data with resume_rollback_pending=True,
+        #    then pauses BEFORE _finish_reconcile_rollback runs.
+        with mock.patch.object(jobs, 'worker_state', return_value='dead'), \
+             mock.patch.object(jobs, 'worker_group_state', return_value='dead'), \
+             mock.patch.object(jobs, 'cli_group_state', return_value='dead'):
+            stale_data = jobs.reconcile(j1_id, _rollback=False)
+        self.assertTrue(stale_data.get('resume_rollback_pending'))
+
+        # 3. Caller B completes J1's rollback and clears resume_rollback_pending.
+        jobs.reconcile(j1_id)
+        self.assertFalse(jobs.load(j1_id).get('resume_rollback_pending'))
+        self.assertEqual(jobs.inspect_candidate(cand)['resume_count'], 1)
+
+        # 4. Legitimate retry J2 runs on the EXACT SAME unmodified worktree -> same ref name (.../2),
+        #    distinct unique snapshot_sha (Layer 2 nonce), resume_count=2.
+        j2_snap = self.resumed(rec)
+        self.assertEqual(j2_snap['snapshot_ref'], j1['snapshot_ref'])
+        self.assertNotEqual(j2_snap['snapshot_sha'], j1['snapshot_sha'])
+        self.assertEqual(jobs.inspect_candidate(cand)['resume_count'], 2)
+
+        # 5a. Delayed Caller A wakes up and calls _finish_reconcile_rollback(j1_id, stale_data):
+        #     Layer 1 (atomic disk re-read under hold_ancestor_leases -> locked(j1_id)) MUST make it a no-op!
+        jobs._finish_reconcile_rollback(j1_id, stale_data)
+        self.assertEqual(jobs.inspect_candidate(cand)['resume_count'], 2)
+        self.assertEqual(worktree.git(repo, 'rev-parse', '--verify', j2_snap['snapshot_ref']), j2_snap['snapshot_sha'])
+
+        # 5b. Defense in depth (Layer 2): even if J1's disk flag were STILL True when J2 owns the ref,
+        #     OID mismatch protects J2's snapshot ref and resume_count AND clears the obsolete flag.
+        obs_job = jobs.load(j1_id)
+        obs_job['resume_rollback_pending'] = True
+        jobs.atomic(jobs.job_path(j1_id), obs_job)
+        jobs._finish_reconcile_rollback(j1_id, obs_job)
+        self.assertEqual(jobs.inspect_candidate(cand)['resume_count'], 2)
+        self.assertEqual(worktree.git(repo, 'rev-parse', '--verify', j2_snap['snapshot_ref']), j2_snap['snapshot_sha'])
+        self.assertFalse(jobs.load(j1_id).get('resume_rollback_pending'))
 
 
 if __name__ == '__main__':

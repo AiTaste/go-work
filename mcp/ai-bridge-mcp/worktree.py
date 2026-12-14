@@ -1747,6 +1747,7 @@ def capture_snapshot(repo_root, worktree_path, snap_key, seq, scope_id=None, *,
         f'candidate-scope: {candidate_scope_id if candidate_scope_id is not None else "none"}',
         f'scope: {scope_id if scope_id is not None else "none"}',
         f'raw-manifest: {raw_blob_oid}',
+        f'nonce: {uuid.uuid4().hex}',
     ])
     with _snapshot_tree(worktree_path) as tree:
         proc = subprocess.run(['git', *git_config_args(worktree_path), '-C', str(worktree_path),

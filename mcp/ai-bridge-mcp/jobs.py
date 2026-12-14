@@ -1061,7 +1061,7 @@ def start(engine, arguments, contract):
     runner.depth()
     model, effort = runner.selection(engine, arguments.get('model'),
         arguments.get('reasoning_effort' if engine == 'codex' else 'effort'))
-    timeout = runner.timeout_value(arguments.get('timeout_sec', 1800), 3600)
+    timeout = runner.timeout_value(arguments.get('timeout_sec', 2700), 3600)
     # Enforce opt-in / profile guards BEFORE creating worktrees or spawning background workers.
     if engine == 'opencode' and os.environ.get('AI_BRIDGE_ALLOW_UNSANDBOXED_WRITE') != '1':
         raise runner.BridgeError('opencode write tasks require AI_BRIDGE_ALLOW_UNSANDBOXED_WRITE=1')
@@ -3545,52 +3545,55 @@ def land_worker(job_id, payload, stop):
         _finish(job_id, result, terminal, stop)
 
 
-def _rollback_reconciled_unused_resume(data):
-    """Best-effort rollback of an unused resume snapshot after supervisor death or cancel before CLI launch."""
-    if not (data.get('resumed') and data.get('status') in ('failed', 'cancelled')
-            and not data.get('cli_pid') and not data.get('launch_pending')
-            and isinstance(data.get('snapshot_ref'), str) and data['snapshot_ref']
-            and isinstance(data.get('snapshot_sha'), str) and data['snapshot_sha']
-            and isinstance(data.get('repo_path'), str) and data['repo_path']
-            and isinstance(data.get('worktree_path'), str) and data['worktree_path']):
-        return False
-    wt = data['worktree_path']
-    ref = data['snapshot_ref']
-    sha = data['snapshot_sha']
+def _finish_reconcile_rollback(job_id, data):
+    """Atomically verify and roll back an unused pre-launch resume snapshot under canonical lock order."""
+    if not data.get('resume_rollback_pending'):
+        return data
+    wt = data.get('worktree_path')
+    if not isinstance(wt, str) or not wt:
+        return data
     try:
         with contextlib.ExitStack() as leases:
             if not worktree.thread_holds_exclusive_ancestor_lease(wt):
                 leases.enter_context(worktree.hold_ancestor_leases(wt))
-            mp = worktree.manifest_path(wt, create=False)
-            manifest = worktree._read_manifest_file(mp)
-            if not isinstance(manifest, dict):
-                return True
-            refs = manifest.get('snapshot_refs', [])
-            if not isinstance(refs, list) or ref not in refs:
-                return True
-            if (manifest.get('state') not in ('active', 'in_use')
-                    or manifest.get('repo_path') != data['repo_path']
-                    or manifest.get('worktree_path') != wt
-                    or refs[-1] != ref
-                    or manifest.get('snapshot_oids', {}).get(ref) != sha):
-                return False
-            _rollback_unused_resume(data)
-            return True
-    except Exception:
-        return False
-
-
-def _finish_reconcile_rollback(job_id, data):
-    if not data.get('resume_rollback_pending'):
-        return data
-    if _rollback_reconciled_unused_resume(data):
-        with locked(job_id):
-            cur = load(job_id)
-            if cur.get('resume_rollback_pending'):
-                cur.pop('resume_rollback_pending', None)
-                atomic(job_path(job_id), cur)
+            with locked(job_id):
+                cur = load(job_id)
+                if not cur.get('resume_rollback_pending'):
+                    return cur
+                if not (cur.get('resumed') and cur.get('status') in ('failed', 'cancelled')
+                        and not cur.get('cli_pid') and not cur.get('launch_pending')
+                        and isinstance(cur.get('snapshot_ref'), str) and cur['snapshot_ref']
+                        and isinstance(cur.get('snapshot_sha'), str) and cur['snapshot_sha']
+                        and isinstance(cur.get('repo_path'), str) and cur['repo_path']
+                        and cur.get('worktree_path') == wt):
+                    return cur
+                ref = cur['snapshot_ref']
+                sha = cur['snapshot_sha']
+                mp = worktree.manifest_path(wt, create=False)
+                manifest = worktree._read_manifest_file(mp)
+                clear_flag = False
+                if not isinstance(manifest, dict):
+                    clear_flag = True
+                else:
+                    refs = manifest.get('snapshot_refs', [])
+                    if not isinstance(refs, list) or ref not in refs:
+                        clear_flag = True
+                    elif (manifest.get('state') in ('active', 'in_use')
+                          and manifest.get('repo_path') == cur['repo_path']
+                          and manifest.get('worktree_path') == wt):
+                        oids = manifest.get('snapshot_oids', {})
+                        if isinstance(oids, dict) and oids.get(ref) != sha:
+                            # Ref now belongs to a different snapshot attempt; never mutate it.
+                            clear_flag = True
+                        elif refs[-1] == ref and isinstance(oids, dict) and oids.get(ref) == sha:
+                            _rollback_unused_resume(cur)
+                            clear_flag = True
+                if clear_flag:
+                    cur.pop('resume_rollback_pending', None)
+                    atomic(job_path(job_id), cur)
                 return cur
-    return data
+    except Exception:
+        return data
 
 
 def reconcile(job_id, engine=None, _locked=False, _rollback=True):
