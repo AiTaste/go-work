@@ -12,25 +12,37 @@ import datetime
 import json
 import math
 import os
+import re
 import select
 import signal
-import stat
 import time
 from dataclasses import dataclass
-from pathlib import Path
 from typing import Optional
 
-try:
-    import termios
-    import tty
-except ImportError:
-    termios = tty = None
+termios = tty = None
+if sys.platform != 'win32':
+    try:
+        import termios
+        import tty
+    except ImportError:
+        termios = tty = None
 
-import jobs
+import platform_compat as pc
 import runner
 from runner import BridgeError
 
+try:
+    import jobs
+    HAS_SUPERVISOR = True
+except ModuleNotFoundError as exc:
+    if not pc.IS_WINDOWS or exc.name != 'fcntl':
+        raise
+    from wait import jobs
+    HAS_SUPERVISOR = False
+
 MAX_RECEIPT_BYTES = 1024 * 1024
+COMMAND_CATEGORIES = (set(jobs.COMMAND_CATEGORIES.values()) if HAS_SUPERVISOR else
+                      {'test', 'build', 'lint', 'git', 'python', 'node', 'go', 'rust', 'shell'}) | {'other'}
 
 PHASES = {'running': 'RUNNING', 'preparing': 'PREPARING', 'thinking': 'THINKING', 'files': 'EDITING',
           'command': 'COMMAND', 'finishing': 'FINISHING', 'done': 'DONE', 'failed': 'FAILED',
@@ -63,7 +75,14 @@ def task_subject(row):
 
 def _task_subject(row):
     if row.get('title'):
-        title = safe(jobs.sanitize_title(row['title']))
+        if HAS_SUPERVISOR:
+            title = safe(jobs.sanitize_title(row['title']))
+        else:
+            # Without the supervisor's redactor, show only short plain labels.
+            title = safe(row['title'])
+            if (not re.fullmatch(r'[\w .-]{1,120}', title)
+                    or re.search(r'(?i)\b(?:bearer|basic |sk-|ghp_|github_pat_|xox[baprs]-|AKIA|\d+\.\d+\.\d+\.\d+)|PRIVATE KEY', title)):
+                title = '[redacted]'
         if row.get('title_source') == 'historical_branch':
             title += ' (historical: from branch)'
         elif row.get('title_source') == 'historical_test_directory':
@@ -161,7 +180,7 @@ def heartbeat(row):
         suffix = ' %d%%' % progress if type(progress) is int and 0 <= progress <= 100 else ''
         tags.append('[' + stage + suffix + ']')
     category = row.get('command_category')
-    if isinstance(category, str) and category in set(jobs.COMMAND_CATEGORIES.values()) | {'other'}:
+    if isinstance(category, str) and category in COMMAND_CATEGORIES:
         tags.append('[cmd:' + category + ']')
     return '  ' + ' '.join(tags) if tags else ''
 
@@ -210,73 +229,31 @@ def _valid_row(row, job_id):
             and type(row.get('changed_files_count')) is int and row['changed_files_count'] >= 0)
 
 
-def _open_jobs_dir_readonly():
-    """Pin STATE/jobs component-by-component with O_NOFOLLOW, allowing only OS top-level alias."""
-    fd = None
-    try:
-        path = Path(runner.STATE) / 'jobs'
-        if not path.is_absolute() or '..' in path.parts:
-            return None
-        parts = path.parts[1:]
-        top = Path(os.path.realpath('/' + parts[0]))
-        parts = top.parts[1:] + parts[1:]
-        flags = os.O_RDONLY | os.O_DIRECTORY | os.O_CLOEXEC | os.O_NOFOLLOW
-        fd = os.open('/', flags)
-        for part in parts:
-            next_fd = os.open(part, flags, dir_fd=fd)
-            previous_fd, fd = fd, next_fd
-            os.close(previous_fd)
-        return fd
-    except (OSError, ValueError, TypeError):
-        if fd is not None:
-            os.close(fd)
-        return None
-    except BaseException:
-        if fd is not None:
-            os.close(fd)
-        raise
-
-
 def _snapshot_rows():
     """Read existing regular receipts without storage helpers, locks, or reconciliation."""
     rows = []
-    directory_fd = _open_jobs_dir_readonly()
-    if directory_fd is None:
-        return rows
     try:
-        for name in os.listdir(directory_fd):
-            if not name.endswith('.json') or not jobs.JOB_ID.fullmatch(name[:-5]):
-                continue
-            try:
-                fd = os.open(name, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK | os.O_CLOEXEC,
-                             dir_fd=directory_fd)
+        with pc.open_pinned_dir(runner.STATE / 'jobs') as directory:
+            for name in directory.listdir():
+                if not name.endswith('.json') or not jobs.JOB_ID.fullmatch(name[:-5]):
+                    continue
                 try:
-                    st = os.fstat(fd)
-                    if not stat.S_ISREG(st.st_mode) or st.st_size > MAX_RECEIPT_BYTES:
-                        continue
-                    with os.fdopen(fd, 'rb', closefd=False) as stream:
-                        raw = stream.read(MAX_RECEIPT_BYTES + 1)
-                    if len(raw) > MAX_RECEIPT_BYTES:
-                        continue
+                    raw = directory.read_regular_file(name, max_bytes=MAX_RECEIPT_BYTES)
                     row = json.loads(raw)
-                finally:
-                    os.close(fd)
-                if _valid_row(row, name[:-5]):
-                    rows.append(row)
-            except (OSError, ValueError, RecursionError):
-                continue
-    except OSError:
+                    if _valid_row(row, name[:-5]):
+                        rows.append(row)
+                except (OSError, ValueError, RecursionError):
+                    continue
+    except (OSError, ValueError, TypeError):
         pass
-    finally:
-        os.close(directory_fd)
     return rows
 
 
 def render(color=False, limit=DEFAULT_LIMIT, brief=False, once=False,
            interactive=False, prompt_text=None, read_only=False):
     """Render the newest `limit` jobs (None = full history from every job file on disk)."""
-    if read_only:
-        once = True
+    once = once or read_only
+    if read_only or not HAS_SUPERVISOR:
         rows = _snapshot_rows()
     else:
         recent_ids = jobs.load_recent_ids() if limit is not None and limit <= jobs.RECENT_INDEX_LIMIT else None
@@ -307,7 +284,7 @@ def render(color=False, limit=DEFAULT_LIMIT, brief=False, once=False,
     lines.append('')
     for row in recent:
         job_id = row['job_id']
-        if not read_only:
+        if not read_only and HAS_SUPERVISOR:
             try:
                 row = jobs.reconcile(job_id)
             except (BridgeError, ValueError, OSError):
@@ -406,7 +383,8 @@ def _stop_dashboard(signum, frame):
 def _interactive_loop(state, color):
     fd = sys.stdin.fileno()
     old = termios.tcgetattr(fd)
-    old_handler = signal.getsignal(signal.SIGTERM)
+    sigterm = getattr(signal, 'SIGTERM', None)
+    old_handler = signal.getsignal(sigterm) if sigterm is not None else None
     keyboard = _KeyboardInput()
 
     def draw():
@@ -415,7 +393,8 @@ def _interactive_loop(state, color):
                      once=False, interactive=True, prompt_text=state.prompt_text), flush=True)
 
     try:
-        signal.signal(signal.SIGTERM, _stop_dashboard)
+        if sigterm is not None:
+            signal.signal(sigterm, _stop_dashboard)
         tty.setcbreak(fd)
         draw()
         next_refresh = time.monotonic() + 1.0
@@ -445,7 +424,8 @@ def _interactive_loop(state, color):
         try:
             termios.tcsetattr(fd, termios.TCSADRAIN, old)
         finally:
-            signal.signal(signal.SIGTERM, old_handler)
+            if sigterm is not None:
+                signal.signal(sigterm, old_handler)
 
 
 def main(argv=None):
@@ -477,7 +457,11 @@ def main(argv=None):
             if not args.once and sys.stdout.isatty():
                 print('\033[2J\033[H', end='')
             snapshot_kw = {'read_only': True} if args.read_only else {}
-            print(render(color=color, limit=limit, brief=args.brief, once=args.once, **snapshot_kw), flush=True)
+            frame = render(color=color, limit=limit, brief=args.brief, once=args.once, **snapshot_kw)
+            if pc.IS_WINDOWS and sys.stdout.encoding:
+                # Redirected Windows output can use a legacy code page without dashboard glyphs.
+                frame = frame.encode(sys.stdout.encoding, errors='replace').decode(sys.stdout.encoding)
+            print(frame, flush=True)
             if args.once:
                 break
             time.sleep(1)

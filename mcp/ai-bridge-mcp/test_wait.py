@@ -3,6 +3,7 @@ import sys
 
 sys.dont_write_bytecode = True
 
+import ast
 import contextlib
 import io
 import itertools
@@ -19,6 +20,7 @@ import time
 import unittest
 from unittest import mock
 
+import platform_compat as pc
 import wait
 
 
@@ -31,6 +33,41 @@ OUTPUT_KEYS = {'ok', 'timed_out', 'mode', 'completed_job_ids',
                'running_job_ids', 'statuses', 'elapsed_sec'}
 
 
+def link_directory(link, target):
+    if pc.IS_WINDOWS:
+        subprocess.run([os.environ['COMSPEC'], '/d', '/c', 'mklink', '/J', link.name,
+                        os.path.relpath(target, link.parent)], cwd=link.parent, capture_output=True, check=True)
+        if not pc.is_reparse_point(link):
+            raise AssertionError('expected junction')
+    else:
+        link.symlink_to(target, target_is_directory=True)
+
+
+@contextlib.contextmanager
+def windows_snapshot(row):
+    """Keep the real bounded PinnedDir reader and substitute Win32 file handles."""
+    name = row['job_id'] + '.json'
+    raw = json.dumps(row).encode()
+    directory = pc.PinnedDir(handle=41)
+    info = mock.Mock(size_high=0, size_low=len(raw))
+    st = mock.Mock(st_mode=stat.S_IFREG, st_file_attributes=0)
+    with mock.patch.object(pc, 'IS_WINDOWS', True), \
+            mock.patch.object(pc, 'open_pinned_dir', return_value=directory) as pin, \
+            mock.patch.object(directory, 'listdir', return_value=[name]), \
+            mock.patch.object(directory, 'lstat', return_value=st), \
+            mock.patch.object(directory, '_open_child', return_value=(42, info, name)) as child, \
+            mock.patch.object(pc, '_read_windows', return_value=raw) as read, \
+            mock.patch.object(pc, 'close_handle') as close, \
+            mock.patch.object(pc, 'ensure_private_dir', side_effect=AssertionError), \
+            mock.patch.object(pc, 'lock_file', side_effect=AssertionError):
+        yield pin
+        child.assert_called_once_with(name, pc._READ, False)
+        read.assert_called_once_with(42, wait.MAX_RECEIPT_BYTES)
+        close.assert_has_calls([mock.call(42), mock.call(41)])
+        if close.call_count != 2:
+            raise AssertionError('unexpected handle closure')
+
+
 class WaitTests(unittest.TestCase):
     def setUp(self):
         self.temp = tempfile.TemporaryDirectory(prefix='ai-bridge-wait-tests-')
@@ -40,7 +77,7 @@ class WaitTests(unittest.TestCase):
         self.receipts = self.state / 'jobs'
         self.receipts.mkdir(parents=True)
         self.addCleanup(mock.patch.stopall)
-        mock.patch.object(wait.jobs.runner, 'STATE', self.state).start()
+        mock.patch.object(wait.runner, 'STATE', self.state).start()
         self.worker = mock.patch.object(wait.jobs, 'worker_state', return_value='alive').start()
         self.worker_group = mock.patch.object(
             wait.jobs, 'worker_group_state', return_value='unknown').start()
@@ -68,19 +105,20 @@ class WaitTests(unittest.TestCase):
         return code, out.getvalue(), err.getvalue()
 
     def status(self, job_id=JID):
-        fd = wait.open_jobs_dir()
-        try:
-            return wait.read_status(fd, job_id)
-        finally:
-            os.close(fd)
+        with wait.open_jobs_dir() as directory:
+            return wait.read_status(directory, job_id)
 
     def child_env(self, state=None):
         # Do not pass ambient credentials or unrelated service settings to children.
-        return {'PATH': str(Path(sys.executable).parent) + os.pathsep + os.defpath,
+        essential = {key: os.environ[key] for key in ('SYSTEMROOT', 'WINDIR', 'TEMP', 'TMP')
+                     if pc.IS_WINDOWS and key in os.environ}
+        if pc.IS_WINDOWS:
+            essential['USERPROFILE'] = str(self.root)
+        return {**essential, 'PATH': str(Path(sys.executable).parent) + os.pathsep + os.defpath,
                 'AI_BRIDGE_STATE_DIR': str(state or self.state), 'LC_ALL': 'C'}
 
     def child(self, *argv, state=None):
-        return subprocess.run([str(SCRIPT), *argv], cwd=str(self.root),
+        return subprocess.run([*([sys.executable] if pc.IS_WINDOWS else []), str(SCRIPT), *argv], cwd=str(self.root),
                               env=self.child_env(state), capture_output=True,
                               text=True, timeout=5)
 
@@ -133,7 +171,7 @@ class WaitTests(unittest.TestCase):
 
     def test_missing_state_not_created_and_fails_fast(self):
         missing = self.root / 'absent' / 'state'
-        with mock.patch.object(wait.jobs.runner, 'STATE', missing):
+        with mock.patch.object(wait.runner, 'STATE', missing):
             started = time.monotonic()
             code, out, err = self.invoke(['--job-id', JID])
             self.assertLess(time.monotonic() - started, 1)
@@ -152,12 +190,12 @@ class WaitTests(unittest.TestCase):
         read.assert_not_called()
 
     def test_relative_state_rejected(self):
-        with mock.patch.object(wait.jobs.runner, 'STATE', Path('relative')):
+        with mock.patch.object(wait.runner, 'STATE', Path('relative')):
             with self.assertRaises(wait.WaitError):
                 wait.open_jobs_dir()
 
     def test_dotdot_state_rejected(self):
-        with mock.patch.object(wait.jobs.runner, 'STATE', self.root / '..' / 'elsewhere'):
+        with mock.patch.object(wait.runner, 'STATE', self.root / '..' / 'elsewhere'):
             with self.assertRaises(wait.WaitError):
                 wait.open_jobs_dir()
 
@@ -305,14 +343,14 @@ class WaitTests(unittest.TestCase):
     def test_deep_symlink_parent_rejected(self):
         self.receipt(status='done')
         link = self.root / 'linked-state'
-        link.symlink_to(self.state, target_is_directory=True)
-        with mock.patch.object(wait.jobs.runner, 'STATE', link):
+        link_directory(link, self.state)
+        with mock.patch.object(wait.runner, 'STATE', link):
             with self.assertRaises(wait.WaitError):
                 wait.open_jobs_dir()
         linked_jobs = self.root / 'other-state'
         linked_jobs.mkdir()
-        (linked_jobs / 'jobs').symlink_to(self.receipts, target_is_directory=True)
-        with mock.patch.object(wait.jobs.runner, 'STATE', linked_jobs):
+        link_directory(linked_jobs / 'jobs', self.receipts)
+        with mock.patch.object(wait.runner, 'STATE', linked_jobs):
             with self.assertRaises(wait.WaitError):
                 wait.open_jobs_dir()
 
@@ -327,9 +365,13 @@ class WaitTests(unittest.TestCase):
 
         def open_and_swap():
             fd = real_open()
-            self.state.rename(pinned)
-            self.state.symlink_to(outside, target_is_directory=True)
-            return fd
+            try:
+                self.state.rename(pinned)
+                link_directory(self.state, outside)
+                return fd
+            except BaseException:
+                fd.close()
+                raise
 
         def transition(seconds):
             (pinned / 'jobs' / original.name).write_text(
@@ -337,8 +379,13 @@ class WaitTests(unittest.TestCase):
 
         with mock.patch.object(wait, 'open_jobs_dir', side_effect=open_and_swap), \
                 mock.patch.object(wait.time, 'sleep', side_effect=transition):
-            result = wait.wait(self.args('--timeout-sec', '1'))
-        self.assertEqual(result['statuses'][JID], 'done')
+            if pc.IS_WINDOWS:
+                # Windows either denies the rename or rejects a replaced parent on lookup.
+                with self.assertRaises((wait.WaitError, PermissionError)):
+                    wait.wait(self.args('--timeout-sec', '1'))
+            else:
+                result = wait.wait(self.args('--timeout-sec', '1'))
+                self.assertEqual(result['statuses'][JID], 'done')
         self.assertEqual(json.loads((outside / 'jobs' / original.name).read_text())['status'], 'failed')
 
     def test_parent_swap_during_component_walk_cannot_redirect(self):
@@ -354,15 +401,55 @@ class WaitTests(unittest.TestCase):
             fd = real_open(path, flags, *args, **kwargs)
             if path == 'state' and kwargs.get('dir_fd') is not None and not swapped:
                 self.state.rename(self.root / 'pinned')
-                self.state.symlink_to(outside, target_is_directory=True)
+                link_directory(self.state, outside)
                 swapped.append(True)
             return fd
 
-        with mock.patch.object(wait.os, 'open', side_effect=open_and_swap):
-            self.assertEqual(self.status(), 'done')
+        if pc.IS_WINDOWS:
+            real_check = pc.is_reparse_point
+
+            def check_and_swap(path):
+                result = real_check(path)
+                # The walk expands short names. Swap after checking the leaf, before opening it.
+                if path.name == 'jobs' and not swapped:
+                    self.state.rename(self.root / 'pinned')
+                    link_directory(self.state, outside)
+                    swapped.append(True)
+                return result
+
+            with mock.patch.object(pc, 'is_reparse_point', side_effect=check_and_swap):
+                with self.assertRaises(wait.WaitError):
+                    self.status()
+        else:
+            with mock.patch.object(os, 'open', side_effect=open_and_swap):
+                self.assertEqual(self.status(), 'done')
         self.assertEqual(swapped, [True])
 
+    def test_windows_read_only_handles(self):
+        before = self.inventory(self.root)
+        with windows_snapshot(self.row(status='done')) as pin:
+            code, output, err = self.invoke(['--job-id', JID])
+            self.assertEqual((code, err), (0, ''))
+            self.assertEqual(json.loads(output)['statuses'], {JID: 'done'})
+            pin.assert_called_once_with(self.receipts)
+        self.assertEqual(self.inventory(self.root), before)
+
+    def test_windows_junction_refused_before_receipt_access(self):
+        state = Path('C:/Work/junction')
+        with mock.patch.object(wait.runner, 'STATE', state), mock.patch.object(pc, 'IS_WINDOWS', True), \
+                mock.patch.object(pc, '_long_path', side_effect=lambda p: p), \
+                mock.patch.object(pc, 'is_reparse_point', side_effect=lambda p: p.name == 'junction'), \
+                mock.patch.object(pc, '_create_file', side_effect=AssertionError):
+            self.assertEqual(self.invoke(['--job-id', JID]),
+                             (2, '', '{"ok":false,"error":"missing or unreadable job file"}\n'))
+
     def test_macos_top_level_tmp_symlink(self):
+        if pc.IS_WINDOWS:
+            self.receipt(status='done')
+            with mock.patch.object(pc, '_long_path', wraps=pc._long_path) as expand:
+                self.assertEqual(self.status(), 'done')
+            expand.assert_called_once()
+            return
         if not Path('/tmp').is_symlink():
             self.skipTest('OS has no top-level /tmp symlink')
         alias_target = Path(os.path.realpath('/tmp'))
@@ -371,49 +458,41 @@ class WaitTests(unittest.TestCase):
         except ValueError:
             self.skipTest('temporary directory is outside the /tmp alias target')
         self.receipt(status='done')
-        with mock.patch.object(wait.jobs.runner, 'STATE', Path('/tmp') / suffix):
+        with mock.patch.object(wait.runner, 'STATE', Path('/tmp') / suffix):
             self.assertEqual(self.status(), 'done')
 
     def test_only_first_component_is_resolved(self):
         self.receipt(status='done')
         realpath = os.path.realpath
-        with mock.patch.object(wait.os.path, 'realpath', wraps=realpath) as resolve:
+        with mock.patch.object(os.path, 'realpath', wraps=realpath) as resolve:
             self.assertEqual(self.status(), 'done')
-        resolve.assert_called_once_with('/' + self.state.parts[1])
+        if pc.IS_WINDOWS or self.state.parts[1] not in ('tmp', 'var', 'etc'):
+            resolve.assert_not_called()
+        else:
+            resolve.assert_called_once_with('/' + self.state.parts[1])
 
     def test_oversized_receipt_is_bounded_and_corrupt(self):
         path = self.receipts / (JID + '.json')
         path.write_bytes(b' ' * (wait.MAX_RECEIPT_BYTES + 100))
-        real_fdopen = os.fdopen
-        reads = []
-
-        class ObservedStream:
-            def __init__(self, stream):
-                self.stream = stream
-
-            def __enter__(self):
-                self.stream.__enter__()
-                return self
-
-            def __exit__(self, *args):
-                return self.stream.__exit__(*args)
-
-            def read(self, count):
-                reads.append(count)
-                return self.stream.read(count)
-
-        with mock.patch.object(wait.os, 'fdopen', side_effect=lambda *a, **kw:
-                               ObservedStream(real_fdopen(*a, **kw))):
-            self.assertEqual(self.status(), 'corrupt')
-        self.assertEqual(reads, [wait.MAX_RECEIPT_BYTES + 1])
+        with wait.open_jobs_dir() as directory, \
+                mock.patch.object(directory, 'read_regular_file', wraps=directory.read_regular_file) as read, \
+                mock.patch.object(os, 'fdopen', side_effect=AssertionError('unbounded read')), \
+                mock.patch.object(pc, '_read_windows', side_effect=AssertionError('unbounded read')):
+            self.assertEqual(wait.read_status(directory, JID), 'corrupt')
+        read.assert_called_once_with(path.name, max_bytes=wait.MAX_RECEIPT_BYTES)
 
     def test_receipt_symlink_directory_and_fifo_are_promptly_corrupt(self):
         target = self.root / 'secret.json'
         target.write_text(json.dumps(self.row(status='done')), encoding='utf-8')
-        for index, kind in enumerate(('symlink', 'directory', 'fifo')):
+        kinds = ('junction', 'directory') if pc.IS_WINDOWS else ('symlink', 'directory', 'fifo')
+        for index, kind in enumerate(kinds):
             job_id = format(index, '032x')
             path = self.receipts / (job_id + '.json')
-            if kind == 'symlink':
+            if kind == 'junction':
+                target_dir = self.root / 'target-dir'
+                target_dir.mkdir()
+                link_directory(path, target_dir)
+            elif kind == 'symlink':
                 path.symlink_to(target)
             elif kind == 'directory':
                 path.mkdir()
@@ -449,6 +528,14 @@ class WaitTests(unittest.TestCase):
                 self.assertEqual(sleep.call_args_list, [mock.call(0.02), mock.call(0.02)])
 
     def test_no_mutating_helpers_or_write_opens(self):
+        tree = ast.parse(SCRIPT.read_text(encoding='utf-8'))
+        forbidden = {'open', 'fdopen', 'mkdir', 'chmod', 'write_text', 'write_bytes', 'unlink', 'replace',
+                     'rename', 'remove', 'kill', 'killpg', 'lock_file', 'open_lock_file', 'ensure_private_dir',
+                     'private_dir', 'atomic_write_bytes', 'atomic', 'reconcile', 'locked', 'directory'}
+        for node in ast.walk(tree):
+            if isinstance(node, ast.Call):
+                self.assertNotIn(getattr(node.func, 'attr', getattr(node.func, 'id', '')), forbidden)
+
         self.receipt(status='done')
         real_open = os.open
         receipt_opens = []
@@ -469,15 +556,31 @@ class WaitTests(unittest.TestCase):
                 directory_opens.append(path)
             return real_open(path, flags, *args, **kwargs)
 
+        real_create = pc._create_file
+
+        def checked_create(path, access, **kwargs):
+            self.assertEqual(kwargs.get('disposition', pc._OPEN_EXISTING), pc._OPEN_EXISTING)
+            self.assertFalse(access & (pc._WRITE | pc._DELETE))
+            self.assertTrue(kwargs.get('flags', pc._NOFOLLOW) & pc._NOFOLLOW)
+            if str(path).endswith('.json'):
+                receipt_opens.append(Path(path).name)
+            else:
+                directory_opens.append(path)
+            return real_create(path, access, **kwargs)
+
         with contextlib.ExitStack() as stack:
             for name in ('directory', 'job_path', 'load', 'reconcile', 'update', 'locked', 'atomic'):
-                stack.enter_context(mock.patch.object(wait.jobs, name, side_effect=AssertionError(name)))
-            stack.enter_context(mock.patch.object(wait.jobs.runner, 'private_dir', side_effect=AssertionError))
+                stack.enter_context(mock.patch.object(wait.jobs, name, create=True, side_effect=AssertionError(name)))
+            stack.enter_context(mock.patch.object(wait.runner, 'private_dir', side_effect=AssertionError))
             for name in ('mkdir', 'chmod', 'fchmod', 'truncate', 'ftruncate', 'rename', 'replace', 'write'):
-                stack.enter_context(mock.patch.object(wait.os, name, side_effect=AssertionError(name)))
-            stack.enter_context(mock.patch.object(wait.jobs.fcntl, 'flock', side_effect=AssertionError))
+                stack.enter_context(mock.patch.object(os, name, create=True, side_effect=AssertionError(name)))
+            stack.enter_context(mock.patch.object(pc, 'lock_file', side_effect=AssertionError))
+            if pc.IS_WINDOWS:
+                stack.enter_context(mock.patch.object(pc, '_create_file', side_effect=checked_create))
+            else:
+                stack.enter_context(mock.patch.object(pc.fcntl, 'flock', side_effect=AssertionError))
             stack.enter_context(mock.patch('builtins.open', side_effect=AssertionError))
-            stack.enter_context(mock.patch.object(wait.os, 'open', side_effect=checked_open))
+            stack.enter_context(mock.patch.object(os, 'open', side_effect=checked_open))
             result = wait.wait(self.args())
         self.assertTrue(result['ok'])
         self.assertEqual(receipt_opens, [JID + '.json'])
@@ -520,9 +623,10 @@ class WaitTests(unittest.TestCase):
         self.assertEqual(json.loads(result.stdout)['statuses'], {JID: 'done'})
         self.assertEqual(self.inventory(REPO), before_repo)
         self.assertEqual(self.inventory(self.root), before_fixtures)
-        self.assertTrue(os.access(SCRIPT, os.X_OK))
-        self.assertEqual(stat.S_IMODE(SCRIPT.stat().st_mode) & stat.S_IXUSR, stat.S_IXUSR)
-        if (REPO / '.git').exists():
+        if not pc.IS_WINDOWS:
+            self.assertTrue(os.access(SCRIPT, os.X_OK))
+            self.assertEqual(stat.S_IMODE(SCRIPT.stat().st_mode) & stat.S_IXUSR, stat.S_IXUSR)
+        if (REPO / '.git').exists() and not pc.IS_WINDOWS:
             staged = subprocess.run(
                 ['git', 'ls-files', '--stage', '--', 'mcp/ai-bridge-mcp/wait.py'],
                 cwd=str(REPO), env=self.child_env(), capture_output=True,
@@ -532,17 +636,23 @@ class WaitTests(unittest.TestCase):
             metadata, path = entries[0].split('\t', 1)
             self.assertEqual(metadata.split()[0], '100755')
             self.assertEqual(path, 'mcp/ai-bridge-mcp/wait.py')
-        self.assertTrue(SCRIPT.read_bytes().startswith(b'#!/usr/bin/env python3\n'))
+        self.assertEqual(SCRIPT.read_bytes().splitlines()[0], b'#!/usr/bin/env python3')
 
     def test_subprocess_umask_077_copy_zero_mutation(self):
         self.receipt(status='done', prompt=SECRET)
-        previous_umask = os.umask(0o077)
+        previous_umask = None if pc.IS_WINDOWS else os.umask(0o077)
         try:
             copied = self.root / 'private-copy'
-            copied.mkdir()
-            for name in ('wait.py', 'jobs.py', 'runner.py', 'worktree.py'):
+            if pc.IS_WINDOWS:
+                pc.ensure_private_dir(copied)
+            else:
+                copied.mkdir()
+            for name in ('wait.py', 'jobs.py', 'runner.py', 'worktree.py', 'platform_compat.py'):
                 target = copied / name
                 target.write_bytes(SCRIPT.with_name(name).read_bytes())
+                if pc.IS_WINDOWS:
+                    pc.verify_owner(target, is_dir=False)
+                    continue
                 if name == 'wait.py':
                     target.chmod(0o700)
                 self.assertEqual(stat.S_IMODE(target.stat().st_mode),
@@ -550,10 +660,11 @@ class WaitTests(unittest.TestCase):
             before_repo = self.inventory(REPO)
             before_fixtures = self.inventory(self.root)
             result = subprocess.run(
-                [str(copied / 'wait.py'), '--job-id', JID], cwd=str(self.root),
+                [*([sys.executable] if pc.IS_WINDOWS else []), str(copied / 'wait.py'), '--job-id', JID], cwd=str(self.root),
                 env=self.child_env(), capture_output=True, text=True, timeout=5)
         finally:
-            os.umask(previous_umask)
+            if previous_umask is not None:
+                os.umask(previous_umask)
         self.assertEqual((result.returncode, result.stderr), (0, ''))
         self.assertEqual(len(result.stdout.splitlines()), 1)
         payload = json.loads(result.stdout)
@@ -590,6 +701,17 @@ class WaitTests(unittest.TestCase):
             "wait.jobs.worker_group_state=lambda row:'unknown'; "
             "wait.jobs.cli_group_state=lambda row:'unknown'; sys.exit(wait.main())"
         )
+        if pc.IS_WINDOWS:
+            # TerminateProcess bypasses Python handlers. Raise the CRT signal in the child.
+            for sig in (signal.SIGINT, signal.SIGTERM, signal.SIGBREAK):
+                code = ("import sys, signal; sys.dont_write_bytecode=True; "
+                        "sys.path.insert(0, sys.argv.pop(1)); import wait; "
+                        f"wait.jobs.worker_state=lambda row: signal.raise_signal({int(sig)}); "
+                        "sys.exit(wait.main())")
+                result = subprocess.run([sys.executable, '-c', code, str(SCRIPT.parent), '--job-id', JID],
+                                        cwd=self.root, env=self.child_env(), capture_output=True, timeout=5)
+                self.assertEqual((result.returncode, result.stdout, result.stderr), (128 + sig, b'', b''))
+            return
         for signum in (signal.SIGINT, signal.SIGTERM):
             with self.subTest(signum=signum):
                 process = subprocess.Popen(
@@ -609,6 +731,15 @@ class WaitTests(unittest.TestCase):
                         process.kill()
                     process.communicate(timeout=4)
 
+    def assert_closed(self, opened):
+        self.assertTrue(opened)
+        for directory, fd in opened:
+            self.assertIsNone(directory.fd)
+            self.assertIsNone(directory.handle)
+            if fd is not None:
+                with self.assertRaises(OSError):
+                    os.fstat(fd)
+
     def test_pinned_fd_closed_and_signal_handlers_restored(self):
         self.receipt(status='done')
         opened = []
@@ -616,15 +747,14 @@ class WaitTests(unittest.TestCase):
 
         def record_open():
             fd = real_open()
-            opened.append(fd)
+            opened.append((fd, fd.fd))
             return fd
 
-        previous = {sig: signal.getsignal(sig) for sig in (signal.SIGINT, signal.SIGTERM)}
+        previous = {sig: signal.getsignal(sig) for sig in
+                    (signal.SIGINT, signal.SIGTERM, getattr(signal, 'SIGBREAK', None)) if sig is not None}
         with mock.patch.object(wait, 'open_jobs_dir', side_effect=record_open):
             self.assertEqual(self.invoke(['--job-id', JID])[0], 0)
-        for fd in opened:
-            with self.assertRaises(OSError):
-                os.fstat(fd)
+        self.assert_closed(opened)
         for sig, handler in previous.items():
             self.assertEqual(signal.getsignal(sig), handler)
 
@@ -636,7 +766,7 @@ class WaitTests(unittest.TestCase):
 
             def record_open():
                 fd = real_open()
-                opened.append(fd)
+                opened.append((fd, fd.fd))
                 return fd
 
             with self.subTest(failure=failure), \
@@ -648,9 +778,7 @@ class WaitTests(unittest.TestCase):
                     with mock.patch.object(wait, 'read_status', side_effect=wait._Interrupted(signal.SIGTERM)):
                         with self.assertRaises(wait._Interrupted):
                             wait.wait(self.args())
-            for fd in opened:
-                with self.assertRaises(OSError):
-                    os.fstat(fd)
+            self.assert_closed(opened)
 
 
 if __name__ == '__main__':

@@ -6,11 +6,13 @@ Supported engines:
   Tier 2 (opt-in / profile-gated): opencode, deepseek (DeepSeek Harness)
 
 Logs contain safe metadata only—never prompts, raw CLI output, or environment dumps.
-Zero third-party dependencies (Python 3.9+ standard library only; POSIX only).
+Zero third-party dependencies (Python 3.9+ standard library only).
 """
 import codecs
+import errno
 import functools
 import hashlib
+import inspect
 import json
 import os
 from pathlib import Path
@@ -25,8 +27,10 @@ import threading
 import time
 import uuid
 
+import platform_compat as pc
+
 HOME = Path.home()
-STATE = Path(os.environ.get('AI_BRIDGE_STATE_DIR', str(HOME / '.local/state/ai-bridge-mcp')))
+STATE = pc.default_state_dir()
 MAX_OUTPUT = 4 * 1024 * 1024
 EFFORTS = ('low', 'medium', 'high', 'xhigh')
 MODEL_PATTERN = re.compile(r'[A-Za-z0-9][A-Za-z0-9._/:#-]{0,127}\Z')
@@ -109,11 +113,10 @@ def require_full_access(engine, write=True):
 
 def _sanitize_path(raw):
     """Keep only non-empty absolute directories to prevent relative/cwd binary hijacking."""
-    return os.pathsep.join(entry for entry in str(raw).split(os.pathsep) if entry and os.path.isabs(entry))
+    return os.pathsep.join(entry for entry in str(raw).split(os.pathsep) if entry and pc.is_abs_path(entry))
 
 
 def default_path():
-    fallback = str(HOME / '.local/bin') + ':/usr/local/bin:/usr/bin:/bin:/usr/sbin:/sbin'
     custom = os.environ.get('AI_BRIDGE_PATH')
     if custom:
         cleaned = _sanitize_path(custom)
@@ -122,7 +125,7 @@ def default_path():
         return cleaned
     current = os.environ.get('PATH', '')
     cleaned = _sanitize_path(current)
-    return cleaned or fallback
+    return cleaned or pc.default_system_path(HOME)
 
 
 def resolve_binary(engine):
@@ -130,13 +133,14 @@ def resolve_binary(engine):
         raise BridgeError('unknown engine')
     override = os.environ.get('AI_BRIDGE_' + engine.upper() + '_BIN')
     if override:
-        path = Path(override).expanduser()
-        if not path.is_file() or not os.access(str(path), os.X_OK):
+        path = str(Path(override).expanduser())
+        found = pc.find_executable(path, '') if pc.is_abs_path(path) else None
+        if not found:
             raise BridgeError('configured ' + engine + ' binary is not executable')
-        return str(path.resolve())
+        return found if pc.IS_WINDOWS else str(Path(found).resolve())
     search_path = default_path()
     for candidate in DEFAULT_BINARIES[engine]:
-        found = shutil.which(candidate, path=search_path)
+        found = pc.find_executable(candidate, search_path)
         if found:
             return found
     names = ' / '.join(DEFAULT_BINARIES[engine])
@@ -204,55 +208,37 @@ def depth():
     return int(value)
 
 
-def _check_owned_dir(path):
-    st = os.lstat(str(path))
-    if stat.S_ISLNK(st.st_mode) or not stat.S_ISDIR(st.st_mode):
-        raise BridgeError('private directory must be a real directory, not a symlink')
-    if st.st_uid != os.getuid():
-        raise BridgeError('private directory must be owned by current user')
-    if st.st_mode & 0o077:
-        os.chmod(str(path), 0o700)
-        st = os.lstat(str(path))
-        if st.st_mode & 0o077:
-            raise BridgeError('private directory permissions must be 0700')
-
-
 def private_dir(path):
-    """Create and verify a UID-owned 0700 directory with no symlink traversal in created suffix."""
+    """Delegate creation and ownership checks, preserving public bridge errors."""
     path = Path(path)
-    if not path.is_absolute():
+    if not pc.is_abs_path(path):
         raise BridgeError('private directory must be absolute')
-    # Reject symlinks anywhere along the target path once inside existing parents that match user/state trees.
-    cur = Path(path.anchor)
-    for part in path.parts[1:]:
-        cur = cur / part
-        if os.path.lexists(str(cur)):
-            st = os.lstat(str(cur))
-            if stat.S_ISLNK(st.st_mode):
-                # Allow OS-level system symlinks (e.g. /var -> /private/var, /tmp -> /private/tmp)
-                # only for top-level system directories; forbid user-level symlink redirections.
-                if len(cur.parts) > 2:
-                    raise BridgeError('symlink component refused in private directory path')
-                cur = Path(os.path.realpath(str(cur)))
-        else:
-            try:
-                os.mkdir(str(cur), 0o700)
-            except FileExistsError:
-                st = os.lstat(str(cur))
-                if stat.S_ISLNK(st.st_mode):
-                    raise BridgeError('symlink component refused in private directory path')
-    _check_owned_dir(cur)
-    return cur
+    try:
+        return pc.ensure_private_dir(path)
+    except (OSError, ValueError) as exc:
+        if isinstance(exc, NotADirectoryError) or getattr(exc, 'errno', None) == errno.ELOOP:
+            # Diagnose the first refused component without looking through it.
+            for part in (*reversed(path.parents), path):
+                if len(part.parts) > 2 and part.is_symlink():
+                    raise BridgeError('symlink component refused in private directory path') from None
+            raise BridgeError('private directory must be a real directory, not a symlink') from None
+        if str(exc) == 'unexpected directory owner':
+            raise BridgeError('private directory must be owned by current user') from None
+        if str(exc) == 'unsafe owner or permissions':
+            raise BridgeError('private directory permissions must be 0700') from None
+        raise BridgeError('cannot create or verify private directory') from None
 
 
 def _resolve_top_os_alias(path):
     """Resolve only a top-level OS symlink (e.g. /tmp -> /private/tmp); never follow deeper links."""
     path = Path(path)
-    if not path.is_absolute() or '..' in path.parts:
+    if not pc.is_abs_path(path) or '..' in path.parts:
         raise BridgeError('state directory must be absolute')
     parts = path.parts[1:]
     if not parts:
         raise BridgeError('state directory must not be root')
+    if pc.IS_WINDOWS:
+        return path
     top = Path(path.anchor) / parts[0]
     try:
         if stat.S_ISLNK(os.lstat(str(top)).st_mode):
@@ -266,8 +252,16 @@ def _open_progress_dir(job_id=None):
     """Pin the private STATE/progress[/job] directory without following user-level links."""
     if job_id is not None and (not isinstance(job_id, str) or not re.fullmatch(r'[a-f0-9]{32}', job_id)):
         raise BridgeError('invalid job_id')
-    flags = os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW | os.O_CLOEXEC
     state = _resolve_top_os_alias(STATE)
+    if pc.IS_WINDOWS:
+        progress = state / 'progress'
+        # The Windows branch returns a PinnedDir. POSIX cleanup still owns a raw fd.
+        with pc.open_pinned_dir(state, verify_owner_check=True):
+            if job_id is None:
+                return pc.open_pinned_dir(progress, verify_owner_check=True)
+            with pc.open_pinned_dir(progress, verify_owner_check=True):
+                return pc.open_pinned_dir(progress / job_id, verify_owner_check=True)
+    flags = os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW | os.O_CLOEXEC
     fd = os.open('/', flags)
     components = (*state.parts[1:], 'progress', *((job_id,) if job_id is not None else ()))
     try:
@@ -289,16 +283,21 @@ def read_progress_file(job_id):
     """Read only the bounded regular progress.json in a pinned private job directory."""
     try:
         dfd = _open_progress_dir(job_id)
-        try:
-            fd = os.open('progress.json', os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK | os.O_CLOEXEC,
-                         dir_fd=dfd)
-        finally:
-            os.close(dfd)
-        with os.fdopen(fd, 'rb') as stream:
-            st = os.fstat(stream.fileno())
-            if not stat.S_ISREG(st.st_mode) or st.st_uid != os.getuid():
-                return {}
-            raw = stream.read(4097)
+        if pc.IS_WINDOWS:
+            with dfd:
+                pc.verify_owner(STATE / 'progress' / job_id / 'progress.json', is_dir=False)
+                raw = dfd.read_regular_file('progress.json', max_bytes=4096)
+        else:
+            try:
+                fd = os.open('progress.json', os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK | os.O_CLOEXEC,
+                             dir_fd=dfd)
+            finally:
+                os.close(dfd)
+            with os.fdopen(fd, 'rb') as stream:
+                st = os.fstat(stream.fileno())
+                if not stat.S_ISREG(st.st_mode) or st.st_uid != os.getuid():
+                    return {}
+                raw = stream.read(4097)
         if len(raw) > 4096:
             return {}
         data = json.loads(raw)
@@ -321,7 +320,7 @@ def _validated_progress_dir():
     if not raw:
         return None
     raw_path = Path(raw)
-    if not raw_path.is_absolute() or str(raw_path) != raw or '..' in raw_path.parts:
+    if not pc.is_abs_path(raw) or str(raw_path) != raw or '..' in raw_path.parts:
         return None
     try:
         path = _resolve_top_os_alias(raw_path)
@@ -333,6 +332,13 @@ def _validated_progress_dir():
         return None
     try:
         fd = _open_progress_dir(path.parent.name)
+        if pc.IS_WINDOWS:
+            with fd:
+                try:
+                    pc.verify_owner(path, is_dir=False)
+                except FileNotFoundError:
+                    pass
+                return path.parent
         try:
             # Refuse even a symlink at the leaf; a missing receipt is normal at launch.
             try:
@@ -345,22 +351,31 @@ def _validated_progress_dir():
         finally:
             os.close(fd)
         return path.parent
-    except (OSError, BridgeError):
+    except (OSError, ValueError):
         return None
 
 
 def metadata(kind, data):
     directory = private_dir(STATE / 'logs')
     path = directory / (time.strftime('%Y%m%dT%H%M%S') + '-' + kind + '-' + uuid.uuid4().hex + '.json')
-    fd = os.open(str(path), os.O_WRONLY | os.O_CREAT | os.O_EXCL | os.O_NOFOLLOW, 0o600)
-    with os.fdopen(fd, 'w') as f:
+    flags = os.O_WRONLY | os.O_CREAT | os.O_EXCL
+    if not pc.IS_WINDOWS:
+        flags |= os.O_NOFOLLOW
+    fd = os.open(str(path), flags, 0o600)
+    with os.fdopen(fd, 'w', encoding='utf-8' if pc.IS_WINDOWS else None) as f:
         json.dump(data, f, ensure_ascii=False, indent=2)
     return str(path)
 
 
 def cwd_path(value):
-    if not isinstance(value, str) or not os.path.isabs(value) or '\x00' in value:
+    if not isinstance(value, str) or not pc.is_abs_path(value) or '\x00' in value:
         raise BridgeError('cwd/repo_path must be an absolute directory path')
+    if pc.IS_WINDOWS:
+        try:
+            with pc.open_pinned_dir(Path(value)):
+                return str(Path(value).resolve(strict=True))
+        except (OSError, ValueError):
+            raise BridgeError('cwd/repo_path does not exist') from None
     path = Path(value).resolve()
     if not path.is_dir():
         raise BridgeError('cwd/repo_path does not exist')
@@ -375,6 +390,8 @@ def timeout_value(value, maximum):
 
 def _pgroup_live_members(pgid):
     """Return live non-zombie UID-owned PIDs in process group pgid, or None if ps fails."""
+    if pc.IS_WINDOWS:
+        return None
     ps = shutil.which('ps') or '/bin/ps'
     try:
         out = subprocess.run([ps, '-A', '-o', 'pid=,pgid=,uid=,stat='],
@@ -398,6 +415,8 @@ def _pgroup_live_members(pgid):
 
 def _pgroup_gone(proc):
     """Return True ONLY when the entire process group is confirmed to have zero live members."""
+    if pc.IS_WINDOWS:
+        return False
     proc.poll()
     try:
         os.killpg(proc.pid, 0)
@@ -411,6 +430,8 @@ def _pgroup_gone(proc):
 
 def _signal_pgroup(pgid, sig):
     """Signal process group pgid; on EPERM fall back to per-PID signaling only for verified UID members."""
+    if pc.IS_WINDOWS:
+        return False
     try:
         os.killpg(pgid, sig)
         return True
@@ -433,8 +454,16 @@ def _signal_pgroup(pgid, sig):
         return ok
 
 
-def stop_group(proc, grace=3):
+def stop_group(proc, grace=3, *, job_handle=None, identity=None):
     """Settle the entire process group; raise BridgeError if live members remain or cannot be verified."""
+    if pc.IS_WINDOWS:
+        if not job_handle or pc.settle_process_tree(
+                proc.pid, job_handle=job_handle, expected_identity=identity, grace_sec=grace) != 'dead':
+            # Only the handle created for this launch is authority to force termination.
+            if job_handle:
+                pc.terminate_job_object(job_handle)
+            raise BridgeError('failed to settle subprocess group')
+        return
     _signal_pgroup(proc.pid, signal.SIGTERM)
     deadline = time.monotonic() + grace
     while time.monotonic() < deadline:
@@ -453,61 +482,94 @@ def stop_group(proc, grace=3):
         raise BridgeError('failed to settle subprocess group')
 
 
-def _execute(argv, cwd, timeout, env, stdin='', cancel=None, progress=None, on_spawn=None):
+def _execute(argv, cwd, timeout, env, stdin='', cancel=None, progress=None, on_spawn=None, job_name=None):
     """Internal seam for tests; public callers execute only validated engine binaries."""
     if cancel is not None and cancel.is_set():
         return dict(ok=False, exit_code=None, timed_out=False, error='request cancelled'), {'stdout': '', 'stderr': ''}
     if timeout <= 0:
         return dict(ok=False, exit_code=None, timed_out=True, error='timed out before execution'), {'stdout': '', 'stderr': ''}
     start = time.monotonic()
-    proc = subprocess.Popen(argv, cwd=cwd, env=env, stdin=subprocess.PIPE,
-                            stdout=subprocess.PIPE, stderr=subprocess.PIPE, start_new_session=True)
-    if on_spawn:
+    proc, job_handle = pc.spawn_isolated_popen(
+        argv, cwd=cwd, env=env, stdin=subprocess.PIPE, stdout=subprocess.PIPE,
+        stderr=subprocess.PIPE, job_name=job_name)
+    pipes_started = False
+    try:
+        identity = pc.process_identity(proc.pid)[1] if pc.IS_WINDOWS else None
+        if on_spawn:
+            _notify_spawn(on_spawn, proc.pid, identity)
+        stop = (functools.partial(stop_group, job_handle=job_handle, identity=identity)
+                if pc.IS_WINDOWS else stop_group)
+        pipes_started = True
+        return _communicate(proc, stop, start, timeout, stdin, cancel, progress)
+    except BaseException:
+        if job_handle is not None:
+            pc.terminate_job_object(job_handle)
+        raise
+    finally:
+        if job_handle is not None:
+            pc.close_handle(job_handle)
+            if not pipes_started:
+                for pipe in (proc.stdin, proc.stdout, proc.stderr):
+                    pipe.close()
+
+
+def _notify_spawn(callback, pid, identity):
+    """Windows observers may accept (pid, identity). Keep legacy pid-only callbacks."""
+    args = (pid,)
+    if pc.IS_WINDOWS:
         try:
-            on_spawn(proc.pid)
-        except Exception:
+            inspect.signature(callback).bind(pid, identity)
+        except (TypeError, ValueError):
             pass
+        else:
+            args = (pid, identity)
+    try:
+        callback(*args)
+    except Exception:
+        pass
+
+
+def _communicate(proc, stop, start, timeout, stdin, cancel, progress):
     chunks = {'stdout': bytearray(), 'stderr': bytearray()}
     overflow = threading.Event()
 
     def drain(stream, name):
-        while True:
-            data = stream.read1(65536)
-            if not data:
-                break
-            if progress and name == 'stdout':
-                progress(data)
-                continue
-            room = MAX_OUTPUT - len(chunks[name])
-            chunks[name].extend(data[:max(room, 0)])
-            if len(data) > room:
-                overflow.set()
-        stream.close()
+        with stream:
+            while True:
+                data = stream.read1(65536)
+                if not data:
+                    break
+                if progress and name == 'stdout':
+                    progress(data)
+                    continue
+                room = MAX_OUTPUT - len(chunks[name])
+                chunks[name].extend(data[:max(room, 0)])
+                if len(data) > room:
+                    overflow.set()
 
     def feed():
         try:
-            if stdin:
-                proc.stdin.write(stdin.encode('utf-8'))
-                proc.stdin.flush()
+            with proc.stdin:
+                if stdin:
+                    proc.stdin.write(stdin.encode('utf-8'))
+                    proc.stdin.flush()
         except (BrokenPipeError, OSError):
             pass
-        finally:
-            proc.stdin.close()
 
     threads = [threading.Thread(target=drain, args=(proc.stdout, 'stdout'), daemon=True),
                threading.Thread(target=drain, args=(proc.stderr, 'stderr'), daemon=True),
                threading.Thread(target=feed, daemon=True)]
-    for thread in threads:
-        thread.start()
     timed_out = cancelled = settled = False
     settle_error = None
     try:
+        for thread in threads:
+            thread.start()
         while proc.poll() is None:
             timed_out = time.monotonic() - start >= timeout
             cancelled = bool(cancel and cancel.is_set())
             if timed_out or cancelled or overflow.is_set():
                 try:
-                    stop_group(proc)
+                    stop(proc)
                 except BridgeError as exc:
                     settle_error = str(exc)
                 settled = True
@@ -520,11 +582,14 @@ def _execute(argv, cwd, timeout, env, stdin='', cancel=None, progress=None, on_s
     finally:
         if not settled:
             try:
-                stop_group(proc)
+                stop(proc)
             except BridgeError as exc:
                 settle_error = settle_error or str(exc)
-        for thread in threads:
-            thread.join(4)
+        for thread, stream in zip(threads, (proc.stdout, proc.stderr, proc.stdin)):
+            if thread.ident is not None:
+                thread.join(4)
+            else:
+                stream.close()
     result = {'ok': (proc.returncode == 0 and not timed_out and not cancelled
                      and not overflow.is_set() and not settle_error),
               'exit_code': proc.returncode, 'timed_out': timed_out,
@@ -546,20 +611,20 @@ def check_required_process():
         return
     if required.startswith('-') or not SAFE_TOKEN.fullmatch(required):
         raise BridgeError('invalid AI_BRIDGE_REQUIRED_PROCESS name')
-    pgrep = shutil.which('pgrep') or '/usr/bin/pgrep'
-    escaped = re.sub(r'([.^$*+?{}\[\]\\|()])', r'\\\1', required)
-    if subprocess.run([pgrep, '-x', '--', escaped], stdout=subprocess.DEVNULL,
-                      stderr=subprocess.DEVNULL).returncode:
+    if not pc.process_name_running(required):
         raise BridgeError('required background process not running: ' + required)
 
 
 def minimal_env(next_depth, engine=None, extra=None):
     env = {'HOME': str(HOME), 'PATH': default_path(), 'LANG': os.environ.get('LANG', 'en_US.UTF-8'),
            'TERM': 'dumb', 'AI_BRIDGE_DEPTH': str(next_depth)}
-    for key in ('HTTP_PROXY', 'HTTPS_PROXY', 'ALL_PROXY', 'NO_PROXY',
-                'http_proxy', 'https_proxy', 'all_proxy', 'no_proxy'):
-        if key in os.environ:
-            env[key] = os.environ[key]
+    if pc.IS_WINDOWS:
+        env.update(pc.windows_essential_env())
+    else:
+        for key in ('HTTP_PROXY', 'HTTPS_PROXY', 'ALL_PROXY', 'NO_PROXY',
+                    'http_proxy', 'https_proxy', 'all_proxy', 'no_proxy'):
+            if key in os.environ:
+                env[key] = os.environ[key]
     if engine in ENGINE_ENV_ALLOWLIST:
         for key in ENGINE_ENV_ALLOWLIST[engine]:
             if key in os.environ:
@@ -575,18 +640,34 @@ def minimal_env(next_depth, engine=None, extra=None):
     return env
 
 
-def run_cli(engine, args, cwd, timeout, stdin='', cancel=None, progress=None, extra_env=None, on_spawn=None):
+def _spawn_kwargs(on_spawn, job_name):
+    kw = {}
+    if on_spawn is not None:
+        kw['on_spawn'] = on_spawn
+    if job_name is not None:
+        kw['job_name'] = job_name
+    return kw
+
+
+def run_cli(engine, args, cwd, timeout, stdin='', cancel=None, progress=None, extra_env=None,
+            on_spawn=None, job_name=None, *, stdin_text=None):
     current_depth = depth()
     binary = resolve_binary(engine)
     cwd = cwd_path(cwd)
     check_required_process()
     env = minimal_env(current_depth + 1, engine=engine, extra=extra_env)
-    kw = {}
+    kw = _spawn_kwargs(on_spawn, job_name)
     if progress:
         kw['progress'] = progress
-    if on_spawn:
-        kw['on_spawn'] = on_spawn
-    result, output = _execute([binary] + args, cwd, timeout, env, stdin, cancel, **kw)
+    if stdin_text is not None:
+        stdin = stdin_text
+    try:
+        result, output = _execute([binary] + args, cwd, timeout, env, stdin, cancel, **kw)
+    except ValueError as exc:
+        if not pc.IS_WINDOWS or 'Windows batch' not in str(exc):
+            raise
+        raise BridgeError(engine + ' Windows batch wrapper (.cmd/.bat) rejected an argument; '
+                          'use a native .exe for multiline prompts or special characters') from None
     result['log_path'] = metadata(engine, dict(result, engine=engine,
         stdout_bytes=len(output['stdout'].encode()), stderr_bytes=len(output['stderr'].encode())))
     return result, output
@@ -2041,7 +2122,7 @@ def _stdout_has_terminal_failure(raw, prompt=None, *, prompt_seqs=None, allow_un
 
 
 def codex_exec(prompt, cwd, timeout, model=None, reasoning_effort=None, write=False,
-               cancel=None, progress=None, on_spawn=None, full_access=False):
+               cancel=None, progress=None, on_spawn=None, full_access=False, job_name=None):
     depth()
     if full_access:
         require_full_access('codex', write)
@@ -2067,11 +2148,9 @@ def codex_exec(prompt, cwd, timeout, model=None, reasoning_effort=None, write=Fa
             args += ['--json']
         args += codex_options(model, effort)
         args += ['-']
-        kw = {}
+        kw = _spawn_kwargs(on_spawn, job_name)
         if progress is not None:
             kw['progress'] = observer if observer is not None else progress
-        if on_spawn:
-            kw['on_spawn'] = on_spawn
         if full_access:
             kw['extra_env'] = full_access_env_extra()
         result, output = run_cli('codex', args, cwd, timeout, prompt, cancel, **kw)
@@ -2099,7 +2178,7 @@ def codex_exec(prompt, cwd, timeout, model=None, reasoning_effort=None, write=Fa
         os.unlink(output_path)
 
 
-def codex_review_exec(cwd, timeout, target, value=None, model=None, reasoning_effort=None, cancel=None, on_spawn=None):
+def codex_review_exec(cwd, timeout, target, value=None, model=None, reasoning_effort=None, cancel=None, on_spawn=None, job_name=None):
     """Run native `codex exec ... review` with full config/rules/sandbox isolation."""
     depth()
     model, effort = selection('codex', model, reasoning_effort)
@@ -2111,7 +2190,7 @@ def codex_review_exec(cwd, timeout, target, value=None, model=None, reasoning_ef
                 '-o', output_path, '-c', 'approval_policy="never"']
         args += codex_options(model, effort)
         args += ['review', '--' + target] + ([value] if value else [])
-        kw = {'on_spawn': on_spawn} if on_spawn is not None else {}
+        kw = _spawn_kwargs(on_spawn, job_name)
         result, output = run_cli('codex', args, cwd, timeout, cancel=cancel, **kw)
         with open(output_path, 'rb') as f:
             review_bytes = f.read(MAX_OUTPUT + 1)
@@ -2135,12 +2214,47 @@ def codex_review_exec(cwd, timeout, target, value=None, model=None, reasoning_ef
         os.unlink(output_path)
 
 
-def agy_exec(prompt, cwd, timeout, model=None, effort=None, write=False, cancel=None, on_spawn=None):
+def _run_with_settings(engine, args, cwd, timeout, **kw):
+    """Keep JSON quotes out of Windows wrapper arguments and close the file before spawn."""
+    if not pc.IS_WINDOWS:
+        return run_cli(engine, args, cwd, timeout, **kw)
+    index = args.index('--settings') + 1
+    directory = private_dir(STATE / 'runtime')
+    fd, path = tempfile.mkstemp(prefix=engine + '-settings-', suffix='.json', dir=directory)
+    try:
+        with os.fdopen(fd, 'w', encoding='utf-8') as stream:
+            stream.write(args[index])
+        args[index] = path
+        return run_cli(engine, args, cwd, timeout, **kw)
+    finally:
+        Path(path).unlink(missing_ok=True)
+
+
+def _agy_stream_result(raw):
+    for line in reversed(_split_ndjson_lines(raw)):
+        if not line.strip():
+            continue
+        try:
+            obj = json.loads(line)
+        except (ValueError, RecursionError):
+            continue
+        if isinstance(obj, dict) and obj.get('event') == 'result' and isinstance(obj.get('result'), dict):
+            return obj['result']
+    # Only accept a legacy response if it occupies the entire output.
+    obj = json.loads(raw)
+    if isinstance(obj, dict) and 'event' not in obj:
+        return obj
+    raise ValueError('missing AGY result event')
+
+
+def agy_exec(prompt, cwd, timeout, model=None, effort=None, write=False, cancel=None, on_spawn=None, job_name=None):
     depth()
     requested_model = model if model is not None else os.environ.get('AI_BRIDGE_AGY_MODEL', DEFAULT_MODELS['agy'])
     model, effort = selection('agy', model, effort)
-    args = ['--mode', 'accept-edits' if write else 'plan', '--output-format', 'json',
-            '--disable-slash-commands', '--log-file', '/dev/null', '--sandbox']
+    formats = (['--input-format', 'stream-json', '--output-format', 'stream-json']
+               if pc.IS_WINDOWS else ['--output-format', 'json'])
+    args = ['--mode', 'accept-edits' if write else 'plan'] + formats + [
+        '--disable-slash-commands', '--log-file', pc.DEVNULL_PATH, '--sandbox']
     deny = ['mcp(*)', 'execute_url(*)', 'read_url(*)']
     if not write:
         deny += ['write_file(*)', 'command(*)']
@@ -2148,14 +2262,20 @@ def agy_exec(prompt, cwd, timeout, model=None, effort=None, write=False, cancel=
                 'permissions': {'deny': deny}, 'allowNonWorkspaceAccess': False,
                 'enableTerminalSandbox': True,
                 'toolPermission': 'proceed-in-sandbox'}
-    args += ['--settings', json.dumps(settings)] + model_flag('--model', model) + ['--effort', effort, '-p=' + prompt]
-    kw = {'on_spawn': on_spawn} if on_spawn else {}
-    result, output = run_cli('agy', args, cwd, timeout, cancel=cancel, **kw)
+    args += ['--settings', json.dumps(settings, separators=(',', ':'))]
+    args += model_flag('--model', model) + ['--effort', effort]
+    kw = _spawn_kwargs(on_spawn, job_name)
+    if pc.IS_WINDOWS:
+        args.append('-p=')
+        kw['stdin_text'] = json.dumps({'event': 'user', 'message': {'content': prompt}}, ensure_ascii=False) + '\n'
+    else:
+        args.append('-p=' + prompt)
+    result, output = _run_with_settings('agy', args, cwd, timeout, cancel=cancel, **kw)
     result.update(model=model, effort=effort)
     if requested_model != model:
         result['requested_model'] = requested_model
     try:
-        value = json.loads(output['stdout'])
+        value = _agy_stream_result(output['stdout']) if pc.IS_WINDOWS else json.loads(output['stdout'])
         answer = value.get('response', value.get('result', value.get('answer', '')))
         if isinstance(answer, dict):
             answer = answer.get('text', json.dumps(answer, ensure_ascii=False))
@@ -2173,7 +2293,7 @@ def agy_exec(prompt, cwd, timeout, model=None, effort=None, write=False, cancel=
 
 
 def claude_exec(prompt, cwd, timeout, model=None, effort=None, write=False, cancel=None, on_spawn=None,
-                full_access=False):
+                full_access=False, job_name=None):
     """Run Claude Code with inherited MCPs, hooks, plugins, and user settings sealed off."""
     depth()
     if full_access:
@@ -2184,12 +2304,12 @@ def claude_exec(prompt, cwd, timeout, model=None, effort=None, write=False, canc
             '--permission-prompts', 'none'] + model_flag('--model', model) + ['--effort', effort]
     if full_access:
         # Operator opted into no-sandbox landing: hooks/user settings stay sealed, permissions bypassed.
-        args += ['--setting-sources', '', '--settings', json.dumps({'disableAllHooks': True}),
+        args += ['--setting-sources', '', '--settings', json.dumps({'disableAllHooks': True}, separators=(',', ':')),
                  '--tools', 'Read,Edit,Write,Glob,Grep,Bash', '--permission-mode', 'bypassPermissions']
     elif not write:
         # --restricted strips command/code/web tools, ignores user/project/local settings,
         # and confines file tools to cwd; --settings additionally disables all hooks.
-        args += ['--restricted', '--settings', json.dumps({'disableAllHooks': True}),
+        args += ['--restricted', '--settings', json.dumps({'disableAllHooks': True}, separators=(',', ':')),
                  '--tools', 'Read,Glob,Grep', '--permission-mode', 'dontAsk']
     else:
         settings = {'disableAllHooks': True,
@@ -2197,16 +2317,16 @@ def claude_exec(prompt, cwd, timeout, model=None, effort=None, write=False, canc
                                 'failIfUnavailable': True,
                                 'allowUnsandboxedCommands': False,
                                 'autoAllowBashIfSandboxed': True}}
-        args += ['--setting-sources', '', '--settings', json.dumps(settings),
+        args += ['--setting-sources', '', '--settings', json.dumps(settings, separators=(',', ':')),
                  '--tools', 'Read,Edit,Write,Glob,Grep,Bash', '--permission-mode', 'acceptEdits']
     if write and not full_access:
         pdir = _validated_progress_dir()
         if pdir is not None:
             args += ['--add-dir', str(pdir)]
-    kw = {'on_spawn': on_spawn} if on_spawn else {}
+    kw = _spawn_kwargs(on_spawn, job_name)
     if full_access:
         kw['extra_env'] = full_access_env_extra()
-    result, output = run_cli('claude', args, cwd, timeout, stdin=prompt, cancel=cancel, **kw)
+    result, output = _run_with_settings('claude', args, cwd, timeout, stdin=prompt, cancel=cancel, **kw)
     result.update(model=model, effort=effort)
     try:
         value = json.loads(output['stdout'])
@@ -2259,7 +2379,7 @@ def _parse_opencode_output(raw):
     return ''.join(texts).strip(), None
 
 
-def opencode_exec(prompt, cwd, timeout, model=None, effort=None, write=False, cancel=None, on_spawn=None):
+def opencode_exec(prompt, cwd, timeout, model=None, effort=None, write=False, cancel=None, on_spawn=None, job_name=None):
     """Run OpenCode with explicit opt-in gates and inline OPENCODE_CONFIG_CONTENT policy.
 
     Because OpenCode merges user/project agent configs and MCP declarations with last-match-wins
@@ -2295,7 +2415,7 @@ def opencode_exec(prompt, cwd, timeout, model=None, effort=None, write=False, ca
             'agent': {'plan': {'permission': ro_perms}, 'build': {'permission': ro_perms}},
             'mcp': {},
         }
-        args = ['--agent', 'plan', '--format', 'json', '--model', effective_model, prompt]
+        args = ['--agent', 'plan', '--format', 'json', '--model', effective_model]
     else:
         config = {
             'permission': {
@@ -2305,12 +2425,15 @@ def opencode_exec(prompt, cwd, timeout, model=None, effort=None, write=False, ca
             },
             'mcp': {},
         }
-        args = ['--format', 'json', '--auto', '--model', effective_model, prompt]
+        args = ['--format', 'json', '--auto', '--model', effective_model]
     standalone = [] if os.environ.get('AI_BRIDGE_OPENCODE_OMIT_STANDALONE') == '1' else ['--standalone']
     args = ['run'] + standalone + args
-    kw = {'on_spawn': on_spawn} if on_spawn else {}
-    result, output = run_cli('opencode', args, cwd, timeout, cancel=cancel,
-                             extra_env={'OPENCODE_CONFIG_CONTENT': json.dumps(config)}, **kw)
+    kw = _spawn_kwargs(on_spawn, job_name)
+    kw['extra_env'] = {'OPENCODE_CONFIG_CONTENT': json.dumps(config)}
+    if pc.IS_WINDOWS:
+        result, output = run_cli('opencode', args, cwd, timeout, prompt, cancel=cancel, **kw)
+    else:
+        result, output = run_cli('opencode', args + [prompt], cwd, timeout, cancel=cancel, **kw)
     result.update(model=effective_model, effort=effort)
     text, parse_err = _parse_opencode_output(output['stdout'])
     result['answer'] = text
@@ -2337,16 +2460,18 @@ def require_deepseek_profile(write=False):
     return profile
 
 
-def deepseek_exec(prompt, cwd, timeout, model=None, effort=None, write=False, cancel=None, on_spawn=None):
+def deepseek_exec(prompt, cwd, timeout, model=None, effort=None, write=False, cancel=None, on_spawn=None, job_name=None):
     """Run dsh with an explicit verified profile; headless defaults to workspace-write."""
     depth()
+    if pc.IS_WINDOWS and len(prompt) > 30000:
+        raise BridgeError('deepseek prompt exceeds Windows command-line limit (30000 chars); shorten the prompt')
     model, effort = selection('deepseek', model, effort)
     profile = require_deepseek_profile(write=write)
     args = ['--profile', profile, prompt]
     extra_env = {'DEEPSEEK_EFFORT': effort}
     if model != CLI_DEFAULT:
         extra_env['DEEPSEEK_MODEL'] = model
-    kw = {'on_spawn': on_spawn} if on_spawn else {}
+    kw = _spawn_kwargs(on_spawn, job_name)
     result, output = run_cli('deepseek', args, cwd, timeout, cancel=cancel, extra_env=extra_env, **kw)
     result.update(model=model, effort=effort)
     raw = output['stdout'].strip()
@@ -2372,14 +2497,12 @@ def deepseek_exec(prompt, cwd, timeout, model=None, effort=None, write=False, ca
 
 
 def run_engine(engine, prompt, cwd, timeout, model=None, effort=None, write=False,
-               cancel=None, progress=None, on_spawn=None, full_access=False):
+               cancel=None, progress=None, on_spawn=None, full_access=False, job_name=None):
     if engine not in ENGINES:
         raise BridgeError('unknown engine')
     if full_access:
         require_full_access(engine, write)
-    kw = {'model': model, 'write': write, 'cancel': cancel}
-    if on_spawn:
-        kw['on_spawn'] = on_spawn
+    kw = dict(model=model, write=write, cancel=cancel, **_spawn_kwargs(on_spawn, job_name))
     if full_access:
         kw['full_access'] = True
     if engine == 'codex':
