@@ -1,0 +1,64 @@
+name: Bridge CI
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+
+permissions:
+  contents: read
+
+jobs:
+  test:
+    runs-on: ${{ matrix.os }}
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [ubuntu-latest, macos-latest, windows-latest]
+        python: ["3.11"]
+        include:
+          - os: ubuntu-latest
+            python: "3.9"
+          - os: windows-latest
+            python: "3.9"
+    env:
+      PYTHONDONTWRITEBYTECODE: "1"
+    defaults:
+      run:
+        shell: bash
+    steps:
+      - uses: actions/checkout@v4
+        env:
+          # Preserve the Skill's byte budget on Git for Windows.
+          GIT_CONFIG_COUNT: "1"
+          GIT_CONFIG_KEY_0: core.autocrlf
+          GIT_CONFIG_VALUE_0: "false"
+      - uses: actions/setup-python@v5
+        with:
+          python-version: ${{ matrix.python }}
+      - name: Compile sources without writing bytecode
+        shell: python
+        run: |
+          from pathlib import Path
+          for path in sorted(Path("mcp/ai-bridge-mcp").glob("*.py")):
+              compile(path.read_text(encoding="utf-8"), str(path), "exec")
+      - name: Check Skill and release contracts
+        working-directory: mcp/ai-bridge-mcp
+        run: python -m unittest -v test_skill_consistency
+      - name: Discover all suites with a clean environment
+        timeout-minutes: 60
+        run: |
+          unset AI_BRIDGE_PROGRESS_FILE AI_BRIDGE_PAUSE_FILE
+          python -m unittest discover -s mcp/ai-bridge-mcp -p "test_*.py"
+      - name: Check with synthetic heartbeat and pause paths
+        timeout-minutes: 60
+        env:
+          AI_BRIDGE_PROGRESS_FILE: ${{ runner.temp }}/dummy.p
+          AI_BRIDGE_PAUSE_FILE: ${{ runner.temp }}/dummy.q
+        run: |
+          if [[ "$RUNNER_OS" == "Windows" ]]; then
+            cd mcp/ai-bridge-mcp
+            python -m unittest test_wait test_bridge test_skill_consistency
+          else
+            python -m unittest discover -s mcp/ai-bridge-mcp -p "test_*.py"
+          fi
