@@ -32,7 +32,7 @@ OpenCode read-only permissions enforce `external_directory: 'deny'` fail closed;
 
 ### Register as an MCP Server
 
-Step 1 — Choose fresh install or upgrade below. Both subshells verify the pinned immutable `v1.7.3` release commit SHA, stop before checkout on a tag mismatch, and work in interactive `zsh` and `bash`.
+Step 1 — Choose fresh install or upgrade below. Both subshells verify the pinned immutable `v1.7.3` release commit SHA (`ee44aeac7a47b2d676e32078860bd1d8d6112d3a`), stop before checkout on a tag mismatch, and work in interactive `zsh` and `bash`.
 
 **Upgrade prerequisite (pre-`v1.6.0` → `v1.7.3`)**: before upgrading an existing installation, settle any active pre-`v1.6.0` resumed candidate worktrees with your previous bridge (older manifests saved `snapshot_refs` without `snapshot_oids`, which `v1.7.3` rejects fail-closed and reports as `workspace_status.state == "unknown"`): land and verify retained unmerged work first. Because pre-`v1.6.0` bridges do not store `snapshot_oids` or verify expected OIDs before ref deletion, even if your previous bridge's `tools/list` schema exposes `merged_only`, you must first independently verify every `refs/ai-bridge-snap/*` ref is non-symbolic (`git symbolic-ref --quiet <ref>` exits 1) and resolves (`git rev-parse --verify --end-of-options <ref>`) to the saved `snapshot_sha` receipt in the local handoff (formerly Table 4), stopping and preserving any mismatched, symbolic, or unverifiable ref before invoking legacy [merged worktree cleanup](#merged-worktree-cleanup). If your previous pre-`v1.6.0` release lacks `merged_only` (for example the initial 1.5 release, whose cleanup rejects `merged_only` and uses forced removal), preserve all work and stop before destructive removal, cleaning up only after verifying commits are safely on the target branch or obtaining explicit user authorization to discard unmerged work. If you upgraded before settling a legacy resumed candidate, preserve unmerged work first, check out your verified previous pre-`v1.6.0` release commit, **restart** the bridge server process so it reloads that previous code, check `tools/list` for `merged_only` support and complete the independent `snapshot_sha` verification above before finishing landing or authorized cleanup (stopping to preserve work whenever `merged_only` or snapshot verification is unavailable until verified/authorized), then switch back to `v1.7.3` and restart once.
 
@@ -40,7 +40,7 @@ Fresh install:
 
 ```bash
 ( set -euo pipefail
-  EXPECTED_SHA="${GO_WORK_SHA:?Set GO_WORK_SHA to the verified v1.7.3 release commit SHA}"
+  EXPECTED_SHA="ee44aeac7a47b2d676e32078860bd1d8d6112d3a"
   git clone --no-checkout --branch v1.7.3 --depth 1 https://github.com/AiTaste/go-work.git "$HOME/.local/share/go-work"
   test "$(git -C "$HOME/.local/share/go-work" rev-parse 'v1.7.3^{commit}')" = "$EXPECTED_SHA"
   git -C "$HOME/.local/share/go-work" checkout --detach "$EXPECTED_SHA"
@@ -55,7 +55,7 @@ Upgrade an existing clean checkout to `v1.7.3`:
 
 ```bash
 ( set -euo pipefail
-  EXPECTED_SHA="${GO_WORK_SHA:?Set GO_WORK_SHA to the verified v1.7.3 release commit SHA}"
+  EXPECTED_SHA="ee44aeac7a47b2d676e32078860bd1d8d6112d3a"
   dirty="$(git -C "$HOME/.local/share/go-work" status --short)"
   test -z "$dirty"
   git -C "$HOME/.local/share/go-work" fetch --tags --depth 1 origin tag v1.7.3
