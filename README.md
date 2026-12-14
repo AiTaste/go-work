@@ -23,9 +23,9 @@
 
 ---
 
-## v1.7.2 Highlights
+## v1.7.3 Highlights
 
-- **Cohesive 20–30m slices, 45m default timeout & warm-cache Worker self-audit** — Default `worker_timeout_sec` and `*_task_start` `timeout_sec` (max `3600s`) plus `ai-bridge-wait` `--timeout-sec` (max `7200s`) rise to `2700s` (45 min). Leaders batch small `<10m` same-module tasks into cohesive 20–30m slices, and Workers self-audit their full diff + untracked files while context is warm before finishing (catching races, handle leaks and error-cleanup bugs in Run 1). Pre-launch resume rollback is atomic under `hold_ancestor_leases` → `locked(job_id)` with unique per-attempt snapshot nonces so delayed stale status checks can never delete a newer retry snapshot.
+- **Cohesive 20–30m slices, 60m default timeout & warm-cache Worker self-audit** — Default `worker_timeout_sec`, `*_task_start` `timeout_sec`, and `ai-bridge-wait` `--timeout-sec` all align at **`3600s` (60 min, max `7200s`)** alongside `*_land_full_access` so slower models or backend load spikes do not prematurely cut off 20–30m slices (upgrading preserves existing `~/.config/go-work/config.json`; raise older saved `worker_timeout_sec` values such as `1680` or `2700` manually). Leaders batch small `<10m` same-module tasks into cohesive 20–30m slices, and Workers self-audit their full diff + untracked files while context is warm before finishing (catching races, handle leaks and error-cleanup bugs in Run 1). Pre-launch resume rollback is atomic under `hold_ancestor_leases` → `locked(job_id)` with unique per-attempt snapshot nonces so delayed stale status checks can never delete a newer retry snapshot.
 - **Rework cap guardrail & review convergence** — `candidate_inspect`, `*_task_start`, `*_task_status` and `*_task` expose `resume_count`, attach `rework_cap_warning` on the 2nd rework (reserved for unresolved security/data-loss P0), and block 3rd+ reworks fail-closed unless `allow_extra_rework=true` with a non-empty `extra_rework_reason` (validated only, never logged). Leaders triage Reviewer P0/P1s for practical triggerability, bundle fixes into one rework, stop looping via Review 2-Strike, scope `since_snapshot` delta reviews to prior P0/P1 closure plus delta regressions, and may verify small non-high-risk localized reworks directly.
 - **[`/go-work regress`](skills/go-work/references/regress.md)** runs integration suites and authorized device, visual and compatibility scenarios without editing business code. Maintain only affected scenarios during landing.
 - **Mixed versions** — For protocol, wire field or persisted schema changes, check how new clients work with older live servers and older clients work with new servers. Parallel waves report each track as it finishes.
@@ -55,13 +55,13 @@
 
 ### 2. (Optional) Enable Cross-Model Pairing with `ai-bridge-mcp` + Live Dashboard
 
-`npx skills add` installs only the Skill. To pair Antigravity with Codex, run the block below, which verifies the pinned immutable `v1.7.2` release commit SHA (`9dd14da65afb6c893b4b51de6bea6daed0af292b`) before checkout, registers `ai-codex` and links the dashboard and wait commands. Ensure `~/.local/bin` is on `PATH` and restart your AI session once after success.
+`npx skills add` installs only the Skill. To pair Antigravity with Codex, run the block below, which verifies the pinned immutable `v1.7.3` release commit SHA before checkout, registers `ai-codex` and links the dashboard and wait commands. Ensure `~/.local/bin` is on `PATH` and restart your AI session once after success.
 
 ```bash
 ( set -euo pipefail
-  EXPECTED_SHA="9dd14da65afb6c893b4b51de6bea6daed0af292b"
-  git clone --no-checkout --branch v1.7.2 --depth 1 https://github.com/AiTaste/go-work.git "$HOME/.local/share/go-work"
-  test "$(git -C "$HOME/.local/share/go-work" rev-parse 'v1.7.2^{commit}')" = "$EXPECTED_SHA"
+  EXPECTED_SHA="${GO_WORK_SHA:?Set GO_WORK_SHA to the verified v1.7.3 release commit SHA}"
+  git clone --no-checkout --branch v1.7.3 --depth 1 https://github.com/AiTaste/go-work.git "$HOME/.local/share/go-work"
+  test "$(git -C "$HOME/.local/share/go-work" rev-parse 'v1.7.3^{commit}')" = "$EXPECTED_SHA"
   git -C "$HOME/.local/share/go-work" checkout --detach "$EXPECTED_SHA"
   agy mcp add ai-codex -- python3 "$HOME/.local/share/go-work/mcp/ai-bridge-mcp/server.py" --mode codex
   mkdir -p "$HOME/.local/bin"
@@ -86,14 +86,14 @@ Invoke `/go-work` in any Git or SVN repository. On the very first run, `go-work`
 - **双模式自动适配**。Mode A 由只读总控通过 MCP 桥接服务派单，Mode B 使用原生多代理和隔离工作区。
   - **Mode A** 也适合只用一种工具的 Git 用户，可启用自己的桥接服务（Codex 配 `ai-codex` 或 Claude Code 配 `ai-claude`），获得篡改检测（`candidate_digest`）、自动越界检测（`allowed_paths`，复审拦截且 full-access 审批合入硬拒绝）、增量小修（`resume_worktree` + `since_snapshot`）和 `ai-bridge-watch` 实时看板。
   - **Mode B** 是零安装即用、SVN 仓库、没有无头 CLI 的 IDE 和重型原生宿主工具链的首选。
-- **一次配置、永久免重复提问**：首次运行用 2 个大白话问题把主力总控模型、施工模型、超时上限、默认调用预算和 SVN 隔离方式写入 `~/.config/go-work/config.json`（支持项目内 `local/go-work.json` 覆写）；Skill 本身严守供应链安全边界，绝不替用户下载外部代码或修改宿主 MCP 配置——如需跨工具协作，按上方命令在终端手动安装并校验 `v1.7.2` 提交 SHA、注册 MCP 与看板/等待命令，重启一次会话即可直接开工。
+- **一次配置、永久免重复提问**：首次运行用 2 个大白话问题把主力总控模型、施工模型、超时上限、默认调用预算和 SVN 隔离方式写入 `~/.config/go-work/config.json`（支持项目内 `local/go-work.json` 覆写）；Skill 本身严守供应链安全边界，绝不替用户下载外部代码或修改宿主 MCP 配置——如需跨工具协作，按上方命令在终端手动安装并校验 `v1.7.3` 提交 SHA、注册 MCP 与看板/等待命令，重启一次会话即可直接开工。
 - **3 项核心记录 + 3 个可选插件**。多轮项目把长期规则、构建测试命令和施工环境写入版本库中的 `AGENTS.md`。派单、审查结论和下一步留在本地 `local/master-handoff-YYYYMMDD.md` 或分主题的 `local/handoff-<topic>-YYYYMMDD.md`。跨轮里程碑必须用 `local/<phase>-criteria.json` 固定验收标准，证据失效时撤回通过状态，最终由人签收。
 - **原文件直接复用**。插件 A 只同步已有或用户明确要求的 `docs/CURRENT-STATUS.md`、`docs/TODO.md`。插件 B 仅供远端、多机、压测或真机项目使用，节点信息和用户批准的测试主机名单放在 `local/<phase>-hosts.md`，兼容已有的 `local/<phase>.md`。插件 C 按需启用入库的 `docs/REGRESSION-MATRIX.md`。普通项目只更新本地交接记录和适用的验收文件，无需创建空文档。
 - **Git 与大型 SVN 仓库通吃**：Git 用 `git worktree`；大型 SVN 仓库原生支持 **ZFS `zfs snapshot + clone`（毫秒级零盘耗）**、Btrfs 快照、macOS APFS `cp -c -R`、XFS `cp --reflink=always -a`、单副本互斥目录 + `svn changelist` 及稀疏检出。
 
-### v1.7.2 亮点
+### v1.7.3 亮点
 
-- **20–30 分钟内聚大轨、默认 45 分钟超时与热缓存自审**。默认 `worker_timeout_sec` 与 `*_task_start` 超时（上限 `3600s`）以及 `ai-bridge-wait` 超时（上限 `7200s`）同步提升至 `2700s`（45 分钟）；同模块 `<10m` 零碎任务合并进 20–30 分钟垂直切片；Worker 交活前趁上下文缓存热着先自审完整 diff（竞态、句柄泄漏、异常清理、边界测试）并当场修掉；预启动快照回滚改为持锁原子重校验 + 每次快照唯一 `nonce`，杜绝迟到旧请求误删新重试快照。
+- **20–30 分钟内聚大轨、默认 60 分钟超时与热缓存自审**。默认 `worker_timeout_sec`、`*_task_start` 超时与 `ai-bridge-wait` 超时全部对齐至 **`3600s`（60 分钟，上限 `7200s`）**，避免慢模型或负载波动过早打断 20–30 分钟大轨（升级不会覆盖已有的 `~/.config/go-work/config.json`，老机器请手动将旧的 `1680` / `2700` 调至 `3600`）；同模块 `<10m` 零碎任务合并进 20–30 分钟垂直切片；Worker 交活前趁上下文缓存热着先自审完整 diff（竞态、句柄泄漏、异常清理、边界测试）并当场修掉；预启动快照回滚改为持锁原子重校验 + 每次快照唯一 `nonce`，杜绝迟到旧请求误删新重试快照。
 - **返工次数硬护栏与复审收敛**。桥接层在 `candidate_inspect`、`*_task_start`、`*_task_status` 和 `*_task` 公开 `resume_count`，第 2 次返工附带 `rework_cap_warning`（仅限未闭合的安全/丢数据 P0），第 3 次起默认硬拦截，除非显式传 `allow_extra_rework=true` 与非空 `extra_rework_reason`（仅校验不落盘）。总控理性核实复审 P0/P1 可触发性、合并单次返工、触发 Review 2-Strike 强制止损并收敛增量复审范围；非高风险局部小修可由总控直审放行。
 - **按需全量回归**。`/go-work regress` 运行集成套件及获授权的真机、视觉和兼容性场景，默认不改业务代码。平时合入仅维护受影响的场景。
 - **新旧版本互通**。协议、传输字段或持久化结构变动时，独立审查须覆盖新客户端连旧服、旧客户端连新服两种情况。多线并行时每完成一路就报告进度。
@@ -102,7 +102,7 @@ Invoke `/go-work` in any Git or SVN repository. On the very first run, `go-work`
 - **收尾用你的语言**。审计明细留在本地交接记录。任务完成或 `/go-work retro` 验证通过后，只看简短总结。只剩里程碑签收时，在当前会话回复即可签收归档。只有未完成的里程碑必须换会话，或下一任总控要继续处理进行中或未合入的任务时，才会给出 5–10 行接力提示。首行 `/go-work` 自动加载工作流程。
 - **快速合入**。仅修改文档、`AGENTS.md` 或 `devtools/` 下的独立辅助脚本，且业务运行代码和已有测试套件均无改动时，只运行新增或修改脚本的 `--self-test`，并检查受影响的文档、链接和契约。
 
-上方安装命令已锁定并校验不可变 `v1.7.2` 发布提交 SHA `9dd14da65afb6c893b4b51de6bea6daed0af292b`，检出前核对失败会自动中止。
+上方安装命令会校验已核验的不可变 `v1.7.3` 发布提交 SHA，检出前核对失败会自动中止。
 
 ## License
 

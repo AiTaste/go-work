@@ -149,7 +149,7 @@ for _engine in runner.ENGINES:
     _start_props = dict(_task_props,
                         title=prop('string', minLength=1, maxLength=200,
                                    description='Optional short dashboard task title; defaults to neutral <engine>-task-<id> when omitted'),
-                        timeout_sec=prop('number', exclusiveMinimum=0, maximum=3600, default=2700))
+                        timeout_sec=prop('number', exclusiveMinimum=0, maximum=7200, default=3600))
     _review_props = {'cwd': PATH_PROP, 'base': prop('string'), 'commit': prop('string'),
                      'uncommitted': prop('boolean'), 'since_snapshot': prop('string', minLength=1, maxLength=256),
                      'model': COMMON['model'], _ek: COMMON[_ek],
@@ -599,7 +599,7 @@ class Server:
                                        'offered': params['protocolVersion'], 'negotiated': version}
             self.initialized = True
             self.reply(rid, {'protocolVersion': version, 'capabilities': {'tools': {'listChanged': False}},
-                             'serverInfo': {'name': 'ai-bridge-mcp', 'version': '1.7.2'},
+                             'serverInfo': {'name': 'ai-bridge-mcp', 'version': '1.7.3'},
                              'instructions': 'Local isolated multi-agent bridge. Never invoke recursively.'})
         elif method == 'server/discover':
             self.error(rid, -32601, 'method not found')

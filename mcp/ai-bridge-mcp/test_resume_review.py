@@ -709,9 +709,29 @@ class ReviewTests(Fixture):
             self.assertEqual(props['timeout_sec']['maximum'], 1800)
             self.assertIn('since_snapshot', props)
             task_start_props = next(t for t in server.TOOLS if t['name'] == engine + '_task_start')['inputSchema']['properties']
-            self.assertEqual(task_start_props['timeout_sec']['default'], 2700)
-            self.assertEqual(task_start_props['timeout_sec']['maximum'], 3600)
+            self.assertEqual(task_start_props['timeout_sec']['default'], 3600)
+            self.assertEqual(task_start_props['timeout_sec']['maximum'], 7200)
             self.assertIn('resume_worktree', next(t for t in server.TOOLS if t['name'] == engine + '_task')['inputSchema']['properties'])
+
+    def test_task_start_timeout_default_and_upper_bound(self):
+        repo, _ = self.repo()
+        with mock.patch.object(worktree, 'uid_tmp_root', return_value=self.root), \
+                mock.patch.object(worktree, 'default_worktree_root', return_value=self.root / 'trees'), \
+                mock.patch.object(jobs, 'running_count', return_value=0), \
+                mock.patch.object(jobs, '_launch_worker') as launch:
+            receipt = server.execute('claude_task_start', dict(repo_path=str(repo), prompt='default timeout'))
+            self.assertTrue(receipt['ok'])
+            self.assertEqual(launch.call_args.args[1]['timeout_sec'], 3600)
+            receipt_max = server.execute('claude_task_start', dict(repo_path=str(repo), prompt='max timeout', timeout_sec=7200))
+            self.assertTrue(receipt_max['ok'])
+            self.assertEqual(launch.call_args.args[1]['timeout_sec'], 7200)
+        with mock.patch.object(worktree, 'create') as create, mock.patch.object(jobs, '_launch_worker') as launch:
+            with self.assertRaises(runner.BridgeError):
+                server.execute('claude_task_start', dict(repo_path=str(repo), prompt='too high', timeout_sec=7200.01))
+            with self.assertRaises(runner.BridgeError):
+                jobs.start('claude', dict(repo_path=str(repo), prompt='too high', timeout_sec=7200.01), '')
+            create.assert_not_called()
+            launch.assert_not_called()
 
     def test_start_review_fail_fast_and_no_worktrees(self):
         repo, _ = self.repo()

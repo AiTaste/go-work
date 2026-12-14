@@ -13,7 +13,7 @@ Persist per-machine defaults once; optional per-project overrides live in VCS-ig
   "leader_model": "gemini-4-neon-high",
   "worker_model": "gpt-6.1-sol",
   "worker_reasoning": "high",
-  "worker_timeout_sec": 2700,
+  "worker_timeout_sec": 3600,
   "default_call_cap": 15,
   "mcp_bridge": "none",
   "svn_isolation": "auto",
@@ -33,10 +33,12 @@ All four numeric keys (`worker_timeout_sec`, `default_call_cap`, `max_landing_cy
 
 | Key | Allowed | Default |
 |---|---|---|
-| `worker_timeout_sec` | `60..3600` | `2700` |
+| `worker_timeout_sec` | `60..7200` | `3600` |
 | `default_call_cap` | `1..100` | `15` |
 | `max_landing_cycles` | `"auto"` or `1..33` | `"auto"` = `max(1, call_cap // 3)` |
 | `max_premerge_retries` | `0..10` | `2` |
+
+Upgrading `go-work` preserves existing `~/.config/go-work/config.json`: raise older saved `worker_timeout_sec` values (for example `1680` or `2700` → `3600`) manually to adopt the 60-minute default.
 
 ### Key Semantics
 
@@ -76,24 +78,24 @@ Aligned with `ai-bridge-mcp` `runner.py`. Always present these exact defaults du
      - **Use my current AI tool directly** *(ready now, zero setup)* → `mode: "native"`, `mcp_bridge: "none"`.
      - **Use a bridge with my current AI tool or pair it with another** *(your current AI plans and reviews while the chosen tool codes in isolated worktrees. Follow the `AiTaste/go-work` README to install and register `ai-bridge-mcp` manually, then restart once.)* → `mode: "mcp"` + chosen bridge.
   2. **Preferred models**: 2–3 options from the Flagship Presets above for planning/review (`leader_model`) and coding (`worker_model`, `worker_reasoning: "high"`). Add one short note that Other/Write-in supports custom wrappers, sandbox network opt-in, another model, or `cli-default` (CLI's own default model; not supported on OpenCode).
-- Silently fill remaining defaults (`small_task_policy: "ask"`, `worker_timeout_sec: 2700`, `default_call_cap: 15`, `svn_isolation: "auto"`, `host_integrator: "auto"`, `max_landing_cycles: "auto"`, `max_premerge_retries: 2`). Ask SVN isolation only in an SVN repo.
+- Silently fill remaining defaults (`small_task_policy: "ask"`, `worker_timeout_sec: 3600`, `default_call_cap: 15`, `svn_isolation: "auto"`, `host_integrator: "auto"`, `max_landing_cycles: "auto"`, `max_premerge_retries: 2`). Ask SVN isolation only in an SVN repo.
 - Save `~/.config/go-work/config.json`. If a bridge was chosen and the required bridge tools are not loaded in this session, stop and follow §3 below (never download code or edit host MCP configuration automatically).
 
 ## 3. Missing or Outdated Mode A MCP Bridge (User-Executed Setup Only)
 
-**Supply-chain boundary**: `go-work` is a pure orchestration skill. Never download external repositories/code, modify host MCP registration files, create system symlinks, or execute newly downloaded bridge scripts on the user's behalf. Installing, upgrading, and registering the optional `ai-bridge-mcp` (`v1.7.2`) bridge and `ai-bridge-watch` / `ai-bridge-wait` CLI tools is strictly a **user-executed terminal step** documented in the `AiTaste/go-work` repository's `README.md` and `mcp/ai-bridge-mcp/README.md` (with immutable release commit SHA verification).
+**Supply-chain boundary**: `go-work` is a pure orchestration skill. Never download external repositories/code, modify host MCP registration files, create system symlinks, or execute newly downloaded bridge scripts on the user's behalf. Installing, upgrading, and registering the optional `ai-bridge-mcp` (`v1.7.3`) bridge and `ai-bridge-watch` / `ai-bridge-wait` CLI tools is strictly a **user-executed terminal step** documented in the `AiTaste/go-work` repository's `README.md` and `mcp/ai-bridge-mcp/README.md` (with immutable release commit SHA verification).
 
 The bridge README contains the full environment-variable reference, distinguishing operator toggles from internal per-job variables, and the Tier-2 fail-closed opt-in guards for OpenCode / DeepSeek (off by default).
 
-Mode A requires all 9 tools for the selected engine and bridge. Check `<engine>_ask`, `<engine>_task_start`, `<engine>_task_status`, `<engine>_task_cancel`, `<engine>_review`, `<engine>_review_start`, `candidate_inspect`, `worktree_cleanup` and `workspace_status`. Require `serverInfo.version >= 1.7.2` whenever `initialize` metadata is exposed, and confirm `worktree_cleanup.merged_only`, `workspace_status` and `<engine>_task_start.allow_extra_rework` via tool schemas. If the host hides `initialize` metadata, fail closed unless all 9 tools and all three capabilities are present. A version string alone is insufficient.
+Mode A requires all 9 tools for the selected engine and bridge. Check `<engine>_ask`, `<engine>_task_start`, `<engine>_task_status`, `<engine>_task_cancel`, `<engine>_review`, `<engine>_review_start`, `candidate_inspect`, `worktree_cleanup` and `workspace_status`. Require `serverInfo.version >= 1.7.3` whenever `initialize` metadata is exposed, and confirm `worktree_cleanup.merged_only`, `workspace_status` and `<engine>_task_start.allow_extra_rework` via tool schemas. If the host hides `initialize` metadata, fail closed unless all 9 tools and all three capabilities are present. A version string alone is insufficient.
 
 If tools or capabilities are missing or outdated, follow these steps.
 
 1. **Report read-only** — List what is present and what is missing. Never silently downgrade or improvise.
 2. **Offer two choices via the interactive selector UI** *(AFK sessions pause and hand off without modifying config)*:
-   - **Option A — Pause for manual setup / upgrade**: direct the user to follow the `Quick Setup` instructions in the `AiTaste/go-work` repository's `README.md` / `mcp/ai-bridge-mcp/README.md` (POSIX, Python >= 3.9, Git >= 2.30 recommended; Git >= 2.20 supported for core worktrees; pin `v1.7.2` and verify the release commit SHA, register the chosen bridge in their host CLI, optionally link `ai-bridge-watch` and `ai-bridge-wait`), then restart the AI session **once** and re-run `/go-work`.
+   - **Option A — Pause for manual setup / upgrade**: direct the user to follow the `Quick Setup` instructions in the `AiTaste/go-work` repository's `README.md` / `mcp/ai-bridge-mcp/README.md` (POSIX, Python >= 3.9, Git >= 2.30 recommended; Git >= 2.20 supported for core worktrees; pin `v1.7.3` and verify the release commit SHA, register the chosen bridge in their host CLI, optionally link `ai-bridge-watch` and `ai-bridge-wait`), then restart the AI session **once** and re-run `/go-work`.
    - **Option B — Continue natively in Mode B (this session only)**: proceed with native subagents/worktrees without editing `~/.config/go-work/config.json`.
-3. **No restart loops**: if tools remain missing after a user-confirmed restart, report an MCP load/configuration failure (asking the user to inspect their host MCP list/logs and verify the registered checkout is clean and matches `v1.7.2`), rather than asking to restart again.
+3. **No restart loops**: if tools remain missing after a user-confirmed restart, report an MCP load/configuration failure (asking the user to inspect their host MCP list/logs and verify the registered checkout is clean and matches `v1.7.3`), rather than asking to restart again.
 
 ## 4. Runtime Failure & Human-Confirmed Fallback
 

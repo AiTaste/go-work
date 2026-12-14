@@ -1061,7 +1061,7 @@ def start(engine, arguments, contract):
     runner.depth()
     model, effort = runner.selection(engine, arguments.get('model'),
         arguments.get('reasoning_effort' if engine == 'codex' else 'effort'))
-    timeout = runner.timeout_value(arguments.get('timeout_sec', 2700), 3600)
+    timeout = runner.timeout_value(arguments.get('timeout_sec', 3600), 7200)
     # Enforce opt-in / profile guards BEFORE creating worktrees or spawning background workers.
     if engine == 'opencode' and os.environ.get('AI_BRIDGE_ALLOW_UNSANDBOXED_WRITE') != '1':
         raise runner.BridgeError('opencode write tasks require AI_BRIDGE_ALLOW_UNSANDBOXED_WRITE=1')

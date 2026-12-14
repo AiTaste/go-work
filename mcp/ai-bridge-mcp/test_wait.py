@@ -87,7 +87,7 @@ class WaitTests(unittest.TestCase):
     def test_defaults_and_repeated_ids_preserve_order(self):
         args = wait.parse_args(['--job-id', JID, OTHER, '--job-id', JID])
         self.assertEqual(args.job_id, [JID, OTHER])
-        self.assertEqual((args.mode, args.timeout_sec, args.poll_interval), ('any', 2700.0, 0.25))
+        self.assertEqual((args.mode, args.timeout_sec, args.poll_interval), ('any', 3600.0, 0.25))
 
     def test_strict_job_ids(self):
         for value in ('a' * 31, 'a' * 33, 'A' * 32, 'g' * 32, '../' + JID,
