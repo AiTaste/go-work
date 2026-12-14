@@ -12,7 +12,9 @@ import tempfile
 import unittest
 from unittest import mock
 
+import platform_compat as pc
 import watch
+from test_wait import link_directory, windows_snapshot
 
 
 class CLITests(unittest.TestCase):
@@ -91,9 +93,9 @@ class CLITests(unittest.TestCase):
 class ReadOnlyTests(unittest.TestCase):
     def snapshot(self, state, **kwargs):
         with ExitStack() as stack:
-            stack.enter_context(mock.patch.object(watch.jobs.runner, 'STATE', state))
+            stack.enter_context(mock.patch.object(watch.runner, 'STATE', state))
             for name in ('directory', 'load_recent_ids', 'load', 'reconcile', 'locked', 'atomic'):
-                stack.enter_context(mock.patch.object(watch.jobs, name,
+                stack.enter_context(mock.patch.object(watch.jobs, name, create=True,
                     side_effect=AssertionError('read-only called ' + name)))
             stack.enter_context(mock.patch.object(Path, 'mkdir', side_effect=AssertionError('mkdir')))
             return watch.render(read_only=True, **kwargs)
@@ -129,9 +131,16 @@ class ReadOnlyTests(unittest.TestCase):
             (directory / ('a' * 32 + '.json')).write_text('{')
             target = root / 'linked-receipt'
             target.write_text(json.dumps(dict(row, job_id='b' * 32, title='unsafe-linked-row')))
-            (directory / ('b' * 32 + '.json')).symlink_to(target)
+            link = directory / ('b' * 32 + '.json')
+            if pc.IS_WINDOWS:
+                target_dir = root / 'junction-target'
+                target_dir.mkdir()
+                link_directory(link, target_dir)
+            else:
+                link.symlink_to(target)
             (directory / ('c' * 32 + '.json')).mkdir()
-            os.mkfifo(directory / ('d' * 32 + '.json'))
+            if not pc.IS_WINDOWS:
+                os.mkfifo(directory / ('d' * 32 + '.json'))
             (directory / ('e' * 32 + '.json')).write_text('[]')
             (directory / ('f' * 32 + '.json')).write_bytes(b'\xff')
             (directory / 'recent.json').write_text('["%s"]' % ('0' * 32))
@@ -189,10 +198,27 @@ class ReadOnlyTests(unittest.TestCase):
                 state = root / kind
                 state.mkdir()
                 if kind == 'symlink':
-                    (state / 'jobs').symlink_to(target, target_is_directory=True)
+                    link_directory(state / 'jobs', target)
                 else:
                     (state / 'jobs').write_text('not a directory')
                 self.assertIn('No jobs found', self.snapshot(state))
+
+    def test_windows_read_only_handles(self):
+        row = dict(job_id='a' * 32, status='done', title='windows-snapshot', phase='done',
+                   started_epoch=1700000000, branch_name='ai-bridge/test', reasoning_effort='high',
+                   changed_files_count=0, recent_events=[])
+        with windows_snapshot(row) as pin, mock.patch.object(sys, 'stdout', io.StringIO()) as output, \
+                mock.patch.object(watch.jobs, 'reconcile', create=True, side_effect=AssertionError):
+            watch.main(['--read-only', '--color', 'never'])
+            self.assertIn('windows-snapshot', output.getvalue())
+            pin.assert_called_once_with(watch.runner.STATE / 'jobs')
+
+    def test_windows_junction_refused_before_listing(self):
+        with mock.patch.object(pc, 'IS_WINDOWS', True), \
+                mock.patch.object(pc, '_long_path', side_effect=lambda p: p), \
+                mock.patch.object(pc, 'is_reparse_point', side_effect=lambda p: p.name == 'jobs'), \
+                mock.patch.object(pc, '_create_file', side_effect=AssertionError):
+            self.assertIn('No jobs found', self.snapshot(Path('C:/Work/state')))
 
     def test_symlinked_state_dir_ancestor_is_ignored(self):
         with tempfile.TemporaryDirectory(prefix='ai-bridge-watch-readonly-') as tmp:
@@ -207,7 +233,7 @@ class ReadOnlyTests(unittest.TestCase):
                 changed_files_count=0, recent_events=[])))
             self.assertIn('redirected-state-row', self.snapshot(real_state))
             alias = root / 'state-alias'
-            alias.symlink_to(real_state, target_is_directory=True)
+            link_directory(alias, real_state)
             output = self.snapshot(alias)
             self.assertIn('No jobs found', output)
             self.assertNotIn('redirected-state-row', output)
@@ -541,6 +567,9 @@ class DisplayTests(unittest.TestCase):
                    reasoning_effort='high', changed_files_count=0, recent_events=[],
                    worktree_path=str(Path(__file__).parent), worker_pid=123)
         row.update(fields)
+        if not watch.HAS_SUPERVISOR:
+            with mock.patch.object(watch, '_snapshot_rows', return_value=[row]):
+                return watch.render(brief=brief)
         with mock.patch.object(watch.jobs, 'load_recent_ids', return_value=[row['job_id']]), \
              mock.patch.object(watch.jobs, 'load', return_value=row), \
              mock.patch.object(watch.jobs, 'reconcile', return_value=row):
@@ -633,7 +662,8 @@ class DisplayTests(unittest.TestCase):
                 self.assertEqual(watch.heartbeat(row), '  [testing 30%]')
 
     def test_command_category_exact_allowlist(self):
-        allowed = set(watch.jobs.COMMAND_CATEGORIES.values()) | {'other'}
+        allowed = {'test', 'build', 'lint', 'git', 'python', 'node', 'go', 'rust', 'shell', 'other'}
+        self.assertEqual(allowed, watch.COMMAND_CATEGORIES)
         for brief in (False, True):
             for category in sorted(allowed):
                 with self.subTest(brief=brief, category=category):
@@ -656,7 +686,8 @@ class DisplayTests(unittest.TestCase):
                 self.assertNotIn('[pausing]', self.render_row(pause_requested=value))
 
     def test_interactive_legend_prompt_and_notice(self):
-        with mock.patch.object(watch.jobs, 'load_recent_ids', return_value=[]):
+        with mock.patch.object(watch.jobs, 'load_recent_ids', return_value=[], create=True), \
+             mock.patch.object(watch, '_snapshot_rows', return_value=[]):
             for prompt in ('Rows: 30_', 'Limit unchanged (must be >= 1)'):
                 with self.subTest(prompt=prompt):
                     output = watch.render(interactive=True, prompt_text=prompt)
@@ -665,6 +696,40 @@ class DisplayTests(unittest.TestCase):
                     self.assertEqual(output.splitlines()[2], prompt)
             self.assertIn('Snapshot · ', watch.render(once=True))
             self.assertIn('Refreshes every 1s · Ctrl+C to quit · ', watch.render())
+
+    def test_windows_snapshot_refresh_without_supervisor_or_tty(self):
+        with mock.patch.object(watch, 'HAS_SUPERVISOR', False), \
+                mock.patch.object(watch, 'termios', None), \
+                mock.patch.object(watch, '_snapshot_rows', return_value=[]) as snapshots, \
+                mock.patch.object(watch.time, 'sleep', side_effect=[None, KeyboardInterrupt]), \
+                mock.patch.object(sys, 'stdout', io.StringIO()) as output:
+            watch.main(['--color', 'never'])
+            self.assertEqual(snapshots.call_count, 2)
+            self.assertEqual(output.getvalue().count('No jobs found'), 2)
+
+    def test_windows_import_with_posix_only_supervisor(self):
+        original_import = builtins.__import__
+
+        def without_supervisor(name, *args, **kwargs):
+            if name == 'jobs':
+                raise ModuleNotFoundError('no fcntl', name='fcntl')
+            if name in ('termios', 'tty'):
+                raise ImportError('non-POSIX fixture')
+            return original_import(name, *args, **kwargs)
+
+        with mock.patch.dict(sys.modules), mock.patch.object(pc, 'IS_WINDOWS', True), \
+                mock.patch.object(builtins, '__import__', side_effect=without_supervisor):
+            sys.modules.pop('wait', None)
+            module = runpy.run_path(watch.__file__, run_name='watch_windows')
+            self.assertFalse(module['HAS_SUPERVISOR'])
+            poller = sys.modules['wait']
+            row = dict(job_id='c' * 32, status='running', title='portable', phase='thinking',
+                       started_epoch=1700000000, branch_name='ai-bridge/test', reasoning_effort='high',
+                       changed_files_count=0, recent_events=[], worker_pid=123, worktree_path=r'C:\Work')
+            with mock.patch.object(pc, 'process_identity', return_value=('dead', None)):
+                self.assertEqual(poller.classify(row, row['job_id']), 'running')
+            with windows_snapshot(row):
+                self.assertIn('portable', module['render'](once=True))
 
     def test_import_without_posix_modules(self):
         original_import = builtins.__import__

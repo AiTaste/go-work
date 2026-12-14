@@ -1,16 +1,29 @@
 """Track B regression tests using synthetic CLI output and private temporary state."""
+import io
 import json
 import os
 from pathlib import Path
+import subprocess
 import sys
 import tempfile
 import textwrap
 import unittest
 from unittest import mock
 
+import platform_compat as pc
 import runner
-import server
-import worktree
+try:
+    import server
+    import worktree
+except ModuleNotFoundError as exc:
+    if not pc.IS_WINDOWS or exc.name != 'fcntl':
+        raise
+    # Exercise the real ask path and contracts before the detached supervisor is portable.
+    from types import SimpleNamespace
+    worktree = SimpleNamespace(STATE=runner.STATE, EXTRA_REWORK_REASON_LIMIT=500)
+    supervisor = SimpleNamespace(LAND_ACTIONS=(), LAND_MAX_CANDIDATES=16, LAND_MAX_TIMEOUT=7200)
+    with mock.patch.dict(sys.modules, jobs=supervisor, worktree=worktree):
+        import server
 
 
 class RunnerFailureTests(unittest.TestCase):
@@ -18,9 +31,17 @@ class RunnerFailureTests(unittest.TestCase):
         temp = tempfile.TemporaryDirectory(prefix='ai-bridge-v160-')
         self.addCleanup(temp.cleanup)
         self.root = Path(temp.name).resolve()
-        self.codex = self.root / 'codex'
-        env = {'PATH': '/usr/bin:/bin', 'AI_BRIDGE_CODEX_BIN': str(self.codex),
+        self.codex = self.root / ('codex.cmd' if pc.IS_WINDOWS else 'codex')
+        essential = {key: os.environ[key] for key in ('SYSTEMROOT', 'WINDIR', 'COMSPEC', 'TEMP', 'TMP')
+                     if pc.IS_WINDOWS and key in os.environ}
+        if pc.IS_WINDOWS:
+            essential['USERPROFILE'] = str(self.root)
+        env = {**essential, 'PATH': os.defpath, 'AI_BRIDGE_CODEX_BIN': str(self.codex),
                'AI_BRIDGE_ALLOW_OPENCODE_APP_POLICY': '1', 'AI_BRIDGE_DEEPSEEK_READONLY_PROFILE': 'fixture'}
+        if pc.IS_WINDOWS and 'server' not in sys.modules:
+            loaded = mock.patch.dict(sys.modules, server=server)
+            loaded.start()
+            self.addCleanup(loaded.stop)
         for patch in (mock.patch.dict(os.environ, env, clear=True),
                       mock.patch.object(runner, 'STATE', self.root / 'state'),
                       mock.patch.object(worktree, 'STATE', self.root / 'state')):
@@ -29,7 +50,8 @@ class RunnerFailureTests(unittest.TestCase):
 
     def assert_codex_failure(self, diagnostic, kind, echo=True, answer=''):
         prompt = 'PRIVATE_PROMPT'
-        self.codex.write_text(f"""#!{sys.executable}
+        script = self.codex.with_suffix('.py') if pc.IS_WINDOWS else self.codex
+        script.write_text(f"""#!{sys.executable}
 import pathlib, sys
 prompt = sys.stdin.buffer.read()
 if {echo}:
@@ -38,8 +60,11 @@ sys.stderr.buffer.write({diagnostic.encode()!r})
 sys.stdout.buffer.write(b'PRIVATE_STDOUT')
 pathlib.Path(sys.argv[sys.argv.index('-o') + 1]).write_bytes({answer.encode()!r})
 sys.exit(1)
-""")
-        self.codex.chmod(0o700)
+""", encoding='utf-8')
+        if pc.IS_WINDOWS:
+            self.codex.write_text(f'@echo off\n"{sys.executable}" "%~dp0codex.py" %*\n')
+        else:
+            self.codex.chmod(0o700)
         result = server.execute('codex_ask', dict(cwd=str(self.root), prompt=prompt, timeout_sec=10))
         self.assertIs(result['ok'], False)
         self.assertEqual(result['exit_code'], 1)
@@ -147,7 +172,7 @@ sys.exit(1)
                 def fake_exec(argv, *args, **kw):
                     kw['progress'](event)
                     return {'ok': False, 'exit_code': 1}, {'stdout': '', 'stderr': ''}
-                with mock.patch.object(runner, 'resolve_binary', return_value='/fixture/codex'), \
+                with mock.patch.object(runner, 'resolve_binary', return_value=sys.executable), \
                      mock.patch.object(runner, '_execute', side_effect=fake_exec):
                     res = runner.codex_exec('question', str(self.root), 10, progress=received.append)
                 self.assertEqual(received, [event])
@@ -161,10 +186,109 @@ sys.exit(1)
             kw['progress'](noise)
             kw['progress'](late_err)
             return {'ok': False, 'exit_code': 1}, {'stdout': '', 'stderr': ''}
-        with mock.patch.object(runner, 'resolve_binary', return_value='/fixture/codex'), \
+        with mock.patch.object(runner, 'resolve_binary', return_value=sys.executable), \
              mock.patch.object(runner, '_execute', side_effect=fake_exec_late):
             res = runner.codex_exec('question', str(self.root), 10, progress=lambda _: None)
         self.assertEqual(res['error_kind'], 'auth')
+
+    def test_windows_agy_and_claude_stdin_and_settings_lifetime(self):
+        prompt = '私有 "line" & %x%\n' + 'x' * 40960
+        runtime = runner.private_dir(runner.STATE / 'runtime')
+        for engine in ('agy', 'claude'):
+            for fail in (False, True):
+                paths = []
+
+                def execute(argv, cwd, timeout, env, stdin, cancel):
+                    pc.prepare_windows_command(argv, env)
+                    self.assertNotIn(prompt, ' '.join(argv))
+                    path = Path(argv[argv.index('--settings') + 1])
+                    paths.append(path)
+                    self.assertEqual(path.parent, runtime)
+                    self.assertTrue(path.match(engine + '-settings-*.json'))
+                    settings = json.loads(path.read_text(encoding='utf-8'))
+                    if engine == 'agy':
+                        self.assertTrue(settings['enableTerminalSandbox'])
+                        self.assertIn('command(*)', settings['permissions']['deny'])
+                        self.assertEqual(argv[argv.index('--input-format') + 1], 'stream-json')
+                        self.assertEqual(argv[argv.index('--output-format') + 1], 'stream-json')
+                        self.assertEqual(argv[-1], '-p=')
+                        event = {'event': 'user', 'message': {'content': prompt}}
+                        self.assertEqual(stdin, json.dumps(event, ensure_ascii=False) + '\n')
+                        stdout = ('{"event":"result","result":{"response":"earlier"}}\r\n'
+                                  '{"event":"message"}\r\n'
+                                  '{"event":"result","result":{"status":"SUCCESS","response":"ok"}}\r\n'
+                                  '{"event":"end"}\r\n')
+                    else:
+                        self.assertEqual(settings, {'disableAllHooks': True})
+                        self.assertEqual(stdin, prompt)
+                        stdout = '{"result":"ok"}'
+                    if fail:
+                        raise OSError('fixture spawn failure')
+                    return {'ok': True}, {'stdout': stdout, 'stderr': ''}
+
+                with self.subTest(engine=engine, fail=fail), mock.patch.object(pc, 'IS_WINDOWS', True), \
+                        mock.patch.object(runner, 'private_dir', return_value=runtime) as private, \
+                        mock.patch.object(runner, 'resolve_binary', return_value=r'C:\Work\tool.cmd'), \
+                        mock.patch.object(runner, 'cwd_path', return_value=str(self.root)), \
+                        mock.patch.object(runner, 'metadata', return_value='log'), \
+                        mock.patch.object(runner, '_execute', side_effect=execute):
+                    if fail:
+                        with self.assertRaisesRegex(OSError, 'fixture spawn failure'):
+                            runner.run_engine(engine, prompt, str(self.root), 5)
+                    else:
+                        result = runner.run_engine(engine, prompt, str(self.root), 5)
+                        self.assertTrue(result['ok'], result)
+                        self.assertEqual(result['answer'], 'ok')
+                    private.assert_called_once_with(runtime)
+                    self.assertEqual(len(paths), 1)
+                    self.assertFalse(paths[0].exists())
+
+    def test_windows_agy_result_validation_and_plain_json(self):
+        runtime = runner.private_dir(runner.STATE / 'runtime')
+        for stdout, ok in [
+                ('{"response":"ok"}', True),
+                ('{"event":"message","response":"partial"}', False),
+                ('{"event":"result","result":"partial"}', False),
+                ('{"event":"result","result":{"status":"FAILED","response":"partial"}}', False),
+                ('{"event":"result","result":{"is_error":true,"response":"partial"}}', False)]:
+            with self.subTest(stdout=stdout), mock.patch.object(pc, 'IS_WINDOWS', True), \
+                    mock.patch.object(runner, 'private_dir', return_value=runtime), \
+                    mock.patch.object(runner, 'run_cli', return_value=({'ok': True}, {'stdout': stdout, 'stderr': ''})):
+                result = runner.agy_exec('question', str(self.root), 5)
+                self.assertIs(result['ok'], ok)
+                self.assertEqual(result['answer'], 'ok' if ok else '')
+
+    def test_windows_opencode_prompt_only_on_stdin(self):
+        prompt = 'multiline & %x%\n' + 'x' * 40960
+        stdout = '{"type":"text","text":"o"}\n{"type":"text","text":"k"}\n'
+        for write in (False, True):
+            with self.subTest(write=write), mock.patch.object(pc, 'IS_WINDOWS', True), \
+                    mock.patch.dict(os.environ, AI_BRIDGE_ALLOW_UNSANDBOXED_WRITE='1'), \
+                    mock.patch.object(runner, 'run_cli', return_value=({'ok': True}, {'stdout': stdout})) as run:
+                result = runner.opencode_exec(prompt, str(self.root), 5, write=write)
+                self.assertTrue(result['ok'], result)
+                self.assertEqual(result['answer'], 'ok')
+                args = run.call_args.args[1]
+                self.assertNotIn(prompt, ' '.join(args))
+                pc.prepare_windows_command([r'C:\Work\o.cmd', *args], {})
+                self.assertEqual(run.call_args.args[4], prompt)
+                self.assertIn('OPENCODE_CONFIG_CONTENT', run.call_args.kwargs['extra_env'])
+
+    def test_windows_deepseek_prompt_limit_and_batch_rejection(self):
+        with mock.patch.object(pc, 'IS_WINDOWS', True), \
+                mock.patch.object(runner, 'resolve_binary', return_value=r'C:\Work\dsh.cmd') as resolve, \
+                mock.patch.object(runner, 'cwd_path', return_value=str(self.root)), \
+                mock.patch.object(subprocess, 'Popen', side_effect=AssertionError):
+            with self.assertRaisesRegex(runner.BridgeError, '30000 chars'):
+                runner.deepseek_exec('x' * 30001, str(self.root), 5)
+            resolve.assert_not_called()
+            with mock.patch.object(runner, 'run_cli', return_value=({'ok': True}, {'stdout': 'ok'})) as run:
+                runner.deepseek_exec('x' * 30000, str(self.root), 5)
+                self.assertEqual(run.call_args.args[1][-1], 'x' * 30000)
+            for prompt in ('private\nline', 'private&line'):
+                with self.assertRaisesRegex(runner.BridgeError, r'batch wrapper.*native \.exe') as error:
+                    runner.deepseek_exec(prompt, str(self.root), 5)
+                self.assertNotIn('private', str(error.exception))
 
     def test_structured_exit_zero_escaped_unicode_deepseek_case_and_recursion_error(self):
         # JSON-escaped Chinese model-unavailable across structured engines.
@@ -192,12 +316,192 @@ sys.exit(1)
                 self.assertEqual(res['answer'], '')
 
 
+class RunnerPlatformTests(unittest.TestCase):
+    def test_native_runner_stdin_and_progress(self):
+        with tempfile.TemporaryDirectory() as tmp, \
+                mock.patch.object(runner, 'STATE', Path(tmp).resolve() / 'state'):
+            jid = 'c' * 32
+            directory = runner.private_dir(runner.STATE / 'progress' / jid)
+            path = directory / 'progress.json'
+            with mock.patch.dict(os.environ, AI_BRIDGE_PROGRESS_FILE=str(path)):
+                self.assertEqual(runner._validated_progress_dir(), directory)
+                path.write_bytes(b'{"stage":"testing","progress":75}')
+                self.assertEqual(runner.read_progress_file(jid), {'stage': 'testing', 'stage_progress': 75})
+            env = {key: os.environ[key] for key in ('SYSTEMROOT', 'WINDIR') if key in os.environ}
+            pids = []
+            command = [sys.executable, '-I', '-c', 'import sys; sys.stdout.buffer.write(sys.stdin.buffer.read())']
+            result, output = runner._execute(command, tmp, 10, env, stdin='fixture\n', on_spawn=pids.append)
+            self.assertTrue(result['ok'], result)
+            self.assertEqual(output, {'stdout': 'fixture\n', 'stderr': ''})
+            self.assertEqual(len(pids), 1)
+
+    def test_windows_environment_paths_and_guards(self):
+        essential = {name: 'fixture' for name in (
+            'SYSTEMROOT', 'WINDIR', 'SYSTEMDRIVE', 'COMSPEC', 'PATHEXT', 'USERPROFILE', 'LOCALAPPDATA',
+            'APPDATA', 'TEMP', 'TMP', 'HTTP_PROXY', 'HTTPS_PROXY', 'ALL_PROXY', 'NO_PROXY')}
+        env = dict(essential, UNRELATED='no', PATH=r'.;C:bin;\tools;C:\Work\bin;;\\share\tools\bin')
+        with mock.patch.object(pc, 'IS_WINDOWS', True), mock.patch.object(os, 'pathsep', ';'), \
+                mock.patch.dict(os.environ, env, clear=True):
+            child = runner.minimal_env(1, engine='codex')
+            self.assertEqual({k: child[k] for k in essential}, essential)
+            self.assertNotIn('UNRELATED', child)
+            self.assertEqual(child['PATH'], r'C:\Work\bin;\\share\tools\bin')
+            self.assertEqual(child['AI_BRIDGE_DEPTH'], '1')
+            for bad in ('C:bin', r'\tools', 'relative'):
+                with self.assertRaises(runner.BridgeError):
+                    runner.cwd_path(bad)
+                with mock.patch.dict(os.environ, AI_BRIDGE_CODEX_BIN=bad):
+                    with self.assertRaises(runner.BridgeError):
+                        runner.resolve_binary('codex')
+            with mock.patch.dict(os.environ, PATH='.'), \
+                    mock.patch.object(pc, 'default_system_path', return_value=r'C:\Work\bin') as default:
+                self.assertEqual(runner.default_path(), r'C:\Work\bin')
+                default.assert_called_once_with(runner.HOME)
+
+    def test_required_process_is_literal_and_fail_closed(self):
+        with mock.patch.dict(os.environ, AI_BRIDGE_REQUIRED_PROCESS='proxy.agent-1'), \
+                mock.patch.object(pc, 'process_name_running', side_effect=[True, False]) as probe:
+            runner.check_required_process()
+            with self.assertRaisesRegex(runner.BridgeError, 'required background process not running'):
+                runner.check_required_process()
+            self.assertEqual(probe.call_args_list, [mock.call('proxy.agent-1')] * 2)
+            with mock.patch.dict(os.environ, AI_BRIDGE_REQUIRED_PROCESS='-bad'):
+                with self.assertRaises(runner.BridgeError):
+                    runner.check_required_process()
+            self.assertEqual(probe.call_count, 2)
+
+    def test_compact_settings_and_job_name_all_engines(self):
+        env = {'AI_BRIDGE_ALLOW_OPENCODE_APP_POLICY': '1', 'AI_BRIDGE_DEEPSEEK_READONLY_PROFILE': 'fixture',
+               'AI_BRIDGE_ALLOW_FULL_ACCESS': '1'}
+        with tempfile.TemporaryDirectory() as tmp, mock.patch.dict(os.environ, env, clear=True), \
+                mock.patch.object(runner, 'STATE', Path(tmp).resolve() / 'state'):
+            for engine, write, full in [(e, False, False) for e in runner.ENGINES] + [
+                    ('agy', True, False), ('claude', True, False), ('claude', True, True)]:
+                with self.subTest(engine=engine, write=write, full=full), \
+                        mock.patch.object(runner, 'run_cli', return_value=(
+                            {'ok': True}, {'stdout': '{"result":"ok"}', 'stderr': ''})) as run:
+                    runner.run_engine(engine, 'prompt', tmp, 5, write=write, full_access=full, job_name='fixture')
+                    self.assertEqual(run.call_args.kwargs['job_name'], 'fixture')
+                    args = run.call_args.args[1]
+                    if engine == 'agy':
+                        self.assertEqual(args[args.index('--log-file') + 1], os.devnull)
+                        if not pc.IS_WINDOWS:
+                            self.assertEqual(args[args.index('--output-format') + 1], 'json')
+                            self.assertNotIn('--input-format', args)
+                            self.assertEqual(args[-1], '-p=prompt')
+                    if engine == 'opencode' and not pc.IS_WINDOWS:
+                        self.assertEqual(args[-1], 'prompt')
+                    if engine == 'claude':
+                        self.assertEqual(run.call_args.kwargs['stdin'], 'prompt')
+                    if engine in ('agy', 'claude'):
+                        settings = args[args.index('--settings') + 1]
+                        if pc.IS_WINDOWS:
+                            self.assertEqual(Path(settings).parent, runner.STATE / 'runtime')
+                            self.assertFalse(Path(settings).exists())
+                        else:
+                            self.assertEqual(settings, json.dumps(json.loads(settings), separators=(',', ':')))
+                        with mock.patch.object(pc, 'IS_WINDOWS', True):
+                            for ext in ('.cmd', '.bat'):
+                                command, exe = pc.prepare_windows_command([r'C:\Work\tool' + ext, *args], {})
+                                self.assertTrue(exe.endswith('cmd.exe'))
+                                self.assertIn(' /d /e:on /v:off /c ', command)
+
+    def test_windows_wrapper_resolution_and_isolation(self):
+        for ext in ('.cmd', '.bat'):
+            binary = r'C:\Work\bin\codex' + ext
+            env = {'PATH': r'C:\Work\bin'}
+            with self.subTest(ext=ext), mock.patch.object(pc, 'IS_WINDOWS', True), \
+                    mock.patch.object(os, 'pathsep', ';'), mock.patch.dict(os.environ, env, clear=True), \
+                    mock.patch.object(os.path, 'isfile', side_effect=lambda path: path == binary), \
+                    mock.patch.object(os, 'access', return_value=True):
+                self.assertEqual(runner.resolve_binary('codex'), binary)
+                with mock.patch.dict(os.environ, AI_BRIDGE_CODEX_BIN=binary[:-4]):
+                    self.assertEqual(runner.resolve_binary('codex'), binary)
+                proc = mock.Mock(pid=42, returncode=0, stdin=io.BytesIO(), stdout=io.BytesIO(b'ok'), stderr=io.BytesIO())
+                proc.poll.return_value = 0
+                identity = dict(pid=42, started='win:123')
+                callback = mock.Mock()
+                with mock.patch.object(subprocess, 'CREATE_NEW_PROCESS_GROUP', 512, create=True), \
+                        mock.patch.object(subprocess, 'CREATE_NO_WINDOW', 0x8000000, create=True), \
+                        mock.patch.object(subprocess, 'Popen', return_value=proc) as launch, \
+                        mock.patch.object(pc, 'create_job_object', return_value=17) as create, \
+                        mock.patch.object(pc, 'assign_process_to_job') as assign, \
+                        mock.patch.object(pc, '_resume_primary_thread'), \
+                        mock.patch.object(pc, 'process_identity', return_value=('alive', identity)), \
+                        mock.patch.object(pc, 'settle_process_tree', return_value='dead') as settle, \
+                        mock.patch.object(pc, 'close_handle') as close, \
+                        mock.patch.object(runner, 'cwd_path', return_value=r'C:\Work'), \
+                        mock.patch.object(runner, 'metadata', return_value='log'):
+                    result, output = runner.run_cli('codex', ['exec'], r'C:\Work', 5,
+                                                    job_name='fixture', on_spawn=callback)
+                    self.assertTrue(result['ok'])
+                    self.assertEqual(output['stdout'], 'ok')
+                    self.assertIn(' /d /e:on /v:off /c ', launch.call_args.args[0])
+                    self.assertIn(binary, launch.call_args.args[0])
+                    self.assertFalse(launch.call_args.kwargs.get('shell'))
+                    self.assertEqual(launch.call_args.kwargs['creationflags'], 0x8000204)
+                    create.assert_called_once_with('fixture', kill_on_close=True)
+                    assign.assert_called_once_with(17, proc)
+                    callback.assert_called_once_with(42, identity)
+                    settle.assert_called_once_with(42, job_handle=17, expected_identity=identity, grace_sec=3)
+                    close.assert_called_once_with(17)
+                    with self.assertRaisesRegex(runner.BridgeError, 'batch wrapper'):
+                        runner.run_cli('codex', ['bad&argument'], r'C:\Work', 5)
+                    launch.assert_called_once()
+
+    def test_windows_cleanup_on_cancel_timeout_and_interruption(self):
+        for reason in ('cancel', 'timeout', 'interrupt', 'unknown', 'before_pipes'):
+            proc = mock.Mock(pid=42, returncode=1, stdin=io.BytesIO(), stdout=io.BytesIO(), stderr=io.BytesIO())
+            proc.poll.return_value = None
+            cancel = mock.Mock()
+            if reason == 'timeout':
+                cancel.is_set.return_value = False
+            else:
+                cancel.is_set.side_effect = [False, True]
+            pids = []
+            with self.subTest(reason=reason), mock.patch.object(pc, 'IS_WINDOWS', True), \
+                    mock.patch.object(pc, 'spawn_isolated_popen', return_value=(proc, 17)), \
+                    mock.patch.object(pc, 'process_identity', return_value=('alive', {'pid': 42})), \
+                    mock.patch.object(pc, 'settle_process_tree', return_value='unknown' if reason == 'unknown' else 'dead') as settle, \
+                    mock.patch.object(pc, 'terminate_job_object') as terminate, \
+                    mock.patch.object(pc, 'close_handle') as close:
+                if reason == 'before_pipes':
+                    with self.assertRaises(KeyboardInterrupt):
+                        runner._execute(['tool'], '.', 5, {}, on_spawn=mock.Mock(side_effect=KeyboardInterrupt))
+                    terminate.assert_called_once_with(17)
+                    close.assert_called_once_with(17)
+                    self.assertTrue(all(pipe.closed for pipe in (proc.stdin, proc.stdout, proc.stderr)))
+                    continue
+                if reason == 'interrupt':
+                    proc.poll.side_effect = KeyboardInterrupt
+                    with self.assertRaises(KeyboardInterrupt):
+                        runner._execute(['tool'], '.', 5, {}, on_spawn=pids.append)
+                else:
+                    timeout = 1e-9 if reason == 'timeout' else 5
+                    result, _ = runner._execute(['tool'], '.', timeout, {}, cancel=cancel, on_spawn=pids.append)
+                    self.assertFalse(result['ok'])
+                    if reason == 'unknown':
+                        self.assertTrue(result['unsettled'])
+                        terminate.assert_called_once_with(17)
+                    elif reason == 'cancel':
+                        self.assertEqual(result['error'], 'request cancelled')
+                    else:
+                        self.assertTrue(result['timed_out'])
+                self.assertEqual(pids, [42])
+                settle.assert_called_once()
+                close.assert_called_once_with(17)
+
+
 class DiagnosticTests(unittest.TestCase):
     def setUp(self):
         # R5-1B-P2-02: Isolate module state paths so diagnostic tests never touch real user state.
         temp = tempfile.TemporaryDirectory(prefix='ai-bridge-diag-')
         self.addCleanup(temp.cleanup)
         state = Path(temp.name).resolve() / 'state'
+        if pc.IS_WINDOWS and 'server' not in sys.modules:
+            loaded = mock.patch.dict(sys.modules, server=server)
+            loaded.start()
+            self.addCleanup(loaded.stop)
         for patch in (mock.patch.dict(os.environ, {'AI_BRIDGE_DEPTH': '0'}),
                       mock.patch.object(runner, 'STATE', state),
                       mock.patch.object(worktree, 'STATE', state)):
@@ -375,7 +679,7 @@ class DiagnosticTests(unittest.TestCase):
                 Path(argv[argv.index('-o') + 1]).write_text('PRIVATE_PARTIAL')
                 kw['progress']((json.dumps({'type': 'turn.failed', 'error': {'code': 401}}) + '\n').encode())
                 return {'ok': True, 'exit_code': 0}, {'stdout': '', 'stderr': ''}
-            with mock.patch.object(runner, 'resolve_binary', return_value='/bin/true'), \
+            with mock.patch.object(runner, 'resolve_binary', return_value=sys.executable), \
                  mock.patch.object(runner, '_execute', side_effect=fake_exec):
                 res = runner.codex_exec('q', td, 10, progress=lambda _: None)
                 self.assertFalse(res['ok'])
@@ -455,7 +759,7 @@ class DiagnosticTests(unittest.TestCase):
                     Path(argv[argv.index('-o') + 1]).write_text('PARTIAL_SECRET')
                     kw['progress'](line)
                     return {'ok': True, 'exit_code': 0}, {'stdout': '', 'stderr': ''}
-                with mock.patch.object(runner, 'resolve_binary', return_value='/bin/true'), \
+                with mock.patch.object(runner, 'resolve_binary', return_value=sys.executable), \
                      mock.patch.object(runner, '_execute', side_effect=fake_exec):
                     res = runner.codex_exec('q', td, 10, progress=lambda _: None)
                     self.assertFalse(res['ok'], (pad_size, add_lf))
@@ -481,7 +785,7 @@ class DiagnosticTests(unittest.TestCase):
                     Path(argv[argv.index('-o') + 1]).write_text('PARTIAL')
                     kw['progress']((payload + '\n').encode())
                     return {'ok': True, 'exit_code': 0}, {'stdout': '', 'stderr': ''}
-                with mock.patch.object(runner, 'resolve_binary', return_value='/bin/true'), \
+                with mock.patch.object(runner, 'resolve_binary', return_value=sys.executable), \
                      mock.patch.object(runner, '_execute', side_effect=fake_codex):
                     res = runner.codex_exec('q', td, 10, progress=lambda _: None)
                     self.assertFalse(res['ok'])
@@ -702,7 +1006,7 @@ class DiagnosticTests(unittest.TestCase):
             if kw.get('progress'):
                 kw['progress'](b'{"type":"turn.failed","error":{"message":"timed out"}}\n')
             return ({'ok': False, 'exit_code': 1, 'timed_out': False}, {'stdout': '', 'stderr': ''})
-        with tempfile.TemporaryDirectory(dir='/tmp', prefix='ai-bridge-r5-') as td, \
+        with tempfile.TemporaryDirectory(prefix='ai-bridge-r5-') as td, \
              mock.patch.object(runner, 'STATE', Path(td) / 'state'), \
              mock.patch.object(runner, '_prompt_token_sequences', side_effect=count_pts), \
              mock.patch.object(runner, 'run_cli', side_effect=fake_prog_cli):
@@ -727,7 +1031,7 @@ class DiagnosticTests(unittest.TestCase):
             buf_args.append((cwd, list(args), timeout))
             return ({'ok': True, 'exit_code': 0, 'timed_out': False},
                     {'stdout': '{"type":"turn.failed","error":{"message":"HTTP 401 unauthorized"}}\n', 'stderr': ''})
-        with tempfile.TemporaryDirectory(dir='/tmp', prefix='ai-bridge-r5b-') as td2, \
+        with tempfile.TemporaryDirectory(prefix='ai-bridge-r5b-') as td2, \
              mock.patch.object(runner, 'STATE', Path(td2) / 'state'), \
              mock.patch.object(runner, 'run_cli', side_effect=fake_buf_cli):
             res_buf = runner.codex_exec('hi', td2, 30, 'gpt-6.1-sol', 'high', write=False)
@@ -809,7 +1113,7 @@ class DiagnosticTests(unittest.TestCase):
         self.assertTrue(runner._stdout_has_terminal_failure(json.dumps(json.loads(F), indent=2), prompt='do task'))
         p5c = C + '\nPlease inspect:\n' + F + '\nEnd.'
         self.assertFalse(runner._stdout_has_terminal_failure(p5c + '\nAll good', prompt=p5c))
-        with tempfile.TemporaryDirectory(dir='/tmp', prefix='ai-bridge-r6rev-') as td_rev, \
+        with tempfile.TemporaryDirectory(prefix='ai-bridge-r6rev-') as td_rev, \
              mock.patch.object(runner, 'STATE', Path(td_rev) / 'state'), \
              mock.patch.object(runner, 'run_cli', return_value=(
                  {'ok': True, 'engine': 'codex', 'duration_sec': 0.1},
@@ -1094,7 +1398,7 @@ class DiagnosticTests(unittest.TestCase):
     def test_r9_fenced_answers_opencode_data_short_prompt_budget_and_long_token_trim(self):
         # R9-1B-02: Synchronous Markdown answer/review containing fenced or prose JSON API example is NOT discarded.
         md_ans = 'API error format:\n\n```json\n{"error":"Not found"}\n```\n\nOr bare:\n\n{"error":"Not found"}\n'
-        with tempfile.TemporaryDirectory(dir='/tmp', prefix='ai-bridge-r9-') as td, \
+        with tempfile.TemporaryDirectory(prefix='ai-bridge-r9-') as td, \
              mock.patch.object(runner, 'STATE', Path(td) / 'state'):
             def fake_cli(engine, args, cwd, timeout, *rest, **kw):
                 Path(args[args.index('-o') + 1]).write_text(md_ans, encoding='utf-8')
