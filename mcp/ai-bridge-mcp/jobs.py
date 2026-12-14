@@ -1,13 +1,12 @@
 """Detached supervisors and private, atomic progress receipts. Standard library only.
 
 Job JSON contains only neutral metadata and allowlisted event labels. Final answer lives
-in a separate bounded result receipt; prompts travel over an unlinked anonymous 0600
-file descriptor inherited as stdin and are never persisted as named files.
+in a separate bounded result receipt; prompts travel via private stdin, unlinked on POSIX
+and delete-on-close on Windows.
 """
 import contextlib
 import ctypes
 import datetime
-import fcntl
 import hashlib
 import json
 import math
@@ -21,11 +20,11 @@ import stat
 import struct
 import subprocess
 import sys
-import tempfile
 import threading
 import time
 import uuid
 
+import platform_compat as pc
 import runner
 import worktree
 
@@ -88,6 +87,9 @@ def sanitize_title(text):
     candidate = candidate.lstrip('#*- ')
     candidate = re.sub(r'https?://\S+', '[url]', candidate, flags=re.I)
     candidate = re.sub(r'(?i)\b(?:Bearer|Basic)\s+\S+', '[redacted-auth]', candidate)
+    profile = r'[a-z]:[\\/]users[\\/]'
+    candidate = re.sub(r'(["\'])' + profile + r'.*?\1', '[path]', candidate, flags=re.I)
+    candidate = re.sub(profile + r'[^\\/\s]+(?: [^\\/\s]+)*(?:[\\/]\S*)?', '[path]', candidate, flags=re.I)
     candidate = re.sub(r'(?:/Users|/home)/[A-Za-z0-9._-]+(?:/\S*)?', '[path]', candidate)
     candidate = re.sub(r'\b(?:\d{1,3}\.){3}\d{1,3}\b', '[ip]', candidate)
     key = r'(?:[A-Za-z0-9_]*(?:token|secret|password|passwd|credential|api[_-]?key|private[_-]?key)[A-Za-z0-9_]*|密码|口令|密钥)'
@@ -139,22 +141,21 @@ def sync_stage(job_id):
     update(job_id, stage=progress.get('stage'), stage_progress=progress.get('stage_progress'))
 
 
-def _empty_progress_dir(dfd, depth=0):
+def _empty_progress_dir(pin, depth=0):
     if depth > 32:
         raise runner.BridgeError('progress cleanup depth limit exceeded')
-    for name in os.listdir(dfd):
+    for name in pin.listdir():
         try:
-            st = os.lstat(name, dir_fd=dfd)
-            if stat.S_ISDIR(st.st_mode):
-                child = os.open(name, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW | os.O_CLOEXEC,
-                                dir_fd=dfd)
-                try:
+            if pc.IS_WINDOWS:
+                pin.remove_tree_entry(name)
+            elif stat.S_ISDIR(pin.lstat(name).st_mode):
+                with pin.open_subdir(name) as child:
                     _empty_progress_dir(child, depth + 1)
-                finally:
-                    os.close(child)
-                os.rmdir(name, dir_fd=dfd)
+                    if os.path.samestat(pin.lstat(name), os.fstat(child.fd)):
+                        os.rmdir(name, dir_fd=pin.fd)
             else:
-                os.unlink(name, dir_fd=dfd)
+                # POSIX cleanup also unlinks symlinks themselves, never their targets.
+                os.unlink(name, dir_fd=pin.fd)
         except FileNotFoundError:
             pass
 
@@ -162,21 +163,19 @@ def _empty_progress_dir(dfd, depth=0):
 def _clear_signals(job_id):
     # Cleanup is best effort: hostile leftovers must never brick global dispatch.
     try:
-        parent = runner._open_progress_dir()
-        try:
-            dfd = runner._open_progress_dir(job_id)
-            try:
-                _empty_progress_dir(dfd)
-                # Refuse a replacement directory if a cooperative writer raced cleanup.
-                st = os.stat(job_id, dir_fd=parent, follow_symlinks=False)
-                pinned = os.fstat(dfd)
-                if (st.st_dev, st.st_ino) == (pinned.st_dev, pinned.st_ino):
-                    os.rmdir(job_id, dir_fd=parent)
-            finally:
-                os.close(dfd)
-        finally:
-            os.close(parent)
-    except (OSError, runner.BridgeError):
+        with contextlib.ExitStack() as stack:
+            def pin(jid=None):
+                opened = runner._open_progress_dir(jid)
+                return stack.enter_context(opened if pc.IS_WINDOWS else pc.PinnedDir(fd=opened))
+            parent, child = pin(), pin(job_id)
+            _empty_progress_dir(child)
+            if pc.IS_WINDOWS:
+                with parent.open_subdir(job_id) as current:
+                    if current.identity == child.identity and not current.listdir():
+                        parent.remove_tree_entry(job_id)
+            elif os.path.samestat(parent.lstat(job_id), os.fstat(child.fd)):
+                os.rmdir(job_id, dir_fd=parent.fd)
+    except (OSError, ValueError, runner.BridgeError):
         pass
     try:
         pause_path(job_id).unlink()
@@ -205,24 +204,24 @@ def classify_command_category(command_text):
 
 
 def atomic(path, data):
-    fd, name = tempfile.mkstemp(prefix='.receipt-', dir=str(path.parent))
-    try:
-        with os.fdopen(fd, 'w') as stream:
-            json.dump(data, stream, ensure_ascii=False, allow_nan=False)
-            stream.flush()
-        os.replace(name, path)
-    finally:
-        if os.path.exists(name):
-            os.unlink(name)
+    pc.atomic_write_bytes(path, json.dumps(data, ensure_ascii=False, allow_nan=False).encode('utf-8'))
 
 
 @contextlib.contextmanager
+def _exclusive_lock(path):
+    fd = pc.open_lock_file(path)
+    try:
+        pc.lock_file(fd)
+        try:
+            yield
+        finally:
+            pc.unlock_file(fd)
+    finally:
+        os.close(fd)
+
+
 def locked(job_id):
-    path = job_path(job_id).with_suffix('.lock')
-    fd = os.open(str(path), os.O_RDWR | os.O_CREAT | os.O_NOFOLLOW, 0o600)
-    with os.fdopen(fd, 'a') as stream:
-        fcntl.flock(stream, fcntl.LOCK_EX)
-        yield
+    return _exclusive_lock(job_path(job_id).with_suffix('.lock'))
 
 
 def load(job_id, engine=None):
@@ -230,8 +229,11 @@ def load(job_id, engine=None):
     if path.is_symlink():
         raise runner.BridgeError('invalid job receipt')
     try:
-        with path.open() as stream:
-            data = json.load(stream)
+        if pc.IS_WINDOWS:
+            data = worktree.read_state_json(path)
+        else:
+            with path.open() as stream:
+                data = json.load(stream)
     except (OSError, ValueError):
         raise runner.BridgeError('unknown or unreadable job_id')
     if (not isinstance(data, dict) or not isinstance(data.get('status'), str)
@@ -260,6 +262,8 @@ def pid_alive(pid):
     """Return True if process pid exists (even if ps transiently fails)."""
     if not isinstance(pid, int) or pid <= 1:
         return False
+    if pc.IS_WINDOWS:
+        return pc.process_identity(pid)[0] == 'alive'
     try:
         os.kill(pid, 0)
         return True
@@ -269,12 +273,36 @@ def pid_alive(pid):
         return True
 
 
+def _win_birth(info):
+    return f"win:{info['uid']}:{info['started']}"
+
+
+def _win_process(pid, birth):
+    """Return verified live process info only for an exact SID and creation time match."""
+    if pid is None:
+        return 'dead', None
+    state, info = pc.process_identity(pid)
+    if state != 'alive':
+        return state, None
+    if not birth or not info:
+        return 'unknown', None
+    if _win_birth(info) != birth:
+        return 'reused', None
+    return 'alive', info
+
+
 def identity(pid):
     """UID, PGID, and birth timestamp only (NEVER argv/comm) so exec wrappers & prompts cannot drift or leak."""
+    if pc.IS_WINDOWS:
+        state, info = pc.process_identity(pid)
+        if state == 'unknown':
+            raise runner.BridgeError('unable to verify process identity')
+        return _win_birth(info) if state == 'alive' else ''
     try:
         env = dict(os.environ, LC_ALL='C')
         result = subprocess.run([_ps_bin(), '-p', str(pid), '-o', 'stat=,uid=,pgid=,lstart='],
-                                stdout=subprocess.PIPE, stderr=subprocess.DEVNULL, text=True, timeout=2, env=env)
+                                stdin=subprocess.DEVNULL, stdout=subprocess.PIPE, stderr=subprocess.DEVNULL,
+                                text=True, timeout=2, env=env)
         if result.returncode != 0:
             return ''
         parts = result.stdout.strip().split()
@@ -287,7 +315,7 @@ def identity(pid):
 
 def pgroup_alive(pgid):
     """Return True if ANY process (leader or surviving descendant) still exists in process group pgid."""
-    if not isinstance(pgid, int) or pgid <= 1:
+    if pc.IS_WINDOWS or not isinstance(pgid, int) or pgid <= 1:
         return False
     try:
         os.killpg(pgid, 0)
@@ -308,7 +336,7 @@ def load_recent_ids():
     if not path.exists() or path.is_symlink():
         return None
     try:
-        raw = json.loads(path.read_text())
+        raw = json.loads(path.read_text(encoding='utf-8'))
     except (OSError, ValueError):
         return None
     if not isinstance(raw, list):
@@ -325,12 +353,15 @@ def record_recent(job_id):
 
 def _pgroup_live_pids(pgid):
     """Return live (non-zombie) UID-owned PIDs in process group pgid, or None on ps failure."""
+    if pc.IS_WINDOWS:
+        return None
     if not pgroup_alive(pgid):
         return []
     try:
         env = dict(os.environ, LC_ALL='C')
         out = subprocess.run([_ps_bin(), '-A', '-o', 'pid=,pgid=,uid=,stat='],
-                             stdout=subprocess.PIPE, stderr=subprocess.DEVNULL, text=True, timeout=2, env=env)
+                             stdin=subprocess.DEVNULL, stdout=subprocess.PIPE, stderr=subprocess.DEVNULL,
+                             text=True, timeout=2, env=env)
         if out.returncode != 0:
             return None
         uid = os.getuid()
@@ -402,7 +433,7 @@ def _macos_proc_environ(pid):
 
 def _pid_has_job_marker(pid, job_id):
     """Verify process pid carries this job's exact AI_BRIDGE_JOB_ID in its real environment (never argv)."""
-    if not JOB_ID.fullmatch(str(job_id)):
+    if pc.IS_WINDOWS or not JOB_ID.fullmatch(str(job_id)):
         return False
     marker = ('AI_BRIDGE_JOB_ID=' + job_id).encode()
     proc_env = Path('/proc') / str(pid) / 'environ'
@@ -429,6 +460,18 @@ def cli_group_state(data):
       with unverifiable live members / ps failure. Callers MUST block cleanup and REFUSE automatic signals.
     """
     pid = data.get('cli_pid')
+    if pc.IS_WINDOWS:
+        try:
+            name = pc.job_object_name(data.get('job_id') or data.get('review_id'))
+            group, members = pc.query_job_object_pids(name)
+            leader, _ = _win_process(pid, data.get('cli_identity'))
+        except (OSError, ValueError):
+            return 'unknown'
+        if group == 'alive' and (leader == 'dead' or (leader == 'alive' and pid in members)):
+            return 'owned'
+        if group == 'dead' and leader in ('dead', 'reused'):
+            return 'dead'
+        return 'unknown'
     if not pid:
         return 'dead'
     cli_ident = data.get('cli_identity')
@@ -451,18 +494,15 @@ def cli_group_state(data):
     return 'unknown'
 
 
-@contextlib.contextmanager
 def dispatch_locked():
-    path = directory() / '.dispatch.lock'
-    fd = os.open(str(path), os.O_RDWR | os.O_CREAT | os.O_NOFOLLOW, 0o600)
-    with os.fdopen(fd, 'a') as stream:
-        fcntl.flock(stream, fcntl.LOCK_EX)
-        yield
+    return _exclusive_lock(directory() / '.dispatch.lock')
 
 
 def owned(data, pid_key='worker_pid', id_key='worker_identity'):
     pid = data.get(pid_key)
     birth = data.get(id_key)
+    if pc.IS_WINDOWS:
+        return _win_process(pid, birth)[0] == 'alive'
     return bool(pid and birth and identity(pid) == birth)
 
 
@@ -474,6 +514,9 @@ def worker_state(data):
     """
     pid = data.get('worker_pid')
     birth = data.get('worker_identity')
+    if pc.IS_WINDOWS:
+        state, _ = _win_process(pid, birth)
+        return 'dead' if state == 'reused' else state
     if not pid:
         return 'dead'
     if not birth:
@@ -486,6 +529,9 @@ def worker_state(data):
 
 def worker_group_state(data):
     """Classify the supervisor's own process group when the leader has exited: 'dead', 'owned', or 'unknown'."""
+    if pc.IS_WINDOWS:
+        state = worker_state(data)
+        return 'owned' if state == 'alive' else state
     pid = data.get('worker_pid')
     if not isinstance(pid, int) or pid <= 1:
         return 'dead'
@@ -511,7 +557,7 @@ def worker_group_state(data):
 
 def _has_active_ownership(data):
     review_target = (data.get('mode') == 'review' and isinstance(data.get('cwd'), str)
-                     and Path(data['cwd']).is_absolute())
+                     and pc.is_abs_path(data['cwd']))
     target = review_target or (isinstance(data.get('worktree_path'), str) and bool(data['worktree_path'])) or (
         isinstance(data.get('candidates'), list) and any(
             isinstance(c, dict) and isinstance(c.get('worktree_path'), str) and c['worktree_path']
@@ -544,8 +590,8 @@ def drain_worktree_resume_rollbacks(worktree_path):
         except Exception:
             continue
         wt = data.get('worktree_path')
-        if (data.get('resume_rollback_pending') and isinstance(wt, str) and wt
-                and Path(wt).resolve() == target):
+        if (_pending_recovery(data) and isinstance(wt, str) and wt
+                and pc.paths_equal(Path(wt).resolve(), target)):
             _finish_reconcile_rollback(path.stem, data)
 
 
@@ -573,7 +619,7 @@ def active_job_for_worktree(worktree_path, exclude_job_id=None, exclude_modes=()
                 repo_target = Path(repo).resolve() if isinstance(repo, str) and repo else None
             # Landing receipts also store the repository as worktree_path. Only that
             # placeholder is exact-only; explicit owned ancestors still cover descendants.
-            if isinstance(wt, str) and wt and Path(wt).resolve() != repo_target:
+            if isinstance(wt, str) and wt and (repo_target is None or not pc.paths_equal(Path(wt).resolve(), repo_target)):
                 paths.append(wt)
             resolved = [Path(p).resolve() for p in paths if isinstance(p, str) and p]
             if data.get('status') in ACTIVE_OR_UNSETTLED and (
@@ -615,6 +661,8 @@ def running_count():
 
 def worker_env(engine=None, job_id=None):
     env = runner.minimal_env(0, engine=engine)
+    if pc.IS_WINDOWS:
+        env.update(pc.windows_essential_env())
     if job_id and JOB_ID.fullmatch(job_id):
         env['AI_BRIDGE_JOB_ID'] = job_id
         env['AI_BRIDGE_PROGRESS_FILE'] = str(progress_path(job_id))
@@ -638,6 +686,9 @@ def worker_env(engine=None, job_id=None):
         if runner.FULL_ACCESS_PASS_ENV in os.environ:
             env[runner.FULL_ACCESS_PASS_ENV] = os.environ[runner.FULL_ACCESS_PASS_ENV]
         env.update(runner.full_access_env_extra())
+    if pc.IS_WINDOWS:
+        # Even explicit full-access passthrough cannot restore relative PATH entries.
+        env['PATH'] = runner.default_path()
     if job_id and JOB_ID.fullmatch(job_id):
         # Per-job paths must win over inherited full-access extras.
         env['AI_BRIDGE_PROGRESS_FILE'] = str(progress_path(job_id))
@@ -646,7 +697,9 @@ def worker_env(engine=None, job_id=None):
 
 
 def _payload_fd(payload):
-    """Create a 0600 temp file in STATE/runtime, unlink it immediately, write payload, and rewind FD."""
+    """Return private stdin, a delete-on-close Windows stream or an unlinked POSIX fd."""
+    if pc.IS_WINDOWS:
+        return pc.open_anonymous_stdin(json.dumps(payload).encode('utf-8'))
     runtime_dir = runner.private_dir(runner.STATE / 'runtime')
     path = runtime_dir / ('payload-' + uuid.uuid4().hex + '.json')
     fd = os.open(str(path), os.O_RDWR | os.O_CREAT | os.O_EXCL | os.O_NOFOLLOW, 0o600)
@@ -677,9 +730,25 @@ def _settle_launch_failure(job_id, proc, worker_ident=''):
     proc.pid and any captured birth identity before returning, and keeps the job unsettled
     (blocking cleanup) unless every process group is confirmed dead.
     """
+    if pc.IS_WINDOWS:
+        # Stop new launches and let the monitor observe cancellation before escalation.
+        # Never hold the receipt lock while waiting for the worker to publish its result.
+        current = {}
+        try:
+            current = update(job_id, cancel_requested=True)
+            if cli_group_state(current) == 'owned':
+                _settle_cli_group(current)
+        except (OSError, runner.BridgeError):
+            pass
+        if proc is not None:
+            if not worker_ident and current.get('worker_pid') == proc.pid:
+                worker_ident = current.get('worker_identity')
+            current = dict(current, worker_pid=proc.pid, worker_identity=worker_ident)
+        _settle_windows_worker(current)
     if proc is not None:
         try:
-            runner.stop_group(proc)
+            if not pc.IS_WINDOWS:
+                runner.stop_group(proc)
         except runner.BridgeError:
             pass
         try:
@@ -699,13 +768,15 @@ def _settle_launch_failure(job_id, proc, worker_ident=''):
         if wstate == 'dead' and proc is not None and proc.poll() is None:
             wstate = 'alive'
         sup_pgid = proc.pid if proc is not None else current.get('worker_pid')
-        if isinstance(sup_pgid, int) and sup_pgid > 1:
+        if pc.IS_WINDOWS:
+            sup_group_dead = worker_group_state(current) == 'dead'
+        elif isinstance(sup_pgid, int) and sup_pgid > 1:
             sup_live = _pgroup_live_pids(sup_pgid)
             sup_group_dead = (sup_live == [])
         else:
             sup_group_dead = True
         cstate = cli_group_state(current)
-        if cstate == 'owned':
+        if not pc.IS_WINDOWS and cstate == 'owned':
             if _settle_cli_group(current):
                 cstate = cli_group_state(current)
         if not current.get('launch_pending') and wstate == 'dead' and sup_group_dead and cstate == 'dead':
@@ -728,7 +799,7 @@ def _snapshot_review_candidate(cwd, ref, exclude_job_id=None):
     if Path(cwd).resolve() != wt_root:
         raise runner.BridgeError('since_snapshot requires the owned candidate worktree root as cwd')
     try:
-        manifest = json.loads(worktree.manifest_path(wt_root).read_text())
+        manifest = json.loads(worktree.manifest_path(wt_root).read_text(encoding='utf-8'))
         repo = worktree.repository(manifest['repo_path'])
         record = worktree.owned_manifest(repo, str(wt_root))
     except (OSError, ValueError, KeyError, TypeError) as exc:
@@ -781,8 +852,12 @@ def prepare_review(engine, args, exclude_job_id=None, *, max_timeout=900):
                 timeout_sec=timeout, instructions=args.get('instructions', ''))
 
 
+def _job_options(job_id):
+    return {'job_name': pc.job_object_name(job_id)} if pc.IS_WINDOWS and job_id else {}
+
+
 def run_review(context, contract, cancel=None, progress=None, on_spawn=None, revalidate=False,
-               exclude_job_id=None, deadline=None, cancel_check=None):
+               exclude_job_id=None, deadline=None, cancel_check=None, before_launch=None):
     active_tracker = getattr(_SYNC_REVIEW_TLS, 'tracker', None)
     if on_spawn is None and runner.run_cli is runner._ORIG_RUN_CLI and active_tracker is not None:
         on_spawn = active_tracker.on_spawn
@@ -813,6 +888,14 @@ def run_review(context, contract, cancel=None, progress=None, on_spawn=None, rev
     if aborted is not None:
         return aborted
     try:
+        if before_launch is not None:
+            gate = before_launch()
+            if gate == 'cancelled':
+                if cancel is not None:
+                    cancel.set()
+                return dict(ok=False, error='review job cancelled before execution')
+            if gate == 'timed_out':
+                return dict(ok=False, timed_out=True, error='review job timed out before execution')
         if active_tracker is not None and progress is None:
             active_tracker.mark_launch_pending()
         aborted = _pre_launch_abort()
@@ -825,8 +908,10 @@ def run_review(context, contract, cancel=None, progress=None, on_spawn=None, rev
             if active_tracker is not None and not active_tracker.rec.get('cli_pid'):
                 active_tracker.clear_launch_pending()
             return dict(ok=False, timed_out=True, error='review job timed out before execution')
+        kw = _job_options(active_tracker.rev_id if active_tracker else exclude_job_id)
+        if on_spawn is not None:
+            kw['on_spawn'] = on_spawn
         if engine == 'codex' and not context['instructions'] and progress is None:
-            kw = {'on_spawn': on_spawn} if on_spawn is not None else {}
             result = runner.codex_review_exec(cwd, eff_timeout, target, value=value,
                                               model=context['model'], reasoning_effort=context['effort'], cancel=cancel, **kw)
         else:
@@ -840,7 +925,7 @@ def run_review(context, contract, cancel=None, progress=None, on_spawn=None, rev
             result = runner.run_engine(engine, prompt, cwd, eff_timeout, model=context['model'],
                                        effort=context['effort'], write=False, cancel=cancel,
                                        **({'progress': progress} if progress is not None else {}),
-                                       **({'on_spawn': on_spawn} if on_spawn is not None else {}))
+                                       **kw)
             result['review'] = result.pop('answer', '')
     except BaseException:
         if active_tracker is not None and not active_tracker.rec.get('cli_pid'):
@@ -962,8 +1047,8 @@ def _review_worker_leased(job_id, payload, stop):
             del events[:-8]
         update(job_id, phase=phase, recent_events=list(events))
 
-    def on_spawn(pid):
-        _publish_cli_pid(job_id, pid)
+    def on_spawn(pid, info=None):
+        _publish_cli_pid(job_id, pid, info=info)
 
     def monitor():
         while not monitor_stop.wait(.2):
@@ -989,22 +1074,14 @@ def _review_worker_leased(job_id, payload, stop):
         else:
             thread.start()
             emit('thinking', 'starting review')
-            gate = _set_launch_pending(job_id, stop=stop, deadline=deadline)
-            if gate == 'cancelled':
-                result.update(ok=False, error='review job cancelled before execution')
-                terminal = 'cancelled'
-            elif gate == 'timed_out':
-                result.update(ok=False, timed_out=True, error='review job timed out before execution')
-                terminal = 'timed_out'
-            else:
-                context['timeout_sec'] = max(.001, deadline - time.monotonic())
-                result = run_review(context, payload['contract'], cancel=stop,
-                                    progress=Progress(emit, lambda **fields: update(job_id, **fields)),
-                                    on_spawn=on_spawn, revalidate=True, exclude_job_id=job_id,
-                                    deadline=deadline, cancel_check=lambda: bool(load(job_id).get('cancel_requested')))
-                result['summary'] = result.get('review', '')
-                terminal = ('unsettled' if result.get('unsettled') else 'cancelled' if stop.is_set() else
-                            'timed_out' if result.get('timed_out') else 'done' if result.get('ok') else 'failed')
+            result = run_review(context, payload['contract'], cancel=stop,
+                                progress=Progress(emit, lambda **fields: update(job_id, **fields)),
+                                on_spawn=on_spawn, revalidate=True, exclude_job_id=job_id,
+                                before_launch=lambda: _set_launch_pending(job_id, stop=stop, deadline=deadline),
+                                deadline=deadline, cancel_check=lambda: bool(load(job_id).get('cancel_requested')))
+            result['summary'] = result.get('review', '')
+            terminal = ('unsettled' if result.get('unsettled') else 'cancelled' if stop.is_set() else
+                        'timed_out' if result.get('timed_out') else 'done' if result.get('ok') else 'failed')
     except Exception:
         result.update(ok=False, error='background review failed; raw details suppressed')
     finally:
@@ -1113,7 +1190,7 @@ def start(engine, arguments, contract):
                 current = load(job_id) if job_path(job_id).exists() else {}
                 if not current or (current.get('status') in TERMINAL and not current.get('cli_pid')):
                     mp = worktree.manifest_path(record['worktree_path'])
-                    if mp.exists() and record['snapshot_ref'] in json.loads(mp.read_text()).get('snapshot_refs', []):
+                    if mp.exists() and record['snapshot_ref'] in json.loads(mp.read_text(encoding='utf-8')).get('snapshot_refs', []):
                         _rollback_unused_resume(record)
             raise
     ret = dict(ok=True, **{key: data[key] for key in ('job_id', 'status', 'worktree_path',
@@ -1127,18 +1204,26 @@ def start(engine, arguments, contract):
 def _launch_worker(job_id, data, payload, engine):
     """Persist job receipt and spawn the detached supervisor (caller holds dispatch lock)."""
     proc = None
-    pfd = None
     try:
-        pfd = _payload_fd(payload)
-        with locked(job_id):
+        with contextlib.ExitStack() as handoff, locked(job_id):
+            if not pc.IS_WINDOWS:
+                stdin = _payload_fd(payload)
+                handoff.callback(os.close, stdin)
             atomic(job_path(job_id), data)
-            proc = subprocess.Popen([sys.executable, str(Path(__file__).resolve()),
-                '--review-worker' if data.get('mode') == 'review' else '--worker', job_id, str(runner.STATE)],
-                stdin=pfd, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL,
-                cwd=str(Path(__file__).parent), start_new_session=True, close_fds=True,
-                env=worker_env(engine, job_id=job_id))
-            os.close(pfd)
-            pfd = None
+            options = (dict(creationflags=subprocess.CREATE_NEW_PROCESS_GROUP | subprocess.CREATE_NO_WINDOW)
+                       if pc.IS_WINDOWS else dict(start_new_session=True))
+            env = worker_env(engine, job_id=job_id)
+            if pc.IS_WINDOWS:
+                stdin = _payload_fd(payload)
+                handoff.callback(stdin.close)
+            try:
+                # Only the CLI tree belongs to a Job Object. The supervisor survives server EOF.
+                proc = subprocess.Popen([sys.executable, str(Path(__file__).resolve()),
+                    '--review-worker' if data.get('mode') == 'review' else '--worker', job_id, str(runner.STATE)],
+                    stdin=stdin, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL,
+                    cwd=str(Path(__file__).parent), close_fds=True, env=env, **options)
+            finally:
+                handoff.close()
             data.update(worker_pid=proc.pid, worker_identity=identity(proc.pid))
             if not data['worker_identity']:
                 raise runner.BridgeError('background worker failed to start')
@@ -1146,49 +1231,34 @@ def _launch_worker(job_id, data, payload, engine):
         record_recent(job_id)
         threading.Thread(target=proc.wait, daemon=True).start()
     except Exception:
-        if pfd is not None:
-            try:
-                os.close(pfd)
-            except OSError:
-                pass
         _settle_launch_failure(job_id, proc, worker_ident=data.get('worker_identity', ''))
         raise runner.BridgeError('background launch failed; owned worktree retained for recovery')
 
 
-_READ_DIR = os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW | os.O_CLOEXEC
 _STATE_ERRORS = (OSError, ValueError, TypeError, RecursionError, OverflowError, runner.BridgeError,
                  subprocess.TimeoutExpired)
 
 
-def _check_state_dir(fd):
-    st = os.fstat(fd)
-    if st.st_uid != os.getuid() or st.st_mode & 0o022:
-        raise ValueError('unsafe bridge directory')
+def _check_state_dir(pin):
+    pc.verify_owner(pin.fd if pin.fd is not None else pin.final_path, is_dir=True, allow_group_read=True)
 
 
 @contextlib.contextmanager
 def _workspace_state():
-    """Pin the state root, accepting only the OS's top-level /tmp and /var aliases."""
+    """Pin existing state, without creating directories or changing permissions."""
     path = Path(runner.STATE)
-    if not path.is_absolute() or '..' in path.parts or len(path.parts) < 2:
+    if not pc.is_abs_path(path) or '..' in path.parts or len(path.parts) < 2:
         raise ValueError('invalid state path')
-    parts = path.parts[1:]
-    if parts[0] in ('tmp', 'var'):
-        parts = Path(os.path.realpath('/' + parts[0])).parts[1:] + parts[1:]
-    fd = os.open('/', _READ_DIR)
     try:
-        for part in parts:
-            try:
-                child = os.open(part, _READ_DIR, dir_fd=fd)
-            except FileNotFoundError:
-                yield None
-                return
-            os.close(fd)
-            fd = child
-        _check_state_dir(fd)
-        yield fd
-    finally:
-        os.close(fd)
+        if pc.IS_WINDOWS:
+            worktree._reject_symlink_components(path)
+        pin = pc.open_pinned_dir(path, verify_owner_check=True,
+                                 allow_top_level_alias=pc.IS_WINDOWS or path.parts[1] in ('tmp', 'var'))
+    except FileNotFoundError:
+        yield None
+        return
+    with pin:
+        yield pin
 
 
 def _blocking_item(kind, value):
@@ -1206,12 +1276,12 @@ def _workspace_records(state_fd, directory, errors):
     """Never use directory(), job_path() or manifest_path() here. They create private state."""
     try:
         try:
-            fd = os.open(directory, _READ_DIR, dir_fd=state_fd)
+            fd = state_fd.open_subdir(directory)
         except FileNotFoundError:
             return
-        try:
+        with fd:
             _check_state_dir(fd)
-            for name in sorted(os.listdir(fd)):
+            for name in sorted(fd.listdir()):
                 if not name.endswith('.json'):
                     continue
                 try:
@@ -1220,15 +1290,15 @@ def _workspace_records(state_fd, directory, errors):
                     # Defer unreadable results until their job and its paths have been classified.
                     data = None
                 yield name, data
-        finally:
-            os.close(fd)
     except _STATE_ERRORS:
         errors.add(('unsafe_' + directory, directory + ':unreadable'))
 
 
 def _workspace_path(value):
-    if not isinstance(value, str) or not value or '\x00' in value or not os.path.isabs(value) or '..' in Path(value).parts:
+    if not isinstance(value, str) or not value or '\x00' in value or not pc.is_abs_path(value) or '..' in Path(value).parts:
         raise ValueError('invalid workspace path')
+    if pc.IS_WINDOWS:
+        worktree._reject_symlink_components(value)
     return runner._resolve_top_os_alias(value)
 
 
@@ -1251,6 +1321,9 @@ def _fs_identity_chain(path):
             continue
         except OSError as exc:
             raise runner.BridgeError('unable to verify filesystem identity for workspace path') from exc
+        # Win32 may report a missing path when an intermediate entry is a file.
+        if missing and not stat.S_ISDIR(st.st_mode):
+            raise runner.BridgeError('workspace path traverses a non-directory')
         fid = (st.st_dev, st.st_ino)
         if not missing:
             self_id = fid
@@ -1270,7 +1343,7 @@ def _fs_identity_chain(path):
 
 def _paths_same_entry(a, b):
     pa, pb = Path(a), Path(b)
-    if pa == pb:
+    if pc.paths_equal(pa, pb):
         return True
     self_a, near_a, _, tail_a = _fs_identity_chain(pa)
     self_b, near_b, _, tail_b = _fs_identity_chain(pb)
@@ -1283,7 +1356,7 @@ def _paths_same_entry(a, b):
 
 def _paths_overlap(a, b):
     pa, pb = Path(a), Path(b)
-    if pa == pb or pb in pa.parents or pa in pb.parents:
+    if pc.paths_equal(pa, pb) or pb in pa.parents or pa in pb.parents:
         return True
     self_a, near_a, anc_a, tail_a = _fs_identity_chain(pa)
     self_b, near_b, anc_b, tail_b = _fs_identity_chain(pb)
@@ -1325,13 +1398,13 @@ class _SyncReviewTracker:
         except OSError:
             pass
 
-    def on_spawn(self, pid):
+    def on_spawn(self, pid, info=None):
         self.rec['cli_pid'] = pid
         self.rec.pop('cli_identity', None)
         self.rec['launch_pending'] = False
         self.rec['updated_at'] = time.time()
         atomic(self.rec_path, self.rec)
-        ident = identity(pid)
+        ident = _win_birth(info) if info else identity(pid)
         if ident and self.rec.get('cli_pid') == pid:
             self.rec['cli_identity'] = ident
             self.rec['updated_at'] = time.time()
@@ -1361,16 +1434,20 @@ _SYNC_REVIEW_TLS = threading.local()
 
 @contextlib.contextmanager
 def active_sync_review(cwd, engine):
-    """Register a crash-recoverable flock-backed record so workspace_status observes synchronous reviews."""
+    """Register a crash-recoverable locked record so workspace_status observes synchronous reviews."""
     cwd_str = str(runner.cwd_path(cwd))
     sync_dir = runner.private_dir(runner.STATE / 'sync-reviews')
     rev_id = uuid.uuid4().hex
     lock_path = sync_dir / (rev_id + '.lock')
     rec_path = sync_dir / (rev_id + '.json')
-    lfd = os.open(str(lock_path), os.O_RDWR | os.O_CREAT | os.O_EXCL | os.O_NOFOLLOW | os.O_CLOEXEC, 0o600)
+    if os.path.lexists(lock_path):
+        raise FileExistsError('review lock already exists')
+    lfd = pc.open_lock_file(lock_path)
+    acquired = False
     try:
         with dispatch_locked():
-            fcntl.flock(lfd, fcntl.LOCK_EX | fcntl.LOCK_NB)
+            pc.lock_file(lfd, nonblocking=True)
+            acquired = True
             rec = dict(review_id=rev_id, mode='review', cwd=cwd_str, status='running',
                        engine=engine, pid=os.getpid(), pid_identity=identity(os.getpid()),
                        launch_pending=False, started_epoch=time.time())
@@ -1405,14 +1482,15 @@ def active_sync_review(cwd, engine):
                     pass
     finally:
         try:
-            fcntl.flock(lfd, fcntl.LOCK_UN)
-        except OSError:
-            pass
-        os.close(lfd)
-        try:
-            lock_path.unlink()
-        except OSError:
-            pass
+            if acquired:
+                pc.unlock_file(lfd)
+        finally:
+            os.close(lfd)
+        if acquired:
+            try:
+                lock_path.unlink()
+            except OSError:
+                pass
 
 
 def _sync_review_child_alive(data):
@@ -1435,7 +1513,12 @@ def _sync_review_alive(sync_fd, rev_id, data):
         if rev_id in _ACTIVE_SYNC_REVIEWS:
             return True
     try:
-        lfd = os.open(rev_id + '.lock', os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK | os.O_CLOEXEC, dir_fd=sync_fd)
+        name = rev_id + '.lock'
+        observed = sync_fd.lstat(name)
+        if not stat.S_ISREG(observed.st_mode):
+            return True
+        root = Path(sync_fd.final_path) if pc.IS_WINDOWS else runner.STATE / 'sync-reviews'
+        lfd = pc.open_lock_file(root / name, readonly=True, create=False)
     except FileNotFoundError:
         if _sync_review_child_alive(data):
             return True
@@ -1445,6 +1528,8 @@ def _sync_review_alive(sync_fd, rev_id, data):
         ident = data.get('pid_identity')
         if type(pid) is not int or pid <= 1:
             return True
+        if pc.IS_WINDOWS:
+            return _win_process(pid, ident)[0] not in ('dead', 'reused')
         if ident:
             cur = identity(pid)
             return (cur == ident) if cur else pid_alive(pid)
@@ -1453,11 +1538,13 @@ def _sync_review_alive(sync_fd, rev_id, data):
         return True
     try:
         try:
-            fcntl.flock(lfd, fcntl.LOCK_EX | fcntl.LOCK_NB)
+            if not os.path.samestat(observed, os.fstat(lfd)) or not os.path.samestat(observed, sync_fd.lstat(name)):
+                return True
+            pc.lock_file(lfd, nonblocking=True)
         except BlockingIOError:
             return True
         try:
-            fcntl.flock(lfd, fcntl.LOCK_UN)
+            pc.unlock_file(lfd)
         except OSError:
             pass
         return _sync_review_child_alive(data)
@@ -1470,12 +1557,12 @@ def _workspace_sync_reviews(state_fd, targets, errors, active_paths=None):
     active = []
     try:
         try:
-            sync_fd = os.open('sync-reviews', _READ_DIR, dir_fd=state_fd)
+            sync_fd = state_fd.open_subdir('sync-reviews')
         except FileNotFoundError:
             return active
-        try:
+        with sync_fd:
             _check_state_dir(sync_fd)
-            for name in sorted(os.listdir(sync_fd)):
+            for name in sorted(sync_fd.listdir()):
                 if not name.endswith('.json'):
                     continue
                 try:
@@ -1494,8 +1581,6 @@ def _workspace_sync_reviews(state_fd, targets, errors, active_paths=None):
                                 active_paths.add(cwd)
                 except _STATE_ERRORS:
                     errors.add(('unsafe_jobs', _blocking_item('sync_review', name)))
-        finally:
-            os.close(sync_fd)
     except _STATE_ERRORS:
         errors.add(('unsafe_jobs', 'sync_review:unreadable'))
     return active
@@ -1503,7 +1588,7 @@ def _workspace_sync_reviews(state_fd, targets, errors, active_paths=None):
 
 _BOOL_RECEIPT_MARKERS = ('launch_pending', 'settled_from_unsettled', 'reconciled_crash',
                          'timed_out', 'unsettled', 'ok', 'extra_rework_override',
-                         'resume_rollback_pending')
+                         'resume_rollback_pending', 'manifest_release_pending')
 
 
 def _rework_fields_valid(obj):
@@ -1690,8 +1775,8 @@ def _workspace_worktrees(state_fd, repo, errors):
             path = str(_workspace_path(raw_path))
             locator = _blocking_item('worktree', path)
             root = str(_workspace_path(record.get('repo_path')))
-            if name not in (hashlib.sha256(raw_path.encode()).hexdigest() + '.json',
-                            hashlib.sha256(path.encode()).hexdigest() + '.json'):
+            if name not in (hashlib.sha256(pc.normalize_path_key(raw_path).encode()).hexdigest() + '.json',
+                            hashlib.sha256(pc.normalize_path_key(path).encode()).hexdigest() + '.json'):
                 raise ValueError
             state = record.get('state')
             if state in ('removed', 'cleaned'):
@@ -1904,13 +1989,13 @@ def _workspace_jobs(state_fd, repo, owned, reasons, errors, *, candidate_only=Fa
 
 def _exact_bare_branch(repo):
     """Return exact bare branch name (stripping one refs/heads/), None if detached, or raise on Git error."""
-    proc = subprocess.run(['git', *worktree.git_config_args(repo), '-C', repo, 'symbolic-ref', '-q', 'HEAD'],
-                          env=worktree.safe_git_env(), stdout=subprocess.PIPE, stderr=subprocess.PIPE,
-                          text=True, timeout=30)
+    proc = subprocess.run([worktree._git_binary(), *worktree.git_config_args(repo), '-C', repo, 'symbolic-ref', '-q', 'HEAD'],
+                          env=worktree.safe_git_env(), stdin=subprocess.DEVNULL, stdout=subprocess.PIPE, stderr=subprocess.PIPE,
+                          text=True, encoding='utf-8' if pc.IS_WINDOWS else None, timeout=30)
     if proc.returncode == 1:
-        head = subprocess.run(['git', *worktree.git_config_args(repo), '-C', repo, 'rev-parse', '--verify', '-q', 'HEAD'],
-                              env=worktree.safe_git_env(), stdout=subprocess.PIPE, stderr=subprocess.PIPE,
-                              text=True, timeout=30)
+        head = subprocess.run([worktree._git_binary(), *worktree.git_config_args(repo), '-C', repo, 'rev-parse', '--verify', '-q', 'HEAD'],
+                              env=worktree.safe_git_env(), stdin=subprocess.DEVNULL, stdout=subprocess.PIPE, stderr=subprocess.PIPE,
+                              text=True, encoding='utf-8' if pc.IS_WINDOWS else None, timeout=30)
         if head.returncode == 0:
             return None
         raise runner.BridgeError('unable to inspect repository HEAD')
@@ -1924,25 +2009,21 @@ def _exact_bare_branch(repo):
 
 def _read_lock_owner(lock_dir):
     """Read lock_dir/owner safely with O_NOFOLLOW; parse canonical `owner_token=<token>` or single bare token line."""
-    st = os.lstat(lock_dir)
-    if not stat.S_ISDIR(st.st_mode) or stat.S_ISLNK(st.st_mode) or st.st_uid != os.getuid():
-        return None
-    dfd = os.open(str(lock_dir), os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW | os.O_CLOEXEC)
     try:
-        fd = os.open('owner', os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK | os.O_CLOEXEC, dir_fd=dfd)
-        try:
-            ost = os.fstat(fd)
-            if not stat.S_ISREG(ost.st_mode) or ost.st_uid != os.getuid() or ost.st_size > 4096:
+        with pc.open_pinned_dir(lock_dir, verify_owner_check=pc.IS_WINDOWS) as pin:
+            owner = Path(pin.final_path or lock_dir) / 'owner'
+            before = pin.lstat('owner')
+            if pc.IS_WINDOWS:
+                pc.verify_owner(owner, is_dir=False, allow_group_read=True)
+            else:
+                dir_st = os.fstat(pin.fd)
+                if (dir_st.st_uid != os.getuid() or before.st_uid != os.getuid()
+                        or not stat.S_ISREG(before.st_mode) or (dir_st.st_mode | before.st_mode) & 0o002):
+                    return None
+            raw = pin.read_regular_file('owner', max_bytes=4096)
+            if not os.path.samestat(before, pin.lstat('owner')):
                 return None
-            with os.fdopen(fd, 'rb', closefd=False) as stream:
-                raw = stream.read(4097)
-        finally:
-            os.close(fd)
-    except OSError:
-        return None
-    finally:
-        os.close(dfd)
-    if len(raw) > 4096:
+    except (OSError, ValueError):
         return None
     try:
         raw_text = raw.decode('utf-8')
@@ -1967,7 +2048,7 @@ def _read_lock_owner(lock_dir):
 
 def _landing_lock_status(repo, branch, owner_token=None):
     first = worktree.git(repo, 'worktree', 'list', '--porcelain').partition('\n')[0]
-    if not first.startswith('worktree /'):
+    if not first.startswith('worktree ') or not pc.is_abs_path(first[len('worktree '):]):
         raise runner.BridgeError('cannot identify main worktree')
     locks = Path(first[len('worktree '):]) / 'local' / 'locks'
     worktree._reject_symlink_components(locks)
@@ -1975,6 +2056,8 @@ def _landing_lock_status(repo, branch, owner_token=None):
     lock = locks / ('landing-' + slug + '.lock')
     try:
         os.lstat(lock)
+        if pc.IS_WINDOWS and pc.is_reparse_point(lock):
+            raise runner.BridgeError('unsafe landing lock')
     except FileNotFoundError:
         return False, False
     if owner_token is not None:
@@ -1989,7 +2072,7 @@ def workspace_status(arguments):
     runner.depth()
     raw_repo = arguments['repo_path']
     owner_token = arguments.get('lock_owner_token')
-    if not isinstance(raw_repo, str) or not raw_repo or '\x00' in raw_repo or not os.path.isabs(raw_repo) or '..' in Path(raw_repo).parts:
+    if not isinstance(raw_repo, str) or not raw_repo or '\x00' in raw_repo or not pc.is_abs_path(raw_repo) or '..' in Path(raw_repo).parts:
         raise runner.BridgeError('repo_path must be an absolute path')
     if owner_token is not None and (not isinstance(owner_token, str) or not LOCK_OWNER_TOKEN_RE.fullmatch(owner_token)):
         raise runner.BridgeError('invalid lock_owner_token')
@@ -2053,7 +2136,7 @@ def workspace_status(arguments):
 
 def _approval_path(worktree_path):
     root = runner.private_dir(runner.STATE / 'approvals')
-    return root / (hashlib.sha256(str(worktree_path).encode()).hexdigest() + '.json')
+    return root / (hashlib.sha256(pc.normalize_path_key(worktree_path).encode()).hexdigest() + '.json')
 
 
 def _readonly_active_job_for_worktree(worktree_path, *, candidate_only=True, repo_path=None):
@@ -2276,7 +2359,7 @@ def _check_approval(repo, path, record, digest):
     if not ap.exists() or ap.is_symlink():
         raise runner.BridgeError('missing Step 4 GO approval for candidate; call candidate_approve after review')
     try:
-        receipt = json.loads(ap.read_text())
+        receipt = json.loads(ap.read_text(encoding='utf-8'))
     except (OSError, ValueError):
         raise runner.BridgeError('unreadable approval receipt')
     expected = dict(repo_path=repo, worktree_path=path, branch_name=record['branch_name'],
@@ -2284,7 +2367,8 @@ def _check_approval(repo, path, record, digest):
                     candidate_digest=digest['candidate_digest'])
     if 'content_digest' in digest or 'content_digest' in receipt:
         expected['content_digest'] = digest.get('content_digest')
-    if any(receipt.get(k) != v for k, v in expected.items()):
+    if any((not isinstance(receipt.get(k), str) or not pc.paths_equal(receipt[k], v))
+           if k in ('repo_path', 'worktree_path') else receipt.get(k) != v for k, v in expected.items()):
         raise runner.BridgeError('approval receipt does not match the current candidate snapshot; re-review and re-approve')
     if receipt.get('consumed_by'):
         raise runner.BridgeError('approval receipt already used by a landing job; re-approve before retrying')
@@ -2307,9 +2391,10 @@ def _verify_land_candidates(repo, worktrees, digests):
         if not isinstance(expected, str) or not worktree.DIGEST_PATTERN.fullmatch(expected):
             raise runner.BridgeError('invalid expected_digest format')
         path, record = _load_owned_candidate(repo, raw_path)
-        if path in seen:
+        key = pc.normalize_path_key(path)
+        if key in seen:
             raise runner.BridgeError('duplicate candidate worktree')
-        seen.add(path)
+        seen.add(key)
         digest = _candidate_snapshot(path, record)
         if digest['candidate_digest'] != expected:
             raise runner.BridgeError('candidate_digest mismatch; re-review the current candidate before landing')
@@ -2327,7 +2412,7 @@ def _lease_candidates(repo, worktrees):
     paths = []
     for raw_path in worktrees:
         path = runner.cwd_path(raw_path)
-        if path in paths:
+        if any(pc.paths_equal(path, other) for other in paths):
             raise runner.BridgeError('duplicate candidate worktree')
         mp = worktree.manifest_path(Path(path))
         if not mp.exists() or mp.is_symlink():
@@ -2349,7 +2434,9 @@ def tracked_tree_snapshot(repo_root):
     """Hash HEAD, branch, index identity/flags and tracked changes; exclude local artifacts."""
     try:
         return _tracked_tree_snapshot(repo_root)
-    except (OSError, subprocess.TimeoutExpired) as exc:
+    except runner.BridgeError:
+        raise
+    except (OSError, ValueError, subprocess.TimeoutExpired) as exc:
         raise runner.BridgeError('unable to snapshot tracked tree safely') from exc
 
 
@@ -2358,22 +2445,31 @@ def _tracked_tree_snapshot(repo_root, depth=0, seen=None, budget=None):
         raise runner.BridgeError('tracked snapshot submodule depth limit exceeded')
     seen = set() if seen is None else seen
     budget = [0] if budget is None else budget
-    rootfd = os.open(str(repo_root), os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW | os.O_CLOEXEC)
-    try:
-        st = os.fstat(rootfd)
-        identity = (st.st_dev, st.st_ino)
+    with contextlib.ExitStack() as stack:
+        pin = None
+        if pc.IS_WINDOWS:
+            pin = stack.enter_context(pc.open_pinned_dir(Path(repo_root)))
+            identity = pin.identity
+        else:
+            rootfd = os.open(str(repo_root), os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW | os.O_CLOEXEC)
+            stack.callback(os.close, rootfd)
+            st = os.fstat(rootfd)
+            identity = (st.st_dev, st.st_ino)
         if identity in seen:
             raise runner.BridgeError('tracked snapshot submodule cycle')
         seen.add(identity)
         try:
-            return _tracked_tree_snapshot_open(repo_root, depth, seen, budget)
+            snapshot = _tracked_tree_snapshot_open(repo_root, depth, seen, budget, pin)
+            if pin:
+                with pc.open_pinned_dir(Path(repo_root)) as check:
+                    if check.identity != identity:
+                        raise runner.BridgeError('repository changed during snapshot')
+            return snapshot
         finally:
             seen.remove(identity)
-    finally:
-        os.close(rootfd)
 
 
-def _tracked_tree_snapshot_open(repo_root, depth, seen, budget):
+def _tracked_tree_snapshot_open(repo_root, depth, seen, budget, pin):
     worktree._assert_clean_index_flags(repo_root)
     head = worktree.git(repo_root, 'rev-parse', '--verify', 'HEAD')
     branch = worktree.git(repo_root, 'rev-parse', '--abbrev-ref', 'HEAD')
@@ -2402,19 +2498,83 @@ def _tracked_tree_snapshot_open(repo_root, depth, seen, budget):
     # Validate and bind filesystem entries before asking Git to diff them: Git's
     # stat cache, filters and line-ending normalization cannot replace these bytes.
     for path, mode in sorted(entries):
-        _hash_tracked_entry(repo_root, path, mode, digest, budget, depth, seen)
+        _hash_tracked_entry(repo_root, path, mode, digest, budget, depth, seen, pin)
     for args in (['--cached', '--raw', '-z'], ['--cached', '--binary'], ['--raw', '-z'], ['--binary']):
-        bind(worktree._git_bytes(repo_root, ['-c', 'core.fileMode=true', 'diff',
+        bind(worktree._git_bytes(repo_root, ['-c', worktree._FILE_MODE, 'diff',
             '--ignore-submodules=untracked', '--no-ext-diff', '--no-textconv', *args, '--']))
     return {'head_sha': head, 'branch': branch, 'tracked_tree_digest': digest.hexdigest()}
 
 
-def _hash_tracked_entry(root, path, mode, digest, budget, depth, seen):
+def _hash_windows_entry(root, pin, parts, mode, record, digest, budget, depth, seen):
+    missing = b'missing' if mode == b'160000' else b'deleted'
+    names = [p.decode('utf-8') for p in parts]
+    with contextlib.ExitStack() as stack:
+        parent = pin
+        try:
+            for name in names[:-1]:
+                ancestor = parent.lstat(name)
+                if pc.is_reparse_point(Path(parent.final_path) / name):
+                    raise runner.BridgeError('unsafe parent in tracked snapshot')
+                if stat.S_ISREG(ancestor.st_mode):
+                    record(b'kind', missing)
+                    return
+                parent = stack.enter_context(parent.open_subdir(name))
+            leaf = names[-1]
+            st = parent.lstat(leaf)
+        except FileNotFoundError:
+            record(b'kind', missing)
+            return
+        except (OSError, ValueError) as exc:
+            raise runner.BridgeError('unsafe parent in tracked snapshot') from exc
+        if pc.is_reparse_point(Path(parent.final_path) / leaf):
+            raise runner.BridgeError('symlink or junction in tracked snapshot')
+        if stat.S_ISREG(st.st_mode):
+            try:
+                raw = parent.read_regular_file(leaf, max_bytes=worktree.MAX_DIGEST_BYTES - budget[0])
+            except ValueError as exc:
+                raise runner.BridgeError('tracked snapshot exceeds maximum digest size limit') from exc
+            if len(raw) != st.st_size or not os.path.samestat(st, parent.lstat(leaf)):
+                raise runner.BridgeError('tracked file changed during snapshot')
+            budget[0] += len(raw)
+            record(b'kind', b'reg')
+            record(b'executable', b'1' if mode == b'100755' else b'0')
+            record(b'size', str(len(raw)).encode('ascii'))
+            digest.update(raw)
+            record(b'length', str(len(raw)).encode('ascii'))
+            return
+        if not stat.S_ISDIR(st.st_mode):
+            raise runner.BridgeError('special file unsupported for tracked snapshot')
+        with parent.open_subdir(leaf) as sub:
+            if mode != b'160000':
+                record(b'kind', b'dir')
+                return
+            entries = sub.listdir()
+            if not entries:
+                record(b'kind', b'gitlink-empty')
+                return
+            if '.git' not in entries:
+                raise runner.BridgeError('nonempty uninitialized gitlink unsupported')
+            if pc.is_reparse_point(Path(sub.final_path) / '.git'):
+                raise runner.BridgeError('unsafe submodule git marker')
+            path = Path(root).joinpath(*names)
+            if not pc.paths_equal(worktree.git(path, 'rev-parse', '--show-toplevel'), path):
+                raise runner.BridgeError('uninitialized submodule unsupported')
+            snapshot = _tracked_tree_snapshot(path, depth + 1, seen, budget)
+            with parent.open_subdir(leaf) as check:
+                if check.identity != sub.identity:
+                    raise runner.BridgeError('submodule changed during snapshot')
+            record(b'kind', b'gitlink')
+            record(b'submodule', snapshot['tracked_tree_digest'].encode('ascii'))
+
+
+def _hash_tracked_entry(root, path, mode, digest, budget, depth, seen, pin=None):
     parts = path.split(b'/')
     if any(p in (b'', b'.', b'..') for p in parts) or b'\0' in path:
         raise runner.BridgeError('unsafe tracked snapshot path')
     record = lambda tag, payload: worktree._hash_record(digest, tag, payload)
     record(b'path', path)
+    if pc.IS_WINDOWS:
+        return _hash_windows_entry(root, pin, parts, mode, record, digest, budget, depth, seen)
     dfd = worktree._open_untracked_parent_dir(root, parts[:-1], allow_missing=True)
     missing = b'missing' if mode == b'160000' else b'deleted'
     if dfd is None:
@@ -2557,7 +2717,7 @@ def start_land(engine, arguments, contract):
             # Consume approvals before launch so a receipt can never authorize two landings.
             for c in candidates:
                 ap = _approval_path(c['worktree_path'])
-                receipt = json.loads(ap.read_text())
+                receipt = json.loads(ap.read_text(encoding='utf-8'))
                 receipt['consumed_by'] = job_id
                 atomic(ap, receipt)
             _launch_worker(job_id, data, payload, engine)
@@ -3130,7 +3290,7 @@ def _set_launch_pending(job_id, stop=None, deadline=None):
     return 'ok'
 
 
-def _publish_cli_pid(job_id, pid, worktree_path=None):
+def _publish_cli_pid(job_id, pid, worktree_path=None, info=None):
     """Persist new CLI PID to job receipt and manifest BEFORE potentially blocking identity() lookup."""
     with locked(job_id):
         data = load(job_id)
@@ -3142,7 +3302,7 @@ def _publish_cli_pid(job_id, pid, worktree_path=None):
             atomic(job_path(job_id), data)
     if worktree_path:
         worktree.record_run_pgid(worktree_path, pid)
-    ident = identity(pid)
+    ident = _win_birth(info) if info else identity(pid)
     if ident:
         with locked(job_id):
             data = load(job_id)
@@ -3175,10 +3335,10 @@ def worker(job_id, payload, stop):
                 del events[:-8]
             update(job_id, phase=phase, recent_events=list(events))
 
-    def record_cli_pid(pid):
+    def record_cli_pid(pid, info=None):
         nonlocal spawned
         spawned = True
-        _publish_cli_pid(job_id, pid, record['worktree_path'])
+        _publish_cli_pid(job_id, pid, record['worktree_path'], info)
 
     def monitor():
         while not monitor_stop.wait(1):
@@ -3215,8 +3375,8 @@ def worker(job_id, payload, stop):
                         update(job_id, launch_pending=False)
                         prep = {'ok': False, 'timed_out': True, 'error': 'task timed out before preparation'}
                     else:
-                        prep, _ = runner._execute(['git', *git_cfg, 'reset', '--hard', 'HEAD'],
-                            record['worktree_path'], prep_rem, prep_env, cancel=stop, on_spawn=record_cli_pid)
+                        prep, _ = runner._execute([worktree._git_binary(), *git_cfg, 'reset', '--hard', 'HEAD'],
+                            record['worktree_path'], prep_rem, prep_env, cancel=stop, on_spawn=record_cli_pid, **_job_options(job_id))
                         if prep['ok']:
                             worktree.record_checkout_baseline(record['worktree_path'], record['base_sha'])
             if not prep['ok']:
@@ -3246,7 +3406,7 @@ def worker(job_id, payload, stop):
                             model=data.get('model'), effort=data['reasoning_effort'], write=True,
                             cancel=stop, progress=Progress(emit, lambda **fields: update(job_id, **fields))
                             if data['engine'] == 'codex' else None,
-                            on_spawn=record_cli_pid)
+                            on_spawn=record_cli_pid, **_job_options(job_id))
                         result['summary'] = result.pop('answer', '')
             if result.get('unsettled'):
                 terminal = 'unsettled'
@@ -3364,8 +3524,8 @@ def land_worker(job_id, payload, stop):
                 del events[:-8]
             update(job_id, phase=phase, recent_events=list(events))
 
-    def record_cli_pid(pid):
-        _publish_cli_pid(job_id, pid)
+    def record_cli_pid(pid, info=None):
+        _publish_cli_pid(job_id, pid, info=info)
 
     def monitor():
         while not monitor_stop.wait(1):
@@ -3469,7 +3629,7 @@ def land_worker(job_id, payload, stop):
                         engine, payload['prompt'], repo, rem,
                         model=data.get('model'), effort=data['reasoning_effort'], write=True, full_access=True,
                         cancel=stop, progress=Progress(emit, lambda **fields: update(job_id, **fields))
-                        if engine == 'codex' else None, on_spawn=record_cli_pid)
+                        if engine == 'codex' else None, on_spawn=record_cli_pid, **_job_options(job_id))
                     result['summary'] = result.pop('answer', '')
                     if result.get('unsettled'):
                         terminal = 'unsettled'
@@ -3545,9 +3705,70 @@ def land_worker(job_id, payload, stop):
         _finish(job_id, result, terminal, stop)
 
 
+def _settle_dead_job(data, terminal):
+    """Finalize only after the supervisor and both process groups are confirmed dead."""
+    if data.get('launch_pending'):
+        # An unpublished Windows CLI may already have run and exited.
+        data.pop('resume_rollback_pending', None)
+    elif data.get('resumed') and not data.get('cli_pid') and data.get('snapshot_ref'):
+        data['resume_rollback_pending'] = True
+    if data['status'] == 'unsettled':
+        data['settled_from_unsettled'] = True
+    data.update(status=terminal, phase=terminal, launch_pending=False,
+                finished_epoch=time.time(), updated_at=time.time())
+    if (data.get('mode') not in ('review', 'land', 'verify') and not data.get('full_access')
+            and data.get('worktree_path') and data.get('repo_path')):
+        data['manifest_release_pending'] = True
+    if data.get('run_kind') == 'verify' and type(data.get('verify_mutation_detected')) is not bool:
+        evidence = dict(ok=False, verify_mutation_detected=True, tracked_tree_mutated=True,
+                        error='verify-only run terminated before post-verify snapshot completed; mutation could not be ruled out')
+        data.update(evidence)
+        # _finish writes the result first. Preserve any published evidence and log.
+        path = job_path(data['job_id']).with_suffix('.result.json')
+        if not os.path.lexists(path):
+            audit = {k: data.get(k) for k in ('job_id', 'engine', 'mode', 'run_kind', 'repo_path', 'base_sha', 'status')}
+            result = dict(evidence, terminal_status=terminal, receipt_valid=False)
+            try:
+                result['log_path'] = runner.metadata('full-access-verify', {**audit, **evidence})
+            except (OSError, runner.BridgeError):
+                pass
+            atomic(path, result)
+
+
+def _pending_recovery(data):
+    return data.get('manifest_release_pending') or data.get('resume_rollback_pending')
+
+
+def _release_settled_manifest(data, wt):
+    """Called under the exclusive worktree lease, outside the job lock."""
+    mp = worktree.manifest_path(wt, create=False)
+    manifest = worktree._read_manifest_file(mp) if mp else None
+    if not manifest or manifest.get('state') not in ('in_use', 'unsettled'):
+        return
+    if (any(manifest.get(k) != data.get(k) for k in ('repo_path', 'worktree_path', 'branch_name'))
+            or (data.get('base_sha') and manifest.get('base_sha') != data['base_sha'])):
+        raise runner.BridgeError('settled job does not own this worktree')
+    if data.get('resumed'):
+        ref = data.get('snapshot_ref')
+        if (not ref or not data.get('snapshot_sha') or manifest.get('latest_snapshot_ref') != ref
+                or manifest.get('snapshot_oids', {}).get(ref) != data['snapshot_sha']):
+            # A later resume may reuse a ref name. Leave its manifest untouched.
+            return
+    pgid = manifest.get('unsettled_pgid')
+    if pgid is not None and pgid != data.get('cli_pid'):
+        raise runner.BridgeError('manifest process group changed')
+    if manifest['state'] == 'unsettled':
+        # POSIX cleanup independently checks the PGID. Windows has only the named Job.
+        if not pc.IS_WINDOWS or not data.get('settled_from_unsettled') or not pgid:
+            return
+    if not pc.IS_WINDOWS and pgid and worktree._pgroup_live_members(pgid) != []:
+        raise runner.BridgeError('manifest process group still active or unverified')
+    worktree.end_run(wt)
+
+
 def _finish_reconcile_rollback(job_id, data):
-    """Atomically verify and roll back an unused pre-launch resume snapshot under canonical lock order."""
-    if not data.get('resume_rollback_pending'):
+    """Drain deferred manifest release and unused snapshot rollback in lease-before-job order."""
+    if not _pending_recovery(data):
         return data
     wt = data.get('worktree_path')
     if not isinstance(wt, str) or not wt:
@@ -3558,6 +3779,16 @@ def _finish_reconcile_rollback(job_id, data):
                 leases.enter_context(worktree.hold_ancestor_leases(wt))
             with locked(job_id):
                 cur = load(job_id)
+            if (not _pending_recovery(cur) or cur.get('worktree_path') != wt
+                    or cur['status'] not in ('failed', 'cancelled') or cur.get('launch_pending')
+                    or cur.get('mode') in ('review', 'land', 'verify') or cur.get('full_access')
+                    or _readonly_active_job_for_worktree(wt)):
+                return cur
+            _release_settled_manifest(cur, wt)
+            with locked(job_id):
+                cur = load(job_id)
+                if cur.pop('manifest_release_pending', None):
+                    atomic(job_path(job_id), cur)
                 if not cur.get('resume_rollback_pending'):
                     return cur
                 if not (cur.get('resumed') and cur.get('status') in ('failed', 'cancelled')
@@ -3586,7 +3817,7 @@ def _finish_reconcile_rollback(job_id, data):
                             # Ref now belongs to a different snapshot attempt; never mutate it.
                             clear_flag = True
                         elif refs[-1] == ref and isinstance(oids, dict) and oids.get(ref) == sha:
-                            _rollback_unused_resume(cur)
+                            worktree.rollback_resume_snapshot(cur['repo_path'], wt, ref)
                             clear_flag = True
                 if clear_flag:
                     cur.pop('resume_rollback_pending', None)
@@ -3618,7 +3849,7 @@ def _reconcile_locked(job_id, engine=None):
         # Supervisor leader confirmed dead: check launch_pending, supervisor group descendants, and CLI group.
         wgstate = worker_group_state(data)
         cstate = cli_group_state(data)
-        if data.get('launch_pending'):
+        if data.get('launch_pending') and not pc.IS_WINDOWS:
             new_status = 'unsettled'
             note = 'supervisor lost while child launch pending; manual settlement required'
         elif wgstate == 'dead' and cstate == 'dead':
@@ -3631,24 +3862,18 @@ def _reconcile_locked(job_id, engine=None):
         else:
             new_status = 'unsettled'
             note = 'supervisor lost and child group ownership unverified; manual settlement required'
-        data.update(status=new_status, phase=new_status,
-                    recent_events=(data['recent_events'] + [note])[-8:],
-                    updated_at=time.time())
+        data['recent_events'] = (data['recent_events'] + [note])[-8:]
         if new_status == 'failed':
-            data['finished_epoch'] = time.time()
-            if (data.get('resumed') and not data.get('cli_pid')
-                    and not data.get('launch_pending') and data.get('snapshot_ref')):
-                data['resume_rollback_pending'] = True
+            _settle_dead_job(data, new_status)
+        else:
+            data.update(status=new_status, phase=new_status, updated_at=time.time())
         if data.get('mode') == 'review':
             data.update(ok=False, error=note)
         atomic(job_path(job_id), data)
-    elif (data['status'] == 'unsettled' and not data.get('launch_pending')
+    elif (data['status'] == 'unsettled' and (pc.IS_WINDOWS or not data.get('launch_pending'))
           and worker_state(data) == 'dead'
           and worker_group_state(data) == 'dead' and cli_group_state(data) == 'dead'):
-        data.update(status='failed', phase='failed', settled_from_unsettled=True,
-                    finished_epoch=time.time(), updated_at=time.time())
-        if data.get('resumed') and not data.get('cli_pid') and data.get('snapshot_ref'):
-            data['resume_rollback_pending'] = True
+        _settle_dead_job(data, 'failed')
         atomic(job_path(job_id), data)
     if data['status'] in TERMINAL:
         _clear_signals(job_id)
@@ -3733,6 +3958,8 @@ def view(data):
         result['ok'] = False
         if data.get('error'):
             result['error'] = data['error']
+        if data.get('verify_mutation_detected') is True:
+            result.update({key: data[key] for key in VERIFY_FIELDS if key in data})
     return result
 
 
@@ -3745,16 +3972,17 @@ def status(job_id, wait_sec=0, engine=None, request_cancel=None):
             data = reconcile(job_id, engine, _locked=True)
             if data['status'] != 'running' or time.monotonic() >= deadline or (request_cancel and request_cancel.is_set()):
                 res = view(data)
-                pending_rb = bool(data.get('resume_rollback_pending'))
                 break
         time.sleep(min(.2, max(0, deadline - time.monotonic())))
-    if pending_rb:
+    if _pending_recovery(data):
         _finish_reconcile_rollback(job_id, data)
     return res
 
 
 def _settle_pgroup(pgid):
     """Send SIGTERM -> 3s -> SIGKILL to a verified-owned process group and confirm exit."""
+    if pc.IS_WINDOWS:
+        return False
     try:
         os.killpg(pgid, signal.SIGTERM)
     except ProcessLookupError:
@@ -3786,7 +4014,61 @@ def _settle_cli_group(data):
     """Settle a verified-owned CLI process group (leader AND descendants ignoring SIGTERM)."""
     if cli_group_state(data) != 'owned':
         return False
+    if pc.IS_WINDOWS:
+        name = pc.job_object_name(data['job_id'])
+        pid = data.get('cli_pid')
+        state, info = _win_process(pid, data.get('cli_identity'))
+        if state == 'alive':
+            return pc.settle_process_tree(pid, job_name=name, expected_identity=info, grace_sec=3.0) == 'dead'
+        if state == 'dead':
+            # An exited leader leaves only the named Job Object as authority.
+            pc.terminate_job_object(name)
+            deadline = time.monotonic() + 2
+            while cli_group_state(data) == 'owned' and time.monotonic() < deadline:
+                time.sleep(.05)
+            return cli_group_state(data) == 'dead'
+        return False
     return _settle_pgroup(data['cli_pid'])
+
+
+def _settle_windows_worker(data):
+    state, info = _win_process(data.get('worker_pid'), data.get('worker_identity'))
+    if state == 'alive':
+        return pc.settle_process_tree(data['worker_pid'], expected_identity=info, grace_sec=3.0) == 'dead'
+    return state in ('dead', 'reused')
+
+
+def _cancel_windows_worker(job_id, engine, data):
+    # The supervisor needs the receipt lock for its monitor and final publication.
+    # Settle outside it, then re-read to account for a concurrent prep -> CLI transition.
+    if cli_group_state(data) == 'owned':
+        _settle_cli_group(data)
+    data = load(job_id, engine)
+    if data.get('run_kind') == 'verify' or data.get('phase') == 'finishing':
+        # The post-verify snapshot runs after the CLI exits. Let _finish publish
+        # its result and audit log before resorting to supervisor termination.
+        deadline = time.monotonic() + 30
+        while data['status'] not in TERMINAL and worker_state(data) != 'dead':
+            remaining = deadline - time.monotonic()
+            if remaining <= 0:
+                break
+            time.sleep(min(.05, remaining))
+            data = load(job_id, engine)
+    if data['status'] not in TERMINAL:
+        _settle_windows_worker(data)
+    with locked(job_id):
+        current = load(job_id, engine)
+        if ((current['status'] not in TERMINAL and
+             (worker_state(current) != 'dead' or worker_group_state(current) != 'dead'))
+                or cli_group_state(current) != 'dead'):
+            current.update(status='unsettled', phase='unsettled', updated_at=time.time())
+            current.pop('finished_epoch', None)
+            atomic(job_path(job_id), current)
+            return view(current)
+        if current['status'] not in TERMINAL:
+            _settle_dead_job(current, 'cancelled')
+            atomic(job_path(job_id), current)
+    return status(job_id, 0, engine)
 
 
 def _graceful_cancel(job_id, engine, drain_sec):
@@ -3795,7 +4077,7 @@ def _graceful_cancel(job_id, engine, drain_sec):
         data = load(job_id, engine)
         if data['status'] in TERMINAL:
             res = view(data)
-            if not data.get('resume_rollback_pending'):
+            if not _pending_recovery(data):
                 return res
             pending_terminal = (data, res)
         if pending_terminal is None:
@@ -3803,12 +4085,14 @@ def _graceful_cancel(job_id, engine, drain_sec):
                 raise runner.BridgeError('incomplete or corrupt active job receipt (' + job_id +
                                          '); manual reconciliation required')
             # Creating the empty flag is atomic; never follow a pre-existing symlink or block on a FIFO.
-            fd = os.open(str(pause_path(job_id)), os.O_WRONLY | os.O_CREAT | os.O_NOFOLLOW |
-                         os.O_NONBLOCK | os.O_CLOEXEC, 0o600)
+            fd = (pc.open_lock_file(pause_path(job_id)) if pc.IS_WINDOWS else
+                  os.open(str(pause_path(job_id)), os.O_WRONLY | os.O_CREAT | os.O_NOFOLLOW |
+                          os.O_NONBLOCK | os.O_CLOEXEC, 0o600))
             try:
                 if not stat.S_ISREG(os.fstat(fd).st_mode):
                     raise runner.BridgeError('invalid pause file')
-                os.fchmod(fd, 0o600)
+                if not pc.IS_WINDOWS:
+                    os.fchmod(fd, 0o600)
             finally:
                 os.close(fd)
             data.update(pause_requested=True, graceful_cancel=True, updated_at=time.time())
@@ -3846,7 +4130,7 @@ def _graceful_receipt(job_id, engine, drained):
         data.update(graceful_cancel=True, graceful_drained=drained, updated_at=time.time())
         path = job_path(job_id).with_suffix('.result.json')
         if path.exists() and not path.is_symlink():
-            result = json.loads(path.read_text())
+            result = json.loads(path.read_text(encoding='utf-8'))
             result.update(graceful_cancel=True, graceful_drained=drained)
             atomic(path, result)
         atomic(job_path(job_id), data)
@@ -3868,7 +4152,7 @@ def cancel(job_id, engine=None, graceful=False, drain_sec=30):
         data = load(job_id, engine)
         if data['status'] in TERMINAL:
             res = view(data)
-            if not data.get('resume_rollback_pending'):
+            if not _pending_recovery(data):
                 return res
             pending_terminal = (data, res)
         if pending_terminal is None:
@@ -3879,7 +4163,7 @@ def cancel(job_id, engine=None, graceful=False, drain_sec=30):
                 if data['status'] == 'unsettled':
                     data['status'] = 'running'
                 data['cancel_requested'] = True
-                if data.get('worker_ready'):
+                if not pc.IS_WINDOWS and data.get('worker_ready'):
                     try:
                         os.kill(data['worker_pid'], signal.SIGTERM)
                     except ProcessLookupError:
@@ -3892,7 +4176,7 @@ def cancel(job_id, engine=None, graceful=False, drain_sec=30):
                 wgstate = worker_group_state(data)
                 cstate = cli_group_state(data)
                 settled_any = False
-                if wgstate == 'owned':
+                if wgstate == 'owned' and not pc.IS_WINDOWS:
                     if _settle_pgroup(data['worker_pid']):
                         wgstate = 'dead'
                         settled_any = True
@@ -3900,13 +4184,9 @@ def cancel(job_id, engine=None, graceful=False, drain_sec=30):
                     if _settle_cli_group(data):
                         cstate = 'dead'
                         settled_any = True
-                if not data.get('launch_pending') and wgstate == 'dead' and cstate == 'dead':
+                if (pc.IS_WINDOWS or not data.get('launch_pending')) and wgstate == 'dead' and cstate == 'dead':
                     final = 'cancelled' if settled_any else 'failed'
-                    if data['status'] == 'unsettled':
-                        data['settled_from_unsettled'] = True
-                    data.update(status=final, phase=final, finished_epoch=time.time())
-                    if data.get('resumed') and not data.get('cli_pid') and data.get('snapshot_ref'):
-                        data['resume_rollback_pending'] = True
+                    _settle_dead_job(data, final)
                 elif wgstate == 'unknown' or cstate == 'unknown':
                     # Ownership cannot be verified: refuse automatic signals and keep unsettled (blocks cleanup).
                     note = 'child group ownership unverified; refusing automatic signal (manual settlement required)'
@@ -3919,21 +4199,39 @@ def cancel(job_id, engine=None, graceful=False, drain_sec=30):
     if pending_terminal is not None:
         _finish_reconcile_rollback(job_id, pending_terminal[0])
         return pending_terminal[1]
+    if pc.IS_WINDOWS and wstate == 'alive':
+        return _cancel_windows_worker(job_id, engine, data)
     return status(job_id, 10, engine)
 
 
 if __name__ == '__main__':
-    os.umask(0o077)
+    if not pc.IS_WINDOWS:
+        os.umask(0o077)
     stop = threading.Event()
-    signal.signal(signal.SIGTERM, lambda *_: stop.set())
+    if not pc.IS_WINDOWS:
+        signal.signal(signal.SIGTERM, lambda *_: stop.set())
     signal.signal(signal.SIGINT, lambda *_: stop.set())
     if len(sys.argv) != 4 or sys.argv[1] not in ('--worker', '--review-worker'):
         raise SystemExit('internal worker entry point')
     runner.STATE = Path(sys.argv[3])
     worktree.STATE = runner.STATE
-    payload = json.load(sys.stdin)
+    payload = json.load(sys.stdin.buffer)
     try:
         sys.stdin.close()
     except OSError:
         pass
+    if pc.IS_WINDOWS:
+        # The interpreter's stdin wrapper may leave the inherited raw handle open.
+        devnull_fd = os.open(os.devnull, os.O_RDONLY)
+        if devnull_fd != 0:
+            try:
+                os.dup2(devnull_fd, 0)
+            finally:
+                os.close(devnull_fd)
+        # Parent holds this lock through publication. A failed handoff must never start a CLI.
+        with locked(sys.argv[2]):
+            published = load(sys.argv[2])
+            if (published.get('worker_pid') != os.getpid() or published['status'] != 'running'
+                    or not owned(published)):
+                raise SystemExit('unverified supervisor launch')
     worker(sys.argv[2], payload, stop)

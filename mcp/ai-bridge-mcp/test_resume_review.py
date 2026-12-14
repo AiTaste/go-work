@@ -1,5 +1,4 @@
 """C4/C5 local fixtures. AsyncReviewTests require Host process inspection."""
-import fcntl
 import json
 import os
 from pathlib import Path
@@ -10,6 +9,7 @@ import unittest
 from unittest import mock
 
 import jobs
+import platform_compat as pc
 import runner
 import server
 import worktree
@@ -94,7 +94,7 @@ class ResumeTests(Fixture):
         worktree.end_run(path)
         self.assertEqual(json.loads(worktree.manifest_path(path).read_text())['status'], 'idle')
         alias = self.root / 'alias'
-        alias.symlink_to(path, target_is_directory=True)
+        test_bridge.directory_link(alias, path)
         with self.assertRaises(runner.BridgeError):
             worktree.owned_manifest(str(repo), str(alias))
         worktree.git(path, 'checkout', '--detach')
@@ -201,7 +201,7 @@ class ResumeTests(Fixture):
         path.mkdir()
         refused()
         path.rename(self.root / 'moved')
-        path.symlink_to(self.root / 'missing')
+        test_bridge.directory_link(path, self.root / 'missing')
         refused()
         path.rename(self.root / 'broken')
         with worktree.hold_lease(path):
@@ -363,7 +363,10 @@ class ResumeTests(Fixture):
     def test_snapshot_gitlink_and_filemode(self):
         repo, _, rec, path = self.candidate()
         original = path / 'original.txt'
-        original.chmod(0o755)
+        if pc.IS_WINDOWS:
+            worktree.git(path, 'update-index', '--chmod=+x', 'original.txt')
+        else:
+            original.chmod(0o755)
         worktree.git(path, 'config', 'core.fileMode', 'false')
         snap = self.resumed(rec)
         self.assertTrue(worktree.git(repo, 'ls-tree', snap['snapshot_sha'], 'original.txt').startswith('100755'))
@@ -829,11 +832,30 @@ class ReviewTests(Fixture):
     def test_queued_review_digest_change_fails_before_cli(self):
         repo, job_id, payload = self.review_job()
         (repo / 'original.txt').write_text('changed before worker')
-        with mock.patch.object(runner, 'run_engine') as run, \
+        with mock.patch.object(jobs, '_set_launch_pending') as gate, \
+                mock.patch.object(runner, 'run_engine') as run, \
                 mock.patch.object(jobs, 'cli_group_state', return_value='dead'):
             jobs.review_worker(job_id, payload, threading.Event())
+        gate.assert_not_called()
         run.assert_not_called()
         self.assertFalse(jobs.view(jobs.load(job_id))['ok'])
+
+    def test_review_launch_marker_follows_digest_revalidation(self):
+        _, job_id, payload = self.review_job()
+        observed = []
+        def digest(*args):
+            observed.append(('digest', bool(jobs.load(job_id).get('launch_pending'))))
+            return payload['context']['before']
+        def engine(*args, **kwargs):
+            observed.append(('engine', jobs.load(job_id).get('launch_pending')))
+            return dict(ok=True, answer='GO')
+        with mock.patch.object(worktree, 'candidate_digest', side_effect=digest), \
+             mock.patch.object(runner, 'run_engine', side_effect=engine), \
+             mock.patch.object(jobs, 'cli_group_state', return_value='dead'):
+            jobs.review_worker(job_id, payload, threading.Event())
+        self.assertEqual(observed[:2], [('digest', False), ('engine', True)])
+        self.assertEqual(jobs.load(job_id)['status'], 'done')
+        self.assertIs(jobs.load(job_id)['launch_pending'], False)
 
     def test_review_progress_cancel_timeout_and_unsettled(self):
         _, job_id, payload = self.review_job()
@@ -1034,7 +1056,13 @@ class ReviewTests(Fixture):
                 mock.patch.object(jobs.subprocess, 'Popen', return_value=proc) as launch:
             result = jobs.start_review('claude', dict(cwd=str(repo)), 'private instructions')
         self.assertIn('--review-worker', launch.call_args.args[0])
-        self.assertTrue(launch.call_args.kwargs['start_new_session'])
+        if pc.IS_WINDOWS:
+            self.assertEqual(launch.call_args.kwargs['creationflags'],
+                             subprocess.CREATE_NEW_PROCESS_GROUP | subprocess.CREATE_NO_WINDOW)
+            self.assertTrue(launch.call_args.kwargs['stdin'].closed)
+            self.assertTrue(launch.call_args.kwargs['close_fds'])
+        else:
+            self.assertTrue(launch.call_args.kwargs['start_new_session'])
         data = jobs.load(result['job_id'])
         self.assertEqual(data['timeout_sec'], 600)
         for key in ('review', 'summary', 'diff_stat', 'status_short', 'instructions', 'prompt'):
@@ -1620,10 +1648,10 @@ class ReceiptAndManifestTests(Fixture):
         thread = threading.Thread(target=finish)
         view = jobs.view
         def racing_view(data):
-            lock_fd = os.open(str(jobs.job_path(jid).with_suffix('.lock')), os.O_RDWR | os.O_CREAT, 0o600)
+            lock_fd = pc.open_lock_file(jobs.job_path(jid).with_suffix('.lock'))
             try:
                 with self.assertRaises(BlockingIOError):
-                    fcntl.flock(lock_fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
+                    pc.lock_file(lock_fd, nonblocking=True)
             finally:
                 os.close(lock_fd)
             thread.start()
@@ -1969,7 +1997,7 @@ class CoreLeaseTests(Fixture):
             with self.subTest(kind=kind):
                 if outer_mp.is_symlink() or outer_mp.exists():
                     outer_mp.unlink()
-                outer_mp.symlink_to(target)
+                test_bridge.file_link(outer_mp, target)
                 with self.assertRaisesRegex(runner.BridgeError, 'unsafe worktree ownership manifest'):
                     worktree.owned_worktree_paths(inner)
                 with self.assertRaisesRegex(runner.BridgeError, 'unsafe worktree ownership manifest'):
@@ -1977,7 +2005,7 @@ class CoreLeaseTests(Fixture):
                 with self.assertRaisesRegex(runner.BridgeError, 'corrupt ancestor ownership manifest'), \
                         mock.patch.object(worktree, 'uid_tmp_root', return_value=self.root):
                     worktree.create(str(repo), worktree_root=str(outer / 'local' / 'sub'))
-        outer_mp.unlink()
+        outer_mp.unlink(missing_ok=True)
 
     def test_start_land_and_verify_refuse_owned_worktree_as_repo_path(self):
         repo, _, rec, path = self.candidate()
@@ -2088,6 +2116,7 @@ class AsyncReviewTests(Fixture):
         fake = self.root / 'fake-review'
         fake.write_text('#!/usr/bin/env python3\nimport json\nprint(json.dumps({"result":"GO"}))\n')
         fake.chmod(0o700)
+        fake = test_bridge.fixture_cli(fake)
         with mock.patch.dict(os.environ, {'AI_BRIDGE_CLAUDE_BIN': str(fake)}):
             receipt = jobs.start_review('claude', dict(cwd=str(repo)), 'read only')
             result = jobs.status(receipt['job_id'], 15, 'claude')
@@ -2100,6 +2129,7 @@ class AsyncReviewTests(Fixture):
         fake = self.root / 'slow-review'
         fake.write_text('#!/usr/bin/env python3\nimport time\ntime.sleep(60)\n')
         fake.chmod(0o700)
+        fake = test_bridge.fixture_cli(fake)
         inventory = worktree.git(repo, 'worktree', 'list', '--porcelain')
         with mock.patch.dict(os.environ, {'AI_BRIDGE_CLAUDE_BIN': str(fake)}):
             receipt = jobs.start_review('claude', dict(cwd=str(repo)), 'readonly')
@@ -2117,6 +2147,7 @@ class AsyncReviewTests(Fixture):
         fake = self.root / 'eof-review'
         fake.write_text('#!/usr/bin/env python3\nimport time,json\ntime.sleep(1)\nprint(json.dumps({"result":"GO"}))\n')
         fake.chmod(0o700)
+        fake = test_bridge.fixture_cli(fake)
         env = dict(os.environ, AI_BRIDGE_CLAUDE_BIN=str(fake))
         proc = subprocess.Popen([os.sys.executable, server.__file__, '--mode', 'claude'], env=env,
                                 stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=subprocess.PIPE)
@@ -2146,7 +2177,7 @@ class AsyncReviewTests(Fixture):
 
     def test_r4_missing_base_colon_repo_crlf_approval_and_readonly_paginated_inspect(self):
         # R4-1A-P1-10: Colon-containing repo root with disposable object DB.
-        colon_repo = self.root / 'repo:colon:case'
+        colon_repo = self.root / ('repo;separator;case' if pc.IS_WINDOWS else 'repo:colon:case')
         colon_repo.mkdir()
         subprocess.run(['git', 'init', '-q'], cwd=colon_repo, check=True)
         subprocess.run(['git', 'checkout', '-q', '-b', 'main'], cwd=colon_repo, check=True)
@@ -2173,22 +2204,24 @@ class AsyncReviewTests(Fixture):
         wt = Path(rec['worktree_path'])
         base = rec['base_sha']
         git('config', 'core.autocrlf', 'true')
-        # Tracked CRLF drift under core.autocrlf=true + .gitattributes * text=auto changes BOTH digests and changed_files.
-        d_lf = worktree.candidate_digest(str(wt), target='base', ref=base)
-        (wt / 'original.txt').write_bytes(b'main unchanged\r\n')
-        d_crlf = worktree.candidate_digest(str(wt), target='base', ref=base)
-        self.assertNotEqual(d_lf['content_digest'], d_crlf['content_digest'])
-        self.assertNotEqual(d_lf['candidate_digest'], d_crlf['candidate_digest'])
+        # Flip the native checkout EOL under * text=auto without changing the text.
+        original = (wt / 'original.txt').read_bytes()
+        before = worktree.candidate_digest(str(wt), target='base', ref=base)
+        (wt / 'original.txt').write_bytes(original.replace(b'\r\n', b'\n') if b'\r\n' in original
+                                          else original.replace(b'\n', b'\r\n'))
+        changed = worktree.candidate_digest(str(wt), target='base', ref=base)
+        self.assertNotEqual(before['content_digest'], changed['content_digest'])
+        self.assertNotEqual(before['candidate_digest'], changed['candidate_digest'])
         # Approval binds content_digest and rejects differing content_digest even if candidate_digest matches.
         with mock.patch.dict(os.environ, {'AI_BRIDGE_ALLOW_FULL_ACCESS': '1'}):
             jobs.approve_candidate({'repo_path': str(repo), 'worktree_path': str(wt),
-                                    'expected_digest': d_crlf['candidate_digest'], 'note': 'GO'})
-            fake_mismatch = dict(d_crlf, content_digest='sha256:' + 'f' * 64)
+                                    'expected_digest': changed['candidate_digest'], 'note': 'GO'})
+            fake_mismatch = dict(changed, content_digest='sha256:' + 'f' * 64)
             with mock.patch.object(worktree, 'candidate_digest', return_value=fake_mismatch):
                 with self.assertRaisesRegex(runner.BridgeError, 'approval receipt does not match the current candidate snapshot'):
-                    jobs._verify_land_candidates(str(repo), [str(wt)], [d_crlf['candidate_digest']])
+                    jobs._verify_land_candidates(str(repo), [str(wt)], [changed['candidate_digest']])
         # Missing base_sha in snapshot manifest fails closed.
-        worktree.prepare_resume(str(repo), str(wt), d_crlf['candidate_digest'])
+        worktree.prepare_resume(str(repo), str(wt), changed['candidate_digest'])
         bad_m = json.loads(worktree.manifest_path(wt).read_text())
         bad_m.pop('base_sha')
         with self.assertRaisesRegex(runner.BridgeError, 'base_sha'):
@@ -2231,11 +2264,13 @@ class AsyncReviewTests(Fixture):
         (repo / 'outside.txt').write_bytes(b'line1\nline2\n')
         git('add', '-A')
         git('commit', '-m', 'r5-init')
-        # R5-1A-P1-01 & R5-2-P1-02: Raw LF->CRLF drift on tracked outside.txt under * text=auto appears in scope_ok=False.
+        # R5-1A-P1-01 & R5-2-P1-02: Raw EOL drift under * text=auto appears in scope_ok=False.
         rec = worktree.create(str(repo), 'main', 'ai-bridge/r5-crlf', allowed_paths=['src'])
         self.addCleanup(worktree.cleanup, str(repo), rec['worktree_path'], rec['branch_name'])
         wt = Path(rec['worktree_path'])
-        (wt / 'outside.txt').write_bytes(b'line1\r\nline2\r\n')
+        original = (wt / 'outside.txt').read_bytes()
+        (wt / 'outside.txt').write_bytes(original.replace(b'\r\n', b'\n') if b'\r\n' in original
+                                         else original.replace(b'\n', b'\r\n'))
         st = worktree.stats(rec)
         self.assertIn('outside.txt', st['changed_files'])
         self.assertIn('outside.txt', st['out_of_scope_files'])
@@ -2244,7 +2279,7 @@ class AsyncReviewTests(Fixture):
         self.assertIn('outside.txt', insp['changed_files'])
         self.assertIs(insp['scope_ok'], False)
         # Restore outside.txt and verify R5-1A-P1-04 (corrupt base_sha with empty snapshot_refs fails closed).
-        (wt / 'outside.txt').write_bytes(b'line1\nline2\n')
+        (wt / 'outside.txt').write_bytes(original)
         mpath = worktree.manifest_path(str(wt))
         orig_m = json.loads(mpath.read_text(encoding='utf-8'))
         bad_m = dict(orig_m, base_sha='not-a-sha', snapshot_refs=[])
@@ -2381,23 +2416,30 @@ class AsyncReviewTests(Fixture):
         st_b = worktree.stats(rec_b)
 
         # R6-1A-P2-03: Read-only hold_lease uses O_NONBLOCK.
-        real_open = os.open
-        seen_flags = []
-        def spy_open(path, flags, *a, **kw):
-            if str(path).endswith('.lease.lock'):
-                seen_flags.append(flags)
-            return real_open(path, flags, *a, **kw)
-        with mock.patch('os.open', side_effect=spy_open):
-            with worktree.hold_lease(str(wt_a), exclusive=False, readonly=True):
-                pass
-        self.assertTrue(seen_flags and all(f & os.O_NONBLOCK for f in seen_flags))
+        if not pc.IS_WINDOWS:
+            real_open = os.open
+            seen_flags = []
+            def spy_open(path, flags, *a, **kw):
+                if str(path).endswith('.lease.lock'):
+                    seen_flags.append(flags)
+                return real_open(path, flags, *a, **kw)
+            with mock.patch('os.open', side_effect=spy_open):
+                with worktree.hold_lease(str(wt_a), exclusive=False, readonly=True):
+                    pass
+            self.assertTrue(seen_flags and all(f & os.O_NONBLOCK for f in seen_flags))
 
+        else:
+            with mock.patch.object(pc, 'open_lock_file', wraps=pc.open_lock_file) as opened:
+                with worktree.hold_lease(str(wt_a), exclusive=False, readonly=True):
+                    pass
+            opened.assert_called_once_with(worktree.lease_path(wt_a, create=False), readonly=True, create=False)
         # R6-1A-P2-04: Companion lease open failure during create cleans up creating manifest.
-        def fail_lease(path, flags, *a, **kw):
+        real_lock = pc.open_lock_file
+        def fail_lease(path, *a, **kw):
             if str(path).endswith('.lease.lock'):
                 raise OSError('lease boom')
-            return real_open(path, flags, *a, **kw)
-        with mock.patch('os.open', side_effect=fail_lease):
+            return real_lock(path, *a, **kw)
+        with mock.patch.object(pc, 'open_lock_file', side_effect=fail_lease):
             with self.assertRaises(OSError):
                 worktree.create(str(repo), 'main', 'ai-bridge/r6-lease-fail')
         creating = [p for p in (runner.STATE / 'worktrees').glob('*.json')
@@ -2540,6 +2582,8 @@ class AsyncReviewTests(Fixture):
         os.chmod(repo / 'src' / 'a.py', 0o755)
         (repo / 'src' / 'b.py').write_bytes(b'y = 1\n')
         git('add', 'src/a.py', 'src/b.py')
+        if pc.IS_WINDOWS:
+            git('update-index', '--chmod=+x', 'src/a.py')
         git('commit', '-m', 'r7 init')
         # R7-2-P2-02: Explicit null/bool integer pagination arguments rejected by server.validate.
         spec = next(t for t in server.TOOLS if t['name'] == 'candidate_inspect')
@@ -2557,12 +2601,18 @@ class AsyncReviewTests(Fixture):
         self.addCleanup(worktree.cleanup, str(repo), rec_b['worktree_path'], rec_b['branch_name'])
         wt_a, wt_b = Path(rec_a['worktree_path']), Path(rec_b['worktree_path'])
         worktree.prepare_resume(str(repo), str(wt_a), worktree.stats(rec_a)['candidate_digest'], allowed_paths=['src/b.py'])
-        os.chmod(wt_a / 'src' / 'a.py', 0o655)
+        if pc.IS_WINDOWS:
+            worktree.git(wt_a, 'update-index', '--chmod=-x', 'src/a.py')
+        else:
+            os.chmod(wt_a / 'src' / 'a.py', 0o655)
         insp = jobs.inspect_candidate({'repo_path': str(repo), 'worktree_path': str(wt_a)})
         self.assertIn('src/a.py', insp['delta_files'])
         self.assertEqual(insp['delta_out_of_scope_count'], 1)
         self.assertIs(insp['resume_scope_ok'], False)
-        os.chmod(wt_a / 'src' / 'a.py', 0o755)
+        if pc.IS_WINDOWS:
+            worktree.git(wt_a, 'update-index', '--chmod=+x', 'src/a.py')
+        else:
+            os.chmod(wt_a / 'src' / 'a.py', 0o755)
         # R7-1A-P1-05: Unowned /repo/src review blocked while landing job runs on /repo.
         jid_l = 'a' * 32
         jobs.atomic(jobs.job_path(jid_l), {

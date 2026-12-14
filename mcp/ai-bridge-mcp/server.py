@@ -15,6 +15,7 @@ import sys
 import threading
 import time
 import jobs
+import platform_compat as pc
 import runner
 import worktree
 
@@ -599,7 +600,7 @@ class Server:
                                        'offered': params['protocolVersion'], 'negotiated': version}
             self.initialized = True
             self.reply(rid, {'protocolVersion': version, 'capabilities': {'tools': {'listChanged': False}},
-                             'serverInfo': {'name': 'ai-bridge-mcp', 'version': '1.7.3'},
+                             'serverInfo': {'name': 'ai-bridge-mcp', 'version': '1.7.4'},
                              'instructions': 'Local isolated multi-agent bridge. Never invoke recursively.'})
         elif method == 'server/discover':
             self.error(rid, -32601, 'method not found')
@@ -658,7 +659,8 @@ if __name__ == '__main__':
                         help='Engine mode: all, both (codex+agy), or comma-separated list of ' + ','.join(runner.ENGINES))
     options = parser.parse_args()
     parse_mode(options.mode)
-    os.umask(0o077)
+    if not pc.IS_WINDOWS:
+        os.umask(0o077)
     if runner.full_access_enabled():
         sys.stderr.write('ai-bridge-mcp WARNING: ' + runner.FULL_ACCESS_ENV + '=1 exposes NO-SANDBOX '
                          '<engine>_land_full_access tools that can run arbitrary commands with your user privileges.\n')
@@ -669,6 +671,7 @@ if __name__ == '__main__':
         server.cancel_all()
         raise SystemExit(128 + signum)
 
-    signal.signal(signal.SIGTERM, terminate)
+    if hasattr(signal, 'SIGTERM'):
+        signal.signal(signal.SIGTERM, terminate)
     signal.signal(signal.SIGINT, terminate)
     server.serve()
