@@ -1420,12 +1420,14 @@ function agy {
                            'git rev-parse --verify HEAD', 'git worktree list --porcelain -z',
                            'registered main checkout on the exact target branch and commit',
                            'Reject candidate checkouts and detached or unborn HEAD',
-                           'On both passes, parse git ls-files -v -z.',
+                           'Run every N3–N7 Git and repo-relative path check from the verified <main-repo-root> '
+                           '(via git -C <main-repo-root> ...) so nested invocation directories never narrow inspection.',
+                           'On both passes, parse git -C <main-repo-root> ls-files -v -z.',
                            'Reject assume-unchanged or skip-worktree flags (any lowercase tag or S/s).',
                            'Return unknown if either flag is present, the command fails or its output is unreadable.',
-                           'Parse git status --porcelain=v2 -z --untracked-files=all --ignore-submodules=none',
-                           'Reject unmerged index entries', 'Resolve worktree state paths via git rev-parse '
-                           '--git-path (never assume .git is a directory)',
+                           'Parse git -C <main-repo-root> status --porcelain=v2 -z --untracked-files=all --ignore-submodules=none',
+                           'Reject unmerged index entries', 'Resolve worktree state paths via git -C <main-repo-root> '
+                           'rev-parse --git-path (never assume .git is a directory)',
                            'Reject in-progress merge, rebase, cherry-pick, revert, bisect or am',
                            'Tracked files and index MUST be clean',
                            'Never stash, reset, clean or auto-commit user changes',
@@ -1434,7 +1436,9 @@ function agy {
                            'generators/formatters, test discovery and runtime config',
                            'Record baseline untracked paths. Do not read or stage them',
                            'If impact is uncertain, use the full isolated pipeline')
-        self.assertClauses(n4, 'Verify local/ is ignored and untracked per §1 before any lock or handoff write')
+        self.assertClauses(n4, 'From <main-repo-root>, verify local/ is ignored and untracked per §1 '
+                           '(git -C <main-repo-root> check-ignore -q local/ and empty '
+                           'git -C <main-repo-root> ls-files local/) before any lock or handoff write')
         self.assertClauses(n5, 'Cross-check git worktree list --porcelain -z, local/worktrees.native/, '
                            'sibling .owner.json sidecars and refs/heads/go-work',
                            'Active, unmerged or uncleaned candidates mean busy',
@@ -1499,6 +1503,38 @@ function agy {
             self.assertCountEqual(git('for-each-ref', '--format=%(refname)').splitlines(), matches | controls)
             self.assertCountEqual(git(*command[1:]).splitlines(), matches)
 
+    def test_native_idle_ls_files_catches_root_flags_from_nested_directory(self):
+        executable = shutil.which('git')
+        self.assertIsNotNone(executable)
+        with tempfile.TemporaryDirectory(prefix='go-work-nested-') as tmp:
+            env = _probe_env()
+            env.update(HOME=tmp, USERPROFILE=tmp, XDG_CONFIG_HOME=tmp, GIT_CONFIG_NOSYSTEM='1')
+            if sys.platform == 'darwin' and executable == '/usr/bin/git':
+                executable = subprocess.check_output(
+                    ['/usr/bin/xcrun', '--find', 'git'], cwd=tmp, env=env,
+                    stderr=subprocess.PIPE, text=True, timeout=10).strip()
+
+            def git(*args, cwd=tmp):
+                proc = subprocess.run([executable, *args], cwd=cwd, env=env,
+                                      capture_output=True, timeout=10, check=True)
+                self.assertEqual(proc.stderr, b'')
+                return proc.stdout
+
+            git('init', '--quiet', '--template=')
+            (Path(tmp) / 'root.txt').write_text('root\n', encoding='utf-8')
+            nested = Path(tmp) / 'sub' / 'dir'
+            nested.mkdir(parents=True)
+            (nested / 'leaf.txt').write_text('leaf\n', encoding='utf-8')
+            git('add', 'root.txt', 'sub/dir/leaf.txt')
+            git('update-index', '--assume-unchanged', 'root.txt')
+            # Unscoped invocation inside a nested directory misses the root entry.
+            scoped = [e for e in git('ls-files', '-v', '-z', cwd=nested).decode('utf-8').split('\0') if e]
+            self.assertEqual(scoped, ['H leaf.txt'])
+            # Root-bound invocation from the same nested directory catches the lowercase `h` flag.
+            root_bound = [e for e in git('-C', tmp, 'ls-files', '-v', '-z', cwd=nested).decode('utf-8').split('\0') if e]
+            self.assertIn('h root.txt', root_bound)
+            self.assertIn('H sub/dir/leaf.txt', root_bound)
+
     def test_auto_gear_rejects_missing_mode_checks_and_weak_premises(self):
         for name, original in (('skill', self.skill), ('setup', self.setup)):
             for clause in ('`workspace_status(repo_path).state == "idle"`',
@@ -1522,14 +1558,19 @@ function agy {
             ('explicit user confirmation this session', 'implicit consent'),
             ('Pre-lock `idle` permits only the lock attempt.', 'Pre-lock `idle` permits editing.'),
             ('Only under-lock `idle` permits editing.', ''),
-            ('On both passes, parse `git ls-files -v -z`', 'Pre-lock, parse `git ls-files -v -z`'),
+            ('Run every N3–N7 Git and repo-relative path check from the verified `<main-repo-root>`',
+             'Run N3–N7 Git checks from the current directory'),
+            ('On both passes, parse `git -C <main-repo-root> ls-files -v -z`',
+             'Pre-lock, parse `git -C <main-repo-root> ls-files -v -z`'),
+            ('`git -C <main-repo-root> ls-files -v -z`', '`git ls-files -v -z`'),
+            ('From `<main-repo-root>`, verify `local/`', 'Verify `local/`'),
             ('Reject `assume-unchanged` or `skip-worktree` flags', 'Allow both flags'),
             ('any lowercase tag or `S`/`s`', 'only `S`'),
             ('Return `unknown` if either flag is present', 'Return `idle` if either flag is present'),
             ('Record the branch, HEAD and index tree before locking.', 'Record the baseline after locking.'),
             ('Tracked files and index MUST be clean', 'Tracked files and index may be dirty'),
             ('ONLY when provably unrelated', 'unless known to be related'),
-            ('git rev-parse --git-path', 'ls .git'),
+            ('git -C <main-repo-root> rev-parse --git-path', 'ls .git'),
             ('Never read private bridge state files', 'Read private bridge state files'),
             ('Never scan OS processes', 'Scan OS processes'),
             ('never infer liveness', 'infer liveness'),
@@ -1788,6 +1829,9 @@ function agy {
         self.assertClauses(option, 'verifier reports findings to the Leader and must never direct Workers or start '
                            'a second independent rework loop', 'The Leader verifies and classifies findings and routes '
                            'confirmed defects through existing rework rules')
+        self.assertClauses(_section(host, 3), 'For requirements-first Phase 1 verify (§2), defer '
+                           'implementation-bearing Block 2 checklist items, digests and prior results '
+                           'until after scenarios are fixed')
 
         # Check the mapping in the table itself, independent of the receipt's field list.
         receipt = FENCE_RE.sub('', _section(host, 4))
@@ -1830,6 +1874,7 @@ function agy {
             ('host', '| `partial` | Environment', '| `pass` | Environment'),
             ('host', 'A separate `run_kind: verify` costs **1', 'A separate `run_kind: verify` costs **0'),
             ('host', 'No merge, commit, tracked edit, remote write or expanded', 'Allow expanded'),
+            ('host', 'defer implementation-bearing Block 2 checklist items', 'send implementation-bearing Block 2 checklist items'),
         ])
 
     def test_merged_cleanup_authority_and_lock_handoff(self):
