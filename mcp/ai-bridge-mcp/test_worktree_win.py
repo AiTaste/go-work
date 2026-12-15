@@ -534,7 +534,7 @@ class PathTests(unittest.TestCase):
             repo.mkdir()
             git_env = wt.safe_git_env()
             def run_git(*args, cwd=repo):
-                subprocess.run(['git', *wt.SAFE_GIT_CONFIG, *args], cwd=cwd, env=git_env,
+                subprocess.run([wt._git_binary(), *wt.SAFE_GIT_CONFIG, *args], cwd=cwd, env=git_env,
                                stdin=subprocess.DEVNULL, stdout=subprocess.PIPE, stderr=subprocess.PIPE, check=True)
             run_git('init')
             run_git('config', 'user.name', 'Test')
@@ -557,7 +557,8 @@ class PathTests(unittest.TestCase):
             state = root / 'state'
 
             import runner as runner_mod
-            with mock.patch.object(wt, 'STATE', state), \
+            with mock.patch.dict(os.environ, {'AI_BRIDGE_DEPTH': '0'}), \
+                 mock.patch.object(wt, 'STATE', state), \
                  mock.patch.object(runner_mod, 'STATE', state), \
                  mock.patch.object(wt, 'uid_tmp_root', return_value=fake_tmp):
                 # Without AI_BRIDGE_WORKTREE_ROOT, arbitrary external worktree_root is rejected.

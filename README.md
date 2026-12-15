@@ -23,7 +23,9 @@
 
 ---
 
-## v1.7.4 Highlights
+## v1.7.5 Highlights
+
+- **Windows Codex read-only sandbox & operator external worktree roots** — All non-`full_access` Windows Codex runs (`read-only` ask/review as well as `workspace-write`) now pass `-c windows.sandbox="unelevated"` so `--ignore-user-config` never silently blocks read-only shell commands while OS write restrictions stay enforced. Operators can also configure a dedicated external `AI_BRIDGE_WORKTREE_ROOT` outside `%LOCALAPPDATA%`/`%TEMP%` (validated for absolute path, no symlinks/reparse points, non-repo boundaries, and user-private ownership) while keeping tool-level `worktree_root` arguments strictly confined.
 
 - **Native Windows without WSL2** — The bridge uses only the Python 3.9+ standard library and calls Win32 through `ctypes`. `LockFileEx` supports shared, exclusive and nonblocking locks (SH/EX/NB). Job Objects manage CLI trees, `GetProcessTimes` guards against PID reuse, and Toolhelp32 checks process names.
 - **Windows installation and isolation** — PowerShell verifies the release SHA before checkout and creates `.cmd` shims. Handle-pinned reads reject reparse points, including NTFS junctions. The BatBadBut-safe launcher validates `.cmd` and `.bat` wrapper arguments. CI covers Windows, macOS and Linux.
@@ -57,15 +59,15 @@
 
 ### 2. (Optional) Enable Cross-Model Pairing with `ai-bridge-mcp` + Live Dashboard
 
-`npx skills add` installs only the Skill. To pair Antigravity with Codex, run the block for your platform below, which verifies the pinned immutable `v1.7.4` release commit SHA (`235c96aa4f07d1a16901a16a5c9d5696d2f26fdf`) before checkout, registers `ai-codex`, and sets up the dashboard and wait commands.
+`npx skills add` installs only the Skill. To pair Antigravity with Codex, first obtain the verified `v1.7.5` release commit SHA from a trusted source independent of the tag. Set `GO_WORK_SHA` in your shell (`$env:GO_WORK_SHA` in PowerShell) to those 40 lowercase hex digits. Run the block for your platform.
 
 **macOS and Linux (POSIX)** — Put `~/.local/bin` on `PATH` and restart your AI session once after installation.
 
 ```bash
 ( set -euo pipefail
-  EXPECTED_SHA="235c96aa4f07d1a16901a16a5c9d5696d2f26fdf"
-  git clone --no-checkout --branch v1.7.4 --depth 1 https://github.com/AiTaste/go-work.git "$HOME/.local/share/go-work"
-  test "$(git -C "$HOME/.local/share/go-work" rev-parse 'v1.7.4^{commit}')" = "$EXPECTED_SHA"
+  EXPECTED_SHA="${GO_WORK_SHA:?Set GO_WORK_SHA to the verified v1.7.5 release commit SHA}"
+  git clone --no-checkout --branch v1.7.5 --depth 1 https://github.com/AiTaste/go-work.git "$HOME/.local/share/go-work"
+  test "$(git -C "$HOME/.local/share/go-work" rev-parse 'v1.7.5^{commit}')" = "$EXPECTED_SHA"
   git -C "$HOME/.local/share/go-work" checkout --detach "$EXPECTED_SHA"
   agy mcp add ai-codex -- python3 "$HOME/.local/share/go-work/mcp/ai-bridge-mcp/server.py" --mode codex
   mkdir -p "$HOME/.local/bin"
@@ -80,13 +82,13 @@
 ```powershell
 & {
     $ErrorActionPreference = 'Stop'
-    $expectedSha = '235c96aa4f07d1a16901a16a5c9d5696d2f26fdf'
-    if ($expectedSha -cnotmatch '\A[0-9a-f]{40}\z') { throw 'Set GO_WORK_SHA to the verified v1.7.4 release commit SHA' }
+    $expectedSha = [string]$env:GO_WORK_SHA
+    if ($expectedSha -cnotmatch '\A[0-9a-f]{40}\z') { throw 'Set GO_WORK_SHA to the verified v1.7.5 release commit SHA' }
     if (-not $env:LOCALAPPDATA) { throw 'LOCALAPPDATA is required' }
     $repo = "$env:LOCALAPPDATA\go-work"
-    git clone -c core.autocrlf=false --no-checkout --branch v1.7.4 --depth 1 https://github.com/AiTaste/go-work.git "$env:LOCALAPPDATA\go-work"
+    git clone -c core.autocrlf=false --no-checkout --branch v1.7.5 --depth 1 https://github.com/AiTaste/go-work.git "$env:LOCALAPPDATA\go-work"
     if ($LASTEXITCODE -ne 0) { throw 'Clone failed' }
-    $actualSha = git -C $repo rev-parse 'v1.7.4^{commit}'
+    $actualSha = git -C $repo rev-parse 'v1.7.5^{commit}'
     if ($LASTEXITCODE -ne 0 -or $actualSha -cne $expectedSha) { throw 'Release SHA mismatch' }
     git -C $repo -c core.autocrlf=false checkout --detach $expectedSha
     if ($LASTEXITCODE -ne 0) { throw 'Checkout failed' }
@@ -123,12 +125,14 @@ Invoke `/go-work` in any Git or SVN repository. On the very first run, `go-work`
 - **双模式自动适配**。Mode A 由只读总控通过 MCP 桥接服务派单，Mode B 使用原生多代理和隔离工作区。
   - **Mode A** 也适合只用一种工具的 Git 用户，可启用自己的桥接服务（Codex 配 `ai-codex` 或 Claude Code 配 `ai-claude`），获得篡改检测（`candidate_digest`）、自动越界检测（`allowed_paths`，复审拦截且 full-access 审批合入硬拒绝）、增量小修（`resume_worktree` + `since_snapshot`）和 `ai-bridge-watch` 实时看板。
   - **Mode B** 是零安装即用、SVN 仓库、没有无头 CLI 的 IDE 和重型原生宿主工具链的首选。
-- **一次配置、永久免重复提问**：首次运行用 2 个大白话问题把主力总控模型、施工模型、超时上限、默认调用预算和 SVN 隔离方式写入 `~/.config/go-work/config.json`（支持项目内 `local/go-work.json` 覆写）；Skill 本身严守供应链安全边界，绝不替用户下载外部代码或修改宿主 MCP 配置——如需跨工具协作，按上方命令在终端手动安装并校验 `v1.7.4` 提交 SHA、注册 MCP 与看板/等待命令，重启一次会话即可直接开工。
+- **一次配置、永久免重复提问**：首次运行用 2 个大白话问题把主力总控模型、施工模型、超时上限、默认调用预算和 SVN 隔离方式写入 `~/.config/go-work/config.json`（支持项目内 `local/go-work.json` 覆写）；Skill 本身严守供应链安全边界，绝不替用户下载外部代码或修改宿主 MCP 配置——如需跨工具协作，按上方命令在终端手动安装并校验 `v1.7.5` 提交 SHA、注册 MCP 与看板/等待命令，重启一次会话即可直接开工。
 - **3 项核心记录 + 3 个可选插件**。多轮项目把长期规则、构建测试命令和施工环境写入版本库中的 `AGENTS.md`。派单、审查结论和下一步留在本地 `local/master-handoff-YYYYMMDD.md` 或分主题的 `local/handoff-<topic>-YYYYMMDD.md`。跨轮里程碑必须用 `local/<phase>-criteria.json` 固定验收标准，证据失效时撤回通过状态，最终由人签收。
 - **原文件直接复用**。插件 A 只同步已有或用户明确要求的 `docs/CURRENT-STATUS.md`、`docs/TODO.md`。插件 B 仅供远端、多机、压测或真机项目使用，节点信息和用户批准的测试主机名单放在 `local/<phase>-hosts.md`，兼容已有的 `local/<phase>.md`。插件 C 按需启用入库的 `docs/REGRESSION-MATRIX.md`。普通项目只更新本地交接记录和适用的验收文件，无需创建空文档。
 - **Git 与大型 SVN 仓库通吃**：Git 用 `git worktree`；大型 SVN 仓库原生支持 **ZFS `zfs snapshot + clone`（毫秒级零盘耗）**、Btrfs 快照、macOS APFS `cp -c -R`、XFS `cp --reflink=always -a`、单副本互斥目录 + `svn changelist` 及稀疏检出。
 
-### v1.7.4 亮点
+### v1.7.5 亮点
+
+- **Windows 只读 Codex 沙箱与外部操作者工作树根目录**。Windows 上所有非 `full_access` 的 Codex 调用（含只读 `ask` / `review` 与 `workspace-write`）统一透传 `-c windows.sandbox="unelevated"`，解决 `--ignore-user-config` 下只读命令被策略拦截的问题同时保持 OS 写拒绝；同时支持在注册桥接时设置受检外部 `AI_BRIDGE_WORKTREE_ROOT`（置于 `%LOCALAPPDATA%`/`%TEMP%` 之外，严控绝对路径、重解析点、非 Git 仓与用户私有归属），避免未忽略 `local/` 的仓库回退到 `%TEMP%` 撞上 Codex 沙箱写限。
 
 - **原生支持 Windows，无需 WSL2**。桥接服务只用 Python 3.9+ 标准库，通过 `ctypes` 调用 Win32。`LockFileEx` 提供共享、独占和非阻塞锁，Job Objects 管理进程树，`GetProcessTimes` 防止 PID 复用误判，Toolhelp32 核对进程名。
 - **安装与只读保护**。PowerShell 先校验发布提交 SHA 再检出，并生成 `.cmd` 启动脚本。只读操作绑定文件句柄，拒绝 NTFS 联接点等重解析点。`.cmd` 和 `.bat` 包装脚本的参数经过检查，防范 BatBadBut。CI 覆盖 Windows、macOS 和 Linux。
@@ -141,7 +145,7 @@ Invoke `/go-work` in any Git or SVN repository. On the very first run, `go-work`
 - **收尾用你的语言**。审计明细留在本地交接记录。任务完成或 `/go-work retro` 验证通过后，只看简短总结。只剩里程碑签收时，在当前会话回复即可签收归档。只有未完成的里程碑必须换会话，或下一任总控要继续处理进行中或未合入的任务时，才会给出 5–10 行接力提示。首行 `/go-work` 自动加载工作流程。
 - **快速合入**。仅修改文档、`AGENTS.md` 或 `devtools/` 下的独立辅助脚本，且业务运行代码和已有测试套件均无改动时，只运行新增或修改脚本的 `--self-test`，并检查受影响的文档、链接和契约。
 
-上方安装命令已锁定并校验不可变 `v1.7.4` 发布提交 SHA `235c96aa4f07d1a16901a16a5c9d5696d2f26fdf`，检出前核对失败会自动中止。
+先从独立可信来源核实 `v1.7.5` 发布提交的 40 位小写十六进制 SHA，再设置环境变量 `GO_WORK_SHA`。上方安装命令会在检出前核对标签指向的提交，校验失败即中止。
 
 ## License
 
