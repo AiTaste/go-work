@@ -1262,6 +1262,208 @@ function agy {
                            'summarize the outcome in Block 1', 'no Step 4.5 candidate landing',
                            'even with mcp-full')
 
+    def _assert_auto_gear_modes(self, skill, setup):
+        gear = _body(skill, 'Auto-Gear (Entry Small-Task Triage)', 3)
+        guards = dict(_numbered(gear))
+        self.assertEqual(set(guards), {1, 2, 3, 4})
+        pre = 'workspace_status(repo_path).state == "idle"'
+        locked = 'workspace_status(repo_path, lock_owner_token=<token>).state == "idle"'
+        self.assertClauses(guards[2], f'Pre-lock, Mode A — Require {pre}',
+                           'Mode B (exclusive native Git main checkout only) requires native_idle = idle '
+                           'per [vcs-and-mode-b.md](./references/vcs-and-mode-b.md) §3 '
+                           'with no mixed/unknown activity',
+                           'Both require zero unmerged/pending candidates, zero running/unsettled Workers, '
+                           'reviews or Host (landing/verify) jobs and no Host mutex',
+                           'Fail closed to the full pipeline on busy, unknown, missing status or error')
+        self.assertClauses(guards[4], 'acquire the landing lock (HL §1) with a unique ownership token '
+                           f'and recheck every guard under lock. Mode A requires {locked}. '
+                           'Mode B requires native_idle = idle with own token.',
+                           'hold through edit, full-surface diff, targeted checks and any user-authorized local commit')
+        # Keep the setup checks inside the policy bullet, independent of other config keys.
+        policy = [item for item in re.split(r'(?m)^- ', _section(setup, 1))
+                  if _flow(item).startswith('small_task_policy ')]
+        self.assertEqual(len(policy), 1)
+        self.assertClauses(policy[0], f'Mode A requires {pre} pre-lock. Recheck under the landing lock via {locked}',
+                           'Mode B requires an exclusive native Git main checkout. Require native_idle = idle '
+                           'pre-lock and recheck native_idle = idle under the landing lock with own token '
+                           'per [vcs-and-mode-b.md](./vcs-and-mode-b.md) §3',
+                           'SVN and non-main worktrees stay on the full pipeline',
+                           'Fail closed to the full pipeline on busy, unknown, errors or unavailable status')
+        self.assertClauses(gear, '"ask" (default)', '(1) Direct lightweight edit',
+                           'In Mode B, explain that (1) confirms exclusive session use '
+                           '(no other AI/bridge session concurrently using this repo) without an extra prompt',
+                           '"auto" selects direct editing only with all guards. Mode B requires')
+        self.assertClauses(policy[0], 'In Mode B, "ask" Option 1 confirms exclusive session use in-band '
+                           '(no other AI/bridge session concurrently using this repo)',
+                           'Before checking status, "auto" requires')
+        for text in (gear, policy[0]):
+            self.assertClauses(text, 'requires an established exclusive-use premise (host-provided exclusive '
+                               'allocation or prior user confirmation this session), else fall back to "ask" '
+                               'or full pipeline in AFK')
+
+    def test_auto_gear_idle_checks_by_mode_and_lock_phase(self):
+        self._assert_auto_gear_modes(self.skill, self.setup)
+
+    def _native_ref_command(self, n7):
+        commands = [body.strip() for lang, body in FENCE_RE.findall(n7) if lang == 'text']
+        self.assertEqual(commands, [
+            "git for-each-ref --format='%(refname)' 'refs/heads/ai-bridge' 'refs/heads/ai-bridge-*' "
+            "'refs/heads/ai-bridge-*/**' 'refs/ai-bridge-snap' 'refs/heads/go-work'"
+        ])
+        return shlex.split(commands[0])
+
+    def _assert_native_idle(self, vcs):
+        section = _body(_section(vcs, 3), 'Mode B Native Auto-Gear (native_idle)', 3)
+        parts = re.split(r'(?m)^- \*\*N(\d+) ', section)
+        self.assertEqual(parts[1::2], list('12345678'))
+        intro, n1, n2, n3, n4, n5, n6, n7, n8 = parts[::2]
+        self.assertClauses(intro, 'cannot observe zero-Git-footprint activity such as concurrent '
+                           'synchronous read-only reviews', 'native_idle returns idle only with BOTH a '
+                           'positive exclusive-use premise and all public checks passing (N1–N8)',
+                           'Return busy for known activity or residue and unknown for missing, conflicting '
+                           'or incomplete evidence', 'Fail closed to the full pipeline on busy or unknown',
+                           'Never read private bridge state files under ~/.local/state/ai-bridge-mcp/ '
+                           r'or %LOCALAPPDATA%\ai-bridge-mcp',
+                           'Never scan OS processes, never infer liveness from file mtime and '
+                           'never auto-delete stale sidecars or locks',
+                           'Run N1–N7 pre-lock and under lock',
+                           'Pre-lock idle permits only the lock attempt. Only under-lock idle permits editing.')
+        self.assertClauses(n1, 'Require a trusted native Git main checkout with local write permission',
+                           'SVN and non-main checkouts stay on the full pipeline')
+        self.assertClauses(n2, 'Require host-provided exclusive workspace allocation or explicit user '
+                           'confirmation this session that no other AI/bridge session concurrently uses '
+                           'this checkout or repo', '"ask" Option 1 so selecting it confirms exclusivity in-band',
+                           '"auto" without an established premise falls back to "ask" or full pipeline in AFK',
+                           'Plain write permission, mode: "native" or mcp_bridge: "none" alone NEVER proves exclusivity')
+        self.assertClauses(n3, 'git rev-parse --show-toplevel', 'git symbolic-ref --quiet HEAD',
+                           'git rev-parse --verify HEAD', 'git worktree list --porcelain -z',
+                           'registered main checkout on the exact target branch and commit',
+                           'Reject candidate checkouts and detached or unborn HEAD',
+                           'On both passes, parse git ls-files -v -z.',
+                           'Reject assume-unchanged or skip-worktree flags (any lowercase tag or S/s).',
+                           'Return unknown if either flag is present, the command fails or its output is unreadable.',
+                           'Parse git status --porcelain=v2 -z --untracked-files=all --ignore-submodules=none',
+                           'Reject unmerged index entries', 'Resolve worktree state paths via git rev-parse '
+                           '--git-path (never assume .git is a directory)',
+                           'Reject in-progress merge, rebase, cherry-pick, revert, bisect or am',
+                           'Tracked files and index MUST be clean',
+                           'Never stash, reset, clean or auto-commit user changes',
+                           'Record the branch, HEAD and index tree before locking.',
+                           'Permit pre-existing untracked files ONLY when provably unrelated to edited files, '
+                           'generators/formatters, test discovery and runtime config',
+                           'Record baseline untracked paths. Do not read or stage them',
+                           'If impact is uncertain, use the full isolated pipeline')
+        self.assertClauses(n4, 'Verify local/ is ignored and untracked per §1 before any lock or handoff write')
+        self.assertClauses(n5, 'Cross-check git worktree list --porcelain -z, local/worktrees.native/, '
+                           'sibling .owner.json sidecars and refs/heads/go-work',
+                           'Active, unmerged or uncleaned candidates mean busy',
+                           'A missing, mismatched or orphan sidecar or directory means unknown')
+        self.assertClauses(n6, 'Inspect all active handoffs. Unsettled tracks, unmerged candidates '
+                           'or pending Host receipts block direct editing. Absence never proves idle')
+        self.assertClauses(n7, 'If config requires MCP (mode == "mcp" or mcp_bridge != "none") '
+                           'and tools are unavailable or an outage forced fallback, return unknown',
+                           'Never bypass [setup.md](./setup.md) §§3–4',
+                           'Any match means busy. Any command error or warning affecting completeness means unknown',
+                           'Inspect git worktree list --porcelain -z for candidate basename ai-bridge-* '
+                           'or branch refs/heads/ai-bridge/* or refs/heads/ai-bridge-*',
+                           'never arbitrary ancestor directory names',
+                           'A match or non-empty local/worktrees.noindex/ means busy')
+        self.assertClauses(n8, 'Require no Host mutex pre-lock',
+                           'atomically acquire <main-repo-root>/local/locks/landing-<target-branch-slug>.lock '
+                           'with unique owner_token=<token> per §3 and HL §1',
+                           'Confirm own token matches owner and re-run N1–N7 under lock excluding only this lock',
+                           'Hold through edit, full-surface diff, targeted checks and any user-authorized local commit',
+                           'Verify the same HEAD, branch, index and initial untracked baseline',
+                           'including new files for in-scope changes of ≤50 lines',
+                           'Stage only reviewed paths, never git add -A. Verify owner token before releasing',
+                           'On any unexpected post-edit drift or write, stop, preserve state and report. '
+                           'Never silently retry in another worktree')
+        return self._native_ref_command(n7)
+
+    def test_native_idle_proof_and_public_checks(self):
+        self._assert_native_idle(self.vcs)
+
+    def test_native_idle_ref_patterns_in_temporary_git_repo(self):
+        command = self._assert_native_idle(self.vcs)
+        matches = {'refs/heads/ai-bridge/t/a', 'refs/heads/ai-bridge-x',
+                   'refs/heads/ai-bridge-z/a', 'refs/heads/ai-bridge-y/t/a',
+                   'refs/ai-bridge-snap/p/1', 'refs/heads/go-work/stale/t'}
+        controls = {'refs/heads/ai-bridgex', 'refs/heads/feature/normal'}
+        executable = shutil.which(command[0])
+        self.assertIsNotNone(executable)
+        with tempfile.TemporaryDirectory(prefix='go-work-refs-') as tmp:
+            # Inherited Git paths must not redirect writes out of the fixture.
+            env = _probe_env()
+            env.update(HOME=tmp, USERPROFILE=tmp, XDG_CONFIG_HOME=tmp, GIT_CONFIG_NOSYSTEM='1')
+            if sys.platform == 'darwin' and executable == '/usr/bin/git':
+                # Separate xcrun launcher cache diagnostics from Git's own ref warnings.
+                executable = subprocess.check_output(
+                    ['/usr/bin/xcrun', '--find', 'git'], cwd=tmp, env=env,
+                    stderr=subprocess.PIPE, text=True, timeout=10).strip()
+
+            def git(*args, stdin=''):
+                # Object and update-ref records require LF even on Windows.
+                proc = subprocess.run([executable, *args], cwd=tmp, env=env, input=stdin.encode('ascii'),
+                                      capture_output=True, timeout=10, check=True)
+                self.assertEqual(proc.stderr, b'')
+                return proc.stdout.decode('ascii').strip()
+
+            git('init', '--quiet', '--bare', '--template=')
+            # Branch refs need a commit object. Build one without a checkout, index or user config.
+            tree = git('mktree')
+            who = 'Fixture <fixture@example.invalid> 1000000000 +0000'
+            oid = git('hash-object', '-w', '-t', 'commit', '--stdin',
+                      stdin=f'tree {tree}\nauthor {who}\ncommitter {who}\n\nfixture\n')
+            git('update-ref', '--stdin', stdin=''.join(f'create {ref} {oid}\n' for ref in matches | controls))
+            self.assertCountEqual(git('for-each-ref', '--format=%(refname)').splitlines(), matches | controls)
+            self.assertCountEqual(git(*command[1:]).splitlines(), matches)
+
+    def test_auto_gear_rejects_missing_mode_checks_and_weak_premises(self):
+        for name, original in (('skill', self.skill), ('setup', self.setup)):
+            for clause in ('`workspace_status(repo_path).state == "idle"`',
+                           '`workspace_status(repo_path, lock_owner_token=<token>).state == "idle"`',
+                           '`native_idle` = `idle` per' if name == 'skill' else '`native_idle` = `idle` pre-lock',
+                           '`native_idle` = `idle` with own token' if name == 'skill'
+                           else '`native_idle` = `idle` under the landing lock with own token',
+                           'confirms exclusive session use', 'requires an established exclusive-use premise',
+                           'else fall back to `"ask"` or full pipeline in AFK'):
+                with self.subTest(document=name, removed=clause):
+                    self.assertEqual(original.count(clause), 1)
+                    docs = dict(skill=self.skill, setup=self.setup)
+                    docs[name] = original.replace(clause, '', 1)
+                    with self.assertRaises(AssertionError):
+                        self._assert_auto_gear_modes(**docs)
+
+    def test_native_idle_rejects_weakened_checks(self):
+        for old, new in (
+            ('and all public checks passing', 'or all public checks passing'),
+            ('alone NEVER proves exclusivity', 'alone proves exclusivity'),
+            ('explicit user confirmation this session', 'implicit consent'),
+            ('Pre-lock `idle` permits only the lock attempt.', 'Pre-lock `idle` permits editing.'),
+            ('Only under-lock `idle` permits editing.', ''),
+            ('On both passes, parse `git ls-files -v -z`', 'Pre-lock, parse `git ls-files -v -z`'),
+            ('Reject `assume-unchanged` or `skip-worktree` flags', 'Allow both flags'),
+            ('any lowercase tag or `S`/`s`', 'only `S`'),
+            ('Return `unknown` if either flag is present', 'Return `idle` if either flag is present'),
+            ('Record the branch, HEAD and index tree before locking.', 'Record the baseline after locking.'),
+            ('Tracked files and index MUST be clean', 'Tracked files and index may be dirty'),
+            ('ONLY when provably unrelated', 'unless known to be related'),
+            ('git rev-parse --git-path', 'ls .git'),
+            ('Never read private bridge state files', 'Read private bridge state files'),
+            ('Never scan OS processes', 'Scan OS processes'),
+            ('never infer liveness', 'infer liveness'),
+            ('never auto-delete stale sidecars', 'auto-delete stale sidecars'),
+            ('`mode == "mcp"` or', '`mode == "mcp"` and'),
+            (" 'refs/heads/ai-bridge-*/**'", ''),
+            ("'refs/heads/ai-bridge-*'", 'refs/heads/ai-bridge-*'),
+            ('re-run N1–N7 under lock', 'reuse pre-lock results'),
+            ('excluding only this lock', 'excluding all locks'),
+        ):
+            with self.subTest(weakened=old):
+                self.assertEqual(self.vcs.count(old), 1)
+                with self.assertRaises(AssertionError):
+                    self._assert_native_idle(self.vcs.replace(old, new, 1))
+
     def test_closeout_order_silent_omission_and_delivery(self):
         intro = _section(self.handoff, 2).split('### Block 1')[0]
         self.assertClauses(intro, 'applicable blocks in strict order', 'Always give Block 1',
