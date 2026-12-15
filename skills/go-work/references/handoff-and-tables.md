@@ -9,6 +9,30 @@
    - Record `round_metrics`, `rounds_since_retro`, `last_retro_summary`, `last_regress_ref` and `rounds_since_regress` (when C is active), active plugin paths, the current milestone and next priorities.
 3. **`local/<phase>-criteria.json`** is VCS-ignored and required for multi-round milestones. Agree on immutable acceptance criteria at kickoff, bind evidence to each result and require human final sign-off.
 
+### Conditional Design Brief & Durable Decisions
+
+Before dispatch, freeze a Design Brief if **any one** risk applies. Check for shared cross-module contracts, external protocol/wire/MCP schema or cross-version behavior, persistence semantics or migrations, critical invariants (ownership, mutex, concurrency, lifecycle), hard-to-reverse operations, or two or more architectural routes needing explicit trade-offs. File count alone never triggers a brief. Mechanical renames across many files need none, while a one-line persistence or contract change does.
+
+Use five lines in the active handoff. Aim for 100–200 words and expand for complex decisions. No extra planning agent, mandatory standalone file or extra approval round.
+
+```markdown
+### Design Brief — <id>
+
+- Goal / non-goal:
+- Decision / rejected alternative:
+- Contracts / invariants:
+- Compatibility / rollback:
+- Acceptance / evidence:
+```
+
+Freeze observable behavior, module contracts, invariants, compatibility and acceptance. Workers choose internal helper decomposition, private naming and local implementation details.
+
+Every affected Worker brief (initial, resumed, rework or replacement) must include the relevant frozen contracts, invariants and acceptance criteria inline. A decision ID is optional. Never send only a `local/` path or “see handoff”. Omit unrelated notes.
+
+On conflict, the Worker pauses affected work and reports the conflicting clause, code location or reproducible evidence, and blast radius to the Leader for a decision. Workers must never unilaterally weaken contracts, edit acceptance criteria or relax tests. If the Leader revises a shared contract, update the handoff, re-notify all affected tracks and re-check prior results for validity. Independent work may continue.
+
+**6-month rule** — Track only decisions a maintainer six months later without session logs must know to change the system safely. Examples include long-term module boundaries, persisted formats and compatibility commitments, concurrency and ownership invariants, and durable trade-offs. Update existing `ARCHITECTURE.md`, ADRs or module docs in VCS when present. Never scaffold an ADR directory by default. Keep temporary plans, Worker splits, temporary test workarounds and round-only rejected options in `local/` handoffs.
+
 ### Optional plugins
 
 - **Plugin A — Project Status & Backlog Docs**. Sync each file only if already present or explicitly requested by the user. Reuse `docs/CURRENT-STATUS.md` (top table governs baseline, live versions/PIDs and acceptance boundaries) and `docs/TODO.md` (defects and release queue) or existing equivalents independently. Never scaffold a missing companion by default.

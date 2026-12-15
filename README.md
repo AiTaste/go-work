@@ -23,7 +23,12 @@
 
 ---
 
-## v1.7.5 Highlights
+## v1.8.0 Highlights
+
+- **Mode B native Auto-Gear** — For small edits in a native Git main checkout, `native_idle` requires confirmed exclusive use and public Git checks both before and under the landing lock. It never reads private MCP state.
+- **Step 2 conditional Design Brief** — Freeze risky decisions before dispatch. Each affected Worker gets contracts, invariants and acceptance criteria inline, pauses conflicting work and reports evidence to the Leader.
+- **Step 4.5b requirements-first verification** — For critical UI and user flows, a fresh verifier derives scenarios from the user goal and a blind `{id, criterion}` view before seeing prior results. Existing verify permissions and the 16-field receipt still apply.
+- **Plan-1 Skill slimming** — A shorter `SKILL.md` points to detailed references and keeps Step 5 closeout guardrails intact.
 
 - **Windows Codex read-only sandbox & operator external worktree roots** — All non-`full_access` Windows Codex runs (`read-only` ask/review as well as `workspace-write`) now pass `-c windows.sandbox="unelevated"` so `--ignore-user-config` never silently blocks read-only shell commands while OS write restrictions stay enforced. Operators can also configure a dedicated external `AI_BRIDGE_WORKTREE_ROOT` outside `%LOCALAPPDATA%`/`%TEMP%` (validated for absolute path, no user symlinks/reparse points, non-repo boundaries, and no shared/system/temp roots; permissions/ACLs on the dedicated root are tightened to user-private) while keeping tool-level `worktree_root` arguments strictly confined.
 
@@ -33,7 +38,7 @@
 - **Rework cap guardrail & review convergence** — `candidate_inspect`, `*_task_start`, `*_task_status` and `*_task` expose `resume_count`, attach `rework_cap_warning` on the 2nd rework (reserved for unresolved security/data-loss P0), and block 3rd+ reworks fail-closed unless `allow_extra_rework=true` with a non-empty `extra_rework_reason` (validated only, never logged). Leaders triage Reviewer P0/P1s for practical triggerability, bundle fixes into one rework, stop looping via Review 2-Strike, scope `since_snapshot` delta reviews to prior P0/P1 closure plus delta regressions, and may verify small non-high-risk localized reworks directly.
 - **[`/go-work regress`](skills/go-work/references/regress.md)** runs integration suites and authorized device, visual and compatibility scenarios without editing business code. Maintain only affected scenarios during landing.
 - **Mixed versions** — For protocol, wire field or persisted schema changes, check how new clients work with older live servers and older clients work with new servers. Parallel waves report each track as it finishes.
-- **Small changes** — `small_task_policy` defaults to `"ask"`. Direct edits require an idle `workspace_status`, an owned checkout and the landing lock. Busy or unknown status keeps the full workflow. Parallel work retains full isolation and high-risk work receives independent second review.
+- **Small changes** — `small_task_policy` defaults to `"ask"`. In Mode A, direct edits require an idle `workspace_status`, an owned checkout and the landing lock. Busy or unknown status keeps the full workflow. Parallel work retains full isolation and high-risk work receives independent second review.
 - **Review and landing** — The bridge reports rework scope, truncated reviews and incomplete Host receipts. [Local landing](skills/go-work/references/host-local.md) and [remote or device checks](skills/go-work/references/host-remote.md) have separate guides.
 - **Closeout** — The local handoff holds the audit trail. A finished task or verified `/go-work retro` ends with a short summary. If only milestone sign-off remains, reply here to sign off and archive. A [5–10 line handoff](skills/go-work/references/handoff-and-tables.md#2-step-5-structured-closeout) appears only when an unfinished milestone needs a fresh session or the next Leader must continue active or unmerged tracks. The first line, `/go-work`, loads the workflow automatically.
 - **Fast landing** — For docs, `AGENTS.md` and standalone `devtools/` helpers with no business runtime or existing test-suite changes, [local verification](skills/go-work/references/host-local.md#2-local-run-kinds) uses each changed script's `--self-test` and targeted doc, link and contract checks.
@@ -59,15 +64,15 @@
 
 ### 2. (Optional) Enable Cross-Model Pairing with `ai-bridge-mcp` + Live Dashboard
 
-`npx skills add` installs only the Skill. To pair Antigravity with Codex, run the block for your platform below, which verifies the pinned immutable `v1.7.5` release commit SHA (`5ea6ecbaa1117ede2f23c50594c1bcaa0c551c83`) before checkout, registers `ai-codex`, and sets up the dashboard and wait commands.
+`npx skills add` installs only the Skill. To pair Antigravity with Codex, first obtain the verified `v1.8.0` release commit SHA from a trusted source independent of the tag. Set `GO_WORK_SHA` in your shell (`$env:GO_WORK_SHA` in PowerShell) to those 40 lowercase hex digits. Run the block for your platform.
 
 **macOS and Linux (POSIX)** — Put `~/.local/bin` on `PATH` and restart your AI session once after installation.
 
 ```bash
 ( set -euo pipefail
-  EXPECTED_SHA="5ea6ecbaa1117ede2f23c50594c1bcaa0c551c83"
-  git clone --no-checkout --branch v1.7.5 --depth 1 https://github.com/AiTaste/go-work.git "$HOME/.local/share/go-work"
-  test "$(git -C "$HOME/.local/share/go-work" rev-parse 'v1.7.5^{commit}')" = "$EXPECTED_SHA"
+  EXPECTED_SHA="${GO_WORK_SHA:?Set GO_WORK_SHA to the verified v1.8.0 release commit SHA}"
+  git clone --no-checkout --branch v1.8.0 --depth 1 https://github.com/AiTaste/go-work.git "$HOME/.local/share/go-work"
+  test "$(git -C "$HOME/.local/share/go-work" rev-parse 'v1.8.0^{commit}')" = "$EXPECTED_SHA"
   git -C "$HOME/.local/share/go-work" checkout --detach "$EXPECTED_SHA"
   agy mcp add ai-codex -- python3 "$HOME/.local/share/go-work/mcp/ai-bridge-mcp/server.py" --mode codex
   mkdir -p "$HOME/.local/bin"
@@ -82,13 +87,13 @@
 ```powershell
 & {
     $ErrorActionPreference = 'Stop'
-    $expectedSha = '5ea6ecbaa1117ede2f23c50594c1bcaa0c551c83'
-    if ($expectedSha -cnotmatch '\A[0-9a-f]{40}\z') { throw 'Set GO_WORK_SHA to the verified v1.7.5 release commit SHA' }
+    $expectedSha = [string]$env:GO_WORK_SHA
+    if ($expectedSha -cnotmatch '\A[0-9a-f]{40}\z') { throw 'Set GO_WORK_SHA to the verified v1.8.0 release commit SHA' }
     if (-not $env:LOCALAPPDATA) { throw 'LOCALAPPDATA is required' }
     $repo = "$env:LOCALAPPDATA\go-work"
-    git clone -c core.autocrlf=false --no-checkout --branch v1.7.5 --depth 1 https://github.com/AiTaste/go-work.git "$env:LOCALAPPDATA\go-work"
+    git clone -c core.autocrlf=false --no-checkout --branch v1.8.0 --depth 1 https://github.com/AiTaste/go-work.git "$env:LOCALAPPDATA\go-work"
     if ($LASTEXITCODE -ne 0) { throw 'Clone failed' }
-    $actualSha = git -C $repo rev-parse 'v1.7.5^{commit}'
+    $actualSha = git -C $repo rev-parse 'v1.8.0^{commit}'
     if ($LASTEXITCODE -ne 0 -or $actualSha -cne $expectedSha) { throw 'Release SHA mismatch' }
     git -C $repo -c core.autocrlf=false checkout --detach $expectedSha
     if ($LASTEXITCODE -ne 0) { throw 'Checkout failed' }
@@ -125,12 +130,17 @@ Invoke `/go-work` in any Git or SVN repository. On the very first run, `go-work`
 - **双模式自动适配**。Mode A 由只读总控通过 MCP 桥接服务派单，Mode B 使用原生多代理和隔离工作区。
   - **Mode A** 也适合只用一种工具的 Git 用户，可启用自己的桥接服务（Codex 配 `ai-codex` 或 Claude Code 配 `ai-claude`），获得篡改检测（`candidate_digest`）、自动越界检测（`allowed_paths`，复审拦截且 full-access 审批合入硬拒绝）、增量小修（`resume_worktree` + `since_snapshot`）和 `ai-bridge-watch` 实时看板。
   - **Mode B** 是零安装即用、SVN 仓库、没有无头 CLI 的 IDE 和重型原生宿主工具链的首选。
-- **一次配置、永久免重复提问**：首次运行用 2 个大白话问题把主力总控模型、施工模型、超时上限、默认调用预算和 SVN 隔离方式写入 `~/.config/go-work/config.json`（支持项目内 `local/go-work.json` 覆写）；Skill 本身严守供应链安全边界，绝不替用户下载外部代码或修改宿主 MCP 配置——如需跨工具协作，按上方命令在终端手动安装并校验 `v1.7.5` 提交 SHA、注册 MCP 与看板/等待命令，重启一次会话即可直接开工。
+- **一次配置、永久免重复提问**：首次运行用 2 个大白话问题把主力总控模型、施工模型、超时上限、默认调用预算和 SVN 隔离方式写入 `~/.config/go-work/config.json`（支持项目内 `local/go-work.json` 覆写）；Skill 本身严守供应链安全边界，绝不替用户下载外部代码或修改宿主 MCP 配置——如需跨工具协作，按上方命令在终端手动安装并校验 `v1.8.0` 提交 SHA、注册 MCP 与看板/等待命令，重启一次会话即可直接开工。
 - **3 项核心记录 + 3 个可选插件**。多轮项目把长期规则、构建测试命令和施工环境写入版本库中的 `AGENTS.md`。派单、审查结论和下一步留在本地 `local/master-handoff-YYYYMMDD.md` 或分主题的 `local/handoff-<topic>-YYYYMMDD.md`。跨轮里程碑必须用 `local/<phase>-criteria.json` 固定验收标准，证据失效时撤回通过状态，最终由人签收。
 - **原文件直接复用**。插件 A 只同步已有或用户明确要求的 `docs/CURRENT-STATUS.md`、`docs/TODO.md`。插件 B 仅供远端、多机、压测或真机项目使用，节点信息和用户批准的测试主机名单放在 `local/<phase>-hosts.md`，兼容已有的 `local/<phase>.md`。插件 C 按需启用入库的 `docs/REGRESSION-MATRIX.md`。普通项目只更新本地交接记录和适用的验收文件，无需创建空文档。
 - **Git 与大型 SVN 仓库通吃**：Git 用 `git worktree`；大型 SVN 仓库原生支持 **ZFS `zfs snapshot + clone`（毫秒级零盘耗）**、Btrfs 快照、macOS APFS `cp -c -R`、XFS `cp --reflink=always -a`、单副本互斥目录 + `svn changelist` 及稀疏检出。
 
-### v1.7.5 亮点
+### v1.8.0 亮点
+
+- **Mode B 原生 Auto-Gear**。在 Git 主工作区做小改动前，`native_idle` 要求先确认独占使用，并在获取落地锁前和持锁后两次检查 Git 公开信息，全程不读取 MCP 私有状态。
+- **Step 2 按风险启用设计简报（Design Brief）**。派单前冻结关键决策，把相关契约、不变量和验收标准直接写进每份 Worker 任务说明。遇到冲突时暂停受影响的工作，向 Leader 提交证据。
+- **Step 4.5b 需求优先验收**。关键界面和用户流程优先采用全新上下文盲评。验证者先根据用户目标和仅含 `{id, criterion}` 的视图确定场景，再查看已有结论。沿用现有 verify 权限和 16 字段回执。
+- **Plan-1 精简 Skill**。`SKILL.md` 将细节移至参考文档，完整保留 Step 5 收尾规则。
 
 - **Windows 只读 Codex 沙箱与外部操作者工作树根目录**。Windows 上所有非 `full_access` 的 Codex 调用（含只读 `ask` / `review` 与 `workspace-write`）统一透传 `-c windows.sandbox="unelevated"`，解决 `--ignore-user-config` 下只读命令被策略拦截的问题同时保持 OS 写拒绝；同时支持在注册桥接时设置受检外部 `AI_BRIDGE_WORKTREE_ROOT`（置于 `%LOCALAPPDATA%`/`%TEMP%` 之外，严控绝对路径、重解析点、非 Git 仓与用户私有归属），避免未忽略 `local/` 的仓库回退到 `%TEMP%` 撞上 Codex 沙箱写限。
 
@@ -145,7 +155,7 @@ Invoke `/go-work` in any Git or SVN repository. On the very first run, `go-work`
 - **收尾用你的语言**。审计明细留在本地交接记录。任务完成或 `/go-work retro` 验证通过后，只看简短总结。只剩里程碑签收时，在当前会话回复即可签收归档。只有未完成的里程碑必须换会话，或下一任总控要继续处理进行中或未合入的任务时，才会给出 5–10 行接力提示。首行 `/go-work` 自动加载工作流程。
 - **快速合入**。仅修改文档、`AGENTS.md` 或 `devtools/` 下的独立辅助脚本，且业务运行代码和已有测试套件均无改动时，只运行新增或修改脚本的 `--self-test`，并检查受影响的文档、链接和契约。
 
-上方安装命令已锁定并校验不可变 `v1.7.5` 发布提交 SHA `5ea6ecbaa1117ede2f23c50594c1bcaa0c551c83`，检出前核对失败会自动中止。
+先从独立可信来源核实 `v1.8.0` 发布提交的 40 位小写十六进制 SHA，再设置环境变量 `GO_WORK_SHA`。上方安装命令会在检出前核对标签指向的提交，校验失败即中止。
 
 ## License
 

@@ -44,7 +44,7 @@ FENCE_RE = re.compile(
     r'^[ \t]*```([\w-]*)[ \t]*\n(.*?)^[ \t]*```[ \t]*$',
     re.MULTILINE | re.DOTALL,
 )
-BASH_ENV_PIN = '${GO_WORK_SHA:?Set GO_WORK_SHA to the verified v1.7.5 release commit SHA}'
+BASH_ENV_PIN = '${GO_WORK_SHA:?Set GO_WORK_SHA to the verified v1.8.0 release commit SHA}'
 POWERSHELL_ENV_PIN = '[string]$env:GO_WORK_SHA'
 
 
@@ -259,7 +259,7 @@ class SkillConsistencyTests(unittest.TestCase):
         for path, text in self.markdown.items():
             with self.subTest(document=path):
                 self.assertNotRegex(text, r'(?i)workflow-templates|ask-matt|mattpocock|'
-                                          r'host-integrator\.md|\bv1\.(?:7\.[0123]|5\.[01]|4\.2)\b')
+                                          r'host-integrator\.md|\bv1\.(?:7\.[012345]|5\.[01]|4\.2)\b')
 
                 # Only the legacy migration paragraph may refer to the previous release.
                 if path == BRIDGE_DIR / 'README.md':
@@ -594,8 +594,8 @@ for index, (branch, digest) in enumerate(json.loads(sys.argv[2]).items()):
 
     def test_release_and_mode_a_capabilities(self):
         for text in (*self.readmes.values(), self.skill, self.setup):
-            self.assertRegex(text, r'\bv1\.7\.5\b')
-        self.assertClauses(self.bridge, 'serverInfo.version >= 1.7.5', 'Tool Parameters & v1.7.5')
+            self.assertRegex(text, r'\bv1\.8\.0\b')
+        self.assertClauses(self.bridge, 'serverInfo.version >= 1.8.0', 'Tool Parameters & v1.8.0')
         tools = {'<engine>_' + name for name in (
             'ask', 'task_start', 'task_status', 'task_cancel', 'review', 'review_start'
         )} | {'candidate_inspect', 'worktree_cleanup', 'workspace_status'}
@@ -603,7 +603,7 @@ for index, (branch, digest) in enumerate(json.loads(sys.argv[2]).items()):
             self.assertRegex(_flow(section), r'\b9 (?:loaded )?tools\b')
             self.assertEqual(set(re.findall(r'`(<engine>_\w+|candidate_inspect|worktree_cleanup|'
                                            r'workspace_status)`', section)), tools)
-            self.assertClauses(section, 'serverInfo.version >= 1.7.5', 'worktree_cleanup.merged_only',
+            self.assertClauses(section, 'serverInfo.version >= 1.8.0', 'worktree_cleanup.merged_only',
                                '<engine>_task_start.allow_extra_rework')
         self.assertClauses(_body(self.skill, 'Step 4'), 'resume_scope_ok', 'review_truncated')
         # Verify actual server.py AST parity for serverInfo version, named tool schemas, and selection tuple.
@@ -674,7 +674,7 @@ for index, (branch, digest) in enumerate(json.loads(sys.argv[2]).items()):
         self.assertEqual(set(inv['tools']), expected_tools, 'Default all tool inventory mismatch')
         server_info = re.search(r"'serverInfo'\s*:\s*\{[^}]*\}", self.server_source)
         self.assertIsNotNone(server_info)
-        self.assertRegex(server_info[0], r"'version'\s*:\s*'1\.7\.5'")
+        self.assertRegex(server_info[0], r"'version'\s*:\s*'1\.8\.0'")
         self.assertIn("('worktree_cleanup', 'candidate_inspect', 'workspace_status')", self.server_source)
         # Verify TASK exposes allow_extra_rework and extra_rework_reason across engines.
         task_node = next(
@@ -691,7 +691,7 @@ for index, (branch, digest) in enumerate(json.loads(sys.argv[2]).items()):
 
     def test_install_upgrade_subshells_verify_pinned_sha_before_checkout(self):
         repo = '"$HOME/.local/share/go-work"'
-        check = f'''test "$(git -C {repo} rev-parse 'v1.7.5^{{commit}}')" = "$EXPECTED_SHA"'''
+        check = f'''test "$(git -C {repo} rev-parse 'v1.8.0^{{commit}}')" = "$EXPECTED_SHA"'''
         checkout = f'git -C {repo} checkout --detach "$EXPECTED_SHA"'
         pins = set()
         install_blocks = []
@@ -727,7 +727,7 @@ for index, (branch, digest) in enumerate(json.loads(sys.argv[2]).items()):
                             self.assertGreater(i, commands.index(checkout))
                         if line.startswith('git clone '):
                             actions.append('clone')
-                            self.assertRegex(line, r'--no-checkout\b.*--branch v1\.7\.5\b')
+                            self.assertRegex(line, r'--no-checkout\b.*--branch v1\.8\.0\b')
                             self.assertTrue(line.endswith(repo))
                             self.assertLess(i, commands.index(check))
                         if ' fetch ' in line:
@@ -737,7 +737,7 @@ for index, (branch, digest) in enumerate(json.loads(sys.argv[2]).items()):
                             self.assertIn('test -z "$dirty"', commands[:i])
                             self.assertLess(commands.index(f'dirty="$(git -C {repo} status --short)"'),
                                             commands.index('test -z "$dirty"'))
-                            self.assertTrue(line.endswith('origin tag v1.7.5'))
+                            self.assertTrue(line.endswith('origin tag v1.8.0'))
                             self.assertLess(i, commands.index(check))
                     install_blocks.append((name, body, is_upgrade))
             self.assertCountEqual(actions, ['clone'] if name == 'README.md' else ['clone', 'fetch'])
@@ -798,13 +798,13 @@ for index, (branch, digest) in enumerate(json.loads(sys.argv[2]).items()):
                 if upgrade:
                     ordered += ['$dirty = git -C $repo status --short',
                                 'if ($LASTEXITCODE -ne 0 -or $dirty) { throw ',
-                                'git -C $repo fetch --tags --depth 1 origin tag v1.7.5']
+                                'git -C $repo fetch --tags --depth 1 origin tag v1.8.0']
                 else:
-                    ordered.append('git clone -c core.autocrlf=false --no-checkout --branch v1.7.5 --depth 1 '
+                    ordered.append('git clone -c core.autocrlf=false --no-checkout --branch v1.8.0 --depth 1 '
                                    r'https://github.com/AiTaste/go-work.git "$env:LOCALAPPDATA\go-work"')
                 ordered += [
                     'if ($LASTEXITCODE -ne 0) { throw ',
-                    "$actualSha = git -C $repo rev-parse 'v1.7.5^{commit}'",
+                    "$actualSha = git -C $repo rev-parse 'v1.8.0^{commit}'",
                     'if ($LASTEXITCODE -ne 0 -or $actualSha -cne $expectedSha) { throw ',
                     'git -C $repo -c core.autocrlf=false checkout --detach $expectedSha',
                     'if ($LASTEXITCODE -ne 0) { throw ',
@@ -972,7 +972,7 @@ function agy {
             '  printf "git %s\\n" "$*" >> "$log"\n'
             '  case "$*" in\n'
             '    *"status --short"*) [ "${STUB_STATUS_RC:-0}" -eq 0 ] || return "$STUB_STATUS_RC"; printf "%s" "${STUB_STATUS_OUT:-}"; return 0 ;;\n'
-            '    *"rev-parse v1.7.5^{commit}"*) printf "%s\\n" "${STUB_REV_SHA:-}" ; return 0 ;;\n'
+            '    *"rev-parse v1.8.0^{commit}"*) printf "%s\\n" "${STUB_REV_SHA:-}" ; return 0 ;;\n'
             '    *) return 0 ;;\n'
             '  esac\n'
             '}\n'
@@ -1010,7 +1010,7 @@ function agy {
                                 'PATH': '/usr/bin:/bin',
                                 'HOME': tmp,
                                 'GO_WORK_SHA': target_sha,
-                                'PREV_TAG': 'v1.7.4',
+                                'PREV_TAG': 'v1.7.5',
                                 'STUB_LOG': str(log_file),
                                 'STUB_REV_SHA': rev_sha,
                                 'STUB_STATUS_RC': str(st_rc),
@@ -1041,7 +1041,7 @@ function agy {
                         env = {
                             'PATH': '/usr/bin:/bin',
                             'HOME': tmp,
-                            'PREV_TAG': 'v1.7.4',
+                            'PREV_TAG': 'v1.7.5',
                             'STUB_LOG': str(log_file),
                         }
                         proc = subprocess.run(argv, input=stub_header + body + '\n', env=env,
@@ -1117,7 +1117,7 @@ function agy {
         )
         for doc in (*self.documents.values(), overview, bridge_without_migration_note):
             self.assertNotRegex(doc, r'(?i)\b(?:five|5)-table|\btables? [1-5]\b|五表')
-        self.assertClauses(overview, 'v1.7.5 Highlights', 'v1.7.5 亮点',
+        self.assertClauses(overview, 'v1.8.0 Highlights', 'v1.8.0 亮点',
                            '3 项核心记录 + 3 个可选插件', '插件 A', '插件 B', '插件 C',
                            '20–30m', '3600s', '7200s', 'resume_count', 'rework_cap_warning',
                            'allow_extra_rework=true', 'extra_rework_reason', 'Review 2-Strike')
@@ -1144,6 +1144,87 @@ function agy {
                            'Never force plugins or empty syncs', 'keep closeout local to the handoff and applicable criteria')
         self.assertClauses(_section(self.host, 2), 'Sync Plugin A only where present or requested',
                            'Maintain active Plugin C only for qualifying changes')
+
+    def _assert_rejected_edits(self, check, documents, edits):
+        """Exercise one change at a time and fail on stale mutation anchors."""
+        for name, old, new in edits:
+            with self.subTest(document=name, replaced=old):
+                original = documents[name]
+                self.assertEqual(original.count(old), 1)
+                changed = dict(documents)
+                changed[name] = original.replace(old, new, 1)
+                with self.assertRaises(AssertionError):
+                    check(**changed)
+
+    def _assert_design_brief(self, skill, handoff, vcs):
+        step2 = _body(skill, 'Step 2')
+        self.assertClauses(step2, 'Freeze a [handoff](./references/handoff-and-tables.md) §1 Design Brief before dispatch',
+                           'shared contracts, protocol/schema, persistence, critical invariants',
+                           'hard-to-reverse changes or multi-route trade-offs',
+                           'No extra planner or required ADR directory',
+                           'Give Workers (initial/resumed/rework/replacement) contracts, invariants and acceptance inline',
+                           'On conflict pause affected work and send evidence to the Leader to decide',
+                           'Never weaken contracts, criteria or tests', 'Keep durable decisions in existing docs')
+        first = _body(skill, 'Step 3').strip().split('\n- ', 1)[0]
+        self.assertClauses(first, 'Brief Workers inline', 'relevant frozen Design Brief contracts/invariants')
+
+        # The sample's own level-three heading must not terminate the real subsection.
+        core = _section(handoff, 1)
+        templates = [body for lang, body in FENCE_RE.findall(core) if lang == 'markdown']
+        self.assertEqual(len(templates), 1)
+        self.assertEqual(templates[0].splitlines(), [
+            '### Design Brief — <id>', '', '- Goal / non-goal:', '- Decision / rejected alternative:',
+            '- Contracts / invariants:', '- Compatibility / rollback:', '- Acceptance / evidence:',
+        ])
+        brief = _body(core.replace(templates[0], 'TEMPLATE\n'), 'Conditional Design Brief & Durable Decisions', 3)
+        self.assertClauses(brief, 'Before dispatch, freeze a Design Brief if any one risk applies',
+                           'shared cross-module contracts', 'external protocol/wire/MCP schema or cross-version behavior',
+                           'persistence semantics or migrations', 'critical invariants (ownership, mutex, concurrency, lifecycle)',
+                           'hard-to-reverse operations', 'two or more architectural routes needing explicit trade-offs',
+                           'File count alone never triggers a brief', 'Mechanical renames across many files need none',
+                           'a one-line persistence or contract change does', 'five lines in the active handoff',
+                           '100–200 words and expand for complex decisions',
+                           'No extra planning agent, mandatory standalone file or extra approval round', 'TEMPLATE',
+                           'Freeze observable behavior, module contracts, invariants, compatibility and acceptance',
+                           'Workers choose internal helper decomposition, private naming and local implementation details')
+        self.assertClauses(brief, 'Every affected Worker brief (initial, resumed, rework or replacement) must include '
+                           'the relevant frozen contracts, invariants and acceptance criteria inline',
+                           'Never send only a local/ path or “see handoff”', 'Omit unrelated notes',
+                           'On conflict, the Worker pauses affected work and reports the conflicting clause, '
+                           'code location or reproducible evidence, and blast radius to the Leader for a decision',
+                           'Workers must never unilaterally weaken contracts, edit acceptance criteria or relax tests',
+                           'If the Leader revises a shared contract, update the handoff, re-notify all affected tracks '
+                           'and re-check prior results for validity', 'Independent work may continue')
+        self.assertClauses(brief, '6-month rule', 'Track only decisions a maintainer six months later without session '
+                           'logs must know to change the system safely', 'persisted formats and compatibility commitments',
+                           'Update existing ARCHITECTURE.md, ADRs or module docs in VCS when present',
+                           'Never scaffold an ADR directory by default',
+                           'Keep temporary plans, Worker splits, temporary test workarounds and round-only rejected '
+                           'options in local/ handoffs')
+        dispatch = next((item for item in _section(vcs, 2).split('\n- ') if _flow(item).startswith('Dispatch ')), '')
+        self.assertClauses(dispatch, 'When a Design Brief applies, include affected frozen contracts, invariants '
+                           'and acceptance inline in initial, resumed, rework and replacement Worker briefs',
+                           'Never send “see handoff” alone', 'pause affected work on conflict and report evidence '
+                           'to the Leader without weakening contracts, criteria or tests')
+
+    def test_design_brief_and_worker_contract_transmission(self):
+        self._assert_design_brief(self.skill, self.handoff, self.vcs)
+
+    def test_design_brief_rejects_weakened_worker_contracts(self):
+        docs = dict(skill=self.skill, handoff=self.handoff, vcs=self.vcs)
+        self._assert_rejected_edits(self._assert_design_brief, docs, [
+            ('skill', 'contracts, invariants and acceptance inline', ''),
+            ('skill', 'relevant frozen Design Brief contracts/invariants', '“see handoff”'),
+            ('handoff', 'must include the relevant frozen contracts, invariants and acceptance criteria inline',
+             'may say “see handoff”'),
+            ('vcs', 'include affected frozen contracts, invariants and acceptance inline', 'say “see handoff”'),
+            ('handoff', 'Workers must never unilaterally weaken', 'Workers may weaken'),
+            ('vcs', 'without weakening contracts, criteria or tests', 'after weakening contracts, criteria or tests'),
+            ('handoff', 'Mechanical renames across many files need none', ''),
+            ('handoff', 'Never scaffold an ADR directory by default.', ''),
+            ('handoff', 're-notify all affected tracks', 'notify the current Worker only'),
+            ('handoff', '- Compatibility / rollback:', '- Implementation:'),
+        ])
 
     def test_regression_playbook(self):
         for doc in (self.skill.split('---')[1], _body(self.skill, 'References'), self.readmes['README.md']):
@@ -1668,6 +1749,89 @@ function agy {
                            'worker_timeout_sec (default 3600s, max 7200s)')
         self.assertIn('| `--timeout-sec` | Finite `0 < seconds <= 7200`, default `3600` |', self.bridge)
 
+    def _assert_requirements_first(self, skill, host):
+        self.assertClauses(_body(skill, 'Step 4.5', 3),
+                           'Prefer fresh requirements-first 4.5b for critical UI/user-flow milestones (HL §2)',
+                           'Derive scenarios from user goals + stripped {id, criterion} before reports/results',
+                           'Keep verify permissions/billing', 'Log independent evidence or gaps (HL §4)')
+        verify = _body(_section(host, 2), 'Verify / diagnose (4.5b)', 3)
+        option = next((item for item in verify.split('\n- ') if _flow(item).startswith(
+            'Requirements-first verification (Evaluator Option A)')), '')
+        self.assertClauses(option, 'Use for critical UI/user-flow milestones, never per Worker slice',
+                           'Skip docs, routine internal refactors and ordinary bug fixes',
+                           'Prefer reusing a planned independent verify or qualifying /go-work regress run (0 extra calls)',
+                           'A separate run_kind: verify costs 1 call_cap, 0 max_landing_cycles, 0 candidates, 0 approvals',
+                           'No new MCP tool, mandatory Step 4.6 or new persistence schema', 'Keep all verify limits above',
+                           'No merge, commit, tracked edit, remote write or expanded authorized_actions',
+                           'Require unchanged HEAD, index and tracked state')
+        phase = option.partition('\n  1.')[0]
+        self.assertClauses(phase, 'Phase 1 — Give a fresh context only the original user goal, a Leader-stripped '
+                           '{id, criterion} view, target ref and runtime details, authorized startup and access '
+                           'instructions, and operational safety limits', 'Omit status and evidence',
+                           'Check the criterion text itself for prior pass claims and exclude them from the view',
+                           'Withhold the full handoff, full criteria.json, Worker self-reports, Reviewer GO, '
+                           'implementation details and prior results or test-pass claims until scenarios are frozen',
+                           'If the Host cannot isolate context or prior conclusions are visible, label it '
+                           '“requirements-oriented review (limited independence)”',
+                           'Never claim strict blind evaluation in that case')
+        steps = _numbered(option)
+        self.assertEqual([n for n, _ in steps], [1, 2, 3, 4, 5])
+        flow = dict(steps)
+        self.assertClauses(flow[1], 'Derive scenarios from the user goal and {id, criterion}',
+                           'core happy path, failure/boundary path and state-transition/recovery path in proportion to risk')
+        self.assertClauses(flow[2], 'Freeze scenarios, expected outcomes and evidence requirements before reading '
+                           'Worker or Reviewer reports or prior results')
+        self.assertClauses(flow[3], 'Execute authorized real-target actions and record actual behavior and evidence')
+        self.assertClauses(flow[4], 'Compare the observations against existing claims')
+        self.assertClauses(flow[5], 'Return the existing 16-field §4 receipt with criterion IDs in checks, '
+                           'evidence paths in artifact_paths and coverage gaps or deviations in blockers_or_anomalies')
+        self.assertClauses(option, 'verifier reports findings to the Leader and must never direct Workers or start '
+                           'a second independent rework loop', 'The Leader verifies and classifies findings and routes '
+                           'confirmed defects through existing rework rules')
+
+        # Check the mapping in the table itself, independent of the receipt's field list.
+        receipt = FENCE_RE.sub('', _section(host, 4))
+        rows = [line.strip('|').split('|') for line in receipt.splitlines() if line.startswith('|')]
+        self.assertEqual(len(rows), 6)
+        self.assertEqual(_flow(rows[0][0]), 'acceptance_verdict')
+        self.assertTrue(all(len(row) == 2 for row in rows))
+        verdicts = {_flow(key): value for key, value in rows[2:]}
+        self.assertEqual(set(verdicts), {'pass', 'partial', 'fail', 'n/a'})
+        self.assertClauses(verdicts['pass'], 'All required scenarios ran and passed on this ref with fresh '
+                           'real-target evidence', 'Update criteria per the [evidence rules](./handoff-and-tables.md) §1')
+        self.assertClauses(verdicts['partial'], 'Environment or authorization limited required scenarios',
+                           'Mark missing checks skipped_env with reasons',
+                           'If the required real target was unreachable, record zero coverage and why',
+                           'Keep affected criteria blocked or pending', 'Never close milestone sign-off on partial coverage')
+        self.assertClauses(verdicts['fail'], 'Real evidence shows any required criterion unmet',
+                           'A healthy landing stays landing_status: landed with acceptance_verdict: fail')
+        self.assertClauses(verdicts['n/a'], 'Pure diagnostics with no applicable acceptance targets only',
+                           'Never use for unreachable or unverified requirements')
+        self.assertClauses(receipt, 'fail takes priority over partial', 'List uncovered items separately',
+                           'An unreachable required target with zero failed assertions must never count as pass',
+                           'All 16 fields prove structure only and never establish user-goal acceptance')
+
+    def test_requirements_first_verification_and_verdicts(self):
+        self._assert_requirements_first(self.skill, self.host)
+
+    def test_requirements_first_rejects_leaks_and_false_verdicts(self):
+        docs = dict(skill=self.skill, host=self.host)
+        self._assert_rejected_edits(self._assert_requirements_first, docs, [
+            ('skill', 'before reports/results', 'after reports/results'),
+            ('host', 'Withhold the full handoff', 'Supply the full handoff'),
+            ('host', 'until scenarios are frozen', 'only after scenarios are frozen'),
+            ('host', 'before reading Worker or Reviewer reports or prior results', 'after reading prior results'),
+            ('host', 'a Leader-stripped `{id, criterion}` view', 'the full `criteria.json`'),
+            ('host', 'Never claim strict blind evaluation', 'Claim strict blind evaluation'),
+            ('host', 'must never count as `pass`', 'may count as `pass`'),
+            ('host', 'Never use for unreachable or unverified requirements', 'Use for unverified requirements'),
+            ('host', 'must never direct Workers or start', 'may direct Workers or start'),
+            ('host', '`fail` takes priority over `partial`', '`partial` takes priority over `fail`'),
+            ('host', '| `partial` | Environment', '| `pass` | Environment'),
+            ('host', 'A separate `run_kind: verify` costs **1', 'A separate `run_kind: verify` costs **0'),
+            ('host', 'No merge, commit, tracked edit, remote write or expanded', 'Allow expanded'),
+        ])
+
     def test_merged_cleanup_authority_and_lock_handoff(self):
         local = _section(self.host, 1)
         bridge = _body(self.bridge, 'Merged Worktree Cleanup', 3)
@@ -1990,7 +2154,7 @@ function agy {
         m_upg = re.search(r'\*\*Upgrade prerequisite.*?(?:\n\n|\Z)', text, flags=re.S)
         self.assertIsNotNone(m_upg, 'Missing Upgrade prerequisite paragraph')
         upg = m_upg.group(0)
-        self.assertClauses(upg, 'pre-v1.6.0 → v1.7.5', 'tools/list', 'snapshot_sha', 'git symbolic-ref --quiet <ref> exits 1',
+        self.assertClauses(upg, 'pre-v1.6.0 → v1.8.0', 'tools/list', 'snapshot_sha', 'git symbolic-ref --quiet <ref> exits 1',
                            'git rev-parse --verify --end-of-options', 'stopping and preserving any mismatched, symbolic, or unverifiable ref',
                            'initial 1.5 release', 'lacks merged_only', 'stop before destructive removal',
                            'preserve unmerged work', 'restart the bridge server process so it reloads that previous code')

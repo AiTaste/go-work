@@ -27,6 +27,7 @@ Never full-copy large repos; select by OS/FS:
 ## 2. Mode A Bridge Execution Cheatsheet
 
 - **Dispatch** — Tell Workers and Reviewers upfront that sandbox `.git/index.lock` is read-only. Never retry `git commit`. Leave reviewed uncommitted edits for Host-Integrator. Pass `host_profile.sandbox_unavailable` upfront so neither role probes known missing dependencies. Instruct Workers to self-audit their full diff + untracked files while context is warm before finishing (races, resource/handle leaks, error cleanup, edge-case tests). Use `git diff --no-ext-diff <base>` and inspect untracked files separately.
+  When a Design Brief applies, include affected frozen contracts, invariants and acceptance inline in initial, resumed, rework and replacement Worker briefs across modes. Never send “see handoff” alone. Tell Workers to pause affected work on conflict and report evidence to the Leader without weakening contracts, criteria or tests.
 - **Parallel waves** — Prefer `ai-bridge-wait --mode any`. Reconcile each completion, give the user one sentence per completed track before waiting on remaining tracks and remove completed IDs from the next wait.
 - **Waiting (`ai-bridge-wait`)**: primary wait for Workers and Step 4.5 is background shell `ai-bridge-wait --job-id <id...> --mode any|all --timeout-sec ...` (zero-token <1s wakeup).
   - Native Windows uses `.cmd` shims for `ai-bridge-wait` and `ai-bridge-watch` and stores state in `%LOCALAPPDATA%\ai-bridge-mcp`, whose private files must never be read directly.
