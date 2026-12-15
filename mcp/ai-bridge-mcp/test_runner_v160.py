@@ -1446,7 +1446,7 @@ class DiagnosticTests(unittest.TestCase):
         self.assertNotIn('401', ht)
         self.assertEqual(runner._failure_kind('codex', {'ok': False}, {'stdout': '', 'stderr': ht}), 'cli-error')
 
-    def test_windows_codex_workspace_write_sets_unelevated_sandbox(self):
+    def test_windows_codex_sandbox_sets_unelevated_for_readonly_and_write(self):
         captured = []
         with tempfile.TemporaryDirectory(prefix='ai-bridge-win-sbx-') as td:
             def fake_cli(engine, args, cwd, timeout, *rest, **kw):
@@ -1457,9 +1457,10 @@ class DiagnosticTests(unittest.TestCase):
                  mock.patch.object(runner, 'run_cli', side_effect=fake_cli):
                 for is_win, write, full_access, expect_flag in (
                     (True, True, False, True),
-                    (True, False, False, False),
+                    (True, False, False, True),
                     (True, True, True, False),
                     (False, True, False, False),
+                    (False, False, False, False),
                 ):
                     captured.clear()
                     env = {'AI_BRIDGE_ALLOW_FULL_ACCESS': '1'} if full_access else {}
@@ -1470,6 +1471,13 @@ class DiagnosticTests(unittest.TestCase):
                     self.assertTrue(res['ok'])
                     has_flag = 'windows.sandbox="unelevated"' in captured[0]
                     self.assertEqual(has_flag, expect_flag, (is_win, write, full_access, captured[0]))
+                for is_win, expect_flag in ((True, True), (False, False)):
+                    captured.clear()
+                    with mock.patch.object(runner.pc, 'IS_WINDOWS', is_win):
+                        res = runner.codex_review_exec(td, 30, 'uncommitted', None, 'gpt-6.1-sol', 'low')
+                    self.assertTrue(res['ok'])
+                    has_flag = 'windows.sandbox="unelevated"' in captured[0]
+                    self.assertEqual(has_flag, expect_flag, ('review', is_win, captured[0]))
 
 
 if __name__ == '__main__':

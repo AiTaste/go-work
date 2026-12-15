@@ -527,6 +527,92 @@ class PathTests(unittest.TestCase):
             with self.assertRaises(wt.BridgeError):
                 wt.normalize_allowed_paths([r'src\file'])
 
+    def test_operator_external_worktree_root_validation(self):
+        with tempfile.TemporaryDirectory(prefix='wt-op-root-') as td:
+            root = Path(td).resolve()
+            repo = root / 'repo'
+            repo.mkdir()
+            git_env = wt.safe_git_env()
+            def run_git(*args, cwd=repo):
+                subprocess.run(['git', *wt.SAFE_GIT_CONFIG, *args], cwd=cwd, env=git_env,
+                               stdin=subprocess.DEVNULL, stdout=subprocess.PIPE, stderr=subprocess.PIPE, check=True)
+            run_git('init')
+            run_git('config', 'user.name', 'Test')
+            run_git('config', 'user.email', 'test@example.invalid')
+            (repo / 'README.md').write_text('hello\n', encoding='utf-8')
+            run_git('add', '.')
+            run_git('-c', 'commit.gpgsign=false', 'commit', '-m', 'init')
+
+            other_repo = root / 'other-repo'
+            other_repo.mkdir()
+            (other_repo / '.git').mkdir()
+
+            bare_repo = root / 'bare.git'
+            bare_repo.mkdir()
+            run_git('init', '--bare', cwd=bare_repo)
+
+            op_root = root / 'dedicated-worktrees'
+            fake_tmp = root / 'isolated-tmp'
+            fake_tmp.mkdir()
+            state = root / 'state'
+
+            import runner as runner_mod
+            with mock.patch.object(wt, 'STATE', state), \
+                 mock.patch.object(runner_mod, 'STATE', state), \
+                 mock.patch.object(wt, 'uid_tmp_root', return_value=fake_tmp):
+                # Without AI_BRIDGE_WORKTREE_ROOT, arbitrary external worktree_root is rejected.
+                with mock.patch.dict(os.environ, {'AI_BRIDGE_WORKTREE_ROOT': ''}):
+                    with self.assertRaisesRegex(wt.BridgeError, 'external worktrees must be under'):
+                        wt.create(str(repo), worktree_root=str(op_root))
+
+                # With operator AI_BRIDGE_WORKTREE_ROOT set, default root and subdirs under it succeed.
+                with mock.patch.dict(os.environ, {'AI_BRIDGE_WORKTREE_ROOT': str(op_root)}):
+                    rec1 = wt.create(str(repo))
+                    try:
+                        self.assertTrue(wt._is_same_or_under(Path(rec1['worktree_path']).resolve(), op_root))
+                        self.assertTrue(Path(rec1['worktree_path']).is_dir())
+
+                        sub = op_root / 'nested-team' / 'slice'
+                        rec2 = wt.create(str(repo), worktree_root=str(sub))
+                        try:
+                            self.assertTrue(wt._is_same_or_under(Path(rec2['worktree_path']).resolve(), sub))
+
+                            # Tool-supplied worktree_root outside both uid_tmp_root and AI_BRIDGE_WORKTREE_ROOT is still refused.
+                            outside = root / 'untrusted-outside'
+                            with self.assertRaisesRegex(wt.BridgeError, 'AI_BRIDGE_WORKTREE_ROOT'):
+                                wt.create(str(repo), worktree_root=str(outside))
+                        finally:
+                            self.assertTrue(wt.cleanup(str(repo), rec2['worktree_path'], rec2['branch_name'])['cleaned'])
+                    finally:
+                        self.assertTrue(wt.cleanup(str(repo), rec1['worktree_path'], rec1['branch_name'])['cleaned'])
+
+                # Forbidden operator roots fail closed: relative, control chars, filesystem root, repo parent,
+                # temp root, regular/bare git repo, .git subdir, and overlapping tmp_root containing a bare repo.
+                tmp_bare = fake_tmp / 'tmp-bare.git'
+                tmp_bare.mkdir()
+                run_git('init', '--bare', cwd=tmp_bare)
+                for bad in ('relative/path', str(op_root) + '\n', str(root.anchor), str(root),
+                            str(Path(tempfile.gettempdir()).resolve()), str(other_repo / 'sub'),
+                            str(bare_repo / 'sub'), str(tmp_bare / 'sub'), str(op_root / '.git' / 'wt')):
+                    with mock.patch.dict(os.environ, {'AI_BRIDGE_WORKTREE_ROOT': bad}):
+                        with self.assertRaises(wt.BridgeError, msg=bad):
+                            wt.create(str(repo))
+
+                # Inside-repo AI_BRIDGE_WORKTREE_ROOT still enforces gitignore.
+                with mock.patch.dict(os.environ, {'AI_BRIDGE_WORKTREE_ROOT': str(repo / 'unignored-wt')}):
+                    with self.assertRaisesRegex(wt.BridgeError, 'ignored'):
+                        wt.create(str(repo))
+
+                # Windows system directory rejection (mocked cross-platform).
+                with mock.patch.object(pc, 'IS_WINDOWS', True), \
+                     mock.patch.object(pc, 'is_reparse_point', return_value=False), \
+                     mock.patch.dict(os.environ, {
+                         'SYSTEMROOT': r'C:\Windows',
+                         'AI_BRIDGE_WORKTREE_ROOT': r'C:\Windows\Temp\wt',
+                     }):
+                    with self.assertRaisesRegex(wt.BridgeError, 'system directory'):
+                        wt._operator_worktree_root()
+
 
 if __name__ == '__main__':
     unittest.main()

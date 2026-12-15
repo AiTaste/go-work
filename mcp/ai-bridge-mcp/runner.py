@@ -2137,9 +2137,9 @@ def codex_exec(prompt, cwd, timeout, model=None, reasoning_effort=None, write=Fa
         sandbox = 'danger-full-access' if full_access else ('workspace-write' if write else 'read-only')
         args = ['exec', '-s', sandbox, '-C', cwd,
                 '--ephemeral', '--skip-git-repo-check', '-o', output_path]
+        if not full_access and pc.IS_WINDOWS:
+            args += ['-c', 'windows.sandbox="unelevated"']
         if write and not full_access:
-            if pc.IS_WINDOWS:
-                args += ['-c', 'windows.sandbox="unelevated"']
             pdir = _validated_progress_dir()
             if pdir is not None:
                 args += ['--add-dir', str(pdir)]
@@ -2190,6 +2190,8 @@ def codex_review_exec(cwd, timeout, target, value=None, model=None, reasoning_ef
     try:
         args = ['exec', '-s', 'read-only', '-C', cwd, '--ephemeral', '--skip-git-repo-check',
                 '-o', output_path, '-c', 'approval_policy="never"']
+        if pc.IS_WINDOWS:
+            args += ['-c', 'windows.sandbox="unelevated"']
         args += codex_options(model, effort)
         args += ['review', '--' + target] + ([value] if value else [])
         kw = _spawn_kwargs(on_spawn, job_name)

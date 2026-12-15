@@ -526,14 +526,89 @@ def uid_tmp_root():
     return _private_dir(pc.default_worktree_base(base))
 
 
+def _is_same_or_under(child, parent):
+    """Return True iff resolved child equals parent or lies strictly inside parent."""
+    if pc.paths_equal(child, parent):
+        return True
+    try:
+        child.relative_to(parent)
+        return True
+    except ValueError:
+        if not pc.IS_WINDOWS:
+            return False
+        ckey = pc.normalize_path_key(child).rstrip('\\/')
+        pkey = pc.normalize_path_key(parent).rstrip('\\/')
+        return ckey == pkey or ckey.startswith(pkey + '\\') or ckey.startswith(pkey + '/')
+
+
+def _has_git_dir_marker(directory):
+    """Detect regular (.git) or bare (HEAD + objects/ + refs/) Git repository directories."""
+    if os.path.lexists(str(directory / '.git')):
+        return True
+    try:
+        return ((directory / 'HEAD').is_file()
+                and (directory / 'objects').is_dir()
+                and (directory / 'refs').is_dir())
+    except OSError:
+        return True
+
+
+def _operator_worktree_root():
+    """Return validated operator-configured AI_BRIDGE_WORKTREE_ROOT, or None if unset."""
+    raw_env = os.environ.get('AI_BRIDGE_WORKTREE_ROOT', '')
+    if not raw_env:
+        return None
+    if any(ord(c) < 32 for c in raw_env):
+        raise BridgeError('AI_BRIDGE_WORKTREE_ROOT contains invalid control characters')
+    env_root = raw_env.strip()
+    if not env_root:
+        return None
+    if not pc.is_abs_path(env_root):
+        raise BridgeError('AI_BRIDGE_WORKTREE_ROOT must be absolute')
+    _reject_symlink_components(env_root)
+    resolved = Path(env_root).resolve()
+    if resolved == resolved.parent or len(resolved.parts) < 2:
+        raise BridgeError('AI_BRIDGE_WORKTREE_ROOT cannot be a filesystem root')
+    if any(part.lower() == '.git' for part in resolved.parts):
+        raise BridgeError('AI_BRIDGE_WORKTREE_ROOT must not be inside a .git directory')
+    exact_forbidden = []
+    for candidate in (tempfile.gettempdir(),):
+        if candidate:
+            try:
+                exact_forbidden.append(Path(candidate).resolve())
+            except OSError:
+                pass
+    try:
+        exact_forbidden.append(Path.home().resolve())
+    except (OSError, RuntimeError):
+        pass
+    if pc.IS_WINDOWS:
+        for key in ('USERPROFILE', 'LOCALAPPDATA', 'APPDATA', 'PROGRAMDATA', 'PUBLIC', 'ALLUSERSPROFILE'):
+            val = os.environ.get(key, '').strip()
+            if val and pc.is_abs_path(val):
+                try:
+                    exact_forbidden.append(Path(val).resolve())
+                except OSError:
+                    pass
+        for key in ('SYSTEMROOT', 'WINDIR', 'PROGRAMFILES', 'PROGRAMFILES(X86)'):
+            val = os.environ.get(key, '').strip()
+            if val and pc.is_abs_path(val):
+                try:
+                    sys_root = Path(val).resolve()
+                except OSError:
+                    continue
+                if _is_same_or_under(resolved, sys_root):
+                    raise BridgeError('AI_BRIDGE_WORKTREE_ROOT cannot point inside a Windows system directory')
+    for forbidden in exact_forbidden:
+        if pc.paths_equal(resolved, forbidden):
+            raise BridgeError('AI_BRIDGE_WORKTREE_ROOT must be a dedicated subdirectory, not a system/profile/temp root')
+    return resolved
+
+
 def default_worktree_root(repo):
-    env_root = os.environ.get('AI_BRIDGE_WORKTREE_ROOT', '').strip()
-    if env_root:
-        if not pc.is_abs_path(env_root):
-            raise BridgeError('AI_BRIDGE_WORKTREE_ROOT must be absolute')
-        if pc.IS_WINDOWS:
-            _reject_symlink_components(env_root)
-        return Path(env_root)
+    op_root = _operator_worktree_root()
+    if op_root is not None:
+        return op_root
     candidate = Path(repo) / 'local/worktrees.noindex'
     if pc.IS_WINDOWS:
         _reject_symlink_components(candidate)
@@ -2353,19 +2428,38 @@ def create(repo_path, base_ref='HEAD', branch_name=None, worktree_root=None, che
         tmp_root = tmp_root.resolve()
     path = root / ('ai-bridge-' + run_id)
     # Roots inside a repository must be ignored and symlink-free.
-    # External roots must stay under the UID-owned tmp root with no symlink traversal.
-    try:
-        path.relative_to(Path(repo))
+    # External roots must stay under the UID-owned tmp root or a validated operator AI_BRIDGE_WORKTREE_ROOT.
+    if _is_same_or_under(path, Path(repo)):
         _reject_symlink_suffix(Path(repo), root)
         ignored = subprocess.run([_git_binary(), *SAFE_GIT_CONFIG, '-C', repo, 'check-ignore', '-q', '--', str(path)],
                                  stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL,
                                  env=safe_git_env(), timeout=10).returncode == 0
         if not ignored:
             raise BridgeError('worktree target inside repo must be ignored')
-    except ValueError:
-        if root != tmp_root and tmp_root not in root.parents:
-            raise BridgeError('external worktrees must be under ' + str(tmp_root))
-        _reject_symlink_suffix(tmp_root, root)
+    else:
+        under_tmp = _is_same_or_under(root, tmp_root)
+        op_root = _operator_worktree_root()
+        under_op = op_root is not None and _is_same_or_under(root, op_root)
+        if not under_tmp and not under_op:
+            suffix = ' or AI_BRIDGE_WORKTREE_ROOT' if op_root is not None else ''
+            raise BridgeError('external worktrees must be under ' + str(tmp_root) + suffix)
+        if under_tmp:
+            _reject_symlink_suffix(tmp_root, root)
+        if under_op:
+            if _is_same_or_under(Path(repo), op_root):
+                raise BridgeError('AI_BRIDGE_WORKTREE_ROOT must not contain the target repository')
+            if any(part.lower() == '.git' for part in root.parts):
+                raise BridgeError('external worktree root must not be inside a .git directory')
+            for anc in (root, *root.parents):
+                if _has_git_dir_marker(anc):
+                    raise BridgeError('external worktree root must not be inside a git repository')
+            _reject_symlink_suffix(op_root, root)
+            _private_dir(op_root)
+            if not pc.paths_equal(root, op_root):
+                cur = op_root
+                for part in root.relative_to(op_root).parts:
+                    cur = cur / part
+                    _private_dir(cur)
     if os.path.lexists(str(path)):
         raise BridgeError('worktree already exists')
     for anc in (path, root, *root.parents):
