@@ -2138,6 +2138,8 @@ def codex_exec(prompt, cwd, timeout, model=None, reasoning_effort=None, write=Fa
         args = ['exec', '-s', sandbox, '-C', cwd,
                 '--ephemeral', '--skip-git-repo-check', '-o', output_path]
         if write and not full_access:
+            if pc.IS_WINDOWS:
+                args += ['-c', 'windows.sandbox="unelevated"']
             pdir = _validated_progress_dir()
             if pdir is not None:
                 args += ['--add-dir', str(pdir)]
