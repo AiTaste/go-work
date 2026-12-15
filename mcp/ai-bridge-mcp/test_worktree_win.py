@@ -5,6 +5,7 @@ from concurrent.futures import ThreadPoolExecutor
 import hashlib
 import os
 from pathlib import Path
+import stat
 import subprocess
 import sys
 import tempfile
@@ -603,6 +604,36 @@ class PathTests(unittest.TestCase):
                 with mock.patch.dict(os.environ, {'AI_BRIDGE_WORKTREE_ROOT': str(repo / 'unignored-wt')}):
                     with self.assertRaisesRegex(wt.BridgeError, 'ignored'):
                         wt.create(str(repo))
+
+                # On POSIX, shared/sticky/world-writable roots and standard shared temp roots (/var/tmp, /tmp)
+                # are rejected without modifying existing permissions, and downstream validation failures
+                # (such as a corrupt ancestor manifest) leave op_root permissions untouched.
+                if not pc.IS_WINDOWS:
+                    shared_dir = root / 'shared-sticky-tmp'
+                    shared_dir.mkdir()
+                    os.chmod(str(shared_dir), 0o1777)
+                    before_mode = stat.S_IMODE(os.lstat(str(shared_dir)).st_mode)
+                    for bad_shared in ('/var/tmp', '/tmp', str(shared_dir)):
+                        with mock.patch.dict(os.environ, {'AI_BRIDGE_WORKTREE_ROOT': bad_shared}):
+                            with self.assertRaises(wt.BridgeError, msg=bad_shared):
+                                wt.create(str(repo))
+                    self.assertEqual(stat.S_IMODE(os.lstat(str(shared_dir)).st_mode), before_mode)
+
+                    preexisting_op = root / 'untouched-op-root'
+                    preexisting_op.mkdir()
+                    os.chmod(str(preexisting_op), 0o755)
+                    before_op_mode = stat.S_IMODE(os.lstat(str(preexisting_op)).st_mode)
+                    corrupt_mp = wt.manifest_path(preexisting_op)
+                    corrupt_mp.parent.mkdir(parents=True, exist_ok=True)
+                    corrupt_mp.write_text('{not-json', encoding='utf-8')
+                    try:
+                        with mock.patch.dict(os.environ, {'AI_BRIDGE_WORKTREE_ROOT': str(preexisting_op)}):
+                            with self.assertRaisesRegex(wt.BridgeError, 'corrupt ancestor ownership manifest'):
+                                wt.create(str(repo), worktree_root=str(preexisting_op / 'never-created'))
+                        self.assertEqual(stat.S_IMODE(os.lstat(str(preexisting_op)).st_mode), before_op_mode)
+                        self.assertFalse((preexisting_op / 'never-created').exists())
+                    finally:
+                        corrupt_mp.unlink(missing_ok=True)
 
                 # Windows system directory rejection (mocked cross-platform).
                 with mock.patch.object(pc, 'IS_WINDOWS', True), \

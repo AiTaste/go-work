@@ -572,14 +572,29 @@ def _operator_worktree_root():
     if any(part.lower() == '.git' for part in resolved.parts):
         raise BridgeError('AI_BRIDGE_WORKTREE_ROOT must not be inside a .git directory')
     exact_forbidden = []
-    for candidate in (tempfile.gettempdir(),):
+    temp_candidates = [tempfile.gettempdir()]
+    for key in ('TMPDIR', 'TEMP', 'TMP'):
+        val = os.environ.get(key, '').strip()
+        if val and pc.is_abs_path(val):
+            temp_candidates.append(val)
+    if not pc.IS_WINDOWS:
+        temp_candidates.extend(
+            ('/tmp', '/var/tmp', '/private/tmp', '/private/var/tmp', '/dev/shm',
+             '/var', '/etc', '/usr', '/bin', '/sbin', '/lib', '/opt', '/dev',
+             '/proc', '/sys', '/System', '/Library', '/Applications', '/Volumes')
+        )
+    for candidate in temp_candidates:
         if candidate:
             try:
+                exact_forbidden.append(Path(candidate))
                 exact_forbidden.append(Path(candidate).resolve())
             except OSError:
                 pass
     try:
-        exact_forbidden.append(Path.home().resolve())
+        home = Path.home().resolve()
+        exact_forbidden.append(home)
+        if len(home.parts) >= 2 and home.parent != home.parent.parent:
+            exact_forbidden.append(home.parent)
     except (OSError, RuntimeError):
         pass
     if pc.IS_WINDOWS:
@@ -602,6 +617,16 @@ def _operator_worktree_root():
     for forbidden in exact_forbidden:
         if pc.paths_equal(resolved, forbidden):
             raise BridgeError('AI_BRIDGE_WORKTREE_ROOT must be a dedicated subdirectory, not a system/profile/temp root')
+    if not pc.IS_WINDOWS:
+        try:
+            st = os.lstat(str(resolved))
+        except FileNotFoundError:
+            st = None
+        if st is not None:
+            if not stat.S_ISDIR(st.st_mode):
+                raise BridgeError('AI_BRIDGE_WORKTREE_ROOT must be a directory')
+            if st.st_mode & (stat.S_ISVTX | stat.S_IWOTH):
+                raise BridgeError('AI_BRIDGE_WORKTREE_ROOT must not be a shared or world-writable directory')
     return resolved
 
 
@@ -2429,6 +2454,9 @@ def create(repo_path, base_ref='HEAD', branch_name=None, worktree_root=None, che
     path = root / ('ai-bridge-' + run_id)
     # Roots inside a repository must be ignored and symlink-free.
     # External roots must stay under the UID-owned tmp root or a validated operator AI_BRIDGE_WORKTREE_ROOT.
+    under_op = False
+    op_root = None
+    op_dirs_to_harden = []
     if _is_same_or_under(path, Path(repo)):
         _reject_symlink_suffix(Path(repo), root)
         ignored = subprocess.run([_git_binary(), *SAFE_GIT_CONFIG, '-C', repo, 'check-ignore', '-q', '--', str(path)],
@@ -2454,12 +2482,22 @@ def create(repo_path, base_ref='HEAD', branch_name=None, worktree_root=None, che
                 if _has_git_dir_marker(anc):
                     raise BridgeError('external worktree root must not be inside a git repository')
             _reject_symlink_suffix(op_root, root)
-            _private_dir(op_root)
+            op_dirs_to_harden.append(op_root)
             if not pc.paths_equal(root, op_root):
                 cur = op_root
                 for part in root.relative_to(op_root).parts:
                     cur = cur / part
-                    _private_dir(cur)
+                    op_dirs_to_harden.append(cur)
+            if not pc.IS_WINDOWS:
+                for candidate_dir in op_dirs_to_harden:
+                    try:
+                        st = os.lstat(str(candidate_dir))
+                    except FileNotFoundError:
+                        continue
+                    if not stat.S_ISDIR(st.st_mode):
+                        raise BridgeError('external worktree root path must be a directory')
+                    if st.st_mode & (stat.S_ISVTX | stat.S_IWOTH):
+                        raise BridgeError('external worktree root must not be a shared or world-writable directory')
     if os.path.lexists(str(path)):
         raise BridgeError('worktree already exists')
     for anc in (path, root, *root.parents):
@@ -2475,6 +2513,8 @@ def create(repo_path, base_ref='HEAD', branch_name=None, worktree_root=None, che
                 raise BridgeError('nested owned worktree layout is forbidden')
     if _nested_owned_worktree(path):
         raise BridgeError('nested owned worktree layout is forbidden')
+    for d in op_dirs_to_harden:
+        _private_dir(d)
     _private_dir(root)
     record = {'repo_path': repo, 'worktree_path': str(path), 'branch_name': name,
               'base_sha': base_sha, 'run_id': run_id, 'state': 'creating', 'status': 'idle'}
