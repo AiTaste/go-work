@@ -44,6 +44,18 @@ For `run_kind: landing`, verify GO candidates, merge the reviewed changes, integ
 - Permit diagnostics and retesting. Inside an `mcp-full` child, restrict cleanup to ownership-checked, idle, already-merged non-bridge worktrees. For bridge worktrees follow §1. Never remove active or unmerged work. No merge, commit, branch change, package, install, tracked edit or remote write. Keep artifacts in ignored `local/` after the anti-leak check. Tracked harness and doc edits require separate landing or local commits.
 - Require unchanged HEAD/revision and tracked state. In `mcp-full` automatic before/after `tracked_tree_snapshot` checks HEAD, branch, index entries/flags (including `assume-unchanged`/`skip-worktree`) and tracked working bytes. Unsafe snapshots or mutations fail closed. Inspect `verify_mutation_detected`, `pre_verify_head` and `post_verify_head`. Enforce equivalent native checks, including SVN revision, status and diff.
 - **Zero-business-diff fast path** — For harness-only changes with zero runtime diff vs a healthy deployed build and reusable baseline unit tests, skip rebuild, redeploy and duplicate full suites. Log deployed fingerprint, zero-diff proof, baseline results and targeted harness checks. Allow only authorized read-only smoke here. Writeful smoke requires a separate authorized landing or local action.
+- **Requirements-first verification (Evaluator Option A)** — Use for critical UI/user-flow milestones, never per Worker slice. Skip docs, routine internal refactors and ordinary bug fixes. Prefer reusing a planned independent verify or qualifying `/go-work regress` run (0 extra calls). A separate `run_kind: verify` costs **1 `call_cap`, 0 `max_landing_cycles`, 0 candidates, 0 approvals**. No new MCP tool, mandatory Step 4.6 or new persistence schema. Keep all verify limits above. No merge, commit, tracked edit, remote write or expanded `authorized_actions`. Require unchanged HEAD, index and tracked state.
+
+  **Phase 1** — Give a fresh context only the original user goal, a Leader-stripped `{id, criterion}` view, target ref and runtime details, authorized startup and access instructions, and operational safety limits. Omit `status` and `evidence`. Check the criterion text itself for prior pass claims and exclude them from the view. Withhold the full handoff, full `criteria.json`, Worker self-reports, Reviewer GO, implementation details and prior results or test-pass claims until scenarios are frozen.
+  If the Host cannot isolate context or prior conclusions are visible, label it “requirements-oriented review (limited independence)”. Never claim strict blind evaluation in that case.
+
+  1. Derive scenarios from the user goal and `{id, criterion}`. Cover the core happy path, failure/boundary path and state-transition/recovery path in proportion to risk.
+  2. Freeze scenarios, expected outcomes and evidence requirements before reading Worker or Reviewer reports or prior results.
+  3. Execute authorized real-target actions and record actual behavior and evidence.
+  4. Compare the observations against existing claims.
+  5. Return the existing 16-field §4 receipt with criterion IDs in `checks`, evidence paths in `artifact_paths` and coverage gaps or deviations in `blockers_or_anomalies`.
+
+  The verifier reports findings to the Leader and must never direct Workers or start a second independent rework loop. The Leader verifies and classifies findings and routes confirmed defects through existing rework rules.
 
 ## 3. Dispatch, Re-Approval & Capabilities
 
@@ -83,6 +95,15 @@ blockers_or_anomalies: <none | exact blocker needing Leader or human decision>
 ```
 
 `landing_status` describes integration and operational health. A pre-side-effect block requires target restoration and `remote_side_effects: none`. Healthy integration or unchanged successful verification is `landed`. Record missed acceptance targets independently as `acceptance_verdict: fail`.
+
+| `acceptance_verdict` | Evidence and action |
+|---|---|
+| `pass` | All required scenarios ran and passed on this ref with fresh real-target evidence. Update criteria per the [evidence rules](./handoff-and-tables.md) §1. |
+| `partial` | Environment or authorization limited required scenarios. Mark missing checks `skipped_env` with reasons. If the required real target was unreachable, record zero coverage and why. Keep affected criteria `blocked` or `pending`. Never close milestone sign-off on partial coverage. |
+| `fail` | Real evidence shows any required criterion unmet. A healthy landing stays `landing_status: landed` with `acceptance_verdict: fail`. |
+| `n/a` | Pure diagnostics with no applicable acceptance targets only. Never use for unreachable or unverified requirements. |
+
+`fail` takes priority over `partial`. List uncovered items separately. An unreachable required target with zero failed assertions must never count as `pass`. All 16 fields prove structure only and never establish user-goal acceptance.
 
 ## 5. Accounting
 

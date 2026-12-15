@@ -46,10 +46,10 @@ description: >-
 2. Run [VCS](./references/vcs-and-mode-b.md) §1 baseline. Detect root and branch (never assume `main`). SVN uses Mode B.
 3. Before writing `local/` verify `git check-ignore -q local/ && tracked=$(git ls-files local/) && [ -z "$tracked" ]` or SVN equivalent. Stop on failure.
 
-### Mode A — Git with ai-bridge-mcp v1.7.5
+### Mode A — Git with ai-bridge-mcp v1.8.0
 
 - Require 9 loaded tools (`<engine>_ask`, `<engine>_task_start`, `<engine>_task_status`, `<engine>_task_cancel`, `<engine>_review`, `<engine>_review_start`, `candidate_inspect`, `worktree_cleanup`, `workspace_status`).
-- Require `serverInfo.version >= 1.7.5` when exposed. Verify `worktree_cleanup.merged_only`, `workspace_status` and `<engine>_task_start.allow_extra_rework` schemas.
+- Require `serverInfo.version >= 1.8.0` when exposed. Verify `worktree_cleanup.merged_only`, `workspace_status` and `<engine>_task_start.allow_extra_rework` schemas.
 - Gaps stop Mode A per [setup](./references/setup.md) §3. No downloads, host MCP edits or silent downgrades.
 - Outside direct edits, Leader reviews read-only, Workers code and Host handles heavy builds, remote work and large logs.
 - Leader probe (1 call, ≤2m, ≤50 filtered lines) in disposable copy outside repo or read-only on Plugin B approved host. Enforce trust/mutex. No code edits.
@@ -90,26 +90,28 @@ Follow [ledgers](./references/handoff-and-tables.md) §1.
 
 ## Step 2 — Slices and budget
 
-- Check ledgers/plugins and clarify vague goals/product decisions before slicing. Lock scope, gates and criteria. Always challenge inherited test setups/workarounds.
+- Check ledgers/plugins and clarify vague goals/product decisions before slicing. Lock scope/gates/criteria and challenge inherited test setups/workarounds.
+- Freeze a [handoff](./references/handoff-and-tables.md) §1 Design Brief before dispatch for shared contracts, protocol/schema, persistence, critical invariants, hard-to-reverse changes or multi-route trade-offs. No extra planner or required ADR directory.
+  Give Workers (initial/resumed/rework/replacement) contracts, invariants and acceptance inline. On conflict pause affected work and send evidence to the Leader to decide. Never weaken contracts, criteria or tests. Keep durable decisions in existing docs.
 - **2-Strike Premise Check** — After two consecutive identical peripheral blockers or rollbacks, stop before a third patch.
   - Check physical limits and propose one or two ways to drop the dependency or change topology for approval. Never silently weaken gates. AFK hands off options.
 - After 1–2 reads delegate diagnosis within budget to a read-only Worker or fix slice. Run `*_ask` singly (medium, ≤150s, ≤25 location lines).
-- Design vertical slices by dependency. Reproduce bugs first. Test concurrency/perf via narrow interfaces.
+- Slice vertically by dependency. Reproduce bugs first. Test concurrency/perf via narrow interfaces.
 - Aim for cohesive 20–30m slices (merge <10m same-module work unless isolating risk or parallelizing). Parallelize only independent files/protocols/resources. Chain from verified bases.
-- Include UI/snapshot/API contract tests upfront. Split test ownership. Defer shared manifests to integration.
+- Include UI/snapshot/API contract tests upfront. Split ownership. Defer shared manifests to integration.
 - Never edit contract tests during post-merge Host integration so reviewed bytes match landed bytes. Rework and re-review them before landing.
 
 ### Cumulative budget
 
-- Ask once by selector for one cumulative cap (never reset per wave). Recommend 15 for light work or 25 first with 15/20/30 for multi-cycle Mode A.
+- Ask once by selector for one cumulative cap (never reset per wave). Suggest 15 (light) or 25 first with 15/20/30 (multi-cycle Mode A).
 - Keep saved defaults. AFK uses stated cap or `default_call_cap`.
 - Auto `max_landing_cycles` = `max(1, call_cap // 3)` (15→5, 20→6, 25→8, 30→10). Allow `1..33` overrides.
-- Only `run_kind: landing` + `landing_status: landed` increments cycles. Candidate blocks use `max_premerge_retries` (default `2` per batch, HL §5).
+- Only `run_kind: landing` + `landing_status: landed` adds a cycle. Candidate blocks use `max_premerge_retries` (default `2` per batch, HL §5).
 - Count each Worker, diagnostic ask, independent review and Host run once. Reads/status/inspect/cleanup free. Reserve reviews, landing & 1 rework. Stop early for review. Escalate after distinct approaches. Reconfirm only for new goal/top-up.
 
 ## Step 3 — Execution
 
-- Brief Workers on goal, base, allowed paths, contract tests, `AGENTS.md` Worker Environment and `host_profile.sandbox_unavailable`.
+- Brief Workers inline on goal, base, allowed paths, contract tests, `AGENTS.md` Worker Environment, `host_profile.sandbox_unavailable` and relevant frozen Design Brief contracts/invariants.
 - Tell Workers and Reviewers upfront that sandbox `.git/index.lock` is read-only. Never retry `git commit`. Leave reviewed uncommitted edits for Host-Integrator.
 - Read downstream contracts first. Report conflicts and reproduce baseline. Use ephemeral ports and isolated temp dirs/DBs.
 - Workers (including rework) run only slice-targeted tests and fast static checks and leave slow full E2E/integration suites for Step 4.5.
@@ -154,12 +156,13 @@ Follow [ledgers](./references/handoff-and-tables.md) §1.
 
 ### Step 4.5 — Host-Integrator
 
-- With budget, context and clear follow-ups run 2–3 waves before landing. Dispatch one fresh Host under mutex per `host_integrator` and HL §§1–4.
+- With budget, context and clear follow-ups land after 2–3 waves. One fresh Host under mutex per `host_integrator` and HL §§1–4.
 - `mcp-full` requires opt-in + loaded `<engine>_land_full_access` (`AI_BRIDGE_ALLOW_FULL_ACCESS=1`), else native auto. Manual/unavailable → Block 2.
-- 4.5a landing needs GO and (full access) `candidate_approve` per track (HL §3 after `blocked`). 4.5b verify/retest needs zero candidates/approvals and unchanged HEAD/tracked state. Check HL §4 receipts.
-- Apply HL §2 Tier-L checks or docs/retro/devtools fast landing. Follow HL §5 accounting. Trigger Anti-Thrash after 2 pre-business aborts.
-- Tier-R adds HR §§1–4 (smoke before scale, 0 external retries). Propose sign-off on pass/waiver, else refresh handoff and continue within budget/context.
-- Hand off per Step 5 near compaction, on drift/blockers or at limits (report spend + next cost, offer top-up/closeout, AFK closes).
+- 4.5a needs GO + (full access) `candidate_approve` per track (HL §3 after `blocked`). 4.5b needs 0 candidates/approvals, unchanged HEAD/tracked state. Check HL §4 receipts.
+- Prefer fresh requirements-first 4.5b for critical UI/user-flow milestones (HL §2). Derive scenarios from user goals + stripped `{id, criterion}` before reports/results. Keep verify permissions/billing. Log independent evidence or gaps (HL §4).
+- Use HL §2 Tier-L or docs/retro/devtools fast landing. Apply HL §5 accounting (Anti-Thrash at 2 pre-business aborts).
+- Tier-R adds HR §§1–4 (smoke before scale, 0 external retries). On pass/waiver propose sign-off, else update handoff and continue within budget/context.
+- Hand off per Step 5 at limits, drift/blockers or near compaction. Give spend + next cost, offer top-up/closeout. AFK closes.
 
 ## Step 5 — Closeout and conditional handoff
 
