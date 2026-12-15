@@ -30,14 +30,14 @@ Release-range formatting check (export `PREV_TAG` to the previous release tag fi
 git diff --check "${PREV_TAG:?Set PREV_TAG to the previous release tag}..HEAD"
 ```
 
-Full 7-suite discovery in a clean environment:
+Full 9-suite discovery in a clean environment:
 
 ```bash
 env -u AI_BRIDGE_PROGRESS_FILE -u AI_BRIDGE_PAUSE_FILE TMPDIR=/tmp PYTHONDONTWRITEBYTECODE=1 \
   python3 -m unittest discover -s mcp/ai-bridge-mcp -p 'test_*.py'
 ```
 
-Full 7-suite discovery with synthetic heartbeat/pause env vars:
+Full 9-suite discovery with synthetic heartbeat/pause env vars:
 
 ```bash
 AI_BRIDGE_PROGRESS_FILE=/tmp/dummy.p AI_BRIDGE_PAUSE_FILE=/tmp/dummy.q TMPDIR=/tmp PYTHONDONTWRITEBYTECODE=1 \
