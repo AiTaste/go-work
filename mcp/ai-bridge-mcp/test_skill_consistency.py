@@ -148,6 +148,16 @@ from pathlib import Path
 worker, lock_name, rounds = sys.argv[1:]
 lock = Path(lock_name)
 counter = Path('counter')
+
+def win_retry(fn):
+    for attempt in range(25):
+        try:
+            return fn()
+        except PermissionError as exc:
+            if sys.platform != 'win32' or getattr(exc, 'winerror', None) != 5 or attempt == 24:
+                raise
+            time.sleep(0.005)
+
 for i in range(int(rounds)):
     token = f'{worker}-{i}'
     while True:
@@ -164,17 +174,17 @@ for i in range(int(rounds)):
     temp = lock / 'temp'
     owner = lock / 'owner'
     temp.write_text(token)
-    temp.replace(owner)
+    win_retry(lambda: temp.replace(owner))
     try:
         value = int(counter.read_text())
         time.sleep(0.001)
         temp.write_text(f'{value + 1}\n')
-        temp.replace(counter)
+        win_retry(lambda: temp.replace(counter))
     finally:
         if owner.read_text() != token:
             raise RuntimeError('owner changed')
-        owner.replace(worker + '.released')
-        lock.rmdir()
+        win_retry(lambda: owner.replace(worker + '.released'))
+        win_retry(lock.rmdir)
 """
 
 SHELL_WORKER = r"""
@@ -503,7 +513,7 @@ for index, (branch, digest) in enumerate(json.loads(sys.argv[2]).items()):
             (lock / 'temp').write_text('parent')
             (lock / 'temp').replace(owner)
             children = {}
-            deadline = time.monotonic() + 15
+            deadline = time.monotonic() + (60 if sys.platform == 'win32' else 15)
             try:
                 # Native Windows has no /bin/sh. Still contend with four independent processes.
                 workers = (('python1', 'python2', 'python3', 'python4') if sys.platform == 'win32'
@@ -833,25 +843,65 @@ for index, (branch, digest) in enumerate(json.loads(sys.argv[2]).items()):
                 self._verify_powershell_block(name, body, upgrade, sha)
 
     def _verify_powershell_block(self, name, body, upgrade, sha):
-        # Console writes stay out of the pipeline assigned to $dirty and $actualSha.
-        stubs = r"""
+        # Batch all cases for one script into a single Windows PowerShell host so CI avoids
+        # 17-31 cold .NET CLR startups while still executing the verbatim `& { ... }` block
+        # in an isolated per-case directory and environment.
+        runner_ps = (
+            r"""
+$script:calls = $null
 function git {
     $global:LASTEXITCODE = 0
     $i = 0
     while ($args[$i] -ceq '-C' -or $args[$i] -ceq '-c') { $i += 2 }
     $op = $args[$i]
-    [Console]::WriteLine($op)
+    [void]$script:calls.Add($op)
     if ($op -eq 'status' -and $env:CASE -eq 'dirty') { ' M file' }
     if ($op -eq 'rev-parse') { $env:STUB_SHA }
     if ($env:CASE -eq "$op-fail") { $global:LASTEXITCODE = 1 }
 }
 function agy {
     $global:LASTEXITCODE = 0
-    [Console]::WriteLine('agy')
+    [void]$script:calls.Add('agy')
 }
+$plan = Get-Content -LiteralPath $env:PLAN_FILE -Encoding Ascii -Raw | ConvertFrom-Json
+$results = New-Object System.Collections.ArrayList
+foreach ($item in @($plan)) {
+    $script:calls = New-Object System.Collections.ArrayList
+    $env:LOCALAPPDATA = $item.tmp
+    $env:USERPROFILE = $item.tmp
+    $env:CASE = $item.case
+    $env:STUB_SHA = $item.stub_sha
+    if ($null -eq $item.go_work_sha) {
+        Remove-Item Env:GO_WORK_SHA -ErrorAction SilentlyContinue
+    } else {
+        $env:GO_WORK_SHA = $item.go_work_sha
+    }
+    Set-Location -LiteralPath $item.tmp
+    $global:LASTEXITCODE = 0
+    $ErrorActionPreference = 'Continue'
+    $ok = $true
+    $err = ''
+    try {
 """
+            + body
+            + r"""
+    } catch {
+        $ok = $false
+        $err = $_.Exception.Message
+    }
+    [void]$results.Add([PSCustomObject]@{
+        case = $item.case
+        ok = $ok
+        calls = [string[]]$script:calls.ToArray([string])
+        err = $err
+    })
+}
+$json = ConvertTo-Json -InputObject @($results) -Depth 4 -Compress
+[IO.File]::WriteAllText($env:RESULT_FILE, $json, [Text.UTF8Encoding]::new($false))
+"""
+        )
         powershell = Path(os.environ['SYSTEMROOT']) / 'System32/WindowsPowerShell/v1.0/powershell.exe'
-        encoded = base64.b64encode((stubs + body).encode('utf-16le')).decode('ascii')
+        encoded = base64.b64encode(runner_ps.encode('utf-16le')).decode('ascii')
         initial = ['status', 'fetch'] if upgrade else ['clone']
         checked = initial + ['rev-parse']
         success = checked + ['checkout'] + (['agy'] if name == 'README.md' else [])
@@ -865,36 +915,62 @@ function agy {
             cases.update({'dirty': ['status'], 'status-fail': ['status'], 'fetch-fail': initial})
         else:
             cases['clone-fail'] = initial
-        for case, expected_calls in cases.items():
-            with self.subTest(document=name, upgrade=upgrade, pinned=sha is not None, case=case), \
-                    tempfile.TemporaryDirectory(prefix='go-work ps ') as tmp:
-                repo = Path(tmp) / 'go-work'
+        with tempfile.TemporaryDirectory(prefix='go-work ps ') as root_tmp:
+            root_path = Path(root_tmp)
+            plan = []
+            case_dirs = {}
+            for case in cases:
+                case_dir = root_path / case
+                case_dir.mkdir()
+                case_dirs[case] = case_dir
+                repo = case_dir / 'go-work'
                 if upgrade:
                     (repo / '.git/info').mkdir(parents=True)
                     (repo / '.git/info/exclude').write_bytes(b'/bin/ai-bridge-wait.cmd\n')
                     (repo / 'bin').mkdir()
                     for tool in ('wait', 'watch'):
                         (repo / 'bin' / f'ai-bridge-{tool}.cmd').write_bytes(b'old')
-                env = _probe_env()
-                env.update(LOCALAPPDATA=tmp, USERPROFILE=tmp, CASE=case,
-                           STUB_SHA=mismatch if case == 'sha-mismatch' else target_sha)
+                go_work_sha = None
                 if sha is None and case != 'missing-sha':
-                    env['GO_WORK_SHA'] = {'uppercase-sha': 'A' * 40, 'short-sha': 'a' * 39}.get(case, target_sha)
-                proc = subprocess.run([str(powershell), '-NoProfile', '-NonInteractive', '-EncodedCommand', encoded],
-                                      cwd=tmp, env=env, capture_output=True, timeout=30)
-                self.assertEqual(proc.returncode == 0, case == 'ok', proc.stderr)
-                self.assertEqual(proc.stdout.decode('ascii').splitlines(), expected_calls, proc.stderr)
-                for tool in ('wait', 'watch'):
-                    shim = repo / 'bin' / f'ai-bridge-{tool}.cmd'
-                    if case == 'ok':
-                        self.assertEqual(shim.read_text(encoding='ascii').strip(),
-                                         rf'@py -3 "%~dp0..\mcp\ai-bridge-mcp\{tool}.py" %*')
-                        exclusions = (repo / '.git/info/exclude').read_text(encoding='ascii').splitlines()
-                        self.assertEqual(exclusions.count('/bin/' + shim.name), 1)
-                    elif upgrade:
-                        self.assertEqual(shim.read_bytes(), b'old')
-                    else:
-                        self.assertFalse(shim.exists())
+                    go_work_sha = {'uppercase-sha': 'A' * 40, 'short-sha': 'a' * 39}.get(case, target_sha)
+                plan.append({
+                    'case': case,
+                    'tmp': str(case_dir),
+                    'stub_sha': mismatch if case == 'sha-mismatch' else target_sha,
+                    'go_work_sha': go_work_sha,
+                })
+            plan_file = root_path / 'plan.json'
+            result_file = root_path / 'result.json'
+            plan_file.write_text(json.dumps(plan), encoding='ascii')
+            env = _probe_env()
+            env.update(PLAN_FILE=str(plan_file), RESULT_FILE=str(result_file))
+            proc = subprocess.run([str(powershell), '-NoProfile', '-NonInteractive', '-EncodedCommand', encoded],
+                                  cwd=root_tmp, env=env, capture_output=True, timeout=120)
+            self.assertEqual(proc.returncode, 0,
+                             f'{name} upgrade={upgrade} ps failed: stderr={proc.stderr!r} stdout={proc.stdout!r}')
+            raw_results = json.loads(result_file.read_text(encoding='utf-8'))
+            if isinstance(raw_results, dict):
+                raw_results = [raw_results]
+            by_case = {entry['case']: entry for entry in raw_results}
+            self.assertEqual(set(by_case), set(cases))
+            for case, expected_calls in cases.items():
+                with self.subTest(document=name, upgrade=upgrade, pinned=sha is not None, case=case):
+                    entry = by_case[case]
+                    self.assertEqual(bool(entry['ok']), case == 'ok', entry.get('err'))
+                    calls = entry['calls'] if isinstance(entry['calls'], list) else ([entry['calls']] if entry['calls'] else [])
+                    self.assertEqual(calls, expected_calls, entry.get('err'))
+                    repo = case_dirs[case] / 'go-work'
+                    for tool in ('wait', 'watch'):
+                        shim = repo / 'bin' / f'ai-bridge-{tool}.cmd'
+                        if case == 'ok':
+                            self.assertEqual(shim.read_text(encoding='ascii').strip(),
+                                             rf'@py -3 "%~dp0..\mcp\ai-bridge-mcp\{tool}.py" %*')
+                            exclusions = (repo / '.git/info/exclude').read_text(encoding='ascii').splitlines()
+                            self.assertEqual(exclusions.count('/bin/' + shim.name), 1)
+                        elif upgrade:
+                            self.assertEqual(shim.read_bytes(), b'old')
+                        else:
+                            self.assertFalse(shim.exists())
 
     def test_ci_workflow_covers_three_os_matrix(self):
         path = ROOT / '.github/workflows/ci.yml'
@@ -907,7 +983,7 @@ function agy {
         self.assertIsNotNone(matrix)
         self.assertCountEqual(matrix[1].split(', '), ['ubuntu-latest', 'macos-latest', 'windows-latest'])
         self.assertIn('python: ["3.11"]', workflow)
-        for system in ('ubuntu-latest', 'windows-latest'):
+        for system in ('ubuntu-24.04', 'windows-latest'):
             self.assertIn(f'- os: {system}\n            python: "3.9"', workflow)
         self.assertIn('PYTHONDONTWRITEBYTECODE: "1"', workflow)
         self.assertIn('- name: Compile sources without writing bytecode', workflow)
@@ -1479,7 +1555,8 @@ function agy {
         with tempfile.TemporaryDirectory(prefix='go-work-refs-') as tmp:
             # Inherited Git paths must not redirect writes out of the fixture.
             env = _probe_env()
-            env.update(HOME=tmp, USERPROFILE=tmp, XDG_CONFIG_HOME=tmp, GIT_CONFIG_NOSYSTEM='1')
+            env.update(HOME=tmp, USERPROFILE=tmp, XDG_CONFIG_HOME=tmp, PROGRAMDATA=tmp,
+                       GIT_CONFIG_NOSYSTEM='1', GIT_CONFIG_GLOBAL=os.devnull, GIT_ATTR_NOSYSTEM='1')
             if sys.platform == 'darwin' and executable == '/usr/bin/git':
                 # Separate xcrun launcher cache diagnostics from Git's own ref warnings.
                 executable = subprocess.check_output(
@@ -1488,8 +1565,9 @@ function agy {
 
             def git(*args, stdin=''):
                 # Object and update-ref records require LF even on Windows.
-                proc = subprocess.run([executable, *args], cwd=tmp, env=env, input=stdin.encode('ascii'),
-                                      capture_output=True, timeout=10, check=True)
+                proc = subprocess.run([executable, '-c', 'core.autocrlf=false', '-c', 'core.safecrlf=false', *args],
+                                      cwd=tmp, env=env, input=stdin.encode('ascii'),
+                                      capture_output=True, timeout=30, check=True)
                 self.assertEqual(proc.stderr, b'')
                 return proc.stdout.decode('ascii').strip()
 
@@ -1508,23 +1586,24 @@ function agy {
         self.assertIsNotNone(executable)
         with tempfile.TemporaryDirectory(prefix='go-work-nested-') as tmp:
             env = _probe_env()
-            env.update(HOME=tmp, USERPROFILE=tmp, XDG_CONFIG_HOME=tmp, GIT_CONFIG_NOSYSTEM='1')
+            env.update(HOME=tmp, USERPROFILE=tmp, XDG_CONFIG_HOME=tmp, PROGRAMDATA=tmp,
+                       GIT_CONFIG_NOSYSTEM='1', GIT_CONFIG_GLOBAL=os.devnull, GIT_ATTR_NOSYSTEM='1')
             if sys.platform == 'darwin' and executable == '/usr/bin/git':
                 executable = subprocess.check_output(
                     ['/usr/bin/xcrun', '--find', 'git'], cwd=tmp, env=env,
                     stderr=subprocess.PIPE, text=True, timeout=10).strip()
 
             def git(*args, cwd=tmp):
-                proc = subprocess.run([executable, *args], cwd=cwd, env=env,
-                                      capture_output=True, timeout=10, check=True)
+                proc = subprocess.run([executable, '-c', 'core.autocrlf=false', '-c', 'core.safecrlf=false', *args],
+                                      cwd=str(cwd), env=env, capture_output=True, timeout=30, check=True)
                 self.assertEqual(proc.stderr, b'')
                 return proc.stdout
 
             git('init', '--quiet', '--template=')
-            (Path(tmp) / 'root.txt').write_text('root\n', encoding='utf-8')
+            (Path(tmp) / 'root.txt').write_bytes(b'root\n')
             nested = Path(tmp) / 'sub' / 'dir'
             nested.mkdir(parents=True)
-            (nested / 'leaf.txt').write_text('leaf\n', encoding='utf-8')
+            (nested / 'leaf.txt').write_bytes(b'leaf\n')
             git('add', 'root.txt', 'sub/dir/leaf.txt')
             git('update-index', '--assume-unchanged', 'root.txt')
             # Unscoped invocation inside a nested directory misses the root entry.
