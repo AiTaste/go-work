@@ -154,7 +154,10 @@ for i in range(int(rounds)):
         try:
             lock.mkdir()
             break
-        except FileExistsError:
+        except (FileExistsError, PermissionError) as exc:
+            if isinstance(exc, PermissionError) and (
+                    sys.platform != 'win32' or getattr(exc, 'winerror', None) != 5):
+                raise
             if i == 0:
                 Path(worker + '.ready').touch()
             time.sleep(0.002)
