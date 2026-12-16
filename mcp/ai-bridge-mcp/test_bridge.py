@@ -587,6 +587,7 @@ class BridgeTests(unittest.TestCase):
         for spec in server.TOOLS:
             p = spec['inputSchema']['properties']
             self.assertFalse(spec['inputSchema']['additionalProperties'])
+            self.assertNotIn('extra_env', p)
             if 'model' in p:
                 key = 'reasoning_effort' if spec['name'].startswith('codex') else 'effort'
                 self.assertEqual(p[key]['enum'], list(runner.EFFORTS))

@@ -404,7 +404,8 @@ class SkillConsistencyTests(unittest.TestCase):
         self.assertIn('merged_tracks: <track list + cleanup confirmed | cleanup deferred '
                       'to depth-0 Leader | n/a>', receipt.splitlines())
         docs = next(line for line in receipt.splitlines() if line.startswith('docs_updated:'))
-        self.assertEqual(docs, 'docs_updated: <landing: criteria.json + tracked docs/REGRESSION-MATRIX.md '
+        self.assertEqual(docs, 'docs_updated: <landing: criteria.json + active Regression Matrix '
+                         '(docs/REGRESSION-MATRIX.md or local/regression-matrix.md) '
                          'or existing repo status/backlog docs if synced | none; verify: local/ only>')
         self.assertClauses(_section(self.host, 4), 'receipt_valid', 'receipt_missing_fields')
 
@@ -660,7 +661,8 @@ for index, (branch, digest) in enumerate(json.loads(sys.argv[2]).items()):
         self.assertEqual(len(reviews), 1)
         scope = ('Check scope_ok, out_of_scope_files and resume_scope_ok, and flag unexpected '
                  'ignored_new_count or ignored_new_entries')
-        self.assertClauses(reviews[0], scope + ' to the Host.', 'review_truncated',
+        self.assertClauses(reviews[0], scope + ' to the Host.',
+                           'expected_digest set to candidate_digest', 'review_truncated',
                            'Docs >30 KB or >8 new files', 'Partial Independent Review')
         self.assertClauses(_body(skill, 'Step 4').split('###')[0], 'Mode A — ' + scope + '.')
 
@@ -672,6 +674,7 @@ for index, (branch, digest) in enumerate(json.loads(sys.argv[2]).items()):
         self._assert_rejected_edits(self._assert_candidate_review, docs, [
             ('vcs', sentence, ''),
             ('vcs', 'flag unexpected `ignored_new_count`', 'ignore `ignored_new_count`'),
+            ('vcs', ' and `expected_digest` set to `candidate_digest`', ''),
             ('skill', ' or `ignored_new_entries`', ''),
         ])
         misplaced = self.vcs.replace(sentence, '').replace('Require `resume_scope_ok`',
@@ -1259,6 +1262,28 @@ $json = ConvertTo-Json -InputObject @($results) -Depth 4 -Compress
                                'Never override the user’s "manual" or upgrade to "mcp-full"',
                                'security invariant #4')
 
+    def _assert_mcp_full_loaded_tool_fallback(self, setup, host):
+        self.assertClauses(_section(setup, 1), 'AI_BRIDGE_ALLOW_FULL_ACCESS=1',
+                           '<engine>_land_full_access is actually loaded',
+                           'candidate_approve for landing', 'Codex and Claude',
+                           'otherwise fall back to "auto"')
+        self.assertClauses(_section(host, 3), 'AI_BRIDGE_ALLOW_FULL_ACCESS=1',
+                           'loaded <engine>_land_full_access tool',
+                           'loaded candidate_approve for landing', 'Codex and Claude',
+                           'otherwise fall back to native auto')
+
+    def test_mcp_full_loaded_tool_fallback_and_rejected_mutations(self):
+        docs = dict(setup=self.setup, host=self.host)
+        self._assert_mcp_full_loaded_tool_fallback(**docs)
+        self._assert_rejected_edits(self._assert_mcp_full_loaded_tool_fallback, docs, [
+            ('setup', ' **and** `<engine>_land_full_access` is actually loaded', ''),
+            ('setup', ' (plus `candidate_approve` for landing; full access is exposed only for Codex and Claude)', ''),
+            ('setup', 'otherwise fall back to `"auto"`', 'otherwise fail'),
+            ('host', ' and a loaded `<engine>_land_full_access` tool', ''),
+            ('host', ' (plus loaded `candidate_approve` for landing; exposed only on Codex and Claude)', ''),
+            ('host', 'otherwise fall back to native `auto`', 'otherwise proceed anyway'),
+        ])
+
     def _assert_no_obsolete_ledgers(self, doc):
         self.assertNotRegex(_flow(doc), r'(?i)CURRENT-STATUS\.md|docs/TODO\.md|\bplugins?\s+[ABC]\b|'
                             r'插件\s*[ABC]\b|3 Core Ledgers|Optional Plugins|可选插件|'
@@ -1377,6 +1402,8 @@ $json = ConvertTo-Json -InputObject @($results) -Depth 4 -Compress
         self.assertClauses(_section(regress, 3), 'Keep the matrix unchanged during verify, even when local',
                            'Log results and queue evidence-backed Last verified ref updates in the handoff '
                            'for a separate authorized Landing or maintenance step',
+                           'After a full run, even with failures, set last_regress_ref to the tested ref '
+                           'and reset rounds_since_regress = 0',
                            'Never reset rounds_since_regress or last_regress_ref on a partial run')
 
     def test_matrix_lifecycle_and_rejected_mutations(self):
@@ -1408,6 +1435,7 @@ $json = ConvertTo-Json -InputObject @($results) -Depth 4 -Compress
             ('regress', 'Re-read under lock', 'Read before locking'),
             ('vcs', 'lock the active placement', 'lock only tracked files'),
             ('regress', 'unchanged during verify, even when local', 'unchanged only when tracked'),
+            ('regress', 'After a full run, even with failures,', 'After a passing full run,'),
             ('regress', 'separate authorized Landing', 'verify'),
             ('regress', 'Never reset', 'Reset'),
         ])
@@ -1660,13 +1688,15 @@ $json = ConvertTo-Json -InputObject @($results) -Depth 4 -Compress
 
     def _assert_presentation_boundary(self, skill, setup, vcs):
         guard = dict(_numbered(_body(skill, 'Auto-Gear', 3)))[3]
+        self.assertClauses(guard, 'Reject any logic or config touch or uncertainty')
+        for text in (self._small_task_policy(setup), _body(_section(vcs, 3), 'Mode B Native Auto-Gear', 3)):
+            self.assertClauses(text, 'Any logic or config touch or uncertainty rules it out')
         for text in (guard, self._small_task_policy(setup), _body(_section(vcs, 3), 'Mode B Native Auto-Gear', 3)):
             self.assertClauses(text, '1–2 files and ≤50 lines',
                                'Only strictly mechanical presentation, copy, i18n, CSS-token or docs sync '
                                'may span up to 8 files and ≤50 net changed lines total',
                                'zero runtime logic, state, auth, security, sandbox, lease, concurrency, protocol, '
                                'persistence, build/CI or script changes')
-            self.assertIn('any logic or config touch or uncertainty', _flow(text).lower())
 
     def test_presentation_only_limits_and_rejected_mutations(self):
         docs = dict(skill=self.skill, setup=self.setup, vcs=self.vcs)
@@ -1675,10 +1705,17 @@ $json = ConvertTo-Json -InputObject @($results) -Depth 4 -Compress
             (name, old, new) for name in docs for old, new in (
                 ('1–2 files and ≤50 lines', '8 files and ≤50 lines'),
                 ('Only strictly mechanical', 'Any'), ('8 files and ≤50 net', '9 files and ≤50 net'),
-                ('≤50 net changed lines total', '≤50 net changed lines each'),
+                ('8 files and ≤50 net changed lines total', '8 files and ≤50 net changed lines each'),
                 ('zero runtime logic', 'minor runtime logic'), ('build/CI or script changes', 'script changes'),
                 ('config touch or uncertainty', 'config touch'),
             )
+        ] + [
+            ('skill', 'Reject any logic or config touch or uncertainty',
+             'Allow any logic or config touch or uncertainty'),
+            ('setup', 'Any logic or config touch or uncertainty rules it out',
+             'Any logic or config touch or uncertainty is allowed'),
+            ('vcs', 'Any logic or config touch or uncertainty rules it out',
+             'Any logic or config touch or uncertainty is allowed'),
         ])
 
     def _assert_workflow_upgrades(self, skill, handoff, host, setup, vcs, regress):
@@ -1802,7 +1839,7 @@ $json = ConvertTo-Json -InputObject @($results) -Depth 4 -Compress
                            'Confirm own token matches owner and re-run N1–N7 under lock excluding only this lock',
                            'Hold through edit, full-surface diff, targeted checks and any user-authorized local commit',
                            'Verify the same HEAD, branch, index and initial untracked baseline',
-                           'including new files for in-scope changes of ≤50 lines',
+                           'including new files for in-scope changes within the Auto-Gear file and line limits above (≤50 net changed lines total)',
                            'Stage only reviewed paths, never git add -A. Verify owner token before releasing',
                            'On any unexpected post-edit drift or write, stop, preserve state and report. '
                            'Never silently retry in another worktree')

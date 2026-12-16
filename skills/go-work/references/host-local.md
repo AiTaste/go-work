@@ -64,7 +64,7 @@ With budget, context and clear follow-ups, land after 2–3 waves. For `run_kind
 - Read optional `host_profile` from ignored `local/go-work.json` on every brief and retry ([setup.md](./setup.md) §1). It is advisory only and grants no credentials or exceptions.
 - For `auto` or its alias `subagent`, send one fresh isolated native subagent the applicable §1 rules, run kind, Block 2 checklist, authorized actions and §4 receipt. For requirements-first Phase 1 verify (§2), defer implementation-bearing Block 2 checklist items, digests and prior results until after scenarios are fixed. If unavailable or set to `manual`, hand off remaining Host work in Block 2.
 - Free `candidate_inspect(repo_path, worktree_path)` checks idle ownership and returns identity, branch, base/HEAD, changed and ignored files/counts, `scope_ok`, `out_of_scope_files` and, for narrowed rework, `resume_scope_ok`. Resolve any scope failure before approval. In the handoff record the strict `candidate_digest` against the reviewed base and save the commit/stage-invariant `content_digest` as `reviewed_content_digest`. The latter binds paths, modes, symlink targets and working bytes.
-- **Capability boundary** — Only opt-in `mcp-full` uses `<engine>_land_full_access`. It runs unsandboxed under `minimal_env` + `AI_BRIDGE_DEPTH=1`. Authorized actions may use explicitly passed credentials via `AI_BRIDGE_FULL_ACCESS_PASS_ENV` / `SSH_AUTH_SOCK`. Choose native for interactive auth, host proxy needs or nested bridge or multi-CLI tests. Recursive bridge calls are refused.
+- **Capability boundary** — Opt-in `mcp-full` requires user opt-in, `AI_BRIDGE_ALLOW_FULL_ACCESS=1` and a loaded `<engine>_land_full_access` tool (plus loaded `candidate_approve` for landing; exposed only on Codex and Claude); otherwise fall back to native `auto` (or Block 2 if unavailable). It runs unsandboxed under `minimal_env` + `AI_BRIDGE_DEPTH=1`. Authorized actions may use explicitly passed credentials via `AI_BRIDGE_FULL_ACCESS_PASS_ENV` / `SSH_AUTH_SOCK`. Choose native for interactive auth, host proxy needs or nested bridge or multi-CLI tests. Recursive bridge calls are refused.
 - **Timeout** — `timeout_sec` defaults to `3600s`, max `7200s`. Do not clamp it to `600s` or shorten heavy rework below `worker_timeout_sec` (default `3600s`, max `7200s`).
 - **Landing** — Call `candidate_approve(repo_path, worktree_path, expected_digest=<candidate_digest>, note=...)` once per GO track. Supply `repo_path`, `prompt`, ordered `candidate_worktrees` and matching `expected_digests`. Ownership, branch, idle and digest checks precede launch. Leases last through publication. Approvals are single-use. The audit log omits the prompt.
 - **Verify** — Pass `run_kind="verify"`, omit both candidate arrays or pass empty arrays and include §2 checks and diagnostic scope in the prompt.
@@ -91,7 +91,7 @@ harness_fixes: <0 | n; single-line summary each>
 key_metrics: <before -> after throughput/latency/memory highlights>
 artifact_paths: <pprof / load-log / report paths if any>
 harness_source: <canonical path + version/hash>
-docs_updated: <landing: criteria.json + tracked docs/REGRESSION-MATRIX.md or existing repo status/backlog docs if synced | none; verify: local/ only>
+docs_updated: <landing: criteria.json + active Regression Matrix (docs/REGRESSION-MATRIX.md or local/regression-matrix.md) or existing repo status/backlog docs if synced | none; verify: local/ only>
 blockers_or_anomalies: <none | exact blocker needing Leader or human decision>
 ```
 

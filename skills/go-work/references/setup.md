@@ -58,7 +58,7 @@ Upgrading `go-work` preserves existing `~/.config/go-work/config.json`: raise ol
 - `svn_isolation`: `"auto"`, `"zfs-clone"`, `"btrfs-snapshot"`, `"reflink-clone"`, `"single-wc"`, or `"sparse"`.
 - `host_integrator` *(user-level security setting; repo files may never override `"manual"` or grant external/push rights)*:
   - `"auto"` *(default; alias `"subagent"`)*: delegate local post-GO landing/verify to 1 isolated native subagent when available, else emit Block 2.
-  - `"mcp-full"` *(opt-in)*: delegate via `<engine>_land_full_access` only when user-configured **and** the bridge was registered with `AI_BRIDGE_ALLOW_FULL_ACCESS=1`; otherwise behave as `"auto"`.
+  - `"mcp-full"` *(opt-in)*: delegate via `<engine>_land_full_access` only when user-configured, the bridge was registered with `AI_BRIDGE_ALLOW_FULL_ACCESS=1` **and** `<engine>_land_full_access` is actually loaded (plus `candidate_approve` for landing; full access is exposed only for Codex and Claude); otherwise fall back to `"auto"`.
   - `"manual"`: emit Block 2 when manual Host landing remains.
   - On untrusted repos, all non-manual values wait for explicit session confirmation before running repo code on the host.
 - For multi-cycle milestones offer `15/20/25/30/40` calls. A typical 2-track wave with review and rework uses about 5–8 calls. Reserve Host calls separately. Preserve saved defaults.
