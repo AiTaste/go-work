@@ -5,14 +5,14 @@ Read this reference when entering Retro Mode via `/go-work retro`, an explicit r
 ## 1. Principles
 
 - **Diagnose first, write only on selection**: start read-only with ranked proposals; edit nothing until the user explicitly selects items.
-- **Scope** — Improve the engineering environment, deterministic checks and navigation across ledgers and active plugins only. Never bundle unreviewed business feature edits—split business fixes into normal tracks.
+- **Scope** — Improve the engineering environment, deterministic checks and navigation across the 4 Core Ledgers + Optional Tier-R Hosts only. Never bundle unreviewed business feature edits—split business fixes into normal tracks.
 - **Deterministic Checks > Prose Rules**: prefer pre-check scripts, linters/hooks, or test assertions that catch demonstrated failures. Add or prune concise rules only where checks are unsuitable; keep `AGENTS.md` lean.
 
 ## 2. Primary Evidence Only
 
 Cite concrete receipts, paths, or bounded log excerpts available for this repo/session; report missing evidence as a gap rather than speculating:
 - Handoff `round_metrics` (`calls_used`, `rework_count`, `review_p0p1_caught`, `split_conflicts`), `rounds_since_retro`, and prior `last_retro_summary`.
-- Active Plugin A receipts, Plugin C regression results when available and `local/<phase>-criteria.json` regression/block history (including `ref`, `env`, `verified_at` freshness).
+- Landing receipts, repo-wide Regression Matrix results from the handoff and `local/<phase>-criteria.json` regression/block history (including `ref`, `env`, `verified_at` freshness).
 - Session logs & `artifacts/<batch>/result.json`: correlate `landing_status` (`blocked`) with `block_cause` (`candidate`/`harness`/`env`) and `acceptance_verdict` (`landed` + `fail` is an acceptance miss, not a pre-merge block). Separate proven `[sandbox-boundary]` limits from `[pre-existing]` flakes and `[unclassified]` failures.
 - Mode A bridge summaries: 0-edit hesitations, timeouts, rework, independent-review P0/P1s, `candidate_inspect`/`content_digest` drift vs content changes, and `ignored_new_entries` clean-tree findings. Read summaries first; expand only targeted excerpts.
 
@@ -24,7 +24,7 @@ Cite concrete receipts, paths, or bounded log excerpts available for this repo/s
 | **2. Layer-2 Sandbox & Contracts** | Repeated `GOCACHE`/`TMPDIR` denials, blocked loopback, downstream contract breaks | Document proven workarounds and contract test paths in `AGENTS.md` `Worker Environment` / brief template; keep machine paths private and never weaken sandboxes. |
 | **3. Slicing & Review Signal** | `split_conflicts`, shared registry contention, recurring P0/P1 classes | Tighten vertical-slice boundaries or review focus; serialize shared registry integration. |
 | **4. Call & Token Economy** | 0-edit hesitations, redundant `*_review` instead of `candidate_inspect`, oversized `*_ask`, noisy polling | Tighten briefs, bounded diagnosis, and `ai-bridge-wait` usage; keep required review when content changes. |
-| **5. Ledger Routing & `AGENTS.md` Diet** | Durable rules mixed with phase topology, secrets, stale prose, or next-round notes | Route durable commands/redlines/`Worker Environment` → `AGENTS.md` (prune stale prose into short pointers); phase topology/allowlist → Plugin B only for Tier-R; next-round notes → the handoff; never put secrets in tracked docs. |
+| **5. Ledger Routing & `AGENTS.md` Diet** | Durable rules mixed with phase topology, secrets, stale prose, or next-round notes | Route durable commands/redlines/`Worker Environment` → `AGENTS.md` (prune stale prose into short pointers); phase topology/allowlist → Tier-R Hosts only; next-round notes → the handoff; never put secrets in tracked docs. |
 | **6. Upstream Tool/Bridge Gaps** | Friction in `go-work` or `ai-bridge-mcp` itself | Record an upstream backlog note with evidence and minimal repro; do not hack around it in business repo rules or file upstream automatically. |
 
 ## 4. Four-Step Closeout Loop

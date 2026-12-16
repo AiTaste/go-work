@@ -2,7 +2,11 @@
 
 Load only for remote, multi-host, load, deploy or physical-device runs. Apply [host-local.md](./host-local.md) first, including its lock, authorization, verify-only restrictions, receipt and accounting rules.
 
-Use Plugin B for Tier-R only. Read `local/<phase>-hosts.md` or reuse legacy `local/<phase>.md` in place. Confirm node redlines and the user-approved test-host allowlist before probes or AFK resets. Never infer authorization from connection commands.
+**Tier-R Hosts** — Read the VCS-ignored `local/<phase>-hosts.md` (multi-topic `local/<topic>-<phase>-hosts.md`) or reuse legacy `local/<phase>.md` in place. Check node redlines and the user-approved test-host allowlist. Permissions are never self-granted. Never infer authorization from non-secret connection commands.
+
+Saved allowances apply only to native operations, bounded Leader probes and AFK reversible resets within the approved scope. Never use saved allowances for `mcp-full` `authorized_actions`. Require explicit user authorization **this turn** for each such action.
+
+Only on explicitly approved test hosts may AFK reset the clipboard, temp files or session test processes. Allow only reversible resets. Log prior state, restore it and record receipts. Keep all security gates and verify restrictions in force.
 
 ## 1. Single Tested Harness Source & Anti-Patterns
 
