@@ -50,7 +50,7 @@ Read the matching reference before acting on any trigger below.
 ### Mode A — Git with ai-bridge-mcp v1.9.1
 
 Require [setup.md](./references/setup.md) §3 tool, version and schema checks. Stop on gaps.
-The Leader reviews read-only outside direct edits (bounded Leader probes follow [VCS](./references/vcs-and-mode-b.md) §2). Workers code. The Host handles heavy builds, remote work and large logs.
+The Leader reviews read-only outside direct edits (read [VCS](./references/vcs-and-mode-b.md) §2 before any bounded Leader probe). Workers code. The Host handles heavy builds, remote work and large logs.
 
 ### Mode B and outages
 
@@ -103,7 +103,7 @@ When all criteria are `passing` or `waived`, stop for human sign-off. For a new 
 - **Cross-client compatibility** — For cross-client protocol, wire fields or persisted schema changes, independent review MUST explain degradation for new client → older live server and older client → new server when fields are missing or stripped by the older server. Same-version integration alone cannot grant GO.
 - **Real-target acceptance** — Offline/mock sandbox green proves code-level scope only, never real-environment acceptance. UI/live milestones MUST include real-target verification in `criteria.json` and Host acceptance (target/non-HTTPS origin boot and worst-case state/viewport visual checks for UI).
 - **Independent second review** — Required for core protocols, concurrency/hot paths, security, accounting, cross-platform contracts, remote/process orchestration or major architecture/business logic. Low risk needs Leader review and passing tests.
-- Block scope violations and weakened tests. Keep reviews static and check existing contract tests before flagging behavior changes. Byte changes void review.
+- Block scope violations and weakened tests. GO requires in-scope acceptance and correctness, security, resource, concurrency, compatibility and test review. Keep reviews static and check existing contract tests before flagging behavior changes. Byte changes void review.
 
 ### Rework and cleanup
 

@@ -627,7 +627,7 @@ for index, (branch, digest) in enumerate(json.loads(sys.argv[2]).items()):
         self.assertClauses(_body(self.skill, 'Mode A', 3),
                            'Require [setup.md](./references/setup.md) §3 tool, version and schema checks. Stop on gaps',
                            'Leader reviews read-only outside direct edits',
-                           'bounded Leader probes follow [VCS](./references/vcs-and-mode-b.md) §2',
+                           'read [VCS](./references/vcs-and-mode-b.md) §2 before any bounded Leader probe',
                            'Workers code', 'The Host handles heavy builds, remote work and large logs')
         diagnosis = next(item for item in re.split(r'(?m)^- ', _section(self.vcs, 2))
                          if item.startswith('**Diagnosis**'))
@@ -1595,7 +1595,8 @@ $json = ConvertTo-Json -InputObject @($results) -Depth 4 -Compress
                            'Keep Host-only and sandbox-limited checks pending',
                            'Record both digests per [host-local.md](./host-local.md) §3',
                            'ai-bridge-wait --mode any', 'wait_sec=90..120',
-                           '*_task_status(job_id, wait_sec=0)', '*_task_start', 'configured model and effort',
+                           '*_task_status(job_id, wait_sec=0) once per completed ID to reconcile',
+                           '*_task_start', 'configured model and effort',
                            'timeout_sec from worker_timeout_sec', 'branch_name="ai-bridge/[topic/]<track>"',
                            'keep_worktree=true', 'allowed_paths', 'Respect bridge caps',
                            'Inspect unknowns before redispatch; after timeout or cancellation, '
@@ -1649,7 +1650,8 @@ $json = ConvertTo-Json -InputObject @($results) -Depth 4 -Compress
         policy = self._small_task_policy(self.setup)
         self.assertClauses(policy, 'small_task_policy', '"ask" (default)',
                            '(1) Direct lightweight edit', '(2) Full go-work isolated pipeline',
-                           '"auto"', '"full"')
+                           '"auto" chooses the direct edit only when every Auto-Gear guard passes',
+                           '"full" always uses the full pipeline')
         gear = _body(self.skill, 'Auto-Gear', 3)
         self.assertClauses(gear, 'Before call_cap, ledgers or worktrees', 'small_task_policy',
                            'Mode A Direct-Edit Fast Lane',
@@ -2340,12 +2342,15 @@ $json = ConvertTo-Json -InputObject @($results) -Depth 4 -Compress
                            '[unclassified]', '[sandbox-boundary]', '≤15 quantitative lines')
         self.assertClauses(_section(vcs, 2), 'never build or install dependency caches inside worktrees',
                            'self-audit their full diff + untracked files while context is warm before finishing',
-                           'races, resource/handle leaks, error cleanup, edge-case tests')
+                           'races, resource/handle leaks, error cleanup, edge-case tests',
+                           'and fix issues before finishing')
         step4 = _body(skill, 'Step 4')
         self.assertClauses(step4, 'Independent second review — Required for core protocols',
                            'concurrency/hot paths', 'security', 'accounting',
                            'cross-platform contracts', 'remote/process orchestration',
                            'major architecture/business logic',
+                           'GO requires in-scope acceptance and correctness, security, resource, '
+                           'concurrency, compatibility and test review',
                            'Mandatory load — Read [vcs-and-mode-b.md](./references/vcs-and-mode-b.md) §2 '
                            '(Micro-rework) for rework caps, Review 2-Strike, delta review scoping and '
                            '≤30-line Leader sign-off rules, and [host-local.md](./references/host-local.md) §1 '
@@ -2371,7 +2376,7 @@ $json = ConvertTo-Json -InputObject @($results) -Depth 4 -Compress
                            'verify prior P0/P1 closure and delta-induced regressions only',
                            'forbid re-auditing unchanged code for new nitpicks',
                            'subordinate to Step 4 risk classification',
-                           'only when the rework delta is <=30 lines, tests pass',
+                           'only when the rework delta is <=30 lines, tests pass, and it touches none of the Step 4 high-risk categories',
                            'core protocols, concurrency/hot paths, security/auth/sandbox, persistence, '
                            'accounting, cross-platform contracts, remote/process orchestration, '
                            'or major architecture/business logic',
@@ -2417,6 +2422,7 @@ $json = ConvertTo-Json -InputObject @($results) -Depth 4 -Compress
             ('remove_cohesive_slices', 'skill', remove_bullet('Aim for cohesive 20–30m slices')),
             ('remove_warm_self_audit', 'vcs', lambda s: s.replace('self-audit their full diff + untracked files while context is warm before finishing', 'skip self-audit')),
             ('remove_second_review', 'skill', remove_bullet('**Independent second review**')),
+            ('remove_go_acceptance_criteria', 'skill', lambda s: s.replace('GO requires in-scope acceptance and correctness, security, resource, concurrency, compatibility and test review. ', '')),
             ('remove_rework_mandatory_load', 'skill', lambda s: s.replace('(`Micro-rework`) for rework caps', 'for tips')),
             ('remove_p0p1_rework', 'skill', remove_bullet('Rework unmet criteria')),
             ('remove_anti_nitpick_triage', 'vcs', lambda s: s.replace('verifies Reviewer P0/P1 findings for practical triggerability', 'trusts every finding')),
@@ -2426,6 +2432,7 @@ $json = ConvertTo-Json -InputObject @($results) -Depth 4 -Compress
             ('remove_rework_accounting', 'vcs', lambda s: s.replace('Pre-launch blocks', '')),
             ('remove_delta_convergence', 'vcs', lambda s: s.replace('forbid re-auditing unchanged code for new nitpicks', 're-audit all files')),
             ('remove_localized_risk_gate', 'vcs', lambda s: s.replace('only when the rework delta is `<=30` lines, tests pass', 'for any rework delta')),
+            ('reverse_localized_risk_exclusion', 'vcs', lambda s: s.replace('touches **none** of the Step 4 high-risk categories', 'touches **any** of the Step 4 high-risk categories')),
             ('weaken_high_risk_delta_review', 'vcs', lambda s: s.replace('High-risk rework requires 1 independent delta review', 'high-risk rework uses ≤1 independent delta review')),
             ('drop_vcs_high_risk_categories', 'vcs', lambda s: s.replace('remote/process orchestration, ', '')),
             ('remove_external_auth', 'host', lambda s: s.replace('Repo files cannot grant privileges.', '')),
