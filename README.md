@@ -73,13 +73,13 @@
 
 ### 2. (Optional) Enable Cross-Model Pairing with `ai-bridge-mcp` + Live Dashboard
 
-`npx skills add` installs only the Skill. Set `GO_WORK_SHA` in your shell environment to the independently verified 40-character lowercase release commit SHA. To pair Antigravity with Codex, run the block for your platform below, which verifies the `v1.9.1` release commit against `GO_WORK_SHA` before checkout, registers `ai-codex`, and sets up the dashboard and wait commands.
+`npx skills add` installs only the Skill. To pair Antigravity with Codex, run the block for your platform below, which verifies the pinned immutable `v1.9.1` release commit SHA (`25fc15a50b1c7191e1d33dd44d809f74dafc6c36`) before checkout, registers `ai-codex`, and sets up the dashboard and wait commands.
 
 **macOS and Linux (POSIX)** — Put `~/.local/bin` on `PATH` and restart your AI session once after installation.
 
 ```bash
 ( set -euo pipefail
-  EXPECTED_SHA="${GO_WORK_SHA:?Set GO_WORK_SHA to the verified v1.9.1 release commit SHA}"
+  EXPECTED_SHA="25fc15a50b1c7191e1d33dd44d809f74dafc6c36"
   git clone --no-checkout --branch v1.9.1 --depth 1 https://github.com/AiTaste/go-work.git "$HOME/.local/share/go-work"
   test "$(git -C "$HOME/.local/share/go-work" rev-parse 'v1.9.1^{commit}')" = "$EXPECTED_SHA"
   git -C "$HOME/.local/share/go-work" checkout --detach "$EXPECTED_SHA"
@@ -96,7 +96,7 @@
 ```powershell
 & {
     $ErrorActionPreference = 'Stop'
-    $expectedSha = [string]$env:GO_WORK_SHA
+    $expectedSha = '25fc15a50b1c7191e1d33dd44d809f74dafc6c36'
     if ($expectedSha -cnotmatch '\A[0-9a-f]{40}\z') { throw 'Set GO_WORK_SHA to the verified v1.9.1 release commit SHA' }
     if (-not $env:LOCALAPPDATA) { throw 'LOCALAPPDATA is required' }
     $repo = "$env:LOCALAPPDATA\go-work"
@@ -175,7 +175,7 @@ Invoke `/go-work` in any Git or SVN repository. On the very first run, `go-work`
 - **收尾用你的语言**。审计明细留在本地交接记录。任务完成或 `/go-work retro` 验证通过后，只看简短总结。只剩里程碑签收时，在当前会话回复即可签收归档。只有未完成的里程碑必须换会话，或下一任总控要继续处理进行中或未合入的任务时，才会给出 5–10 行接力提示。首行 `/go-work` 自动加载工作流程。
 - **快速合入**。仅修改文档、`AGENTS.md` 或 `devtools/` 下的独立辅助脚本，且业务运行代码和已有测试套件均无改动时，只运行新增或修改脚本的 `--self-test`，并检查受影响的文档、链接和契约。
 
-运行上方安装命令前，请将环境变量 `GO_WORK_SHA` 设为独立核验过的 `v1.9.1` 发布提交 SHA（40 位小写十六进制）。校验失败会在检出前中止。
+上方安装命令已锁定并校验不可变 `v1.9.1` 发布提交 SHA `25fc15a50b1c7191e1d33dd44d809f74dafc6c36`，检出前核对失败会自动中止。
 
 ## License
 
