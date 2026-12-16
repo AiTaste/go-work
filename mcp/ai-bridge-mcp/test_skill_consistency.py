@@ -44,7 +44,7 @@ FENCE_RE = re.compile(
     r'^[ \t]*```([\w-]*)[ \t]*\n(.*?)^[ \t]*```[ \t]*$',
     re.MULTILINE | re.DOTALL,
 )
-BASH_ENV_PIN = '${GO_WORK_SHA:?Set GO_WORK_SHA to the verified v1.9.0 release commit SHA}'
+BASH_ENV_PIN = '${GO_WORK_SHA:?Set GO_WORK_SHA to the verified v1.9.1 release commit SHA}'
 POWERSHELL_ENV_PIN = '[string]$env:GO_WORK_SHA'
 
 
@@ -269,7 +269,7 @@ class SkillConsistencyTests(unittest.TestCase):
         for path, text in self.markdown.items():
             with self.subTest(document=path):
                 self.assertNotRegex(text, r'(?i)workflow-templates|ask-matt|mattpocock|'
-                                          r'host-integrator\.md|\bv1\.(?:8\.0|7\.[012345]|5\.[01]|4\.2)\b')
+                                          r'host-integrator\.md|\bv1\.(?:9\.0|8\.0|7\.[012345]|5\.[01]|4\.2)\b')
 
                 # Only the legacy migration paragraph may refer to the previous release.
                 if path == BRIDGE_DIR / 'README.md':
@@ -282,7 +282,7 @@ class SkillConsistencyTests(unittest.TestCase):
             self.assertIn('Git >= 2.30 recommended; Git >= 2.20 supported for core worktrees', doc)
 
     def test_skill_byte_and_line_budgets(self):
-        self.assertLessEqual(len(self.skill.encode('utf-8')), 15000)
+        self.assertLessEqual(len(self.skill.encode('utf-8')), 12500)
         self.assertLessEqual((SKILL_DIR / 'SKILL.md').stat().st_size, 19000)
         for name, text in sorted(self.all_skill_files.items()):
             limit = 320 if name == 'SKILL.md' else 650
@@ -626,21 +626,39 @@ for index, (branch, digest) in enumerate(json.loads(sys.argv[2]).items()):
                     self.assertIn('Only for Tier-R', rows[0])
         self.assertClauses(_body(self.skill, 'Mode A', 3),
                            'Require [setup.md](./references/setup.md) §3 tool, version and schema checks. Stop on gaps',
-                           'Leader reviews read-only outside direct edits', 'Workers code',
-                           'The Host handles heavy builds, remote work and large logs',
-                           'one call, ≤2 minutes and ≤50 filtered lines', 'disposable copy outside the repo',
-                           'read-only on a test host approved in Tier-R Hosts', 'Respect trust and mutex rules. No edits')
+                           'Leader reviews read-only outside direct edits',
+                           'bounded Leader probes follow [VCS](./references/vcs-and-mode-b.md) §2',
+                           'Workers code', 'The Host handles heavy builds, remote work and large logs')
+        diagnosis = next(item for item in re.split(r'(?m)^- ', _section(self.vcs, 2))
+                         if item.startswith('**Diagnosis**'))
+        self.assertClauses(diagnosis, 'A Leader probe allows one call, ≤2 minutes and ≤50 filtered lines',
+                           'disposable copy outside the repo',
+                           'read-only on a test host approved in Tier-R Hosts',
+                           'Respect trust and mutex rules. No edits')
         self.assertClauses(_body(self.skill, 'Mode B and outages', 3),
                            '[VCS](./references/vcs-and-mode-b.md) §§3–4',
                            'stop retries, preserve work and follow [setup.md](./references/setup.md) §4',
                            'No silent fallback')
+        self.assertClauses(_body(self.skill, 'Step 3'),
+                           'Mandatory load — Read [vcs-and-mode-b.md](./references/vcs-and-mode-b.md) §2 '
+                           'before dispatching Workers or Reviewers (and [VCS](./references/vcs-and-mode-b.md) §§3–4 in Mode B)')
+        self.assertClauses(_body(self.skill, 'Step 4').split('###')[0],
+                           'Mandatory load — Follow [vcs-and-mode-b.md](./references/vcs-and-mode-b.md) §2 '
+                           'for Mode A scope/digest checks, full-surface diffs '
+                           '(git diff --no-ext-diff <base> + untracked files) and review coverage')
+        self.assertClauses(_body(self.skill, 'Rework and cleanup', 3),
+                           'Mandatory load — Read [vcs-and-mode-b.md](./references/vcs-and-mode-b.md) §2 '
+                           '(Micro-rework) for rework caps, Review 2-Strike, delta review scoping and '
+                           '≤30-line Leader sign-off rules, and [host-local.md](./references/host-local.md) §1 '
+                           'for merged cleanup')
         self.assertClauses(_body(self.skill, 'Step 4.5', 3),
                            'Mandatory load — Read [host-local.md](./references/host-local.md) before dispatching '
                            'any Host-Integrator or writing Block 2. Also read [host-remote.md](./references/host-remote.md) for Tier-R',
                            '4.5a Landing', '4.5b Verify', 'without candidates, approvals or tracked changes')
         self.assertNotRegex(self.skill, r'<engine>_|_task_start|worktree_cleanup\.merged_only|lock_owner_token|'
                             r'wait_sec|ai-bridge-wait|since_snapshot|resume_count|allow_extra_rework|'
-                            r'extra_rework_reason|max_premerge_retries|call_cap //|>30 KB|>8 new files')
+                            r'extra_rework_reason|max_premerge_retries|call_cap //|>30 KB|>8 new files|'
+                            r'scope_ok|out_of_scope_files|resume_scope_ok|ignored_new_count|ignored_new_entries')
 
     def _assert_mode_a_checklist(self, section):
         tools = {'<engine>_' + name for name in (
@@ -664,7 +682,10 @@ for index, (branch, digest) in enumerate(json.loads(sys.argv[2]).items()):
         self.assertClauses(reviews[0], scope + ' to the Host.',
                            'expected_digest set to candidate_digest', 'review_truncated',
                            'Docs >30 KB or >8 new files', 'Partial Independent Review')
-        self.assertClauses(_body(skill, 'Step 4').split('###')[0], 'Mode A — ' + scope + '.')
+        self.assertClauses(_body(skill, 'Step 4').split('###')[0],
+                           'Mandatory load — Follow [vcs-and-mode-b.md](./references/vcs-and-mode-b.md) §2 '
+                           'for Mode A scope/digest checks, full-surface diffs '
+                           '(git diff --no-ext-diff <base> + untracked files) and review coverage')
 
     def test_candidate_review_scope_and_rejected_mutations(self):
         docs = dict(vcs=self.vcs, skill=self.skill)
@@ -675,7 +696,7 @@ for index, (branch, digest) in enumerate(json.loads(sys.argv[2]).items()):
             ('vcs', sentence, ''),
             ('vcs', 'flag unexpected `ignored_new_count`', 'ignore `ignored_new_count`'),
             ('vcs', ' and `expected_digest` set to `candidate_digest`', ''),
-            ('skill', ' or `ignored_new_entries`', ''),
+            ('skill', 'for Mode A scope/digest checks', 'for optional tips'),
         ])
         misplaced = self.vcs.replace(sentence, '').replace('Require `resume_scope_ok`',
                                                            sentence + ' Require `resume_scope_ok`')
@@ -685,8 +706,8 @@ for index, (branch, digest) in enumerate(json.loads(sys.argv[2]).items()):
 
     def test_release_and_mode_a_capabilities(self):
         for text in (*self.readmes.values(), self.skill, self.setup):
-            self.assertRegex(text, r'\bv1\.9\.0\b')
-        self.assertClauses(self.bridge, 'serverInfo.version >= 1.9.0', 'Tool Parameters & v1.9.0 Micro-Rework')
+            self.assertRegex(text, r'\bv1\.9\.1\b')
+        self.assertClauses(self.bridge, 'serverInfo.version >= 1.9.0', 'Tool Parameters & v1.9.1 Micro-Rework')
         for doc in (_section(self.setup, 3), _body(self.bridge, 'Exposed Tools', 3),
                     _body(self.readmes['README.md'], '2.', 3)):
             checklist, = [p for p in doc.split('\n\n') if 'serverInfo.version' in p]
@@ -763,7 +784,7 @@ for index, (branch, digest) in enumerate(json.loads(sys.argv[2]).items()):
         self.assertEqual(set(inv['tools']), expected_tools, 'Default all tool inventory mismatch')
         server_info = re.search(r"'serverInfo'\s*:\s*\{[^}]*\}", self.server_source)
         self.assertIsNotNone(server_info)
-        self.assertRegex(server_info[0], r"'version'\s*:\s*'1\.9\.0'")
+        self.assertRegex(server_info[0], r"'version'\s*:\s*'1\.9\.1'")
         self.assertIn("('worktree_cleanup', 'candidate_inspect', 'workspace_status')", self.server_source)
         # Verify TASK exposes allow_extra_rework and extra_rework_reason across engines.
         task_node = next(
@@ -780,7 +801,7 @@ for index, (branch, digest) in enumerate(json.loads(sys.argv[2]).items()):
 
     def test_install_upgrade_subshells_verify_pinned_sha_before_checkout(self):
         repo = '"$HOME/.local/share/go-work"'
-        check = f'''test "$(git -C {repo} rev-parse 'v1.9.0^{{commit}}')" = "$EXPECTED_SHA"'''
+        check = f'''test "$(git -C {repo} rev-parse 'v1.9.1^{{commit}}')" = "$EXPECTED_SHA"'''
         checkout = f'git -C {repo} checkout --detach "$EXPECTED_SHA"'
         pins = set()
         install_blocks = []
@@ -816,7 +837,7 @@ for index, (branch, digest) in enumerate(json.loads(sys.argv[2]).items()):
                             self.assertGreater(i, commands.index(checkout))
                         if line.startswith('git clone '):
                             actions.append('clone')
-                            self.assertRegex(line, r'--no-checkout\b.*--branch v1\.9\.0\b')
+                            self.assertRegex(line, r'--no-checkout\b.*--branch v1\.9\.1\b')
                             self.assertTrue(line.endswith(repo))
                             self.assertLess(i, commands.index(check))
                         if ' fetch ' in line:
@@ -826,7 +847,7 @@ for index, (branch, digest) in enumerate(json.loads(sys.argv[2]).items()):
                             self.assertIn('test -z "$dirty"', commands[:i])
                             self.assertLess(commands.index(f'dirty="$(git -C {repo} status --short)"'),
                                             commands.index('test -z "$dirty"'))
-                            self.assertTrue(line.endswith('origin tag v1.9.0'))
+                            self.assertTrue(line.endswith('origin tag v1.9.1'))
                             self.assertLess(i, commands.index(check))
                     install_blocks.append((name, body, is_upgrade))
             self.assertCountEqual(actions, ['clone'] if name == 'README.md' else ['clone', 'fetch'])
@@ -880,7 +901,7 @@ for index, (branch, digest) in enumerate(json.loads(sys.argv[2]).items()):
                                    assignments[0])
                 self.assertIsNotNone(pin, assignments[0])
                 if pin[2] is None:
-                    self.assertIn("throw 'Set GO_WORK_SHA to the verified v1.9.0 release commit SHA'", body)
+                    self.assertIn("throw 'Set GO_WORK_SHA to the verified v1.9.1 release commit SHA'", body)
                 ordered = [
                     assignments[0],
                     r"if ($expectedSha -cnotmatch '\A[0-9a-f]{40}\z') { throw ",
@@ -889,13 +910,13 @@ for index, (branch, digest) in enumerate(json.loads(sys.argv[2]).items()):
                 if upgrade:
                     ordered += ['$dirty = git -C $repo status --short',
                                 'if ($LASTEXITCODE -ne 0 -or $dirty) { throw ',
-                                'git -C $repo fetch --tags --depth 1 origin tag v1.9.0']
+                                'git -C $repo fetch --tags --depth 1 origin tag v1.9.1']
                 else:
-                    ordered.append('git clone -c core.autocrlf=false --no-checkout --branch v1.9.0 --depth 1 '
+                    ordered.append('git clone -c core.autocrlf=false --no-checkout --branch v1.9.1 --depth 1 '
                                    r'https://github.com/AiTaste/go-work.git "$env:LOCALAPPDATA\go-work"')
                 ordered += [
                     'if ($LASTEXITCODE -ne 0) { throw ',
-                    "$actualSha = git -C $repo rev-parse 'v1.9.0^{commit}'",
+                    "$actualSha = git -C $repo rev-parse 'v1.9.1^{commit}'",
                     'if ($LASTEXITCODE -ne 0 -or $actualSha -cne $expectedSha) { throw ',
                     'git -C $repo -c core.autocrlf=false checkout --detach $expectedSha',
                     'if ($LASTEXITCODE -ne 0) { throw ',
@@ -1129,7 +1150,7 @@ $json = ConvertTo-Json -InputObject @($results) -Depth 4 -Compress
             '  printf "git %s\\n" "$*" >> "$log"\n'
             '  case "$*" in\n'
             '    *"status --short"*) [ "${STUB_STATUS_RC:-0}" -eq 0 ] || return "$STUB_STATUS_RC"; printf "%s" "${STUB_STATUS_OUT:-}"; return 0 ;;\n'
-            '    *"rev-parse v1.9.0^{commit}"*) printf "%s\\n" "${STUB_REV_SHA:-}" ; return 0 ;;\n'
+            '    *"rev-parse v1.9.1^{commit}"*) printf "%s\\n" "${STUB_REV_SHA:-}" ; return 0 ;;\n'
             '    *) return 0 ;;\n'
             '  esac\n'
             '}\n'
@@ -1312,10 +1333,10 @@ $json = ConvertTo-Json -InputObject @($results) -Depth 4 -Compress
         )
         for doc in (*self.documents.values(), overview, bridge_without_migration_note):
             self.assertNotRegex(doc, r'(?i)\b(?:five|5)-table|\btables? [1-5]\b|五表')
-        for highlights in (_body(overview, 'v1.9.0 Highlights'), _body(overview, 'v1.9.0 亮点', 3)):
+        for highlights in (_body(overview, 'v1.9.1 Highlights'), _body(overview, 'v1.9.1 亮点', 3)):
             self.assertClauses(highlights, 'SKILL.md', 'L2', '2–3', '3–4', 'Auto-Gear', 'perf:', 'NTFS',
                                '.cmd', 'COMSPEC', 'run_kind=verify', 'PYTHONDONTWRITEBYTECODE=1')
-        self.assertClauses(overview, 'v1.9.0 Highlights', 'v1.9.0 亮点',
+        self.assertClauses(overview, 'v1.9.1 Highlights', 'v1.9.1 亮点',
                            '4 项核心记录 + 可选的 Tier-R Hosts',
                            '20–30m', '3600s', '7200s', 'resume_count', 'rework_cap_warning',
                            'allow_extra_rework=true', 'extra_rework_reason', 'Review 2-Strike')
@@ -1474,8 +1495,8 @@ $json = ConvertTo-Json -InputObject @($results) -Depth 4 -Compress
                            'shared contracts, protocol/schema, persistence, critical invariants',
                            'hard-to-reverse changes or multi-route trade-offs',
                            'Never weaken contracts, criteria or tests')
-        brief_line = _body(skill, 'Step 3').strip().split('\n- ', 1)[0]
-        self.assertClauses(brief_line, '[VCS](./references/vcs-and-mode-b.md) §2 for dispatch and conflicts',
+        step3 = _body(skill, 'Step 3')
+        self.assertClauses(step3, 'Mandatory load — Read [vcs-and-mode-b.md](./references/vcs-and-mode-b.md) §2',
                            'Brief Workers inline on goal, base, allowed paths, AGENTS.md Worker Environment',
                            'frozen Design Brief contracts, invariants and acceptance tests')
 
@@ -1567,19 +1588,24 @@ $json = ConvertTo-Json -InputObject @($results) -Depth 4 -Compress
                            'omit Block 3 if no incomplete Active Milestone remains')
 
     def test_dispatch_cadence_and_mixed_version_gate(self):
-        for doc in (_body(self.skill, 'Step 3'), _section(self.vcs, 2)):
-            self.assertClauses(doc, 'Workers and Reviewers', 'upfront', '.git/index.lock is read-only',
-                               'Never retry git commit', 'Leave reviewed uncommitted edits for Host-Integrator',
-                               'host_profile.sandbox_unavailable',
-                               'one sentence per completed track before waiting on remaining tracks')
-        self.assertClauses(_section(self.vcs, 2), 'Keep Host-only and sandbox-limited checks pending',
+        self.assertClauses(_section(self.vcs, 2), 'Workers and Reviewers', 'upfront', '.git/index.lock is read-only',
+                           'Never retry git commit', 'Leave reviewed uncommitted edits for Host-Integrator',
+                           'host_profile.sandbox_unavailable',
+                           'one sentence per completed track before waiting on remaining tracks',
+                           'Keep Host-only and sandbox-limited checks pending',
                            'Record both digests per [host-local.md](./host-local.md) §3',
                            'ai-bridge-wait --mode any', 'wait_sec=90..120',
                            '*_task_status(job_id, wait_sec=0)', '*_task_start', 'configured model and effort',
                            'timeout_sec from worker_timeout_sec', 'branch_name="ai-bridge/[topic/]<track>"',
-                           'keep_worktree=true', 'allowed_paths', 'Respect bridge caps')
-        self.assertClauses(_body(self.skill, 'Settlement', 3), 'reconcile each completion once',
-                           'Never read private bridge state files', 'confirm settlement, salvage edits')
+                           'keep_worktree=true', 'allowed_paths', 'Respect bridge caps',
+                           'Inspect unknowns before redispatch; after timeout or cancellation, '
+                           'confirm settlement, salvage edits and review or escalate')
+        self.assertClauses(_body(self.skill, 'Step 3'),
+                           'Mandatory load — Read [vcs-and-mode-b.md](./references/vcs-and-mode-b.md) §2',
+                           'host_profile.sandbox_unavailable',
+                           'one sentence per completed track before waiting on the rest',
+                           'Never read private bridge state files',
+                           'settlement, unknowns and timeout/cancel salvage')
         for doc in (_section(self.vcs, 1), _section(self.vcs, 2), _body(self.skill, 'Step 4')):
             self.assertIn('git diff --no-ext-diff <base>', doc)
         for doc in self.markdown.values():
@@ -1620,16 +1646,18 @@ $json = ConvertTo-Json -InputObject @($results) -Depth 4 -Compress
         config, = [json.loads(body) for language, body in FENCE_RE.findall(_section(self.setup, 1))
                    if language == 'json']
         self.assertEqual(config['small_task_policy'], 'ask')
+        policy = self._small_task_policy(self.setup)
+        self.assertClauses(policy, 'small_task_policy', '"ask" (default)',
+                           '(1) Direct lightweight edit', '(2) Full go-work isolated pipeline',
+                           '"auto"', '"full"')
         gear = _body(self.skill, 'Auto-Gear', 3)
-        for text in (self._small_task_policy(self.setup), gear):
-            self.assertClauses(text, 'small_task_policy', '"ask" (default)', '"auto"', '"full"')
-        self.assertClauses(gear, 'Before call_cap, ledgers or worktrees',
-                           'in-flight Mode A Direct-Edit Fast Lane',
+        self.assertClauses(gear, 'Before call_cap, ledgers or worktrees', 'small_task_policy',
+                           'Mode A Direct-Edit Fast Lane',
                            'If an unarchived milestone awaits human sign-off in this chat, '
                            'offer the Step 1 sign-off or topic split before a direct edit',
-                           '(1) Direct lightweight edit', '(2) Full go-work isolated pipeline',
-                           '"auto" selects direct editing only with all guards',
-                           '"full" always uses the full pipeline')
+                           'Never edit a candidate worktree directly',
+                           'Untrusted repos, AFK, explicit full-pipeline requests, '
+                           'or any guard/idle uncertainty fail closed to Step 1')
 
     def _small_task_policy(self, setup):
         policy = [item for item in re.split(r'(?m)^- ', _section(setup, 1))
@@ -1657,18 +1685,10 @@ $json = ConvertTo-Json -InputObject @($results) -Depth 4 -Compress
     def _assert_auto_gear_modes(self, skill, setup):
         gear = _body(skill, 'Auto-Gear (Entry Small-Task Triage)', 3)
         self.assertClauses(gear, 'Mandatory load — Read [setup.md](./references/setup.md) §1 and, for Mode B, '
-                           '[vcs-and-mode-b.md](./references/vcs-and-mode-b.md) §3 (native_idle N1–N8) before any direct edit')
-        items = _numbered(gear)
-        self.assertEqual([n for n, _ in items], [1, 2, 3, 4])
-        guards = dict(items)
-        self.assertClauses(guards[1], 'trusted repo and an owned, writable target checkout',
-                           'Never edit a candidate directly', 'AFK and explicit full-pipeline requests skip this lane')
-        self.assertClauses(guards[2], 'Before locking, require idle workspace_status in Mode A or idle native_idle '
-                           'in exclusive native Git Mode B', 'Fail closed on any doubt')
-        self.assertClauses(guards[3], 'ordinary low-risk edits', 'Exclude cross-module and remote write risks')
-        self.assertClauses(guards[4], 'Recheck every guard including idle status under the landing lock',
-                           'Hold through edit, full-surface diff, targeted checks and any authorized local commit',
-                           'Preserve and report drift')
+                           '[vcs-and-mode-b.md](./references/vcs-and-mode-b.md) §3 (native_idle N1–N8) before any direct edit',
+                           'Never edit a candidate worktree directly',
+                           'Untrusted repos, AFK, explicit full-pipeline requests, '
+                           'or any guard/idle uncertainty fail closed to Step 1')
         policy = self._small_task_policy(setup)
         self.assertClauses(policy, 'Mode A requires workspace_status(repo_path).state == "idle" pre-lock. '
                            'Recheck under the landing lock via workspace_status(repo_path, lock_owner_token=<token>).state == "idle"',
@@ -1687,35 +1707,32 @@ $json = ConvertTo-Json -InputObject @($results) -Depth 4 -Compress
         self._assert_auto_gear_modes(self.skill, self.setup)
 
     def _assert_presentation_boundary(self, skill, setup, vcs):
-        guard = dict(_numbered(_body(skill, 'Auto-Gear', 3)))[3]
-        self.assertClauses(guard, 'Reject any logic or config touch or uncertainty')
+        gear = _body(skill, 'Auto-Gear', 3)
+        self.assertClauses(gear, 'mechanical presentation-only edits',
+                           'Mandatory load — Read [setup.md](./references/setup.md) §1')
         for text in (self._small_task_policy(setup), _body(_section(vcs, 3), 'Mode B Native Auto-Gear', 3)):
-            self.assertClauses(text, 'Any logic or config touch or uncertainty rules it out')
-        for text in (guard, self._small_task_policy(setup), _body(_section(vcs, 3), 'Mode B Native Auto-Gear', 3)):
             self.assertClauses(text, '1–2 files and ≤50 lines',
                                'Only strictly mechanical presentation, copy, i18n, CSS-token or docs sync '
                                'may span up to 8 files and ≤50 net changed lines total',
                                'zero runtime logic, state, auth, security, sandbox, lease, concurrency, protocol, '
-                               'persistence, build/CI or script changes')
+                               'persistence, build/CI or script changes',
+                               'Any logic or config touch or uncertainty rules it out')
 
     def test_presentation_only_limits_and_rejected_mutations(self):
         docs = dict(skill=self.skill, setup=self.setup, vcs=self.vcs)
         self._assert_presentation_boundary(**docs)
         self._assert_rejected_edits(self._assert_presentation_boundary, docs, [
-            (name, old, new) for name in docs for old, new in (
+            (name, old, new) for name in ('setup', 'vcs') for old, new in (
                 ('1–2 files and ≤50 lines', '8 files and ≤50 lines'),
                 ('Only strictly mechanical', 'Any'), ('8 files and ≤50 net', '9 files and ≤50 net'),
                 ('8 files and ≤50 net changed lines total', '8 files and ≤50 net changed lines each'),
                 ('zero runtime logic', 'minor runtime logic'), ('build/CI or script changes', 'script changes'),
                 ('config touch or uncertainty', 'config touch'),
+                ('Any logic or config touch or uncertainty rules it out',
+                 'Any logic or config touch or uncertainty is allowed'),
             )
         ] + [
-            ('skill', 'Reject any logic or config touch or uncertainty',
-             'Allow any logic or config touch or uncertainty'),
-            ('setup', 'Any logic or config touch or uncertainty rules it out',
-             'Any logic or config touch or uncertainty is allowed'),
-            ('vcs', 'Any logic or config touch or uncertainty rules it out',
-             'Any logic or config touch or uncertainty is allowed'),
+            ('skill', 'Read [setup.md](./references/setup.md) §1', 'Skip setup'),
         ])
 
     def _assert_workflow_upgrades(self, skill, handoff, host, setup, vcs, regress):
@@ -1733,8 +1750,9 @@ $json = ConvertTo-Json -InputObject @($results) -Depth 4 -Compress
             self.assertClauses(doc, 'passing or waived', 'same chat', 'sign-off',
                                '(1) Sign off & archive now, or (2) Keep it open and track the new work under a separate topic')
         self.assertClauses(_section(handoff, 1), 'Never overwrite or discard an unarchived milestone')
-        for doc in (_body(skill, 'Cumulative budget', 3), _section(setup, 1)):
-            self.assertClauses(doc, '15/20/25/30/40', '2-track wave with review and rework uses about 5–8 calls')
+        self.assertClauses(_body(skill, 'Cumulative budget', 3),
+                           'one cumulative cap per [setup.md](./references/setup.md) §1')
+        self.assertClauses(_section(setup, 1), '15/20/25/30/40', '2-track wave with review and rework uses about 5–8 calls')
         native = _body(_section(vcs, 3), 'Native Git worktrees', 3)
         self.assertClauses(native, 'On Windows, before removing a native worktree, unbind each ignored NTFS junction',
                            'shared node_modules', 'cmd /c rmdir <junction> first',
@@ -1762,7 +1780,7 @@ $json = ConvertTo-Json -InputObject @($results) -Depth 4 -Compress
             ('regress', 'runs require explicit user authorization', 'runs need no approval'),
             ('vcs', 'cmd /c rmdir <junction>', 'cmd /c rmdir /s <junction>'),
             ('setup', '15/20/25/30/40', '15/20'),
-            ('skill', '5–8 calls', '2 calls'),
+            ('setup', '5–8 calls', '2 calls'),
         ])
 
     def _native_ref_command(self, n7):
@@ -1921,9 +1939,9 @@ $json = ConvertTo-Json -InputObject @($results) -Depth 4 -Compress
     def test_auto_gear_rejects_missing_mode_checks_and_weak_premises(self):
         docs = dict(skill=self.skill, setup=self.setup)
         clauses = {
-            'skill': ('idle `workspace_status` in Mode A', 'idle `native_idle` in exclusive native Git Mode B',
-                      'including idle status under the landing lock', 'N1–N8', 'before any direct edit',
-                      'Never edit a candidate directly', 'AFK and explicit full-pipeline requests skip this lane'),
+            'skill': ('Read [setup.md](./references/setup.md) §1', 'N1–N8', 'before any direct edit',
+                      'Never edit a candidate worktree directly', 'Untrusted repos, AFK',
+                      'any guard/idle uncertainty fail closed to Step 1'),
             'setup': ('`workspace_status(repo_path).state == "idle"`',
                       '`workspace_status(repo_path, lock_owner_token=<token>).state == "idle"`',
                       '`native_idle` = `idle` pre-lock', '`native_idle` = `idle` under the landing lock with own token',
@@ -2064,15 +2082,14 @@ $json = ConvertTo-Json -InputObject @($results) -Depth 4 -Compress
         block = _body(self.handoff, 'Block 3', 3)
         pointer = 'Follow SKILL.md Step 5 closeout rules.'
         step = dict(_numbered(_body(self.skill, 'Step 5')))[3]
-        for text in (step, block):
-            self.assertClauses(text.casefold(), 'immediately above the copyable box',
-                               "one-line note in the user's language", 'open a fresh session',
-                               'paste the prompt below', '5–10 line delta-context pointer',
-                               '/go-work', 'loads skill.md automatically', 'handoff',
-                               'rounds_since_retro', 'last_retro_summary')
-        self.assertClauses(step, 'task is unfinished', 'repo path', 'target branch',
-                           'current baseline SHA', 'local/master-handoff-YYYYMMDD.md',
-                           'active topic file', 'single top priority', pointer)
+        self.assertClauses(step, 'Mandatory load — When Block 3 applies, read '
+                           '[handoff-and-tables.md](./references/handoff-and-tables.md) §2 '
+                           'for the exact one-line note and 5–10 line /go-work delta-context pointer format')
+        self.assertClauses(block.casefold(), 'immediately above the copyable box',
+                           "one-line note in the user's language", 'open a fresh session',
+                           'paste the prompt below', '5–10 line delta-context pointer',
+                           '/go-work', 'loads skill.md automatically', 'handoff',
+                           'rounds_since_retro', 'last_retro_summary')
         self.assertClauses(block, 'local/handoff-<topic>-YYYYMMDD.md', 'omit the tracks line')
         prompts = list(FENCE_RE.finditer(block))
         self.assertEqual(len(prompts), 1)
@@ -2317,46 +2334,51 @@ $json = ConvertTo-Json -InputObject @($results) -Depth 4 -Compress
                            'Never silently weaken gates',
                            'Aim for cohesive 20–30m slices', 'Merge <10m same-module work',
                            'Never edit contract tests during post-merge Host integration so reviewed bytes match landed bytes')
-        self.assertClauses(_body(skill, 'Step 3'), 'Never build or install dependency caches inside worktrees',
-                           'Before finishing, Workers self-audit their full diff + untracked files while context is warm',
-                           'races, handle/resource leaks, error cleanup and edge-case tests',
+        self.assertClauses(_body(skill, 'Step 3'),
+                           'Mandatory load — Read [vcs-and-mode-b.md](./references/vcs-and-mode-b.md) §2',
                            'denial evidence only, never broken baselines', '[real-regression]', '[pre-existing]',
                            '[unclassified]', '[sandbox-boundary]', '≤15 quantitative lines')
+        self.assertClauses(_section(vcs, 2), 'never build or install dependency caches inside worktrees',
+                           'self-audit their full diff + untracked files while context is warm before finishing',
+                           'races, resource/handle leaks, error cleanup, edge-case tests')
         step4 = _body(skill, 'Step 4')
-        self.assertClauses(step4, 'Require one independent second review for core protocols',
+        self.assertClauses(step4, 'Independent second review — Required for core protocols',
                            'concurrency/hot paths', 'security', 'accounting',
                            'cross-platform contracts', 'remote/process orchestration',
                            'major architecture/business logic',
-                           'Rework unmet criteria, P0', 'or P1',
-                           'Verify every Reviewer P0/P1 for practical triggerability',
-                           'never rework P2 or nitpicks',
-                           'Allow one rework per track',
-                           'second only for unresolved security/data-loss P0, then escalate',
-                           'Bundle all confirmed track fixes into ONE rework regardless of title',
-                           'Review 2-Strike', 're-check the spec/design premise and escalate instead of looping',
-                           'Scope delta reviews strictly to prior P0/P1 closure and delta regressions',
-                           'Never re-audit unchanged code',
-                           'only for a low-risk delta of ≤30 lines with passing tests',
-                           'Exclude every high-risk category above plus auth, sandbox and persistence',
-                           'High-risk rework requires 1 independent delta review',
-                           'A second is allowed only after a second security/data-loss P0 rework',
-                           'Follow the outage rules above')
+                           'Mandatory load — Read [vcs-and-mode-b.md](./references/vcs-and-mode-b.md) §2 '
+                           '(Micro-rework) for rework caps, Review 2-Strike, delta review scoping and '
+                           '≤30-line Leader sign-off rules, and [host-local.md](./references/host-local.md) §1 '
+                           'for merged cleanup',
+                           'Rework unmet criteria or confirmed, practically triggerable P0/P1',
+                           'explain dismissals and never rework P2 or nitpicks',
+                           'Bundle all confirmed track fixes into ONE rework')
         self.assertClauses(_section(vcs, 2), 'Mode A routes discard cleanup via worktree_cleanup',
                            'Pre-launch blocks and zero-edit hesitations consume a call only, not remediation',
+                           'allow one rework per track (a second only for unresolved security/data-loss P0, then escalate)',
                            'resume_count == 2 attaches rework_cap_warning', 'resume_count >= 3 fails closed',
                            'since_snapshot=<snapshot_ref>', 'expected_digest=<new candidate_digest>')
         self.assertClauses(_section(vcs, 2), 'Rework cap guardrail (resume_count)',
                            'rework_cap_warning', 'allow_extra_rework=true', 'extra_rework_reason',
                            'validated only, never persisted to metadata/logs',
-                           'Leader triage & delta convergence', 'never rework P2 or nitpicks',
+                           'Bundle all confirmed fixes into ONE rework dispatch regardless of title',
+                           'Leader triage & delta convergence',
+                           'rework unmet criteria or confirmed, practically triggerable P0 '
+                           '(security, data loss, crash, core contract) / P1 '
+                           '(defect, race, leak, boundary, missing critical test)',
+                           'verifies Reviewer P0/P1 findings for practical triggerability',
+                           'never rework P2 or nitpicks',
+                           'verify prior P0/P1 closure and delta-induced regressions only',
                            'forbid re-auditing unchanged code for new nitpicks',
                            'subordinate to Step 4 risk classification',
+                           'only when the rework delta is <=30 lines, tests pass',
                            'core protocols, concurrency/hot paths, security/auth/sandbox, persistence, '
                            'accounting, cross-platform contracts, remote/process orchestration, '
                            'or major architecture/business logic',
                            'High-risk rework requires 1 independent delta review',
+                           '2nd only after a security/data-loss P0 2nd rework',
                            '[setup.md](./setup.md) §4',
-                           'Review 2-Strike')
+                           'Review 2-Strike', 're-examine the spec/design premise, and escalate instead of looping')
         self.assertClauses(_section(host, 1), 'For Git, require a clean target checkout',
                            'verify Mode B .owner.json candidate sidecars',
                            'owner_token=<token>',
@@ -2393,17 +2415,18 @@ $json = ConvertTo-Json -InputObject @($results) -Depth 4 -Compress
             ('remove_anti_leak_cmd', 'skill', lambda s: s.replace('tracked=$(git ls-files local/) && [ -z "$tracked" ]', 'true')),
             ('remove_2_strike', 'skill', remove_bullet('**2-Strike Premise Check**')),
             ('remove_cohesive_slices', 'skill', remove_bullet('Aim for cohesive 20–30m slices')),
-            ('remove_warm_self_audit', 'skill', remove_bullet('Before finishing, Workers self-audit')),
-            ('remove_second_review', 'skill', remove_bullet('Require one independent second review')),
+            ('remove_warm_self_audit', 'vcs', lambda s: s.replace('self-audit their full diff + untracked files while context is warm before finishing', 'skip self-audit')),
+            ('remove_second_review', 'skill', remove_bullet('**Independent second review**')),
+            ('remove_rework_mandatory_load', 'skill', lambda s: s.replace('(`Micro-rework`) for rework caps', 'for tips')),
             ('remove_p0p1_rework', 'skill', remove_bullet('Rework unmet criteria')),
-            ('remove_anti_nitpick_triage', 'skill', remove_bullet('Verify every Reviewer P0/P1')),
-            ('remove_rework_limit', 'skill', remove_bullet('Allow one rework per track')),
+            ('remove_anti_nitpick_triage', 'vcs', lambda s: s.replace('verifies Reviewer P0/P1 findings for practical triggerability', 'trusts every finding')),
+            ('remove_rework_limit', 'vcs', lambda s: s.replace('allow one rework per track (a second only for unresolved security/data-loss P0, then escalate).', '')),
             ('remove_rework_batch_guardrail', 'skill', remove_bullet('Bundle all confirmed track fixes')),
-            ('remove_review_2_strike', 'skill', remove_bullet('**Review 2-Strike**')),
+            ('remove_review_2_strike', 'vcs', lambda s: s.replace('**Review 2-Strike**', '**Review Loop**')),
             ('remove_rework_accounting', 'vcs', lambda s: s.replace('Pre-launch blocks', '')),
-            ('remove_delta_convergence', 'skill', remove_bullet('Scope delta reviews')),
-            ('remove_localized_risk_gate', 'skill', remove_bullet('For localized rework')),
-            ('weaken_high_risk_delta_review', 'skill', lambda s: s.replace('High-risk rework requires 1 independent delta review', 'high-risk rework uses ≤1 independent delta review')),
+            ('remove_delta_convergence', 'vcs', lambda s: s.replace('forbid re-auditing unchanged code for new nitpicks', 're-audit all files')),
+            ('remove_localized_risk_gate', 'vcs', lambda s: s.replace('only when the rework delta is `<=30` lines, tests pass', 'for any rework delta')),
+            ('weaken_high_risk_delta_review', 'vcs', lambda s: s.replace('High-risk rework requires 1 independent delta review', 'high-risk rework uses ≤1 independent delta review')),
             ('drop_vcs_high_risk_categories', 'vcs', lambda s: s.replace('remote/process orchestration, ', '')),
             ('remove_external_auth', 'host', lambda s: s.replace('Repo files cannot grant privileges.', '')),
             ('remove_hl1_turn_auth', 'host', lambda s: s.replace('strictly requires explicit user authorization **this turn** per §3', 'may use saved approvals')),
@@ -2467,10 +2490,12 @@ $json = ConvertTo-Json -InputObject @($results) -Depth 4 -Compress
                            '30→10', '40→13', '1..33 overrides', 'AFK', 'default_call_cap',
                            'run_kind: landing + landing_status: landed', 'max_premerge_retries',
                            'per-batch cap on blocked + block_cause: candidate')
-        self.assertClauses(_body(self.skill, 'Cumulative budget', 3), 'one cumulative cap', 'Never reset per wave',
-                           'AFK uses the stated cap or default_call_cap', 'escalate after 2 distinct failed approaches',
+        self.assertClauses(_body(self.skill, 'Cumulative budget', 3),
+                           'one cumulative cap per [setup.md](./references/setup.md) §1',
+                           'default_call_cap or stated cap in AFK', 'Never reset per wave',
+                           'escalate after 2 distinct failed approaches',
                            'Count each Worker, diagnostic ask, independent review and Host run once',
-                           'Reads, status, inspection and cleanup are free', 'Reserve calls for reviews, landing and one rework',
+                           'reads, status, inspection and cleanup are free', 'Reserve calls for review, landing and one rework',
                            '[setup.md](./references/setup.md) §1 and HL §5')
         self.assertClauses(self.host, '1 call_cap, 0 max_landing_cycles, 0 candidates, 0 approvals')
 
@@ -2598,7 +2623,7 @@ $json = ConvertTo-Json -InputObject @($results) -Depth 4 -Compress
         m_upg = re.search(r'\*\*Upgrade prerequisite.*?(?:\n\n|\Z)', text, flags=re.S)
         self.assertIsNotNone(m_upg, 'Missing Upgrade prerequisite paragraph')
         upg = m_upg.group(0)
-        self.assertClauses(upg, 'pre-v1.6.0 → v1.9.0', 'tools/list', 'snapshot_sha', 'git symbolic-ref --quiet <ref> exits 1',
+        self.assertClauses(upg, 'pre-v1.6.0 → v1.9.1', 'tools/list', 'snapshot_sha', 'git symbolic-ref --quiet <ref> exits 1',
                            'git rev-parse --verify --end-of-options', 'stopping and preserving any mismatched, symbolic, or unverifiable ref',
                            'initial 1.5 release', 'lacks merged_only', 'stop before destructive removal',
                            'preserve unmerged work', 'restart the bridge server process so it reloads that previous code')

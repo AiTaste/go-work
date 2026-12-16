@@ -604,7 +604,7 @@ class Server:
                                        'offered': params['protocolVersion'], 'negotiated': version}
             self.initialized = True
             self.reply(rid, {'protocolVersion': version, 'capabilities': {'tools': {'listChanged': False}},
-                             'serverInfo': {'name': 'ai-bridge-mcp', 'version': '1.9.0'},
+                             'serverInfo': {'name': 'ai-bridge-mcp', 'version': '1.9.1'},
                              'instructions': 'Local isolated multi-agent bridge. Never invoke recursively.'})
         elif method == 'server/discover':
             self.error(rid, -32601, 'method not found')

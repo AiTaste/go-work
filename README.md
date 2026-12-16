@@ -24,9 +24,9 @@
 
 ---
 
-## v1.9.0 Highlights
+## v1.9.1 Highlights
 
-- **A shorter `SKILL.md`** spells out core decisions and points to one authoritative reference for each detailed procedure. Read the applicable guide before a direct edit or Host dispatch.
+- **Flagship-tier `SKILL.md` kernel (~12 KB)** — Further shrinks `SKILL.md` by sinking five conditional/duplicated blocks (Auto-Gear details, Leader probe bounds, Rework/cleanup procedures, Mode A dispatch/review checklists, and the Block 3 pointer template) behind explicit `Mandatory load` gates in authoritative references while keeping every security invariant, Step 5 Block 1 discipline, and `serverInfo.version >= 1.9.0` compatibility intact.
 - **4 Core Ledgers + Optional Tier-R Hosts**. Multi-round projects share one Regression Matrix per repo. Record `perf:` baselines with targets and test conditions. Verification leaves the matrix unchanged.
 - **Large repos** can run L2 cross-module smoke in ≤5 minutes every 2–3 landing cycles. After 3–4 cycles, consider a fresh session for unfinished work before context fills up.
 - **Auto-Gear** keeps ordinary low-risk edits to 1–2 files and ≤50 lines. Mechanical presentation-only changes may touch up to 8 files and ≤50 net changed lines with no logic or configuration changes. All trust, ownership, idle and lock checks still apply.
@@ -73,15 +73,15 @@
 
 ### 2. (Optional) Enable Cross-Model Pairing with `ai-bridge-mcp` + Live Dashboard
 
-`npx skills add` installs only the Skill. To pair Antigravity with Codex, run the block for your platform below, which verifies the pinned immutable `v1.9.0` release commit SHA (`2e0bc377cb4f0f9907f6d339ce70de881fcd861e`) before checkout, registers `ai-codex`, and sets up the dashboard and wait commands.
+`npx skills add` installs only the Skill. Set `GO_WORK_SHA` in your shell environment to the independently verified 40-character lowercase release commit SHA. To pair Antigravity with Codex, run the block for your platform below, which verifies the `v1.9.1` release commit against `GO_WORK_SHA` before checkout, registers `ai-codex`, and sets up the dashboard and wait commands.
 
 **macOS and Linux (POSIX)** — Put `~/.local/bin` on `PATH` and restart your AI session once after installation.
 
 ```bash
 ( set -euo pipefail
-  EXPECTED_SHA="2e0bc377cb4f0f9907f6d339ce70de881fcd861e"
-  git clone --no-checkout --branch v1.9.0 --depth 1 https://github.com/AiTaste/go-work.git "$HOME/.local/share/go-work"
-  test "$(git -C "$HOME/.local/share/go-work" rev-parse 'v1.9.0^{commit}')" = "$EXPECTED_SHA"
+  EXPECTED_SHA="${GO_WORK_SHA:?Set GO_WORK_SHA to the verified v1.9.1 release commit SHA}"
+  git clone --no-checkout --branch v1.9.1 --depth 1 https://github.com/AiTaste/go-work.git "$HOME/.local/share/go-work"
+  test "$(git -C "$HOME/.local/share/go-work" rev-parse 'v1.9.1^{commit}')" = "$EXPECTED_SHA"
   git -C "$HOME/.local/share/go-work" checkout --detach "$EXPECTED_SHA"
   agy mcp add ai-codex -- python3 "$HOME/.local/share/go-work/mcp/ai-bridge-mcp/server.py" --mode codex
   mkdir -p "$HOME/.local/bin"
@@ -96,13 +96,13 @@
 ```powershell
 & {
     $ErrorActionPreference = 'Stop'
-    $expectedSha = '2e0bc377cb4f0f9907f6d339ce70de881fcd861e'
-    if ($expectedSha -cnotmatch '\A[0-9a-f]{40}\z') { throw 'Set GO_WORK_SHA to the verified v1.9.0 release commit SHA' }
+    $expectedSha = [string]$env:GO_WORK_SHA
+    if ($expectedSha -cnotmatch '\A[0-9a-f]{40}\z') { throw 'Set GO_WORK_SHA to the verified v1.9.1 release commit SHA' }
     if (-not $env:LOCALAPPDATA) { throw 'LOCALAPPDATA is required' }
     $repo = "$env:LOCALAPPDATA\go-work"
-    git clone -c core.autocrlf=false --no-checkout --branch v1.9.0 --depth 1 https://github.com/AiTaste/go-work.git "$env:LOCALAPPDATA\go-work"
+    git clone -c core.autocrlf=false --no-checkout --branch v1.9.1 --depth 1 https://github.com/AiTaste/go-work.git "$env:LOCALAPPDATA\go-work"
     if ($LASTEXITCODE -ne 0) { throw 'Clone failed' }
-    $actualSha = git -C $repo rev-parse 'v1.9.0^{commit}'
+    $actualSha = git -C $repo rev-parse 'v1.9.1^{commit}'
     if ($LASTEXITCODE -ne 0 -or $actualSha -cne $expectedSha) { throw 'Release SHA mismatch' }
     git -C $repo -c core.autocrlf=false checkout --detach $expectedSha
     if ($LASTEXITCODE -ne 0) { throw 'Checkout failed' }
@@ -141,15 +141,15 @@ Invoke `/go-work` in any Git or SVN repository. On the very first run, `go-work`
 - **双模式自动适配**。Mode A 由只读总控通过 MCP 桥接服务派单，Mode B 使用原生多代理和隔离工作区。
   - **Mode A** 也适合只用一种工具的 Git 用户，可启用自己的桥接服务（Codex 配 `ai-codex` 或 Claude Code 配 `ai-claude`），获得篡改检测（`candidate_digest`）、自动越界检测（`allowed_paths`，复审拦截且 full-access 审批合入硬拒绝）、增量小修（`resume_worktree` + `since_snapshot`）和 `ai-bridge-watch` 实时看板。
   - **Mode B** 是零安装即用、SVN 仓库、没有无头 CLI 的 IDE 和重型原生宿主工具链的首选。
-- **一次配置、永久免重复提问**：首次运行用 2 个大白话问题把主力总控模型、施工模型、超时上限、默认调用预算和 SVN 隔离方式写入 `~/.config/go-work/config.json`（支持项目内 `local/go-work.json` 覆写）；Skill 本身严守供应链安全边界，绝不替用户下载外部代码或修改宿主 MCP 配置——如需跨工具协作，按上方命令在终端手动安装并校验 `v1.9.0` 提交 SHA、注册 MCP 与看板/等待命令，重启一次会话即可直接开工。
+- **一次配置、永久免重复提问**：首次运行用 2 个大白话问题把主力总控模型、施工模型、超时上限、默认调用预算和 SVN 隔离方式写入 `~/.config/go-work/config.json`（支持项目内 `local/go-work.json` 覆写）；Skill 本身严守供应链安全边界，绝不替用户下载外部代码或修改宿主 MCP 配置——如需跨工具协作，按上方命令在终端手动安装并校验 `v1.9.1` 提交 SHA、注册 MCP 与看板/等待命令，重启一次会话即可直接开工。
 - **4 项核心记录 + 可选的 Tier-R Hosts**。多轮项目把长期规则、构建测试命令和施工环境写入版本库中的 `AGENTS.md`。派单、审查结论和下一步留在本地 `local/master-handoff-YYYYMMDD.md` 或分主题的 `local/handoff-<topic>-YYYYMMDD.md`。跨轮里程碑必须用 `local/<phase>-criteria.json` 固定验收标准，证据失效时撤回通过状态，最终由人签收。
 - **回归矩阵**。每个仓库只复用一份 `docs/REGRESSION-MATRIX.md` 或被忽略的 `local/regression-matrix.md`，并在交接记录中注明路径。新建入库文件先征得用户确认，外部 PR 或尚未确认时默认用本地文件。一次性只读审计和直接小改无需建档。
 - **Tier-R Hosts**。仅远端、多机、压测或真机项目使用本地 `local/<phase>-hosts.md`，兼容已有的 `local/<phase>.md`。已保存的测试主机授权不能用于 `mcp-full`。
 - **Git 与大型 SVN 仓库通吃**：Git 用 `git worktree`；大型 SVN 仓库原生支持 **ZFS `zfs snapshot + clone`（毫秒级零盘耗）**、Btrfs 快照、macOS APFS `cp -c -R`、XFS `cp --reflink=always -a`、单副本互斥目录 + `svn changelist` 及稀疏检出。
 
-### v1.9.0 亮点
+### v1.9.1 亮点
 
-- **精简 `SKILL.md`**。主文档讲清核心判断，每项操作细节只在对应参考文档维护。直接编辑或派发宿主任务前，先读对应指南。
+- **旗舰级精简 `SKILL.md` 内核（~12 KB）**。进一步将 Auto-Gear 细则、Leader 探针上限、返工清理流程、Mode A 派单审查清单与 Block 3 指针模板等 5 块条件/重复内容彻底下沉至参考文档并绑定强制按需加载，完整保留安全红线、Block 1 纪律并兼容已有 `1.9.0` 桥接服务。
 - **4 项核心记录**。每个仓库共用一份回归矩阵，`perf:` 记录性能基线、目标和测试条件。验证期间矩阵保持不变。
 - **大仓库验证与交接**。每 2–3 个合入周期可运行一次 5 分钟内完成的 L2 跨模块冒烟测试。经过 3–4 个周期后，建议将未完成的任务交接到新会话。
 - **Auto-Gear**。普通低风险小改限 1–2 个文件、50 行。纯展示层机械同步可放宽至 8 个文件，净改动仍不超过 50 行，不能涉及逻辑或配置，信任、归属、空闲和锁检查照常执行。
@@ -175,7 +175,7 @@ Invoke `/go-work` in any Git or SVN repository. On the very first run, `go-work`
 - **收尾用你的语言**。审计明细留在本地交接记录。任务完成或 `/go-work retro` 验证通过后，只看简短总结。只剩里程碑签收时，在当前会话回复即可签收归档。只有未完成的里程碑必须换会话，或下一任总控要继续处理进行中或未合入的任务时，才会给出 5–10 行接力提示。首行 `/go-work` 自动加载工作流程。
 - **快速合入**。仅修改文档、`AGENTS.md` 或 `devtools/` 下的独立辅助脚本，且业务运行代码和已有测试套件均无改动时，只运行新增或修改脚本的 `--self-test`，并检查受影响的文档、链接和契约。
 
-上方安装命令已锁定并校验不可变 `v1.9.0` 发布提交 SHA `2e0bc377cb4f0f9907f6d339ce70de881fcd861e`，检出前核对失败会自动中止。
+运行上方安装命令前，请将环境变量 `GO_WORK_SHA` 设为独立核验过的 `v1.9.1` 发布提交 SHA（40 位小写十六进制）。校验失败会在检出前中止。
 
 ## License
 
