@@ -274,6 +274,61 @@ sys.exit(1)
                 self.assertEqual(run.call_args.args[4], prompt)
                 self.assertIn('OPENCODE_CONFIG_CONTENT', run.call_args.kwargs['extra_env'])
 
+    def test_extra_env_is_validated_before_cli_dispatch(self):
+        with mock.patch.dict(os.environ, AI_BRIDGE_ALLOW_FULL_ACCESS='1', PYTHONDONTWRITEBYTECODE='1'), \
+                mock.patch.object(runner, 'run_cli') as run:
+            for engine in ('codex', 'claude'):
+                self.assertNotIn('PYTHONDONTWRITEBYTECODE', runner.minimal_env(1, engine=engine))
+                for invoke, args in ((runner.run_engine, (engine,)), (getattr(runner, engine + '_exec'), ())):
+                    for extra in ([], 'bad', {1: 'x'}, {'OK': 1}, {'bad-name': 'x'}, {'LOWERcase': 'x'},
+                                  {'A' * 65: 'x'}, {'OK': 'x\0y'}, {'AI_BRIDGE_DEPTH': '0'},
+                                  {'AI_BRIDGE_PROGRESS_FILE': 'PRIVATE_VALUE'}, {'AI_BRIDGE_ALLOW_FULL_ACCESS': '1'}):
+                        with self.subTest(fn=invoke.__name__, engine=engine, extra=extra):
+                            with self.assertRaises(runner.BridgeError) as error:
+                                invoke(*args, 'fixture', str(self.root), 5, write=True, full_access=True, extra_env=extra)
+                            self.assertNotIn('PRIVATE_VALUE', str(error.exception))
+                    for extra in ({}, {'OK': 'value'}):
+                        with self.subTest(fn=invoke.__name__, engine=engine, extra=extra), \
+                                self.assertRaises(runner.BridgeError):
+                            invoke(*args, 'fixture', str(self.root), 5, write=True, extra_env=extra)
+            run.assert_not_called()
+
+    def test_windows_command_errors_are_categorized_and_private(self):
+        binary = r'C:\Work\cli.cmd'
+        prefix = 'codex Windows batch wrapper (.cmd/.bat) rejected an argument'
+        cases = (
+            (binary, 'PRIVATE_ARG\nline', '',
+             prefix + ' (control characters/newlines); use a native .exe for multiline prompts or special characters'),
+            (binary, 'PRIVATE_ARG&x', '', prefix + ' (shell metacharacters); use a native .exe'),
+            (binary, 'model="PRIVATE_ARG x"', '', prefix + ' (unsupported quoted or JSON argument); use a native .exe'),
+            (r'C:\Work\PRIVATE_PATH:cli.cmd', 'PRIVATE_ARG', '', 'codex configured Windows executable path is invalid'),
+            (binary, 'PRIVATE_ARG', 'PRIVATE_COMSPEC', 'invalid Windows COMSPEC configuration for batch wrapper'),
+        )
+        with mock.patch.object(pc, 'IS_WINDOWS', True), \
+                mock.patch.object(runner, 'cwd_path', return_value=r'C:\Work'), \
+                mock.patch.object(subprocess, 'Popen') as launch:
+            for path, arg, comspec, expected in cases:
+                with self.subTest(expected=expected), mock.patch.dict(os.environ, COMSPEC=comspec), \
+                        mock.patch.object(runner, 'resolve_binary', return_value=path):
+                    with self.assertRaises(runner.BridgeError) as error:
+                        runner.run_cli('codex', [arg], r'C:\Work', 5, stdin='PRIVATE_PROMPT')
+                    self.assertEqual(str(error.exception), expected)
+                    self.assertTrue(error.exception.__suppress_context__)
+            launch.assert_not_called()
+
+    def test_windows_batch_fallback_preserves_unrelated_errors(self):
+        with mock.patch.object(pc, 'IS_WINDOWS', True), \
+                mock.patch.object(runner, 'cwd_path', return_value=r'C:\Work'), \
+                mock.patch.object(runner, 'resolve_binary', return_value=r'C:\Work\cli.bat'), \
+                mock.patch.object(runner, '_execute', side_effect=[
+                    ValueError('Windows batch PRIVATE_ARG'), ValueError('unrelated')]):
+            with self.assertRaises(runner.BridgeError) as error:
+                runner.run_cli('codex', [], r'C:\Work', 5)
+            self.assertNotIn('PRIVATE_ARG', str(error.exception))
+            self.assertIn('native .exe', str(error.exception))
+            with self.assertRaisesRegex(ValueError, 'unrelated'):
+                runner.run_cli('codex', [], r'C:\Work', 5)
+
     def test_windows_deepseek_prompt_limit_and_batch_rejection(self):
         with mock.patch.object(pc, 'IS_WINDOWS', True), \
                 mock.patch.object(runner, 'resolve_binary', return_value=r'C:\Work\dsh.cmd') as resolve, \

@@ -1512,14 +1512,52 @@ class StageVerifyTests(_Fixture):
         self.assertFalse(row['tracked_tree_mutated'])
         self.assertEqual(row['pre_verify_head'], row['post_verify_head'])
 
-    def test_landing_reports_complete_host_receipt_without_altering_summary(self):
-        repo, _ = self.repo()
+    def landing_candidates(self, repo):
         rec = worktree.create(str(repo), 'main', 'ai-bridge/receipt-cand')
         self.addCleanup(worktree.cleanup, str(repo), rec['worktree_path'], rec['branch_name'])
         st = worktree.stats(rec)
-        cands = [{'worktree_path': rec['worktree_path'], 'branch_name': rec['branch_name'],
-                  'base_sha': rec['base_sha'], 'candidate_digest': st['candidate_digest'],
-                  'content_digest': st['content_digest']}]
+        return [{'worktree_path': rec['worktree_path'], 'branch_name': rec['branch_name'],
+                 'base_sha': rec['base_sha'], 'candidate_digest': st['candidate_digest'],
+                 'content_digest': st['content_digest']}]
+
+    def test_verify_and_landing_cli_environments(self):
+        repo, _ = self.repo()
+        candidates = self.landing_candidates(repo)
+        key = 'PYTHONDONTWRITEBYTECODE'
+        forwarded = {'SSH_AUTH_SOCK': 'fixture.sock', 'SSH_AGENT_PID': '123', 'OPERATOR_VAR': 'fixture'}
+
+        def execute(argv, *args, **kwargs):
+            if '-o' in argv:
+                Path(argv[argv.index('-o') + 1]).write_text('done')
+            return {'ok': True}, {'stdout': '{"result":"done"}', 'stderr': ''}
+
+        for engine in ('codex', 'claude'):
+            for kind, expected in (('verify', '1'), ('verify', '0'), ('landing', None)):
+                mode = 'verify' if kind == 'verify' else 'land'
+                host = dict(forwarded, AI_BRIDGE_FULL_ACCESS_PASS_ENV='OPERATOR_VAR')
+                if expected == '0':
+                    host.update(PYTHONDONTWRITEBYTECODE='0', AI_BRIDGE_FULL_ACCESS_PASS_ENV=key + ',OPERATOR_VAR')
+                with self.subTest(engine=engine, kind=kind, expected=expected), mock.patch.dict(os.environ, host):
+                    self.receipt(engine=engine, mode=mode, run_kind=kind, repo_path=str(repo),
+                                 worktree_path=str(repo), candidates=candidates if mode == 'land' else [])
+                    env = jobs.worker_env(engine, self.jid)
+                    if expected != '0':
+                        self.assertNotIn(key, env)
+                    with mock.patch.dict(os.environ, env, clear=True), \
+                            mock.patch.object(runner, 'resolve_binary', return_value=sys.executable), \
+                            mock.patch.object(runner, '_execute', side_effect=execute) as spawn, \
+                            mock.patch.object(jobs, 'cli_group_state', return_value='dead'):
+                        jobs.worker(self.jid, dict(mode=mode, repo_path=str(repo), prompt='fixture'), threading.Event())
+                    self.assertEqual(jobs.load(self.jid)['status'], 'done')
+                    spawn.assert_called_once()
+                    child = spawn.call_args.args[3]
+                    self.assertEqual(child.get(key), expected)
+                    for name in (*forwarded, 'AI_BRIDGE_PROGRESS_FILE', 'AI_BRIDGE_PAUSE_FILE'):
+                        self.assertEqual(child[name], env[name])
+
+    def test_landing_reports_complete_host_receipt_without_altering_summary(self):
+        repo, _ = self.repo()
+        cands = self.landing_candidates(repo)
         self.receipt(repo_path=str(repo), worktree_path=str(repo), branch_name='main',
                      mode='land', run_kind='landing', candidates=cands)
         summary = '\n'.join(field + ': value' for field in server.RECEIPT_FIELDS)
