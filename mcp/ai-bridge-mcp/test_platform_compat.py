@@ -20,6 +20,7 @@ import platform_compat as pc
 _BATCH_FLAGS = ['-c', 'model_reasoning_effort="high"', r'C:\Program Files (x86)\demo',
                 '--settings', '{"permissions":{"deny":["mcp(*)"]}}',
                 '--settings', '{"disableAllHooks":true,"sandbox":{"enabled":true}}']
+_BATCH_MODELS = ('model="openai/gpt-6.1-sol"', 'model="provider/model:latest#high"')
 
 
 class NativeFiles(unittest.TestCase):
@@ -460,7 +461,7 @@ time.sleep(20)
     @unittest.skipUnless(pc.IS_WINDOWS, 'native Windows batch forwarding')
     def test_cmd_forwarding(self):
         import json
-        flags = [*_BATCH_FLAGS, 'contains spaces', 'end\\']
+        flags = [*_BATCH_FLAGS, *_BATCH_MODELS, 'contains spaces', 'end\\']
         for ext in ('.cmd', '.bat'):
             with self.subTest(ext=ext), tempfile.TemporaryDirectory() as tmp:
                 batch = Path(tmp) / ('test wrapper' + ext)
@@ -634,6 +635,20 @@ class WindowsLogic(unittest.TestCase):
                              r'"-c" model_reasoning_effort=\"high\" "C:\Program Files (x86)\demo" '
                              r'"--settings" {\"permissions\":{\"deny\":[\"mcp(*)\"]}} '
                              r'"--settings" {\"disableAllHooks\":true,\"sandbox\":{\"enabled\":true}}"')
+
+    def test_batch_model_tokens(self):
+        for ext in ('.cmd', '.bat'):
+            binary = r'C:\Work\cli' + ext
+            with self.subTest(ext=ext):
+                command, _ = pc.prepare_windows_command([binary, *_BATCH_FLAGS, *_BATCH_MODELS], {})
+                self.assertTrue(command.endswith(r'model=\"openai/gpt-6.1-sol\" model=\"provider/model:latest#high\""'))
+            for value in ('../escape', 'a..b', 'a//b', '', '-bad', 'a b', 'a(b)'):
+                with self.subTest(ext=ext, value=value), self.assertRaisesRegex(
+                        ValueError, 'unsupported quoted or JSON argument'):
+                    pc.prepare_windows_command([binary, f'model="{value}"'], {})
+            for value in ('a&whoami', 'a%TEMP%'):
+                with self.subTest(ext=ext, value=value), self.assertRaisesRegex(ValueError, 'shell metacharacters'):
+                    pc.prepare_windows_command([binary, f'model="{value}"'], {})
 
     def test_batch_rejections(self):
         for ext in ('.CMD', '.bat'):

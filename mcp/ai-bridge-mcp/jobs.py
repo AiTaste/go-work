@@ -3628,6 +3628,7 @@ def land_worker(job_id, payload, stop):
                     result = runner.run_engine(
                         engine, payload['prompt'], repo, rem,
                         model=data.get('model'), effort=data['reasoning_effort'], write=True, full_access=True,
+                        extra_env={'PYTHONDONTWRITEBYTECODE': '1'} if verify else None,
                         cancel=stop, progress=Progress(emit, lambda **fields: update(job_id, **fields))
                         if engine == 'codex' else None, on_spawn=record_cli_pid, **_job_options(job_id))
                     result['summary'] = result.pop('answer', '')

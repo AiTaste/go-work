@@ -867,7 +867,9 @@ def _resolve_windows(binary, source):
 
 def _batch_literal_quotes_allowed(arg):
     if not (arg.startswith('{') and arg.endswith('}')):
-        return re.fullmatch(r'[a-zA-Z_][\w.-]*="[a-zA-Z0-9_.-]+"', arg, re.ASCII) is not None
+        # /, : and # are literal inside the value, after the key and opening quote.
+        return ('..' not in arg and '//' not in arg and
+                re.fullmatch(r'[a-zA-Z_][\w.-]*="[a-zA-Z0-9][a-zA-Z0-9._/:#-]*"', arg, re.ASCII) is not None)
     # With no escaped quotes/backslashes, cmd sees the same string boundaries as
     # JSON. Valid JSON confines parentheses to strings. Exclude keys as well.
     if re.search(r'\s|\\["\\]|"[^"()]*[()][^"]*":', arg):
@@ -901,10 +903,10 @@ def prepare_windows_command(argv: list[str], env: dict | None = None) -> tuple[l
         if any(c in arg for c in '\0\r\n'):
             raise ValueError('control characters not allowed for Windows batch wrapper')
         if re.search(r'[%!&|<>^\x00-\x1f]', arg):
-            raise ValueError('unsafe Windows batch argument')
+            raise ValueError('unsafe Windows batch argument (shell metacharacters)')
         if '"' in arg or (arg.startswith('{') and arg.endswith('}')):
             if not index or not _batch_literal_quotes_allowed(arg):
-                raise ValueError('unsafe Windows batch argument')
+                raise ValueError('unsafe Windows batch argument (unsupported quoted or JSON argument)')
             words.append(arg.replace('"', '\\"'))
             continue
         # Double trailing backslashes before the closing CRT quote.

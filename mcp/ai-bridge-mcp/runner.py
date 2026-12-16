@@ -101,6 +101,22 @@ def full_access_env_extra():
     return {name: os.environ[name] for name in names if name in os.environ}
 
 
+def _validated_extra_env(extra_env, full_access):
+    """Validate internal defaults before adding trusted operator and job variables."""
+    if extra_env is None:
+        return None
+    if not full_access:
+        raise BridgeError('extra_env requires full access')
+    if not isinstance(extra_env, dict):
+        raise BridgeError('extra_env must be a dictionary')
+    defaults = dict(extra_env)
+    for key, value in defaults.items():
+        if (not isinstance(key, str) or not ENV_NAME.fullmatch(key) or key.startswith('AI_BRIDGE_')
+                or not isinstance(value, str) or '\0' in value):
+            raise BridgeError('invalid extra_env entry')
+    return defaults
+
+
 def require_full_access(engine, write=True):
     if not full_access_enabled():
         raise BridgeError('full-access landing is disabled; the machine owner must set '
@@ -649,6 +665,24 @@ def _spawn_kwargs(on_spawn, job_name):
     return kw
 
 
+def _windows_command_error(engine, message):
+    """Return only static diagnostics, never the failing command or path."""
+    if 'invalid Windows executable path' in message:
+        return f'{engine} configured Windows executable path is invalid'
+    if 'invalid COMSPEC' in message:
+        return 'invalid Windows COMSPEC configuration for batch wrapper'
+    if 'Windows batch' not in message:
+        return None
+    prefix = f'{engine} Windows batch wrapper (.cmd/.bat) rejected an argument'
+    if 'shell metacharacters' in message:
+        return prefix + ' (shell metacharacters); use a native .exe'
+    if 'unsupported quoted or JSON argument' in message:
+        return prefix + ' (unsupported quoted or JSON argument); use a native .exe'
+    if 'control characters' in message:
+        prefix += ' (control characters/newlines)'
+    return prefix + '; use a native .exe for multiline prompts or special characters'
+
+
 def run_cli(engine, args, cwd, timeout, stdin='', cancel=None, progress=None, extra_env=None,
             on_spawn=None, job_name=None, *, stdin_text=None):
     current_depth = depth()
@@ -664,10 +698,10 @@ def run_cli(engine, args, cwd, timeout, stdin='', cancel=None, progress=None, ex
     try:
         result, output = _execute([binary] + args, cwd, timeout, env, stdin, cancel, **kw)
     except ValueError as exc:
-        if not pc.IS_WINDOWS or 'Windows batch' not in str(exc):
+        message = _windows_command_error(engine, str(exc)) if pc.IS_WINDOWS else None
+        if message is None:
             raise
-        raise BridgeError(engine + ' Windows batch wrapper (.cmd/.bat) rejected an argument; '
-                          'use a native .exe for multiline prompts or special characters') from None
+        raise BridgeError(message) from None
     result['log_path'] = metadata(engine, dict(result, engine=engine,
         stdout_bytes=len(output['stdout'].encode()), stderr_bytes=len(output['stderr'].encode())))
     return result, output
@@ -2122,10 +2156,11 @@ def _stdout_has_terminal_failure(raw, prompt=None, *, prompt_seqs=None, allow_un
 
 
 def codex_exec(prompt, cwd, timeout, model=None, reasoning_effort=None, write=False,
-               cancel=None, progress=None, on_spawn=None, full_access=False, job_name=None):
+               cancel=None, progress=None, on_spawn=None, full_access=False, job_name=None, extra_env=None):
     depth()
     if full_access:
         require_full_access('codex', write)
+    extra_env = _validated_extra_env(extra_env, full_access)
     model, effort = selection('codex', model, reasoning_effort)
     prompt_seqs = _prompt_token_sequences(prompt)
     observer = (_SandboxObserver(progress, check_sandbox=not full_access, prompt_seqs=prompt_seqs)
@@ -2154,7 +2189,7 @@ def codex_exec(prompt, cwd, timeout, model=None, reasoning_effort=None, write=Fa
         if progress is not None:
             kw['progress'] = observer if observer is not None else progress
         if full_access:
-            kw['extra_env'] = full_access_env_extra()
+            kw['extra_env'] = {**(extra_env or {}), **full_access_env_extra()}
         result, output = run_cli('codex', args, cwd, timeout, prompt, cancel, **kw)
         with open(output_path, 'rb') as f:
             answer = f.read(MAX_OUTPUT + 1)
@@ -2297,11 +2332,12 @@ def agy_exec(prompt, cwd, timeout, model=None, effort=None, write=False, cancel=
 
 
 def claude_exec(prompt, cwd, timeout, model=None, effort=None, write=False, cancel=None, on_spawn=None,
-                full_access=False, job_name=None):
+                full_access=False, job_name=None, extra_env=None):
     """Run Claude Code with inherited MCPs, hooks, plugins, and user settings sealed off."""
     depth()
     if full_access:
         require_full_access('claude', write)
+    extra_env = _validated_extra_env(extra_env, full_access)
     model, effort = selection('claude', model, effort)
     args = ['-p', '--output-format', 'json', '--no-session-persistence',
             '--strict-mcp-config', '--disable-slash-commands',
@@ -2329,7 +2365,7 @@ def claude_exec(prompt, cwd, timeout, model=None, effort=None, write=False, canc
             args += ['--add-dir', str(pdir)]
     kw = _spawn_kwargs(on_spawn, job_name)
     if full_access:
-        kw['extra_env'] = full_access_env_extra()
+        kw['extra_env'] = {**(extra_env or {}), **full_access_env_extra()}
     result, output = _run_with_settings('claude', args, cwd, timeout, stdin=prompt, cancel=cancel, **kw)
     result.update(model=model, effort=effort)
     try:
@@ -2501,7 +2537,7 @@ def deepseek_exec(prompt, cwd, timeout, model=None, effort=None, write=False, ca
 
 
 def run_engine(engine, prompt, cwd, timeout, model=None, effort=None, write=False,
-               cancel=None, progress=None, on_spawn=None, full_access=False, job_name=None):
+               cancel=None, progress=None, on_spawn=None, full_access=False, job_name=None, extra_env=None):
     if engine not in ENGINES:
         raise BridgeError('unknown engine')
     if full_access:
@@ -2509,6 +2545,8 @@ def run_engine(engine, prompt, cwd, timeout, model=None, effort=None, write=Fals
     kw = dict(model=model, write=write, cancel=cancel, **_spawn_kwargs(on_spawn, job_name))
     if full_access:
         kw['full_access'] = True
+    if extra_env is not None:
+        kw['extra_env'] = _validated_extra_env(extra_env, full_access)
     if engine == 'codex':
         if progress:
             kw['progress'] = progress
