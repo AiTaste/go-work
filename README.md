@@ -14,8 +14,9 @@
      - **Mode A** also lets single-tool Git users enable their own bridge (Codex with `ai-codex` or Claude Code with `ai-claude`) for tamper detection (`candidate_digest`), automatic scope-violation detection (`allowed_paths`, blocking review and rejecting full-access approval/landing), incremental micro-rework (`resume_worktree` + `since_snapshot`) and the `ai-bridge-watch` live dashboard.
      - **Mode B** is the first choice for zero-install use, SVN repositories, IDEs without a headless CLI and heavy native host toolchains.
    - **Ask-once local config (`~/.config/go-work/config.json`)**: saves your preferred Leader/Worker models, timeout, default call cap, MCP bridge, and SVN strategy once—never asks again on future rounds (with optional per-project `local/go-work.json` override).
-   - **[3 Core Ledgers + 3 Optional Plugins](skills/go-work/references/handoff-and-tables.md)**. Track durable rules and Worker Environment in `AGENTS.md`. Keep dispatches, reviews and next priorities in the ignored `local/master-handoff-YYYYMMDD.md` or `local/handoff-<topic>-YYYYMMDD.md`. Multi-round milestones require ignored `local/<phase>-criteria.json` with immutable criteria, fresh evidence and human sign-off.
-   - **Reuse existing files in place**. Plugin A syncs `docs/CURRENT-STATUS.md` and `docs/TODO.md` only where present or requested. Plugin B uses `local/<phase>-hosts.md` or legacy `local/<phase>.md` for Tier-R topology and user-approved test hosts only. Plugin C tracks `docs/REGRESSION-MATRIX.md` on demand. Ordinary projects can close out locally without creating extra docs.
+   - **[4 Core Ledgers + Optional Tier-R Hosts](skills/go-work/references/handoff-and-tables.md)**. Track durable rules and Worker Environment in `AGENTS.md`. Keep dispatches, reviews and next priorities in the ignored `local/master-handoff-YYYYMMDD.md` or `local/handoff-<topic>-YYYYMMDD.md`. Multi-round milestones require ignored `local/<phase>-criteria.json` with immutable criteria, fresh evidence and human sign-off.
+   - **Regression Matrix**. Reuse one file per repo, either tracked `docs/REGRESSION-MATRIX.md` or ignored `local/regression-matrix.md`. Confirm tracked creation first. Default to local for external PRs or pending confirmation. Record the path in the handoff. One-off audits and direct edits create no ledgers.
+   - **Tier-R Hosts**. Only remote, multi-host, load or device projects need ignored `local/<phase>-hosts.md` or legacy `local/<phase>.md`. Saved test-host permissions never authorize `mcp-full` actions.
    - **Git & Large SVN Ready**: `git worktree` for Git; **ZFS `zfs snapshot` + `zfs clone`**, Btrfs subvolume snapshots, macOS APFS `cp -c -R`, XFS `cp --reflink=always -a`, single-WC + `svn changelist`, or sparse checkout for large SVN monorepos.
    - **Strict Engineering Governance**: built-in task decomposition, cumulative session call cap (asked once per session with Direct-Edit and AFK exceptions; cap, never a quota to burn), full-surface review (committed + staged + unstaged + untracked), Leader primary + risk-triggered independent second review (P0/P1 gate, default 1 rework loop with a narrow second rework only for unresolved security/data-loss P0), human milestone sign-off and periodic `/go-work retro` reminders.
 
@@ -23,13 +24,21 @@
 
 ---
 
-## v1.8.0 Highlights
+## v1.9.0 Highlights
+
+- **A shorter `SKILL.md`** spells out core decisions and points to one authoritative reference for each detailed procedure. Read the applicable guide before a direct edit or Host dispatch.
+- **4 Core Ledgers + Optional Tier-R Hosts**. Multi-round projects share one Regression Matrix per repo. Record `perf:` baselines with targets and test conditions. Verification leaves the matrix unchanged.
+- **Large repos** can run L2 cross-module smoke in ≤5 minutes every 2–3 landing cycles. After 3–4 cycles, consider a fresh session for unfinished work before context fills up.
+- **Auto-Gear** keeps ordinary low-risk edits to 1–2 files and ≤50 lines. Mechanical presentation-only changes may touch up to 8 files and ≤50 net changed lines with no logic or configuration changes. All trust, ownership, idle and lock checks still apply.
+- **Open milestones**. If a new goal arrives while sign-off is pending, sign off and archive here or keep the milestone open and start a separate topic.
+- **Windows**. Unbind ignored NTFS junctions before native worktree removal. Rejected `.cmd` arguments, executable paths and `COMSPEC` settings get separate diagnostics without exposing values.
+- **Python verification**. `run_kind=verify` defaults to `PYTHONDONTWRITEBYTECODE=1` to avoid bytecode drift.
+
+### Workflow and platform notes
 
 - **Mode B native Auto-Gear** — For small edits in a native Git main checkout, `native_idle` requires confirmed exclusive use and public Git checks both before and under the landing lock. It never reads private MCP state.
 - **Step 2 conditional Design Brief** — Freeze risky decisions before dispatch. Each affected Worker gets contracts, invariants and acceptance criteria inline, pauses conflicting work and reports evidence to the Leader.
 - **Step 4.5b requirements-first verification** — For critical UI and user flows, a fresh verifier derives scenarios from the user goal and a blind `{id, criterion}` view before seeing prior results. Existing verify permissions and the 16-field receipt still apply.
-- **Plan-1 Skill slimming** — A shorter `SKILL.md` points to detailed references and keeps Step 5 closeout guardrails intact.
-
 - **Windows Codex read-only sandbox & operator external worktree roots** — All non-`full_access` Windows Codex runs (`read-only` ask/review as well as `workspace-write`) now pass `-c windows.sandbox="unelevated"` so `--ignore-user-config` never silently blocks read-only shell commands while OS write restrictions stay enforced. Operators can also configure a dedicated external `AI_BRIDGE_WORKTREE_ROOT` outside `%LOCALAPPDATA%`/`%TEMP%` (validated for absolute path, no user symlinks/reparse points, non-repo boundaries, and no shared/system/temp roots; permissions/ACLs on the dedicated root are tightened to user-private) while keeping tool-level `worktree_root` arguments strictly confined.
 
 - **Native Windows without WSL2** — The bridge uses only the Python 3.9+ standard library and calls Win32 through `ctypes`. `LockFileEx` supports shared, exclusive and nonblocking locks (SH/EX/NB). Job Objects manage CLI trees, `GetProcessTimes` guards against PID reuse, and Toolhelp32 checks process names.
@@ -64,15 +73,15 @@
 
 ### 2. (Optional) Enable Cross-Model Pairing with `ai-bridge-mcp` + Live Dashboard
 
-`npx skills add` installs only the Skill. To pair Antigravity with Codex, run the block for your platform below, which verifies the pinned immutable `v1.8.0` release commit SHA (`5e98b4c5e227f77b599386734f0c15c619f71d12`) before checkout, registers `ai-codex`, and sets up the dashboard and wait commands.
+`npx skills add` installs only the Skill. Set `GO_WORK_SHA` in your shell environment to the independently verified 40-character lowercase release commit SHA. To pair Antigravity with Codex, run the block for your platform below, which verifies the `v1.9.0` release commit against `GO_WORK_SHA` before checkout, registers `ai-codex`, and sets up the dashboard and wait commands.
 
 **macOS and Linux (POSIX)** — Put `~/.local/bin` on `PATH` and restart your AI session once after installation.
 
 ```bash
 ( set -euo pipefail
-  EXPECTED_SHA="5e98b4c5e227f77b599386734f0c15c619f71d12"
-  git clone --no-checkout --branch v1.8.0 --depth 1 https://github.com/AiTaste/go-work.git "$HOME/.local/share/go-work"
-  test "$(git -C "$HOME/.local/share/go-work" rev-parse 'v1.8.0^{commit}')" = "$EXPECTED_SHA"
+  EXPECTED_SHA="${GO_WORK_SHA:?Set GO_WORK_SHA to the verified v1.9.0 release commit SHA}"
+  git clone --no-checkout --branch v1.9.0 --depth 1 https://github.com/AiTaste/go-work.git "$HOME/.local/share/go-work"
+  test "$(git -C "$HOME/.local/share/go-work" rev-parse 'v1.9.0^{commit}')" = "$EXPECTED_SHA"
   git -C "$HOME/.local/share/go-work" checkout --detach "$EXPECTED_SHA"
   agy mcp add ai-codex -- python3 "$HOME/.local/share/go-work/mcp/ai-bridge-mcp/server.py" --mode codex
   mkdir -p "$HOME/.local/bin"
@@ -87,13 +96,13 @@
 ```powershell
 & {
     $ErrorActionPreference = 'Stop'
-    $expectedSha = '5e98b4c5e227f77b599386734f0c15c619f71d12'
-    if ($expectedSha -cnotmatch '\A[0-9a-f]{40}\z') { throw 'Set GO_WORK_SHA to the verified v1.8.0 release commit SHA' }
+    $expectedSha = [string]$env:GO_WORK_SHA
+    if ($expectedSha -cnotmatch '\A[0-9a-f]{40}\z') { throw 'Set GO_WORK_SHA to the verified v1.9.0 release commit SHA' }
     if (-not $env:LOCALAPPDATA) { throw 'LOCALAPPDATA is required' }
     $repo = "$env:LOCALAPPDATA\go-work"
-    git clone -c core.autocrlf=false --no-checkout --branch v1.8.0 --depth 1 https://github.com/AiTaste/go-work.git "$env:LOCALAPPDATA\go-work"
+    git clone -c core.autocrlf=false --no-checkout --branch v1.9.0 --depth 1 https://github.com/AiTaste/go-work.git "$env:LOCALAPPDATA\go-work"
     if ($LASTEXITCODE -ne 0) { throw 'Clone failed' }
-    $actualSha = git -C $repo rev-parse 'v1.8.0^{commit}'
+    $actualSha = git -C $repo rev-parse 'v1.9.0^{commit}'
     if ($LASTEXITCODE -ne 0 -or $actualSha -cne $expectedSha) { throw 'Release SHA mismatch' }
     git -C $repo -c core.autocrlf=false checkout --detach $expectedSha
     if ($LASTEXITCODE -ne 0) { throw 'Checkout failed' }
@@ -117,6 +126,8 @@ Add `"$env:LOCALAPPDATA\go-work\bin"` to your user `PATH` and restart your AI se
 
 See [`mcp/ai-bridge-mcp/README.md`](mcp/ai-bridge-mcp/README.md) for all 5 engines, `AI_BRIDGE_CODEX_WRITE_NETWORK=1` (permits outbound traffic as well as loopback tests), and security boundaries.
 
+For Mode A, follow the [bridge checklist](mcp/ai-bridge-mcp/README.md#exposed-tools-per-enabled-engine-e). Check `serverInfo.version >= 1.9.0` when exposed. Require all 9 tools (`<engine>_ask`, `<engine>_task_start`, `<engine>_task_status`, `<engine>_task_cancel`, `<engine>_review`, `<engine>_review_start`, `candidate_inspect`, `worktree_cleanup` and `workspace_status`) and confirm `worktree_cleanup.merged_only`, `workspace_status` and `<engine>_task_start.allow_extra_rework` in the schemas.
+
 ### 3. Start Your First Session
 
 Invoke `/go-work` in any Git or SVN repository. On the very first run, `go-work` creates `~/.config/go-work/config.json` with your chosen models/tools so every future session boots straight into execution.
@@ -130,18 +141,27 @@ Invoke `/go-work` in any Git or SVN repository. On the very first run, `go-work`
 - **双模式自动适配**。Mode A 由只读总控通过 MCP 桥接服务派单，Mode B 使用原生多代理和隔离工作区。
   - **Mode A** 也适合只用一种工具的 Git 用户，可启用自己的桥接服务（Codex 配 `ai-codex` 或 Claude Code 配 `ai-claude`），获得篡改检测（`candidate_digest`）、自动越界检测（`allowed_paths`，复审拦截且 full-access 审批合入硬拒绝）、增量小修（`resume_worktree` + `since_snapshot`）和 `ai-bridge-watch` 实时看板。
   - **Mode B** 是零安装即用、SVN 仓库、没有无头 CLI 的 IDE 和重型原生宿主工具链的首选。
-- **一次配置、永久免重复提问**：首次运行用 2 个大白话问题把主力总控模型、施工模型、超时上限、默认调用预算和 SVN 隔离方式写入 `~/.config/go-work/config.json`（支持项目内 `local/go-work.json` 覆写）；Skill 本身严守供应链安全边界，绝不替用户下载外部代码或修改宿主 MCP 配置——如需跨工具协作，按上方命令在终端手动安装并校验 `v1.8.0` 提交 SHA、注册 MCP 与看板/等待命令，重启一次会话即可直接开工。
-- **3 项核心记录 + 3 个可选插件**。多轮项目把长期规则、构建测试命令和施工环境写入版本库中的 `AGENTS.md`。派单、审查结论和下一步留在本地 `local/master-handoff-YYYYMMDD.md` 或分主题的 `local/handoff-<topic>-YYYYMMDD.md`。跨轮里程碑必须用 `local/<phase>-criteria.json` 固定验收标准，证据失效时撤回通过状态，最终由人签收。
-- **原文件直接复用**。插件 A 只同步已有或用户明确要求的 `docs/CURRENT-STATUS.md`、`docs/TODO.md`。插件 B 仅供远端、多机、压测或真机项目使用，节点信息和用户批准的测试主机名单放在 `local/<phase>-hosts.md`，兼容已有的 `local/<phase>.md`。插件 C 按需启用入库的 `docs/REGRESSION-MATRIX.md`。普通项目只更新本地交接记录和适用的验收文件，无需创建空文档。
+- **一次配置、永久免重复提问**：首次运行用 2 个大白话问题把主力总控模型、施工模型、超时上限、默认调用预算和 SVN 隔离方式写入 `~/.config/go-work/config.json`（支持项目内 `local/go-work.json` 覆写）；Skill 本身严守供应链安全边界，绝不替用户下载外部代码或修改宿主 MCP 配置——如需跨工具协作，按上方命令在终端手动安装并校验 `v1.9.0` 提交 SHA、注册 MCP 与看板/等待命令，重启一次会话即可直接开工。
+- **4 项核心记录 + 可选的 Tier-R Hosts**。多轮项目把长期规则、构建测试命令和施工环境写入版本库中的 `AGENTS.md`。派单、审查结论和下一步留在本地 `local/master-handoff-YYYYMMDD.md` 或分主题的 `local/handoff-<topic>-YYYYMMDD.md`。跨轮里程碑必须用 `local/<phase>-criteria.json` 固定验收标准，证据失效时撤回通过状态，最终由人签收。
+- **回归矩阵**。每个仓库只复用一份 `docs/REGRESSION-MATRIX.md` 或被忽略的 `local/regression-matrix.md`，并在交接记录中注明路径。新建入库文件先征得用户确认，外部 PR 或尚未确认时默认用本地文件。一次性只读审计和直接小改无需建档。
+- **Tier-R Hosts**。仅远端、多机、压测或真机项目使用本地 `local/<phase>-hosts.md`，兼容已有的 `local/<phase>.md`。已保存的测试主机授权不能用于 `mcp-full`。
 - **Git 与大型 SVN 仓库通吃**：Git 用 `git worktree`；大型 SVN 仓库原生支持 **ZFS `zfs snapshot + clone`（毫秒级零盘耗）**、Btrfs 快照、macOS APFS `cp -c -R`、XFS `cp --reflink=always -a`、单副本互斥目录 + `svn changelist` 及稀疏检出。
 
-### v1.8.0 亮点
+### v1.9.0 亮点
+
+- **精简 `SKILL.md`**。主文档讲清核心判断，每项操作细节只在对应参考文档维护。直接编辑或派发宿主任务前，先读对应指南。
+- **4 项核心记录**。每个仓库共用一份回归矩阵，`perf:` 记录性能基线、目标和测试条件。验证期间矩阵保持不变。
+- **大仓库验证与交接**。每 2–3 个合入周期可运行一次 5 分钟内完成的 L2 跨模块冒烟测试。经过 3–4 个周期后，建议将未完成的任务交接到新会话。
+- **Auto-Gear**。普通低风险小改限 1–2 个文件、50 行。纯展示层机械同步可放宽至 8 个文件，净改动仍不超过 50 行，不能涉及逻辑或配置，信任、归属、空闲和锁检查照常执行。
+- **待签收的里程碑**。同一会话收到新目标时，可立即签收归档，也可保留原里程碑并分主题跟进。
+- **Windows**。清理原生工作树前先解绑被忽略的 NTFS 联接点。`.cmd` 参数、可执行文件路径和 `COMSPEC` 错误分类提示，不泄露原值。
+- **Python 验证**。`run_kind=verify` 默认设置 `PYTHONDONTWRITEBYTECODE=1`，避免产生字节码文件。
+
+### 工作流程与平台说明
 
 - **Mode B 原生 Auto-Gear**。在 Git 主工作区做小改动前，`native_idle` 要求先确认独占使用，并在获取落地锁前和持锁后两次检查 Git 公开信息，全程不读取 MCP 私有状态。
 - **Step 2 按风险启用设计简报（Design Brief）**。派单前冻结关键决策，把相关契约、不变量和验收标准直接写进每份 Worker 任务说明。遇到冲突时暂停受影响的工作，向 Leader 提交证据。
 - **Step 4.5b 需求优先验收**。关键界面和用户流程优先采用全新上下文盲评。验证者先根据用户目标和仅含 `{id, criterion}` 的视图确定场景，再查看已有结论。沿用现有 verify 权限和 16 字段回执。
-- **Plan-1 精简 Skill**。`SKILL.md` 将细节移至参考文档，完整保留 Step 5 收尾规则。
-
 - **Windows 只读 Codex 沙箱与外部操作者工作树根目录**。Windows 上所有非 `full_access` 的 Codex 调用（含只读 `ask` / `review` 与 `workspace-write`）统一透传 `-c windows.sandbox="unelevated"`，解决 `--ignore-user-config` 下只读命令被策略拦截的问题同时保持 OS 写拒绝；同时支持在注册桥接时设置受检外部 `AI_BRIDGE_WORKTREE_ROOT`（置于 `%LOCALAPPDATA%`/`%TEMP%` 之外，严控绝对路径、重解析点、非 Git 仓与用户私有归属），避免未忽略 `local/` 的仓库回退到 `%TEMP%` 撞上 Codex 沙箱写限。
 
 - **原生支持 Windows，无需 WSL2**。桥接服务只用 Python 3.9+ 标准库，通过 `ctypes` 调用 Win32。`LockFileEx` 提供共享、独占和非阻塞锁，Job Objects 管理进程树，`GetProcessTimes` 防止 PID 复用误判，Toolhelp32 核对进程名。
@@ -155,7 +175,7 @@ Invoke `/go-work` in any Git or SVN repository. On the very first run, `go-work`
 - **收尾用你的语言**。审计明细留在本地交接记录。任务完成或 `/go-work retro` 验证通过后，只看简短总结。只剩里程碑签收时，在当前会话回复即可签收归档。只有未完成的里程碑必须换会话，或下一任总控要继续处理进行中或未合入的任务时，才会给出 5–10 行接力提示。首行 `/go-work` 自动加载工作流程。
 - **快速合入**。仅修改文档、`AGENTS.md` 或 `devtools/` 下的独立辅助脚本，且业务运行代码和已有测试套件均无改动时，只运行新增或修改脚本的 `--self-test`，并检查受影响的文档、链接和契约。
 
-上方安装命令已锁定并校验不可变 `v1.8.0` 发布提交 SHA `5e98b4c5e227f77b599386734f0c15c619f71d12`，检出前核对失败会自动中止。
+运行上方安装命令前，请将环境变量 `GO_WORK_SHA` 设为独立核验过的 `v1.9.0` 发布提交 SHA（40 位小写十六进制）。校验失败会在检出前中止。
 
 ## License
 

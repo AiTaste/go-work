@@ -1,13 +1,30 @@
 # Handoff, Milestone Criteria & Step 5 Closeout
 
-## 1. 3 Core Ledgers + 3 Optional Plugins
+## 1. 4 Core Ledgers + Optional Tier-R Hosts
 
 ### Core ledgers for every multi-round repo
 
 1. **`AGENTS.md`** is fixed and VCS-tracked. Keep durable repo rules, canonical build/test commands, safety redlines and `Worker Environment` here.
-2. **Cross-session handoff** is VCS-ignored. Use `local/master-handoff-YYYYMMDD.md` for a single topic or `local/handoff-<topic>-YYYYMMDD.md` per topic. Checkpoint each dispatch with `job_id`, branch, workspace, `base_sha`, `allowed_paths` and dependencies. Append the summary, review verdicts, `candidate_digest` and `content_digest` on settlement.
-   - Record `round_metrics`, `rounds_since_retro`, `last_retro_summary`, `last_regress_ref` and `rounds_since_regress` (when C is active), active plugin paths, the current milestone and next priorities.
+2. **Cross-session handoff** is VCS-ignored. Use `local/master-handoff-YYYYMMDD.md` for a single topic or `local/handoff-<topic>-YYYYMMDD.md` per topic. Keep the baseline and audit trail here. Checkpoint each dispatch with `job_id`, branch, workspace, `base_sha`, `allowed_paths` and dependencies. Append the summary, review verdicts, `candidate_digest` and `content_digest` on settlement.
+   - Record `round_metrics`, `rounds_since_retro`, `last_retro_summary`, `last_regress_ref` and `rounds_since_regress` along with the active matrix path, any Tier-R Hosts path, the current milestone and next priorities.
 3. **`local/<phase>-criteria.json`** is VCS-ignored and required for multi-round milestones. Agree on immutable acceptance criteria at kickoff, bind evidence to each result and require human final sign-off.
+4. **Regression Matrix** is active by default for multi-round repos. One-off read-only audits and the Direct-Edit Fast Lane create zero ledgers.
+
+### Regression Matrix placement
+
+Keep exactly one active file per repo. Never use both placements or split by topic, phase or session. Record the active matrix path in the handoff.
+
+- Reuse `docs/REGRESSION-MATRIX.md` in place if present. Never create a local copy. If both already exist, only the tracked file is active. Leave the local file untouched and flag the duplicate in the handoff.
+- Otherwise reuse `local/regression-matrix.md` in place if present. Before any local write, pass the cold-start anti-leak gate below.
+- If neither exists, recommend tracked `docs/REGRESSION-MATRIX.md` for owned long-lived repos and ask for confirmation before creating it, just as for a missing `AGENTS.md`. Default to VCS-ignored `local/regression-matrix.md` for external PRs, to avoid Git history changes or while confirmation is absent.
+- For concurrent initialization when neither placement is known to exist, acquire `<canonical-file-slug>.lock` for both paths in order, first `docs/REGRESSION-MATRIX.md`, then `local/regression-matrix.md`. Recheck both paths under both locks before creating either file. Reuse any existing matrix and never create a second file. If both paths are still absent, create only the chosen matrix while holding both locks. Release in reverse order.
+- For routine edits by concurrent sessions, lock the active path with `<canonical-file-slug>.lock` per [vcs-and-mode-b.md](./vcs-and-mode-b.md) §3. Re-read under lock, update only relevant rows and preserve other rows byte-for-byte. Follow [regress.md](./regress.md) for minimal coverage, maintenance and verification.
+
+### Optional Tier-R Hosts
+
+Enable only for Tier-R remote, multi-host, load or physical-device projects. Reuse legacy `local/<phase>.md` in place or use `local/<phase>-hosts.md`. Keep topology, non-secret connection commands, node redlines and the user-approved test-host allowlist VCS-ignored. Permissions are never self-granted. Never infer authorization from connection commands.
+
+Saved allowances cover only authorized native operations, bounded Leader probes and AFK reversible resets on listed hosts. They never authorize `mcp-full` `authorized_actions`, which require explicit user authorization this turn. See [host-remote.md](./host-remote.md).
 
 ### Conditional Design Brief & Durable Decisions
 
@@ -33,29 +50,23 @@ On conflict, the Worker pauses affected work and reports the conflicting clause,
 
 **6-month rule** — Track only decisions a maintainer six months later without session logs must know to change the system safely. Examples include long-term module boundaries, persisted formats and compatibility commitments, concurrency and ownership invariants, and durable trade-offs. Update existing `ARCHITECTURE.md`, ADRs or module docs in VCS when present. Never scaffold an ADR directory by default. Keep temporary plans, Worker splits, temporary test workarounds and round-only rejected options in `local/` handoffs.
 
-### Optional plugins
-
-- **Plugin A — Project Status & Backlog Docs**. Sync each file only if already present or explicitly requested by the user. Reuse `docs/CURRENT-STATUS.md` (top table governs baseline, live versions/PIDs and acceptance boundaries) and `docs/TODO.md` (defects and release queue) or existing equivalents independently. Never scaffold a missing companion by default.
-- **Plugin B — Remote/Device Topology & Test-Host Allowlist**. Enable only for Tier-R remote, multi-host, load or physical-device projects. Reuse legacy `local/<phase>.md` in place, otherwise use `local/<phase>-hosts.md`. Keep this file VCS-ignored. Record topology, non-secret connection commands, node redlines and the user-approved test-host allowlist here. Bounded Leader probes and AFK reversible resets require explicit coverage, never self-granted. See [host-remote.md](./host-remote.md).
-- **Plugin C — Long-Term Full-Coverage Regression Matrix**. Use VCS-tracked `docs/REGRESSION-MATRIX.md` on demand for long-lived, multi-client or frequent-release projects. See [regress.md](./regress.md) for maintenance and `/go-work regress`.
-
-Automatically reuse existing files in place without migration or duplication. Record mappings in the handoff. Never force plugins or empty syncs. With no active plugins, keep closeout local to the handoff and applicable criteria.
-
 ### `Worker Environment` Section
 
 Record once in `AGENTS.md` so Workers and Host-Integrators inherit it: repo-local toolchain paths, required flags, host-only suites (e.g., Playwright/Chromium under macOS Seatbelt), read-only dependency dirs Workers may use but never rebuild (e.g., `node_modules`), and ignored build-output dirs the Host cleans (`obj/`, `bin/`, generated `artifacts/`). Machine-specific absolute paths live in VCS-ignored `local/go-work.json`.
 
+For large repos, document L1 slice-targeted fast checks for Workers, optional L2 cross-module smoke (≤5 min) and L3 full `/go-work regress`. Record the canonical L2 command in `AGENTS.md` at cold start. When enabled, the Host runs it every 2–3 landing cycles during Step 4.5a to catch cross-module drift. Ordinary repos with fast suites run them once post-merge.
+
 ### Multi-Topic / Multi-AI Repositories
 
-Key local files by topic: `local/handoff-<topic>-YYYYMMDD.md`, `local/<topic>-<phase>-hosts.md` (or existing `local/<topic>-<phase>.md`) for B, `local/<topic>-criteria.json`, and Mode A branches `ai-bridge/<topic>/<track>` (use a session-qualified `<topic>` when concurrent sessions share a topic). In shared plugin docs, edit only your topic's rows and preserve other topics' rows byte-for-byte. For Mode B ownership, concurrent file updates and landing locks see [vcs-and-mode-b.md](./vcs-and-mode-b.md) and [host-local.md](./host-local.md) §1. Single-topic repos keep plain names.
+Key local files by topic: `local/handoff-<topic>-YYYYMMDD.md`, `local/<topic>-<phase>-hosts.md` (or existing `local/<topic>-<phase>.md`) for Tier-R Hosts, `local/<topic>-criteria.json`, and Mode A branches `ai-bridge/<topic>/<track>` (use a session-qualified `<topic>` when concurrent sessions share a topic). The Regression Matrix stays repo-wide. For Mode B ownership, concurrent file updates and landing locks see [vcs-and-mode-b.md](./vcs-and-mode-b.md) and [host-local.md](./host-local.md) §1. Single-topic repos keep plain names.
 
 ### Cold-Start Initializer
 
 1. **Anti-leak gate before any `local/` write**: verify `local/` is VCS-ignored and has zero tracked files (Git: `git check-ignore -q local/ && tracked=$(git ls-files local/) && [ -z "$tracked" ]`; SVN: `svn propget svn:ignore <repo-root>` contains `local` and no versioned entries). Stop and fix if it fails.
-2. **One-off audit / evaluation**: keep notes strictly under `local/`; never scaffold ledgers or plugins into repository history.
+2. **One-off audit / evaluation**: create zero ledgers. Keep only explicitly authorized notes in ignored `local/`.
 3. **Ongoing multi-round repo**:
    - Unborn Git repo without `HEAD` → create an initial baseline commit via an authorized writer before worktrees.
-   - Confirm before creating a missing `AGENTS.md`. Check for existing handoffs, criteria and plugin paths first.
+   - Confirm before creating a missing `AGENTS.md`. Check for existing handoffs, criteria and both matrix placements first. Apply the placement rules above outside verify.
    - Record canonical build/test/race/smoke commands in `AGENTS.md` or the handoff, separating **sandbox-safe subsets** from **full Host commands**, plus `Worker Environment`.
 
 ### Immutable Phase Criteria (`local/<phase>-criteria.json`)
@@ -80,17 +91,23 @@ Required for any milestone spanning **>1 round** (optional for 1-round tasks), a
 - **Reversible**: `blocked → pending | passing` when unblocked; **`passing → pending | blocked`** immediately on regression or stale evidence.
 - **Evidence-bound `passing`**: bind exact `ref`, `env` (sandbox/host/device), `command`, `result`, and ISO-8601 UTC `verified_at`. Older `ref` or superseded deploy = stale (`passing → pending`).
 - **Waivers**: record human-approved waivers as `waived` with reason—never `passing`. Never delete or weaken `criterion` text without user approval.
-- **Rotation & termination**: when all items are fresh `passing` or `waived`, submit a **Milestone Sign-Off Proposal**. Only after **human sign-off**: archive criteria and any active Plugin B pointer in the handoff, then either open the next authorized milestone or record `No active milestone — awaiting new goal` and stop without inventing a next phase.
+- **Rotation & termination**: when all items are fresh `passing` or `waived`, submit a **Milestone Sign-Off Proposal**. Only after **human sign-off**: archive criteria and any active Tier-R Hosts pointer in the handoff, then either open the next authorized milestone or record `No active milestone — awaiting new goal` and stop without inventing a next phase.
+
+If all criteria are `passing` or `waived` and the user introduces a new goal or ad-hoc task in the same chat before sign-off, offer one line. Never overwrite or discard an unarchived milestone.
+
+> (1) Sign off & archive now, or (2) Keep it open and track the new work under a separate topic.
 
 ## 2. Step 5 Structured Closeout
 
 Output applicable blocks in strict order. Always give Block 1. Silently omit inapplicable Blocks 2 and 3. Never print omission notices or internal block labels. Distinguish round handoff from final delivery. Delivery needs Host merge and verification receipts or, for verified Direct-Edit Fast Lane micro-edits, Leader full-surface diff + targeted verification receipts.
 
-Before writing chat, put the machine audit trail in **the handoff** (`local/master-handoff-YYYYMMDD.md` or the active topic file).
+When ledgers are active, put the machine audit trail in **the handoff** (`local/master-handoff-YYYYMMDD.md` or the active topic file).
 
 - Save the baseline, commit SHAs, job IDs, `candidate_digest`, reviewed `content_digest`, per-track receipts, verification commands/results, scope and drift, outstanding checks and any Host or direct-edit receipts.
 - Record `round_metrics` (`calls_used / cap`, `elapsed`, `rework_count`, `review_p0p1_caught`, `split_conflicts`), before/after measurements, review verdicts and coverage, open P0/P1, logged P2 and proven sandbox limits. Keep unverified checks distinct from broken baselines.
-- Update criteria with fresh evidence. At landing sync only changed, active Plugin A docs. When Plugin C is active, increment `rounds_since_regress` once per normal round and follow [regress.md](./regress.md) §2 for selective maintenance and the optional nudge. Never edit tracked docs during verify. Lock shared files only when concurrent sessions edit the same repository per [vcs-and-mode-b.md](./vcs-and-mode-b.md) §3.
+- Update criteria with fresh evidence. Increment `rounds_since_regress` once per normal multi-round closeout and follow [regress.md](./regress.md) §2 for selective maintenance and the optional nudge. Lock shared files only when concurrent sessions edit the same repository per [vcs-and-mode-b.md](./vcs-and-mode-b.md) §3.
+- If the repo already has a tracked status or backlog doc, sync only affected rows on material Landing changes (only your topic's rows in multi-topic repos), never scaffold by default and never edit any tracked doc during `verify`.
+- After 3–4 landing cycles or when context grows heavy, recommend a fresh session before forced compaction. Use Block 3 only under its existing conditions below.
 - Increment `rounds_since_retro` once per normal round. Reset to zero and record `last_retro_summary` only after completed [retro.md](./retro.md). A milestone sign-off, timeout, blocker, avoidable friction, major model upgrade or `rounds_since_retro >= 5` permits one short retro suggestion in Block 1.
 - **Handoff subtraction** — Before emitting handoff state, actively prune obsolete workarounds, superseded test patches and recurring friction notes from the handoff so only valid goals, architectural facts and redlines carry forward into future rounds.
 
@@ -117,7 +134,7 @@ Inside the prompt, start with a mutex warning to avoid parallel cleanup or reset
 - Applicable [host-local.md](./host-local.md) §1 rules verbatim, including merged bridge cleanup. For Tier-R only add [host-remote.md](./host-remote.md) safeguards.
 - Workspace paths, branches, disjoint directories, reviewed digests, re-approval per [host-local.md](./host-local.md) §3, ignored outputs and target-branch drift commits.
 - Exact native checks per track including former `[sandbox-boundary]` suites, mandatory post-merge joint verification, manifest updates and review of all integration edits.
-- Git commit per branch and merge, or SVN update, serialized add/remove, status, changelist diff, any clone patches and commit. Apply [vcs-and-mode-b.md](./vcs-and-mode-b.md) ownership checks. Include authorized deploy/device steps, safety redlines and applicable tracked plugin updates with actual receipts.
+- Git commit per branch and merge, or SVN update, serialized add/remove, status, changelist diff, any clone patches and commit. Apply [vcs-and-mode-b.md](./vcs-and-mode-b.md) ownership checks. Include authorized deploy/device steps, safety redlines and applicable ledger and tracked doc updates with actual receipts.
 
 ### Block 3 — Next Leader Handoff Prompt / 下一任总控接力
 
