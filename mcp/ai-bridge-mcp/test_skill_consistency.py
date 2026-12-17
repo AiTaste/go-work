@@ -187,10 +187,49 @@ for i in range(int(rounds)):
         win_retry(lock.rmdir)
 """
 
+def _is_non_atomic_mkdir_version(version_text):
+    """Detect uutils coreutils < 0.11.0 mkdir (e.g. Ubuntu 26.04), which can exit 0 on concurrent EEXIST."""
+    for line in version_text.splitlines():
+        if 'uutils' not in line.lower():
+            continue
+        match = (
+            re.search(r'uutils[^0-9\n]*(\d+)\.(\d+)', line, re.IGNORECASE)
+            or re.search(r'(?<!\S)(\d+)\.(\d+)(?:\.\d+)?\s*\(uutils', line, re.IGNORECASE)
+        )
+        if not match:
+            return True
+        return (int(match.group(1)), int(match.group(2))) < (0, 11)
+    return False
+
+
+def _mkdir_cli_is_non_atomic(env):
+    if sys.platform == 'win32':
+        return False
+    mkdir_bin = shutil.which('mkdir', path=env.get('PATH')) or 'mkdir'
+    probe = subprocess.run([mkdir_bin, '--version'], env=env, stdout=subprocess.PIPE,
+                           stderr=subprocess.PIPE, text=True, timeout=5)
+    return _is_non_atomic_mkdir_version(f'{probe.stdout}\n{probe.stderr}')
+
+
 SHELL_WORKER = r"""
 set -eu
-worker=$1 lock=$2 rounds=$3
+worker=$1 lock=$2 rounds=$3 atomic_py=${4:-}
 i=0
+acquire() {
+    if [ -n "$atomic_py" ]; then
+        rc=0
+        "$atomic_py" -I -B -c 'import os,sys
+try:
+    os.mkdir(sys.argv[1])
+except FileExistsError:
+    sys.exit(17)' "$lock" || rc=$?
+        [ "$rc" -eq 0 ] && return 0
+        [ "$rc" -eq 17 ] && return 1
+        exit "$rc"
+    else
+        mkdir "$lock" 2>/dev/null
+    fi
+}
 release() {
     IFS= read -r actual < "$lock/owner"
     [ "$actual" = "$token" ] || exit 2
@@ -199,7 +238,7 @@ release() {
 }
 while [ "$i" -lt "$rounds" ]; do
     token=$worker-$i
-    until mkdir "$lock" 2>/dev/null; do
+    until acquire; do
         if [ "$i" -eq 0 ]; then : > "$worker.ready"; fi
         sleep 0.005
     done
@@ -500,10 +539,33 @@ for index, (branch, digest) in enumerate(json.loads(sys.argv[2]).items()):
                                'landing-<target-branch-slug>.lock',
                                'owner_token=<token>', 'single bare <token> line',
                                'owner token still matches this acquisition')
+        self.assertClauses(_section(self.vcs, 3), 'uutils coreutils', 'os.mkdir(sys.argv[1])')
 
-    def test_python_and_posix_sh_mkdir_lock_mutual_exclusion(self):
-        rounds = 12
+    def test_non_atomic_mkdir_version_detection(self):
+        for text in (
+            'mkdir (uutils coreutils) 0.0.30\n',
+            'mkdir (uutils coreutils) 0.8.0\n',
+            'mkdir (uutils coreutils) 0.10.0\n',
+            'mkdir (Ubuntu 26.04; uutils coreutils) 0.10.0\n',
+            'mkdir 0.10.0 (uutils coreutils)\n',
+            'mkdir (uutils coreutils)\n',
+        ):
+            with self.subTest(non_atomic=text.strip()):
+                self.assertTrue(_is_non_atomic_mkdir_version(text))
+        for text in (
+            'mkdir (GNU coreutils) 9.4\n',
+            'mkdir: illegal option -- -\nusage: mkdir [-pv] [-m mode] directory_name ...\n',
+            'mkdir (uutils coreutils) 0.11.0\n',
+            'mkdir (uutils coreutils) 1.0.0\n',
+            'mkdir 0.11.0 (uutils coreutils)\n',
+            '',
+        ):
+            with self.subTest(atomic=text.strip()):
+                self.assertFalse(_is_non_atomic_mkdir_version(text))
+
+    def _run_mkdir_lock_mutual_exclusion(self, rounds, atomic_py=''):
         slug = hashlib.sha256(b'refs/heads/foo').hexdigest()
+        env = _probe_env()
         with tempfile.TemporaryDirectory(prefix='go-work-lock-') as tmp:
             root = Path(tmp)
             counter = root / 'counter'
@@ -514,17 +576,20 @@ for index, (branch, digest) in enumerate(json.loads(sys.argv[2]).items()):
             (lock / 'temp').write_text('parent')
             (lock / 'temp').replace(owner)
             children = {}
-            deadline = time.monotonic() + (60 if sys.platform == 'win32' else 15)
+            deadline = time.monotonic() + (60 if sys.platform == 'win32' else (30 if atomic_py else 15))
             try:
                 # Native Windows has no /bin/sh. Still contend with four independent processes.
                 workers = (('python1', 'python2', 'python3', 'python4') if sys.platform == 'win32'
                            else ('python1', 'sh1', 'python2', 'sh2'))
                 for worker in workers:
-                    cmd = ([sys.executable, '-I', '-B', '-c', PYTHON_WORKER]
-                           if worker.startswith('python') else ['/bin/sh', '-c', SHELL_WORKER, 'sh'])
+                    if worker.startswith('python'):
+                        cmd = [sys.executable, '-I', '-B', '-c', PYTHON_WORKER, worker, lock.name, str(rounds)]
+                    else:
+                        cmd = ['/bin/sh', '-c', SHELL_WORKER, 'sh', worker, lock.name, str(rounds)]
+                        if atomic_py:
+                            cmd.append(atomic_py)
                     children[worker] = subprocess.Popen(
-                        cmd + [worker, lock.name, str(rounds)], cwd=root,
-                        env=_probe_env(), stderr=subprocess.PIPE, text=True)
+                        cmd, cwd=root, env=env, stderr=subprocess.PIPE, text=True)
                 while not all((root / f'{key}.ready').exists() for key in children):
                     for key, child in children.items():
                         if child.poll() is not None:
@@ -547,6 +612,17 @@ for index, (branch, digest) in enumerate(json.loads(sys.argv[2]).items()):
                     child.stderr.close()
             self.assertFalse(lock.exists())
             self.assertEqual(int(counter.read_text()), rounds * len(children), 'Lost counter updates')
+
+    def test_python_and_posix_sh_mkdir_lock_mutual_exclusion(self):
+        env = _probe_env()
+        non_atomic_cli = _mkdir_cli_is_non_atomic(env)
+        self._run_mkdir_lock_mutual_exclusion(
+            rounds=12,
+            atomic_py=sys.executable if non_atomic_cli else '',
+        )
+        if sys.platform != 'win32' and not non_atomic_cli:
+            # Also exercise the direct mkdir(2) fallback used on hosts with non-atomic CLI mkdir.
+            self._run_mkdir_lock_mutual_exclusion(rounds=4, atomic_py=sys.executable)
 
     def test_flagship_models_match_engine_rows_and_readme(self):
         self.assertEqual(set(self.models), {'codex', 'agy', 'claude', 'opencode', 'deepseek'})
@@ -1083,7 +1159,7 @@ $json = ConvertTo-Json -InputObject @($results) -Depth 4 -Compress
         self.assertIn('fail-fast: false', workflow)
         matrix = re.search(r'(?m)^      matrix:\n        os: \[([^\]]+)\]', workflow)
         self.assertIsNotNone(matrix)
-        self.assertCountEqual(matrix[1].split(', '), ['ubuntu-latest', 'macos-latest', 'windows-latest'])
+        self.assertCountEqual(matrix[1].split(', '), ['ubuntu-latest', 'macos-15-intel', 'windows-latest'])
         self.assertIn('python: ["3.11"]', workflow)
         for system in ('ubuntu-24.04', 'windows-latest'):
             self.assertIn(f'- os: {system}\n            python: "3.9"', workflow)

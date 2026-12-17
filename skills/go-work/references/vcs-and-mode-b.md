@@ -74,7 +74,7 @@ Choose a unique `<session-id>` (UTC timestamp + random suffix). Resolve `<main-r
 
 ### Lock protocol for both modes
 
-Create `local/locks/` and acquire by atomic `mkdir <main-repo-root>/local/locks/<slug>.lock`. Never mix `flock` and `mkdir` on the same resource.
+Create `local/locks/` and acquire by atomic `mkdir <main-repo-root>/local/locks/<slug>.lock`. Never mix `flock` and `mkdir` on the same resource. On hosts with non-atomic CLI `mkdir` (e.g., `uutils coreutils` < 0.11 on Ubuntu 26.04), acquire the same directory via direct `mkdir(2)` (`python3 -c 'import os,sys; os.mkdir(sys.argv[1])' <lock-dir>` or GNU `mkdir`).
 
 - Write the `owner` file atomically by temp file + rename inside the lock. Use `owner_token=<token>` (unique ownership token) with session/PID/time metadata or a single bare `<token>` line.
 - Release in trap/finally only after verifying the `owner` token still matches this acquisition. Wait or pause on contention. Clear stale locks only with proof of inactivity or human confirmation.
