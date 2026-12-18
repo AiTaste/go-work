@@ -978,6 +978,7 @@ def wait_hint(engine, job_id='<job_id>'):
 
 def start_review(engine, args, contract):
     runner.depth()
+    runner.resource_controls()
     if engine == 'deepseek':
         runner.require_deepseek_profile(write=False)
     job_id = uuid.uuid4().hex
@@ -1141,6 +1142,7 @@ def _rollback_unused_resume(record):
 
 def start(engine, arguments, contract):
     runner.depth()
+    runner.resource_controls()
     model, effort = runner.selection(engine, arguments.get('model'),
         arguments.get('reasoning_effort' if engine == 'codex' else 'effort'))
     timeout = runner.timeout_value(arguments.get('timeout_sec', 3600), 7200)
@@ -2746,6 +2748,7 @@ def start_land(engine, arguments, contract):
     """Start a detached NO-SANDBOX host landing job (operator opt-in only)."""
     runner.depth()
     runner.require_full_access(engine)
+    runner.resource_controls()
     run_kind = arguments.get('run_kind', 'landing')
     if run_kind not in ('landing', 'verify'):
         raise runner.BridgeError('run_kind must be landing or verify')

@@ -369,6 +369,8 @@ def execute(name, a, cancel=None):
         return jobs.status(a['job_id'], a.get('wait_sec', 0), engine, cancel)
     if action == 'task_cancel':
         return jobs.cancel(a['job_id'], engine, graceful=a.get('graceful', False), drain_sec=a.get('drain_sec', 30))
+    if action == 'task':
+        runner.resource_controls()
     ek = effort_key(engine)
     model, effort = runner.selection(engine, a.get('model'), a.get(ek))
     prompt = CONTRACT + '\n' + a['prompt']

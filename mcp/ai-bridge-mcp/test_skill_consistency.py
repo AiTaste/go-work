@@ -1390,6 +1390,42 @@ $json = ConvertTo-Json -InputObject @($results) -Depth 4 -Compress
                            'Needs never grant permission', 'no OS enforcement',
                            'Never ask the Host to calculate or reconstruct a digest manually')
 
+    def _assert_host_contract_selection(self, setup, host):
+        self.assertClauses(_section(setup, 3), 'serverInfo.version >= 1.9.0')
+        for section in (_section(setup, 3), _section(host, 3)):
+            self.assertClauses(
+                section, 'live tools/list before approval or dispatch',
+                'Any remote read, explicit structured preflight or other requested v1.10.0 capability',
+                'requires the current contract. Require separate required_actions and authorized_actions arrays',
+                'both arrays list remote-read in their item enums', 'Stop if required but unsupported',
+                'Only for unchanged work on a baseline-compatible bridge',
+                'complete legacy schema without required_actions',
+                'only authorized_actions', '[] for local-only runs or supported pre-1.10 actions',
+                'native auto or a user-run upgrade only with explicit human confirmation',
+                'No fallback for hidden or malformed schemas, missing consent or required new capabilities',
+                'Never strip fields or retry under a weaker contract',
+            )
+
+    def test_host_contract_selection_and_rejected_mutations(self):
+        docs = dict(setup=self.setup, host=self.host)
+        self._assert_host_contract_selection(**docs)
+        mutations = [
+            ('live `tools/list` before approval or dispatch', 'the version string'),
+            ('Any remote read, explicit structured preflight', 'Authenticated remote reads'),
+            ('both arrays list `remote-read`', 'either array lists `remote-read`'),
+            ('Stop if required but unsupported', 'Retry without preflight'),
+            ('Only for unchanged work on a baseline-compatible bridge', 'For all work'),
+            ('complete legacy schema without `required_actions`', 'hidden schema'),
+            ('only `authorized_actions`', 'only `required_actions`'),
+            ('`[]` for local-only runs or supported pre-1.10 actions', 'any actions'),
+            ('only with explicit human confirmation', 'automatically'),
+            ('No fallback for hidden or malformed schemas', 'Allow fallback for hidden or malformed schemas'),
+            ('Never strip fields or retry under a weaker contract', 'Strip unsupported fields and retry'),
+        ]
+        self._assert_rejected_edits(self._assert_host_contract_selection, docs, [
+            (doc, old, new) for doc in docs for old, new in mutations
+        ])
+
     def test_action_preflight_and_grant_boundaries(self):
         docs = dict(setup=self.setup, host=self.host)
         self._assert_action_preflight(**docs)

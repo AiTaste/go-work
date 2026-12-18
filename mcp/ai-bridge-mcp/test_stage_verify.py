@@ -1900,6 +1900,39 @@ class StageVerifyTests(_Fixture):
             self.assertIn('Declared required_actions: []', prompt)
             self.assertIn('Authorized external actions: none', prompt)
 
+    def test_invalid_resource_controls_precede_dispatch_and_worktree_changes(self):
+        for key, bounds in (('AI_BRIDGE_NICE', '0..19'), ('AI_BRIDGE_BUILD_JOBS', '1..1024')):
+            repo, git = self.repo(key)
+            candidate, = self.landing_candidates(repo)
+            path, digest = candidate['worktree_path'], candidate['candidate_digest']
+            server.execute('candidate_approve', dict(repo_path=str(repo), worktree_path=path,
+                                                     expected_digest=digest, note='GO fixture'))
+            task = dict(repo_path=str(repo), prompt='fixture')
+            resume = dict(task, resume_worktree=path, expected_digest=digest)
+            land = dict(task, candidate_worktrees=[path], expected_digests=[digest])
+            routes = (('codex_task', task), ('codex_task_start', task), ('codex_review_start', dict(cwd=path)),
+                      ('codex_land_full_access', dict(task, run_kind='verify')), ('codex_land_full_access', land),
+                      ('codex_task', resume), ('codex_task_start', resume))
+
+            def snapshot():
+                return (git('worktree', 'list', '--porcelain'), git('show-ref'),
+                        jobs._approval_path(path).read_bytes(), worktree.manifest_path(path).read_bytes())
+
+            before = snapshot()
+            with mock.patch.dict(os.environ, {key: 'PRIVATE'}), \
+                    mock.patch.object(jobs, 'dispatch_locked', wraps=jobs.dispatch_locked) as dispatch, \
+                    mock.patch.object(worktree, 'hold_ancestor_leases', wraps=worktree.hold_ancestor_leases) as leases, \
+                    mock.patch.object(jobs, '_launch_worker') as launch, mock.patch.object(runner, 'run_engine') as run:
+                for name, args in routes:
+                    with self.subTest(key=key, name=name, mode=args.get('run_kind'), resume=args is resume):
+                        with self.assertRaises(runner.BridgeError) as error:
+                            server.execute(name, args)
+                        self.assertEqual(str(error.exception), f'{key} must be an ASCII decimal integer in {bounds}')
+                with self.subTest(key=key):
+                    self.assertEqual(snapshot(), before)
+                    for call in (dispatch, leases, launch, run):
+                        call.assert_not_called()
+
     def test_missing_authorization_precedes_candidate_access_and_job_creation(self):
         args = dict(prompt='private request', repo_path=str(self.root), candidate_worktrees=['/private/candidate'],
                     expected_digests=['sha256:' + '1' * 64], required_actions=['remote-read', 'push', 'credentialed'],

@@ -697,11 +697,17 @@ def _operator_count(name, minimum, maximum):
     raise BridgeError(f'{name} must be an ASCII decimal integer in {minimum}..{maximum}')
 
 
+def resource_controls():
+    """Validate operator settings before dispatch and again at engine launch."""
+    nice = _operator_count('AI_BRIDGE_NICE', 0, 19)
+    jobs = _operator_count('AI_BRIDGE_BUILD_JOBS', 1, 1024)
+    return nice, jobs
+
+
 def run_cli(engine, args, cwd, timeout, stdin='', cancel=None, progress=None, extra_env=None,
             on_spawn=None, job_name=None, *, stdin_text=None):
     current_depth = depth()
-    nice = _operator_count('AI_BRIDGE_NICE', 0, 19)
-    jobs = _operator_count('AI_BRIDGE_BUILD_JOBS', 1, 1024)
+    nice, jobs = resource_controls()
     binary = resolve_binary(engine)
     cwd = cwd_path(cwd)
     check_required_process()

@@ -75,7 +75,7 @@ When all criteria are `passing` or `waived`, stop for human sign-off. For new wo
 ## Step 2 — Slices and budget
 
 - Clarify vague goals and product decisions before slicing. Agree on scope, gates and criteria. Challenge inherited tests and workarounds.
-- Freeze a [handoff](./references/handoff-and-tables.md) §1 Design Brief before dispatch for shared contracts, protocol/schema, persistence, critical invariants, hard-to-reverse changes or multi-route trade-offs. Follow its Schema-First rule. Never weaken contracts, criteria or tests.
+- Freeze a [handoff](./references/handoff-and-tables.md) §1 Design Brief before dispatch for shared contracts, protocol/schema, persistence, critical invariants, hard-to-reverse changes or multi-route trade-offs. Apply Schema-First. Never weaken contracts, criteria or tests.
 - **2-Strike Premise Check** — After two consecutive identical peripheral blockers or rollbacks, stop before a third patch.
   - Check physical limits and propose one or two ways to drop the dependency or change topology for approval. Never silently weaken gates. AFK hands off options.
 - Reproduce bugs first. Slice vertically by dependency. Batch known compatible same-goal hotfixes and fixture sync in one owned isolated slice. Never wait for future fixes.
@@ -96,12 +96,12 @@ When all criteria are `passing` or `waived`, stop for human sign-off. For new wo
 - Workers run only slice-targeted tests and fast static checks (including rework). Leave slow suites for Step 4.5. Report ≤15 quantitative lines with `[real-regression]`, `[pre-existing]`, `[unclassified]` or `[sandbox-boundary]` (denial evidence only, never broken baselines).
 - Log dispatches in the handoff. Wait asynchronously, reconcile and give one sentence per completed track before waiting on the rest. Never read private bridge state files. See VCS for settlement, unknowns and timeout/cancel salvage.
 
-## Step 4 — Candidate review
+## Step 4 — Review
 
 **Mandatory load** — Follow [vcs-and-mode-b.md](./references/vcs-and-mode-b.md) §2 for Mode A scope/digest checks, full-surface diffs (`git diff --no-ext-diff <base>` + untracked files) and review coverage.
 
-- **Cross-client compatibility** — For cross-client protocol, wire fields or persisted schema changes, independent review MUST explain degradation for new client → older live server and older client → new server when fields are missing or stripped by the older server. Same-version integration alone cannot grant GO.
-- **Real-target acceptance** — Offline/mock sandbox green proves code-level scope only, never real-environment acceptance. UI/live milestones MUST include real-target verification in `criteria.json` and Host acceptance (target/non-HTTPS origin boot and worst-case state/viewport visual checks for UI).
+- For cross-client protocol, wire fields or persisted schema changes, independent review MUST explain degradation for new client → older live server and older client → new server when fields are missing or stripped by the older server. Same-version integration alone cannot grant GO.
+- Offline/mock sandbox green proves code-level scope only, never real-environment acceptance. UI/live milestones MUST include real-target verification in `criteria.json` and Host acceptance (target/non-HTTPS origin boot and worst-case state/viewport visual checks for UI).
 - **Independent second review** — Required for core protocols, concurrency/hot paths, security/auth/sandbox, persistence, accounting, cross-platform contracts, remote/process orchestration or major architecture/business logic. Low risk needs Leader review and passing tests.
 - Scope violations and weakened tests block GO. GO requires in-scope acceptance and correctness, security, resource, concurrency, compatibility and test review. Keep reviews static and check existing contract tests before flagging behavior changes. Byte changes void review.
 
@@ -116,11 +116,11 @@ When all criteria are `passing` or `waived`, stop for human sign-off. For new wo
 
 **Mandatory load** — Read [host-local.md](./references/host-local.md) before dispatching any Host-Integrator or writing Block 2. Also read [host-remote.md](./references/host-remote.md) for Tier-R.
 
-- **4.5a Landing** — One fresh Host merges GO tracks under lock. Use HL §2 for real integration. Run L2 cross-module smoke immediately on risk triggers. Routine L2 runs every 2–3 landing cycles if enabled.
+- **4.5a Landing** — One fresh Host merges GO tracks under lock. Use HL §2 for real integration. Run L2 cross-module smoke immediately on risk triggers and, if enabled, every 2–3 landing cycles.
 - **4.5b Verify** — Retest without candidates, approvals or tracked changes. Verify never replaces review. Prefer fresh requirements-first blind verification for critical UI/user-flow milestones. Freeze scenarios before reports/results.
-- Check receipts and limits. After 3–4 landing cycles or when context grows heavy, recommend a fresh session before compaction. Use Block 3 only when eligible below.
+- Check receipts and limits. After 3–4 landing cycles or when context grows heavy, recommend a fresh session before compaction. Use Block 3 only per Step 5.
 
-## Step 5 — Closeout and conditional handoff
+## Step 5 — Closeout
 
 - Confirm no running or unknown jobs. Update applicable records and counters once for 4 Core Ledgers + Optional Tier-R Hosts per [handoff-and-tables.md](./references/handoff-and-tables.md) §2.
 - Give applicable blocks in order. Silently omit inapplicable blocks without omission notices.
@@ -138,7 +138,7 @@ When all criteria are `passing` or `waived`, stop for human sign-off. For new wo
 
    Save state to the handoff and end Block 1 with a completion note.
 
-   Otherwise, emit Block 3 only when (a) an incomplete Active Milestone requires handoff to a fresh session due to `call_cap`, approaching context compaction, a hard blocker or a user stop, or (b) unmerged or active in-flight tracks remain for the next Leader to continue.
+   Otherwise, emit Block 3 only when an incomplete Active Milestone requires handoff to a fresh session (`call_cap`, approaching context compaction, hard blocker or user stop) or unmerged or active in-flight tracks remain for the next Leader to continue.
 
    **Mandatory load** — When Block 3 applies, read [handoff-and-tables.md](./references/handoff-and-tables.md) §2 for the exact one-line note and 5–10 line `/go-work` delta-context pointer format.
 
