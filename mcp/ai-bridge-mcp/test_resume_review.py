@@ -242,7 +242,7 @@ class ResumeTests(Fixture):
         with self.assertRaises(runner.BridgeError):
             worktree.capture_snapshot(str(repo), str(path), 'safe', 1)
 
-    def test_sync_resume_and_pre_spawn_failure_preserve_worktree(self):
+    def test_worker_resume_and_pre_spawn_failure_preserve_worktree(self):
         repo, _, rec, path = self.candidate()
         (path / 'original.txt').write_text('prior edits')
         def run(*args, **kwargs):
@@ -253,13 +253,13 @@ class ResumeTests(Fixture):
         args = dict(repo_path=str(repo), resume_worktree=str(path), expected_digest=self.digest(rec), prompt='rework')
         with mock.patch.object(jobs, 'active_job_for_worktree', return_value=None), \
                 mock.patch.object(runner, 'run_engine', side_effect=run):
-            result = server.execute('codex_task', args)
+            result = test_bridge.run_job('codex_write', args)
         self.assertTrue(result['resumed'])
         self.assertEqual(result['delta_files'], ['new'])
         args['expected_digest'] = self.digest(rec)
         with mock.patch.object(jobs, 'active_job_for_worktree', return_value=None), \
                 mock.patch.object(runner, 'run_engine', side_effect=OSError('pre-spawn')):
-            result = server.execute('codex_task', args)
+            result = test_bridge.run_job('codex_write', args)
         self.assertFalse(result['ok'])
         self.assertTrue(path.exists())
         self.assertNotIn(result['snapshot_ref'], json.loads(worktree.manifest_path(path).read_text())['snapshot_refs'])
@@ -344,7 +344,7 @@ class ResumeTests(Fixture):
                         self.assertEqual(row['status'], 'failed')
                         self.assertFalse(row.get('cli_pid'))
                     else:
-                        self.assertFalse(server.execute('codex_task', args)['ok'])
+                        self.assertFalse(test_bridge.run_job('codex_write', args)['ok'])
                     manifest = json.loads(worktree.manifest_path(path).read_text())
                     self.assertEqual(manifest['resume_count'], 0)
                     self.assertEqual(manifest['status'], 'idle')
@@ -353,7 +353,7 @@ class ResumeTests(Fixture):
             # An actual engine exec followed by CLI error must consume a rework.
             with mock.patch.object(pc, '_NICE_EXEC', allow + pc._NICE_EXEC), \
                     mock.patch.object(runner, 'resolve_binary', return_value=sys.executable):
-                result = server.execute('codex_task', args)
+                result = test_bridge.run_job('codex_write', args)
             self.assertFalse(result['ok'])
             self.assertNotEqual(result['exit_code'], 0)
             self.assertEqual(json.loads(worktree.manifest_path(path).read_text())['resume_count'], 1)
@@ -365,11 +365,29 @@ class ResumeTests(Fixture):
         with mock.patch.object(jobs, 'active_job_for_worktree', return_value='busy'), \
                 mock.patch.object(jobs, 'running_count', return_value=0), \
                 mock.patch.object(worktree, 'prepare_resume') as prepare:
-            for invoke in (lambda: jobs.start('codex', args, ''), lambda: server.execute('codex_task', args),
-                           lambda: jobs.start('opencode', args, ''), lambda: server.execute('opencode_task', args)):
+            for invoke in (lambda: jobs.start('codex', args, ''), lambda: server.execute('codex_write', args),
+                           lambda: jobs.start('opencode', args, ''), lambda: server.execute('opencode_write', args)):
                 with self.assertRaises(runner.BridgeError):
                     invoke()
             prepare.assert_not_called()
+
+    def test_windows_deepseek_inherited_scope_rejected_before_resume_snapshot(self):
+        repo, _, rec, path = self.candidate(allowed=['src/' + 'a' * 160])
+        # Leave room for the worktree path but not the inherited scope.
+        prefix = jobs._write_prompt('', '', str(path), None)
+        units = len(subprocess.list2cmdline([prefix]).encode('utf-16-le')) // 2
+        prompt = '\U0001f310' * ((30000 - units) // 2)
+        args = dict(repo_path=str(repo), resume_worktree=str(path), expected_digest=self.digest(rec), prompt=prompt)
+        win = mock.Mock(wraps=pc, IS_WINDOWS=True)
+        with mock.patch.object(jobs, 'pc', win), mock.patch.object(runner, 'pc', win), \
+                mock.patch.dict(os.environ, AI_BRIDGE_DEEPSEEK_WRITE_PROFILE='rw'), \
+                mock.patch.object(worktree, 'prepare_resume') as prepare, \
+                mock.patch.object(jobs, '_launch_worker') as launch:
+            runner.preflight_engine('deepseek', jobs._write_prompt('', prompt, str(path), None), write=True)
+            with self.assertRaisesRegex(runner.BridgeError, 'Windows command-line limit'):
+                jobs.start('deepseek', args, '')
+            prepare.assert_not_called()
+            launch.assert_not_called()
 
     def test_async_dispatch_holds_exclusive_lease_through_launch(self):
         repo, _, rec, path = self.candidate()
@@ -534,7 +552,7 @@ class SnapshotSecurityTests(Fixture):
         operations = [lambda: worktree.remove_snapshot_ref(str(repo), ref),
                       lambda: worktree.rollback_resume_snapshot(str(repo), str(path), ref),
                       lambda: worktree.delta_files(str(path), ref),
-                      lambda: server.execute('codex_review', dict(cwd=str(path), since_snapshot=ref)),
+                      lambda: server.execute('codex_read', dict(kind='review', cwd=str(path), since_snapshot=ref)),
                       lambda: worktree.cleanup(str(repo), str(path), rec['branch_name'])]
         with mock.patch.object(jobs, 'active_job_for_worktree', return_value=None):
             for operation in operations:
@@ -620,7 +638,7 @@ class ReviewTests(Fixture):
                 worktree.cleanup(str(repo), str(path), rec['branch_name'], allow_active_job=True)
             self.assertIsNone(jobs.active_job_for_worktree(str(path), exclude_job_id=row['job_id']))
 
-    def test_cleanup_exclusive_lease_refuses_new_async_and_sync_review(self):
+    def test_cleanup_exclusive_lease_refuses_new_reads(self):
         repo, _, rec, path = self.candidate()
         sub = path / 'sub' / 'dir'
         sub.mkdir(parents=True)
@@ -631,9 +649,12 @@ class ReviewTests(Fixture):
                 with mock.patch.object(jobs, '_launch_worker') as launch, \
                         mock.patch.object(jobs, 'prepare_review') as prepare:
                     for cwd in (path, sub):
-                        for tool in ('codex_review', 'codex_review_start'):
+                        for kind in ('ask', 'review'):
                             with self.assertRaisesRegex(runner.BridgeError, 'leased'):
-                                server.execute(tool, {'cwd': str(cwd)})
+                                args = dict(kind=kind, cwd=str(cwd))
+                                if kind == 'ask':
+                                    args['prompt'] = 'inspect'
+                                server.execute('codex_read', args)
                     launch.assert_not_called()
                     prepare.assert_not_called()
             except BaseException:
@@ -693,7 +714,7 @@ class ReviewTests(Fixture):
         self.assertTrue(row['result_unverified'])
         self.assertIn('supervisor exited', row['error'])
 
-    def test_sync_review_parent_lease_blocks_cleanup(self):
+    def test_worker_review_parent_lease_blocks_cleanup(self):
         repo, _, rec, path = self.candidate()
         sub = path / 'sub' / 'dir'
         sub.mkdir(parents=True)
@@ -710,10 +731,10 @@ class ReviewTests(Fixture):
             self.assertFalse(thread.is_alive())
             self.assertEqual(len(errors), 1)
             self.assertIn('leased', errors[0])
-            return dict(ok=True, review='GO')
-        with mock.patch.object(runner, 'codex_review_exec', side_effect=review):
+            return dict(ok=True, answer='GO')
+        with mock.patch.object(runner, 'run_engine', side_effect=review):
             for cwd in (path, sub):
-                self.assertTrue(server.execute('codex_review', {'cwd': str(cwd)})['ok'])
+                self.assertTrue(test_bridge.run_job('codex_read', {'kind': 'review', 'cwd': str(cwd)})['ok'])
 
     def test_delta_review_digest_and_prompt_scope(self):
         _, _, rec, path = self.candidate()
@@ -722,21 +743,21 @@ class ReviewTests(Fixture):
         (path / 'new').write_text('incremental')
         args = dict(cwd=str(path), since_snapshot=snap['snapshot_ref'], expected_digest=self.digest(rec), instructions='check')
         with mock.patch.object(runner, 'run_engine', return_value={'ok': True, 'answer': 'GO'}) as run:
-            result = server.execute('claude_review', args)
+            result = test_bridge.run_job('claude_read', dict(args, kind='review'))
         self.assertEqual(result['delta_files'], ['new'])
         self.assertEqual(result['candidate_digest'], args['expected_digest'])
         self.assertIn(snap['snapshot_sha'], run.call_args.args[1])
         self.assertFalse(run.call_args.kwargs['write'])
         for key, value in (('base', 'HEAD'), ('commit', 'abcdef0'), ('uncommitted', True)):
             with self.assertRaises(runner.BridgeError):
-                server.execute('claude_review', dict(args, **{key: value}))
+                server.execute('claude_read', dict(args, kind='review', **{key: value}))
 
     def test_delta_review_unowned_refusal_and_mutation_guard(self):
         repo, _, rec, path = self.candidate()
         snap = self.resumed(rec)
         with mock.patch.object(runner, 'run_engine', side_effect=lambda *a, **k: (
                 (path / 'original.txt').write_text('mutation') and {'ok': True, 'answer': 'GO'})):
-            result = server.execute('claude_review', dict(cwd=str(path), since_snapshot=snap['snapshot_ref']))
+            result = test_bridge.run_job('claude_read', dict(kind='review', cwd=str(path), since_snapshot=snap['snapshot_ref']))
         self.assertFalse(result['ok'])
         self.assertTrue(result['candidate_mutated'])
         with self.assertRaises(runner.BridgeError):
@@ -744,32 +765,32 @@ class ReviewTests(Fixture):
 
     def test_schema_all_engines(self):
         for engine in runner.ENGINES:
-            spec = next(t for t in server.TOOLS if t['name'] == engine + '_review_start')
+            spec = next(t for t in server.TOOLS if t['name'] == engine + '_read')
             self.assertTrue(spec['annotations']['readOnlyHint'])
             props = spec['inputSchema']['properties']
-            self.assertEqual(props['timeout_sec']['default'], 1200)
+            self.assertIn('1200', props['timeout_sec']['description'])
             self.assertEqual(props['timeout_sec']['maximum'], 1800)
             self.assertIn('since_snapshot', props)
-            task_start_props = next(t for t in server.TOOLS if t['name'] == engine + '_task_start')['inputSchema']['properties']
-            self.assertEqual(task_start_props['timeout_sec']['default'], 3600)
-            self.assertEqual(task_start_props['timeout_sec']['maximum'], 7200)
-            self.assertIn('resume_worktree', next(t for t in server.TOOLS if t['name'] == engine + '_task')['inputSchema']['properties'])
+            write_props = next(t for t in server.TOOLS if t['name'] == engine + '_write')['inputSchema']['properties']
+            self.assertEqual(write_props['timeout_sec']['default'], 3600)
+            self.assertEqual(write_props['timeout_sec']['maximum'], 7200)
+            self.assertIn('resume_worktree', write_props)
 
-    def test_task_start_timeout_default_and_upper_bound(self):
+    def test_write_timeout_default_and_upper_bound(self):
         repo, _ = self.repo()
         with mock.patch.object(worktree, 'uid_tmp_root', return_value=self.root), \
                 mock.patch.object(worktree, 'default_worktree_root', return_value=self.root / 'trees'), \
                 mock.patch.object(jobs, 'running_count', return_value=0), \
                 mock.patch.object(jobs, '_launch_worker') as launch:
-            receipt = server.execute('claude_task_start', dict(repo_path=str(repo), prompt='default timeout'))
+            receipt = server.execute('claude_write', dict(repo_path=str(repo), prompt='default timeout'))
             self.assertTrue(receipt['ok'])
             self.assertEqual(launch.call_args.args[1]['timeout_sec'], 3600)
-            receipt_max = server.execute('claude_task_start', dict(repo_path=str(repo), prompt='max timeout', timeout_sec=7200))
+            receipt_max = server.execute('claude_write', dict(repo_path=str(repo), prompt='max timeout', timeout_sec=7200))
             self.assertTrue(receipt_max['ok'])
             self.assertEqual(launch.call_args.args[1]['timeout_sec'], 7200)
         with mock.patch.object(worktree, 'create') as create, mock.patch.object(jobs, '_launch_worker') as launch:
             with self.assertRaises(runner.BridgeError):
-                server.execute('claude_task_start', dict(repo_path=str(repo), prompt='too high', timeout_sec=7200.01))
+                server.execute('claude_write', dict(repo_path=str(repo), prompt='too high', timeout_sec=7200.01))
             with self.assertRaises(runner.BridgeError):
                 jobs.start('claude', dict(repo_path=str(repo), prompt='too high', timeout_sec=7200.01), '')
             create.assert_not_called()
@@ -783,7 +804,7 @@ class ReviewTests(Fixture):
             launch.assert_not_called()
             create.assert_not_called()
         with mock.patch.object(jobs, 'running_count', return_value=0), mock.patch.object(jobs, '_launch_worker') as launch:
-            receipt = server.execute('claude_review_start', dict(cwd=str(repo), title='local'))
+            receipt = server.execute('claude_read', dict(kind='review', cwd=str(repo), title='local'))
         data = launch.call_args.args[1]
         self.assertEqual(data['mode'], 'review')
         self.assertEqual(data['worktree_path'], '')
@@ -949,6 +970,10 @@ class ReviewTests(Fixture):
         self.assertFalse(jobs.view(data)['ok'])
         self.assertTrue(jobs.view(data)['result_unverified'])
         self.assertEqual(jobs.view(data)['error'], 'supervisor exited')
+        self.assertNotIn('review', jobs.view(data))
+        self.assertNotIn('summary', jobs.view(data))
+        data.update(status='done', ok=True)
+        data.pop('error')
         self.assertEqual(jobs.view(data)['review'], 'receipt')
 
     def test_nested_git_repo_inside_owned_worktree_still_leases_outer_worktree(self):
@@ -964,29 +989,29 @@ class ReviewTests(Fixture):
         subprocess.check_call(['git', '-C', str(nested), 'add', 'file.txt'])
         subprocess.check_call(['git', '-C', str(nested), 'commit', '-m', 'init'], stdout=subprocess.PIPE, stderr=subprocess.PIPE)
         self.assertEqual(worktree.owned_worktree_path(nested), path)
-        # Exclusive cleanup lease must reject both async and sync reviews targeting the nested repo.
+        # Exclusive cleanup lease must reject direct and server review starts targeting the nested repo.
         with worktree.hold_lease(path, exclusive=True):
             with self.assertRaisesRegex(runner.BridgeError, 'leased'):
-                server.execute('codex_review_start', {'cwd': str(nested)})
+                server.execute('codex_read', {'kind': 'review', 'cwd': str(nested)})
             with self.assertRaisesRegex(runner.BridgeError, 'leased'):
-                server.execute('codex_review', {'cwd': str(nested)})
+                jobs.start_review('codex', {'cwd': str(nested)}, server.CONTRACT)
         # Active async review targeting the nested repo must block outer cleanup.
         def fake_launch(jid, data, payload, engine):
             data.update(worker_pid=999999, worker_identity='fixture')
             jobs.atomic(jobs.job_path(jid), data)
         with mock.patch.object(jobs, '_launch_worker', side_effect=fake_launch), \
                 mock.patch.object(jobs, '_reconcile_for_dispatch', side_effect=lambda jid: jobs.load(jid)):
-            started = server.execute('codex_review_start', {'cwd': str(nested)})
+            started = server.execute('codex_read', {'kind': 'review', 'cwd': str(nested)})
             self.assertEqual(jobs.load(started['job_id'])['owned_worktree'], str(path))
             with self.assertRaisesRegex(runner.BridgeError, 'active or unsettled'):
                 worktree.cleanup(str(repo), str(path), rec['branch_name'])
-        # Synchronous review targeting the nested repo must also hold the outer shared lease.
-        def fake_run(context, contract, cancel=None):
+        # Review worker targeting the nested repo must also hold the outer shared lease.
+        def fake_run(context, contract, **kwargs):
             with self.assertRaisesRegex(runner.BridgeError, 'leased'):
                 worktree.cleanup(str(repo), str(path), rec['branch_name'])
             return dict(ok=True, review='ok')
         with mock.patch.object(jobs, 'run_review', side_effect=fake_run):
-            res = server.execute('codex_review', {'cwd': str(nested)})
+            res = test_bridge.run_job('codex_read', {'kind': 'review', 'cwd': str(nested)})
         self.assertTrue(res['ok'])
 
     def test_double_owned_nested_worktree_refused_and_preexisting_protected(self):
@@ -1013,21 +1038,21 @@ class ReviewTests(Fixture):
                          run_id='inner0001', state='active', status='idle')
         worktree.manifest_path(inner.resolve()).write_text(json.dumps(inner_rec))
         self.assertEqual(worktree.owned_worktree_paths(inner), [outer, inner.resolve()])
-        # Outer exclusive lease refuses both sync and async review of inner.
+        # Outer exclusive lease refuses direct and server review of inner.
         with worktree.hold_lease(outer, exclusive=True):
             with self.assertRaisesRegex(runner.BridgeError, 'leased'):
-                server.execute('codex_review', {'cwd': str(inner)})
+                jobs.start_review('codex', {'cwd': str(inner)}, server.CONTRACT)
             with self.assertRaisesRegex(runner.BridgeError, 'leased'):
-                server.execute('codex_review_start', {'cwd': str(inner)})
-        # Sync review of inner holds shared leases on BOTH outer and inner.
-        def fake_run(context, contract, cancel=None):
+                server.execute('codex_read', {'kind': 'review', 'cwd': str(inner)})
+        # Review worker for inner holds shared leases on BOTH outer and inner.
+        def fake_run(context, contract, **kwargs):
             with self.assertRaisesRegex(runner.BridgeError, 'leased'):
                 worktree._try_exclusive_lease(outer)
             with self.assertRaisesRegex(runner.BridgeError, 'leased'):
                 worktree._try_exclusive_lease(inner.resolve())
             return dict(ok=True, review='ok')
         with mock.patch.object(jobs, 'run_review', side_effect=fake_run):
-            self.assertTrue(server.execute('codex_review', {'cwd': str(inner)})['ok'])
+            self.assertTrue(test_bridge.run_job('codex_read', {'kind': 'review', 'cwd': str(inner)})['ok'])
         # Async review_start records all owned ancestors and review_worker holds shared leases on BOTH outer and inner.
         captured = {}
         def fake_launch(jid, data, payload, engine):
@@ -1036,7 +1061,7 @@ class ReviewTests(Fixture):
             captured.update(job_id=jid, payload=payload)
         with mock.patch.object(jobs, '_launch_worker', side_effect=fake_launch), \
                 mock.patch.object(jobs, '_reconcile_for_dispatch', side_effect=lambda jid: jobs.load(jid)):
-            started = server.execute('codex_review_start', {'cwd': str(inner)})
+            started = server.execute('codex_read', {'kind': 'review', 'cwd': str(inner)})
             saved = jobs.load(started['job_id'])
             self.assertEqual(saved['owned_worktree'], str(inner.resolve()))
             self.assertEqual(saved['owned_worktrees'], [str(outer), str(inner.resolve())])
@@ -1067,7 +1092,7 @@ class ReviewTests(Fixture):
         (path / 'incremental').write_text('delta')
         args = dict(cwd=str(path), since_snapshot=snap['snapshot_ref'], expected_digest=self.digest(rec))
         with mock.patch.object(runner, 'codex_review_exec', return_value=dict(ok=True, review='GO')) as native:
-            result = server.execute('codex_review', args)
+            result = test_bridge.review_result('codex', args)
         self.assertEqual(native.call_args.args[2], 'base')
         self.assertEqual(native.call_args.kwargs['value'], snap['snapshot_sha'])
         job_id = 'c' * 32
@@ -1214,9 +1239,9 @@ class MergedCleanupTests(Fixture):
         self.assertIn(('branch', '-d', '--', rec['branch_name']), args)
         self.assertTrue(all('--force' not in cmd and '-D' not in cmd for cmd in args))
         self.assertIn('merged_only=True', server.LAND_CONTRACT)
-        for name in ('worktree_cleanup', 'codex_worktree_cleanup'):
-            spec = next(t for t in server.TOOLS if t['name'] == name)
-            self.assertEqual(spec['inputSchema']['properties']['merged_only']['type'], 'boolean')
+        self.assertNotIn('codex_worktree_cleanup', [t['name'] for t in server.TOOLS])
+        spec = next(t for t in server.TOOLS if t['name'] == 'worktree_cleanup')
+        self.assertEqual(spec['inputSchema']['properties']['merged_only']['type'], 'boolean')
 
     def _assert_merged_cleanup_rejects_index_flag(self, flag):
         repo, git, rec, path = self.candidate()
@@ -1309,7 +1334,7 @@ class ResumeScopeTests(Fixture):
                     jobs.worker(captured['jid'], captured['payload'], threading.Event())
                     result = jobs.view(jobs.load(captured['jid']))
                 else:
-                    result = server.execute('codex_task', args)
+                    result = test_bridge.run_job('codex_write', args)
             self.assertEqual(result['allowed_paths'], ['a.py', 'b.py'])
             self.assertEqual(result['delta_out_of_scope_count'], int(outside))
             self.assertEqual(result['delta_out_of_scope_files'], ['a.py'] if outside else [])
@@ -1524,7 +1549,7 @@ class ResumeScopeTests(Fixture):
         with self.assertRaises(runner.BridgeError):
             jobs.prepare_review('codex', dict(cwd=str(path_b), since_snapshot=snap_b['snapshot_ref']))
 
-    def test_sync_narrow_resume_keeps_candidate_scope_and_checks_delta(self):
+    def test_server_narrow_resume_keeps_candidate_scope_and_checks_delta(self):
         self.exercise_resume_scope(False)
 
     def test_async_narrow_resume_keeps_candidate_scope_and_checks_delta(self):
@@ -1781,9 +1806,10 @@ class OwnedSnapshotReviewTests(Fixture):
         with self.assertRaisesRegex(runner.BridgeError, 'worktree root'):
             jobs.prepare_review('claude', dict(cwd=str(sub), since_snapshot=snap['snapshot_ref'],
                                                expected_digest=self.digest(rec)))
-        for tool in ('claude_review', 'claude_review_start'):
-            with self.subTest(tool=tool), self.assertRaisesRegex(runner.BridgeError, 'worktree root'):
-                server.execute(tool, dict(cwd=str(sub), since_snapshot=snap['snapshot_ref']))
+        for call in (lambda args: jobs.start_review('claude', args, server.CONTRACT),
+                     lambda args: server.execute('claude_read', dict(args, kind='review'))):
+            with self.subTest(call=call), self.assertRaisesRegex(runner.BridgeError, 'worktree root'):
+                call(dict(cwd=str(sub), since_snapshot=snap['snapshot_ref']))
         with mock.patch.object(worktree, 'uid_tmp_root', return_value=self.root):
             other = worktree.create(str(repo), worktree_root=str(self.root / 'other'))
         for cwd in (repo, Path(other['worktree_path'])):
@@ -1805,9 +1831,10 @@ class OwnedSnapshotReviewTests(Fixture):
         with mock.patch.object(jobs, 'active_job_for_worktree', return_value='busy'), \
                 mock.patch.object(jobs, '_launch_worker') as launch, \
                 mock.patch.object(runner, 'run_engine') as run:
-            for tool in ('claude_review', 'claude_review_start'):
+            for call in (lambda args: jobs.start_review('claude', args, server.CONTRACT),
+                         lambda args: server.execute('claude_read', dict(args, kind='review'))):
                 with self.assertRaisesRegex(runner.BridgeError, 'active|busy'):
-                    server.execute(tool, dict(cwd=str(path), since_snapshot=snap['snapshot_ref']))
+                    call(dict(cwd=str(path), since_snapshot=snap['snapshot_ref']))
             launch.assert_not_called()
             run.assert_not_called()
 
@@ -1916,7 +1943,7 @@ class CoreLeaseTests(Fixture):
                 mock.patch.object(runner, 'run_engine') as run, worktree.hold_lease(outer, exclusive=True):
             for operation in (
                 lambda: jobs.start('codex', args, ''),
-                lambda: server.execute('codex_task', args),
+                lambda: server.execute('codex_write', args),
                 lambda: jobs.approve_candidate(dict(repo_path=str(repo), worktree_path=str(inner),
                     expected_digest=digest, note='GO')),
                 lease_candidates,
@@ -1950,11 +1977,11 @@ class CoreLeaseTests(Fixture):
                     lambda: jobs.approve_candidate(dict(repo_path=str(repo), worktree_path=str(inner),
                         expected_digest=digest, note='GO')),
                     lambda: jobs.start('codex', args, ''),
-                    lambda: server.execute('codex_task', args),
+                    lambda: server.execute('codex_write', args),
                     lease_candidates,
                     lambda: worktree.cleanup(str(repo), str(inner), rec['branch_name']),
-                    lambda: server.execute('claude_review', dict(cwd=str(inner))),
-                    lambda: server.execute('claude_review_start', dict(cwd=str(inner)))):
+                    lambda: jobs.start_review('claude', dict(cwd=str(inner)), server.CONTRACT),
+                    lambda: server.execute('claude_read', dict(kind='review', cwd=str(inner)))):
                     with self.assertRaisesRegex(runner.BridgeError, 'not idle'):
                         operation()
                 launch.assert_not_called()
@@ -1998,9 +2025,10 @@ class CoreLeaseTests(Fixture):
         with mock.patch.object(jobs, 'worker_state', return_value='alive'), \
                 mock.patch.object(jobs, '_launch_worker') as launch, \
                 mock.patch.object(runner, 'run_engine') as run:
-            for tool in ('claude_review', 'claude_review_start'):
-                with self.subTest(tool=tool), self.assertRaisesRegex(runner.BridgeError, 'active or unsettled'):
-                    server.execute(tool, dict(cwd=str(path)))
+            for call in (lambda args: jobs.start_review('claude', args, server.CONTRACT),
+                         lambda args: server.execute('claude_read', dict(args, kind='review'))):
+                with self.subTest(call=call), self.assertRaisesRegex(runner.BridgeError, 'active or unsettled'):
+                    call(dict(cwd=str(path)))
             # Detached review_worker revalidation must also fail closed against a queued writer.
             rev_jid = '2' * 32
             jobs.atomic(jobs.job_path(rev_jid), dict(
@@ -2022,7 +2050,7 @@ class CoreLeaseTests(Fixture):
             worker_pid=999999, recent_events=[], changed_files_count=0))
         with mock.patch.object(jobs, 'worker_state', return_value='alive'), \
                 mock.patch.object(runner, 'run_engine', return_value=dict(ok=True, answer='GO')) as run:
-            res = server.execute('claude_review', dict(cwd=str(path)))
+            res = test_bridge.run_job('claude_read', dict(kind='review', cwd=str(path)))
             self.assertTrue(res['ok'])
             run.assert_called_once()
 
@@ -2198,9 +2226,11 @@ class AsyncReviewTests(Fixture):
             self.assertEqual(json.loads(proc.stdout.readline())['id'], 1)
             request(dict(jsonrpc='2.0', method='notifications/initialized'))
             request(dict(jsonrpc='2.0', id=2, method='tools/call', params=dict(
-                name='claude_review_start', arguments=dict(cwd=str(repo)))))
+                name='claude_read', arguments=dict(kind='review', cwd=str(repo)))))
             response = json.loads(proc.stdout.readline())['result']
             receipt = response.get('structuredContent') or json.loads(response['content'][0]['text'])
+            self.assertTrue(receipt['ok'], receipt)
+            self.assertIn('job_id', receipt)
             self.addCleanup(lambda: jobs.cancel(receipt['job_id'], 'claude'))
             proc.stdin.close()
             self.assertEqual(proc.wait(timeout=10), 0)
@@ -2488,7 +2518,7 @@ class AsyncReviewTests(Fixture):
         # R6-1A-P2-01: Non-BridgeError pre-spawn OSError in sync review clears launch_pending.
         with mock.patch.object(runner, 'codex_review_exec', side_effect=OSError('spawn failed')):
             with self.assertRaises(OSError):
-                server.execute('codex_review', {'cwd': str(repo), 'uncommitted': True})
+                test_bridge.review_result('codex', {'cwd': str(repo), 'uncommitted': True})
         self.assertIsNone(jobs.active_job_for_worktree(str(repo)))
         sr_dir = runner.STATE / 'sync-reviews'
         self.assertEqual(list(sr_dir.iterdir()) if sr_dir.exists() else [], [])
@@ -2514,13 +2544,13 @@ class AsyncReviewTests(Fixture):
                     'repo_path': str(repo), 'prompt': 'land', 'timeout_sec': timeout_sec,
                     'candidates': clist, 'authorized_actions': []}
 
-        # R6-1A-P1-06: Bidirectional overlap prevention between sync repo-root review and landing.
+        # R6-1A-P1-06: Bidirectional overlap prevention between repo-root review and landing.
         jid_act = '1' * 32
         _seed_land(jid_act, cands)
         try:
             with mock.patch.object(runner, 'codex_review_exec', side_effect=AssertionError('review must not run')):
                 with self.assertRaisesRegex(runner.BridgeError, 'active or unsettled job'):
-                    server.execute('codex_review', {'cwd': str(repo), 'uncommitted': True})
+                    server.execute('codex_read', {'kind': 'review', 'cwd': str(repo), 'uncommitted': True})
         finally:
             jobs.job_path(jid_act).unlink()
         # R7-1A-P2-06: Track engine calls explicitly (never rely on AssertionError caught by worker's broad except).
@@ -2666,7 +2696,7 @@ class AsyncReviewTests(Fixture):
         try:
             with mock.patch.object(runner, 'codex_review_exec', side_effect=AssertionError('must not run')):
                 with self.assertRaisesRegex(runner.BridgeError, 'active or unsettled job'):
-                    server.execute('codex_review', {'cwd': str(repo / 'src'), 'uncommitted': True})
+                    server.execute('codex_read', {'kind': 'review', 'cwd': str(repo / 'src'), 'uncommitted': True})
         finally:
             jobs.job_path(jid_l).unlink()
         # R7-1A-P2-01: OSError during mark_launch_pending leaves zero unsettled sync reviews.
@@ -2681,7 +2711,7 @@ class AsyncReviewTests(Fixture):
         with mock.patch.object(jobs, 'atomic', side_effect=fail_pending_write), \
              mock.patch.object(runner, 'codex_review_exec', side_effect=AssertionError('must not run')):
             with self.assertRaises(OSError):
-                server.execute('codex_review', {'cwd': str(repo), 'uncommitted': True})
+                test_bridge.review_result('codex', {'cwd': str(repo), 'uncommitted': True})
         self.assertIsNone(jobs.active_job_for_worktree(str(repo)))
         # R7-1A-P1-03 & P1-04: Same-commit branch switch during B's snapshot, B drift during A's 2nd pass, & late expiry.
         st_a, st_b = worktree.stats(rec_a), worktree.stats(rec_b)
@@ -2839,15 +2869,13 @@ class AsyncReviewTests(Fixture):
     def test_rework_cap_schema_and_arg_validation(self):
         repo, _, rec, path = self.candidate()
         digest = self.digest(rec)
-        # Every engine exposes allow_extra_rework + extra_rework_reason on both _task and _task_start.
         for engine in runner.ENGINES:
-            for suffix in ('_task', '_task_start'):
-                props = next(t for t in server.TOOLS if t['name'] == engine + suffix)['inputSchema']['properties']
-                self.assertEqual(props['allow_extra_rework']['type'], 'boolean')
-                self.assertIs(props['allow_extra_rework']['default'], False)
-                self.assertEqual(props['extra_rework_reason']['type'], 'string')
-                self.assertEqual(props['extra_rework_reason']['minLength'], 1)
-                self.assertEqual(props['extra_rework_reason']['maxLength'], worktree.EXTRA_REWORK_REASON_LIMIT)
+            props = next(t for t in server.TOOLS if t['name'] == engine + '_write')['inputSchema']['properties']
+            self.assertEqual(props['allow_extra_rework']['type'], 'boolean')
+            self.assertIs(props['allow_extra_rework']['default'], False)
+            self.assertEqual(props['extra_rework_reason']['type'], 'string')
+            self.assertEqual(props['extra_rework_reason']['minLength'], 1)
+            self.assertEqual(props['extra_rework_reason']['maxLength'], worktree.EXTRA_REWORK_REASON_LIMIT)
         # Materializing schema default allow_extra_rework=False on a fresh task is allowed.
         worktree.validate_resume_args({'repo_path': str(repo), 'prompt': 'fresh', 'allow_extra_rework': False})
         # Reject invalid combinations on fresh and resumed tasks.
@@ -2879,7 +2907,7 @@ class AsyncReviewTests(Fixture):
             with self.subTest(direct_kw=kw), self.assertRaises(runner.BridgeError):
                 worktree.prepare_resume(str(repo), str(path), digest, **kw)
 
-    def test_rework_cap_lifecycle_inspect_async_sync_and_privacy(self):
+    def test_rework_cap_lifecycle_inspect_worker_server_and_privacy(self):
         repo, _, rec, path = self.candidate()
         cand = dict(repo_path=str(repo), worktree_path=str(path))
         # Fresh candidate reports resume_count=0 with no warning.
@@ -2920,17 +2948,17 @@ class AsyncReviewTests(Fixture):
         # Pre-spawn failure on 2nd rework rolls back resume_count to 1 and clears warning on inspect.
         with mock.patch.object(jobs, 'active_job_for_worktree', return_value=None), \
              mock.patch.object(runner, 'run_engine', side_effect=OSError('pre-spawn fail')):
-            pre_fail = server.execute('codex_task', dict(repo_path=str(repo), prompt='rework2-fail',
+            pre_fail = test_bridge.run_job('codex_write', dict(repo_path=str(repo), prompt='rework2-fail',
                                                          resume_worktree=str(path), expected_digest=self.digest(rec)))
         self.assertFalse(pre_fail['ok'])
         insp_after_rb = jobs.inspect_candidate(cand)
         self.assertEqual(insp_after_rb['resume_count'], 1)
         self.assertNotIn('rework_cap_warning', insp_after_rb)
 
-        # 2nd rework (sync server.execute): allowed without override, returns resume_count=2 + rework_cap_warning.
+        # 2nd rework (server write route): allowed without override, returns resume_count=2 + rework_cap_warning.
         with mock.patch.object(jobs, 'active_job_for_worktree', return_value=None), \
              mock.patch.object(runner, 'run_engine', side_effect=run_ok):
-            r2 = server.execute('codex_task', dict(repo_path=str(repo), prompt='rework2-p0',
+            r2 = test_bridge.run_job('codex_write', dict(repo_path=str(repo), prompt='rework2-p0',
                                                    resume_worktree=str(path), expected_digest=self.digest(rec)))
         self.assertTrue(r2['ok'])
         self.assertEqual(r2['resume_count'], 2)
@@ -2947,7 +2975,7 @@ class AsyncReviewTests(Fixture):
         for call in (
             lambda: jobs.start('codex', dict(repo_path=str(repo), prompt='rework3-blocked',
                                              resume_worktree=str(path), expected_digest=self.digest(rec)), ''),
-            lambda: server.execute('codex_task', dict(repo_path=str(repo), prompt='rework3-blocked',
+            lambda: server.execute('codex_write', dict(repo_path=str(repo), prompt='rework3-blocked',
                                                       resume_worktree=str(path), expected_digest=self.digest(rec))),
         ):
             with mock.patch.object(jobs, 'running_count', return_value=0), \

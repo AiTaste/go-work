@@ -755,7 +755,7 @@ class WorkspaceStatusTests(_Fixture):
                 if framing == 'ndjson':
                     self.assertNotIn(b'\r', proc.stdout)
                 response = server.Transport(io.BytesIO(proc.stdout), io.BytesIO())
-                self.assertEqual(response.read()['result']['serverInfo']['version'], '1.10.0')
+                self.assertEqual(response.read()['result']['serverInfo']['version'], '1.11.0')
                 self.assertIn('workspace_status', [t['name'] for t in response.read()['result']['tools']])
                 reply = response.read()
                 self.assertEqual(reply['id'], '检查')
@@ -785,7 +785,7 @@ class WorkspaceStatusTests(_Fixture):
         bridge.call(2, 'workspace_status', {'repo_path': str(repo)}, threading.Event())
         self.assertFalse(runner.STATE.exists())
         replies = [json.loads(line) for line in sink.getvalue().decode().splitlines()]
-        self.assertEqual(replies[0]['result']['serverInfo']['version'], '1.10.0')
+        self.assertEqual(replies[0]['result']['serverInfo']['version'], '1.11.0')
         payload = json.loads(replies[1]['result']['content'][0]['text'])
         self.assertEqual(payload['state'], 'idle')
 
@@ -817,7 +817,7 @@ class WorkspaceStatusTests(_Fixture):
             observed.append(self.status(repo))
             return dict(ok=True, review='GO')
         with mock.patch.object(jobs, 'run_review', side_effect=fake_run_review):
-            server.review('codex', dict(cwd=str(repo)), None)
+            test_bridge.review_result('codex', dict(cwd=str(repo)))
         self.assertEqual(len(observed), 1)
         self.assertEqual(observed[0]['state'], 'busy')
         self.assertTrue(observed[0]['active_jobs'])
@@ -1310,7 +1310,7 @@ class StageVerifyTests(_Fixture):
 
     def test_cancel_schema_validation_and_route(self):
         for engine in runner.ENGINES:
-            spec = next(t for t in server.TOOLS if t['name'] == engine + '_task_cancel')
+            spec = next(t for t in server.TOOLS if t['name'] == engine + '_cancel')
             props = spec['inputSchema']['properties']
             self.assertFalse(props['graceful']['default'])
             self.assertEqual(props['drain_sec']['default'], 30)
@@ -1320,7 +1320,7 @@ class StageVerifyTests(_Fixture):
                 with self.assertRaises(runner.BridgeError):
                     server.validate(spec, dict(job_id=self.jid, drain_sec=value))
             with mock.patch.object(jobs, 'cancel', return_value={}) as cancel:
-                server.execute(engine + '_task_cancel', dict(job_id=self.jid, graceful=True, drain_sec=.3))
+                server.execute(engine + '_cancel', dict(job_id=self.jid, graceful=True, drain_sec=.3))
                 cancel.assert_called_once_with(self.jid, engine, graceful=True, drain_sec=.3)
 
     def test_cancel_direct_validation_and_terminal_idempotence(self):
@@ -1337,6 +1337,12 @@ class StageVerifyTests(_Fixture):
         self.receipt()
         with self.assertRaises(runner.BridgeError):
             jobs.cancel(self.jid, 'claude', graceful=True)
+        before = jobs.job_path(self.jid).read_bytes()
+        for action in ('status', 'cancel'):
+            for engine in set(runner.ENGINES) - {'codex'}:
+                with self.subTest(engine=engine, action=action), self.assertRaisesRegex(runner.BridgeError, 'ownership'):
+                    server.execute(engine + '_' + action, dict(job_id=self.jid))
+                self.assertEqual(jobs.job_path(self.jid).read_bytes(), before)
         self.receipt(worker_pid=True)
         with self.assertRaisesRegex(runner.BridgeError, 'manual reconciliation'):
             jobs.cancel(self.jid, 'codex', graceful=True)
@@ -1396,8 +1402,8 @@ class StageVerifyTests(_Fixture):
         self.assertNotIn('pause_requested', jobs.load(self.jid))
 
     def test_verify_schema_and_full_access_tool_counts(self):
-        self.assertEqual(len(server.tools_for('codex')), 13)
-        self.assertEqual(len(server.tools_for('all')), 42)
+        self.assertEqual(len(server.tools_for('codex')), 9)
+        self.assertEqual(len(server.tools_for('all')), 26)
         for engine in runner.FULL_ACCESS_ENGINES:
             spec = next(t for t in server.TOOLS if t['name'] == engine + '_land_full_access')
             self.assertEqual(spec['inputSchema']['required'], ['prompt', 'repo_path'])
@@ -1550,7 +1556,8 @@ class StageVerifyTests(_Fixture):
                     return dict(ok=True, answer='done', review='done')
                 record = dict(worktree_path=str(self.root), repo_path=str(self.root),
                               branch_name='main', base_sha='0' * 40)
-                context = dict(timeout_sec=30)
+                context = dict(engine=data['engine'], cwd=data['cwd'], model=data['model'],
+                               effort=data['reasoning_effort'], timeout_sec=data['timeout_sec'])
                 with mock.patch.object(jobs, 'run_review', side_effect=run), \
                      mock.patch.object(runner, 'run_engine', side_effect=run), \
                      mock.patch.object(runner, '_execute', return_value=({'ok': True}, {})), \
@@ -1564,6 +1571,64 @@ class StageVerifyTests(_Fixture):
                                               prompt='fixture', keep_worktree=True), threading.Event())
                 self.assertEqual(jobs.load(self.jid)['status'], 'done')
                 self.assertFalse(jobs.pause_path(self.jid).exists())
+
+    def test_background_log_failure_still_publishes_task_error(self):
+        self.receipt(mode='task', run_kind=None, full_access=False)
+        record = dict(worktree_path=str(self.root), repo_path=str(self.root))
+        with mock.patch.object(worktree, 'hold_lease', side_effect=runner.BridgeError('private-lease')), \
+                mock.patch.object(worktree, 'stats', return_value={}), \
+                mock.patch.object(jobs, 'changed_count', return_value=0), \
+                mock.patch.object(runner, 'metadata', side_effect=RuntimeError('private-log')) as log:
+            jobs.worker(self.jid, dict(mode='task', record=record, keep_worktree=True), threading.Event())
+        log.assert_called_once_with('background-task', mock.ANY)
+        row = jobs.status(self.jid, engine='codex')
+        self.assertEqual((row['status'], row['terminal_status']), ('failed', 'failed'))
+        self.assertFalse(row['ok'])
+        self.assertIn('background runner failed', row['error'])
+        self.assertIn('log_warning', row)
+        self.assertNotIn('log_path', row)
+        self.assertNotIn('private-', repr(row))
+
+    def test_full_access_end_log_failure_invalidates_success_and_keeps_evidence(self):
+        repo = str(self.root)
+        before = dict(head_sha='a' * 40)
+        summary = '\n'.join(field + ': value' for field in server.RECEIPT_FIELDS)
+        self.assertTrue(jobs.parse_host_receipt(summary)['receipt_valid'])
+        candidate = dict(worktree_path=str(self.root / 'candidate'), branch_name='ai-bridge/test',
+                         base_sha=before['head_sha'], content_digest='sha256:' + '1' * 64,
+                         candidate_digest='sha256:' + '2' * 64)
+        for mode, mutate in (('land', False), ('verify', False), ('verify', True)):
+            self.receipt(mode=mode, run_kind='landing' if mode == 'land' else 'verify',
+                         candidates=[candidate] if mode == 'land' else [], pre_verify_snapshot=before)
+            after = dict(head_sha='b' * 40) if mutate else before
+            with self.subTest(mode=mode, mutate=mutate), \
+                    mock.patch.object(jobs, '_exact_bare_branch', return_value='main'), \
+                    mock.patch.object(jobs, '_lease_candidates', return_value=[]), \
+                    mock.patch.object(worktree, 'owned_manifest', return_value=candidate), \
+                    mock.patch.object(jobs, '_candidate_snapshot', return_value=candidate), \
+                    mock.patch.object(jobs, 'tracked_tree_snapshot', return_value=after), \
+                    mock.patch.object(worktree, 'git', return_value=after['head_sha']), \
+                    mock.patch.object(jobs, 'cli_group_state', return_value='dead'), \
+                    mock.patch.object(runner, 'run_engine', return_value=dict(
+                        ok=True, answer=summary, log_path='engine-only')) as run, \
+                    mock.patch.object(runner, 'metadata', side_effect=OSError('private-log')) as log:
+                jobs.worker(self.jid, dict(mode=mode, repo_path=repo, prompt='fixture'), threading.Event())
+                run.assert_called_once()
+                log.assert_called_once_with('full-access-' + mode, mock.ANY)
+                row = jobs.status(self.jid, engine='codex')
+                self.assertEqual((row['status'], row['terminal_status']), ('failed', 'failed'))
+                self.assertFalse(row['ok'])
+                self.assertFalse(row['receipt_valid'])
+                self.assertFalse(row.get('receipt_truncated'))
+                self.assertNotIn('result_unverified', row)
+                self.assertNotIn('log_path', row)
+                self.assertIn('audit', row['log_warning'])
+                self.assertNotIn('private-log', repr(row))
+                if mode == 'verify':
+                    self.assertEqual(row['verify_mutation_detected'], mutate)
+                    self.assertEqual(row['post_verify_head'], after['head_sha'])
+                if mutate:
+                    self.assert_violation(row)
 
     def test_verify_monitor_syncs_stage_without_honoring_pause_as_cancel(self):
         def wait_for_monitor(repo, git):
@@ -1910,9 +1975,10 @@ class StageVerifyTests(_Fixture):
             task = dict(repo_path=str(repo), prompt='fixture')
             resume = dict(task, resume_worktree=path, expected_digest=digest)
             land = dict(task, candidate_worktrees=[path], expected_digests=[digest])
-            routes = (('codex_task', task), ('codex_task_start', task), ('codex_review_start', dict(cwd=path)),
+            routes = (('codex_write', task), ('codex_read', dict(kind='ask', cwd=path, prompt='inspect')),
+                      ('codex_read', dict(kind='review', cwd=path)),
                       ('codex_land_full_access', dict(task, run_kind='verify')), ('codex_land_full_access', land),
-                      ('codex_task', resume), ('codex_task_start', resume))
+                      ('codex_write', resume))
 
             def snapshot():
                 return (git('worktree', 'list', '--porcelain'), git('show-ref'),
@@ -2139,7 +2205,7 @@ Path(args[args.index('-o') + 1]).write_text('sandboxed fixture completed')
         os.environ['AI_BRIDGE_CODEX_BIN'] = str(test_bridge.fixture_cli(fixture))
         with mock.patch.object(worktree, 'uid_tmp_root', return_value=self.root), \
                 mock.patch.object(worktree, 'default_worktree_root', return_value=self.root / 'trees'):
-            row = server.execute('codex_task_start', dict(prompt='owned fixture only', repo_path=str(repo),
+            row = server.execute('codex_write', dict(prompt='owned fixture only', repo_path=str(repo),
                                                         timeout_sec=30))
         self.jid = row['job_id']
         self.addCleanup(self.settle)
@@ -2286,7 +2352,7 @@ else:
         # R4-1A-P1-05: Unsettled synchronous review persists record while child group is alive.
         with mock.patch.object(runner, 'run_engine', return_value={'ok': False, 'unsettled': True, 'unsettled_pgid': 33333, 'error': 'unsettled'}), \
              mock.patch.object(jobs, 'cli_group_state', return_value='alive'):
-            res_rev = server.execute('claude_review', {'cwd': str(repo), 'base': base_sha})
+            res_rev = test_bridge.review_result('claude', {'cwd': str(repo), 'base': base_sha})
             self.assertTrue(res_rev.get('unsettled'))
             ws_rev = jobs.workspace_status({'repo_path': str(repo)})
             self.assertEqual(ws_rev['state'], 'busy')
@@ -2384,12 +2450,12 @@ else:
             return orig_mlp(tr)
         with mock.patch.object(jobs._SyncReviewTracker, 'mark_launch_pending', spy_mlp):
             with self.assertRaisesRegex(runner.BridgeError, 'candidate_digest mismatch'):
-                server.execute('codex_review', {'cwd': wt, 'instructions': 'review', 'expected_digest': 'sha256:' + '0' * 64})
+                test_bridge.review_result('codex', {'cwd': wt, 'instructions': 'review', 'expected_digest': 'sha256:' + '0' * 64})
         self.assertEqual(marked, [])
         with mock.patch.object(jobs._SyncReviewTracker, 'mark_launch_pending', spy_mlp), \
              mock.patch.object(runner, 'codex_exec', side_effect=runner.BridgeError('pre-spawn boom')):
             with self.assertRaisesRegex(runner.BridgeError, 'pre-spawn boom'):
-                server.execute('codex_review', {'cwd': wt, 'instructions': 'review'})
+                test_bridge.review_result('codex', {'cwd': wt, 'instructions': 'review'})
         self.assertEqual(marked, [True])
         sr_dir = runner.STATE / 'sync-reviews'
         self.assertEqual(list(sr_dir.iterdir()) if sr_dir.exists() else [], [])

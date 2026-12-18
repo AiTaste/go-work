@@ -52,10 +52,12 @@ def _win_env(env):
 def default_state_dir(env=None, home=None) -> Path:
     source = _win_env(env) if IS_WINDOWS else (os.environ if env is None else env)
     if 'AI_BRIDGE_STATE_DIR' in source:
-        return Path(source['AI_BRIDGE_STATE_DIR'])
+        return Path(source['AI_BRIDGE_STATE_DIR']) / 'v1.11'
     if IS_WINDOWS and source.get('LOCALAPPDATA'):
-        return Path(source['LOCALAPPDATA']) / 'ai-bridge-mcp'
-    return Path(home or Path.home()) / ('AppData/Local' if IS_WINDOWS else '.local/state') / 'ai-bridge-mcp'
+        base = Path(source['LOCALAPPDATA'])
+    else:
+        base = Path(home or Path.home()) / ('AppData/Local' if IS_WINDOWS else '.local/state')
+    return base / 'ai-bridge-mcp' / 'v1.11'
 
 
 def default_worktree_base(tmp_root: Path) -> Path:
@@ -207,6 +209,8 @@ if IS_WINDOWS:
         'GetSecurityDescriptorDacl': (_BOOL, _PTR, _PTR, _PTR, _PTR),
         'GetSecurityInfo': (_DWORD, _PTR, _DWORD, _DWORD, _PTR, _PTR, _PTR, _PTR, _PTR),
         'SetNamedSecurityInfoW': (_DWORD, _WSTR, _DWORD, _DWORD, _PTR, _PTR, _PTR, _PTR),
+        'GetAce': (_BOOL, _PTR, _DWORD, _PTR),
+        'IsWellKnownSid': (_BOOL, _PTR, _DWORD),
         'EqualSid': (_BOOL, _PTR, _PTR),
         'CheckTokenMembership': (_BOOL, _PTR, _PTR, _PTR),
         'DuplicateToken': (_BOOL, _PTR, _DWORD, _PTR),
@@ -334,16 +338,41 @@ def _file_info(handle, is_dir=None, allow_symlink=False):
     return info
 
 
-def _verify_handle(handle, is_dir=None, allow_symlink=False):
+def _check_state_acl(acl, user):
+    """Validate the pinned state base without rewriting the operator's ACL."""
+    if not acl:  # A NULL DACL grants full access.
+        raise PermissionError('unsafe state base DACL')
+    count = ct.c_uint16.from_address(acl + 4).value  # ACL.AceCount
+    for index in range(count):
+        ace = _PTR()
+        _check(_security.GetAce(acl, index, ct.byref(ace)))
+        kind, flags = (ct.c_ubyte * 2).from_address(ace.value)
+        if flags & 8 or kind in (1, 6, 10, 12):  # inherit-only or deny
+            continue
+        if kind != 0:  # Only basic ACCESS_ALLOWED_ACE has this SID layout.
+            raise PermissionError('unsupported state base DACL')
+        mask = _DWORD.from_address(ace.value + 4).value
+        if not mask & ~0xa01200a9:  # generic and file read/execute rights only
+            continue
+        sid = ace.value + 8
+        if not (_security.EqualSid(sid, user) or _security.IsWellKnownSid(sid, 22) or
+                _security.IsWellKnownSid(sid, 26)):  # LocalSystem and BUILTIN/Administrators
+            raise PermissionError('unsafe state base DACL')
+
+
+def _verify_handle(handle, is_dir=None, allow_symlink=False, *, state_base=False):
     _file_info(handle, is_dir, allow_symlink)
-    owner, sd = _PTR(), _PTR()
-    code = _security.GetSecurityInfo(handle, 1, 1, ct.byref(owner), None, None, None, ct.byref(sd))
+    owner, acl, sd = _PTR(), _PTR(), _PTR()
+    code = _security.GetSecurityInfo(handle, 1, 5 if state_base else 1, ct.byref(owner), None,
+                                     ct.byref(acl) if state_base else None, None, ct.byref(sd))
     if code:
         raise ct.WinError(code)
     try:
         with _user_sid(_kernel.GetCurrentProcess()) as user:
             if not owner.value or not (_security.EqualSid(owner, user) or _admin_owner(owner)):
                 raise PermissionError('unexpected owner SID')
+            if state_base:
+                _check_state_acl(acl.value, user)
     finally:
         _kernel.LocalFree(sd)
 
@@ -786,7 +815,8 @@ class PinnedDir:
 
 
 def open_pinned_dir(path: Path, *, allow_top_level_alias: bool = True,
-                    verify_owner_check: bool = False) -> PinnedDir:
+                    verify_owner_check: bool = False, state_base: bool = False) -> PinnedDir:
+    verify_owner_check = verify_owner_check or state_base
     if not IS_WINDOWS:
         fd = _walk_posix(_posix_path(path, allow_top_level_alias))
         try:
@@ -819,7 +849,7 @@ def open_pinned_dir(path: Path, *, allow_top_level_alias: bool = True,
         if not paths_equal(dos, path):
             raise PermissionError('unexpected final directory')
         if verify_owner_check:
-            _verify_handle(handle, True)
+            _verify_handle(handle, True, state_base=state_base)
         return PinnedDir(handle=handle, final_path=final, identity=info.identity)
     except BaseException:
         close_handle(handle)

@@ -44,8 +44,12 @@ FENCE_RE = re.compile(
     r'^[ \t]*```([\w-]*)[ \t]*\n(.*?)^[ \t]*```[ \t]*$',
     re.MULTILINE | re.DOTALL,
 )
-BASH_ENV_PIN = '${GO_WORK_SHA:?Set GO_WORK_SHA to the verified v1.10.0 release commit SHA}'
+BASH_ENV_PIN = '${GO_WORK_SHA:?Set GO_WORK_SHA to the verified v1.11.0 release commit SHA}'
 POWERSHELL_ENV_PIN = '[string]$env:GO_WORK_SHA'
+RELEASE_HEADINGS = {
+    'README.md': "What's New in `v1.11.0`",
+    'README.zh-CN.md': '`v1.11.0` 核心更新',
+}
 
 
 def _probe_env():
@@ -308,29 +312,32 @@ class SkillConsistencyTests(unittest.TestCase):
 
     def test_legacy_names_and_stale_pins_are_absent(self):
         changelog_headings = re.findall(r'^## (v\d+\.\d+\.\d+)', self.changelog, re.MULTILINE)
-        self.assertTrue(changelog_headings and changelog_headings[0] == 'v1.10.0',
-                        'CHANGELOG.md must list v1.10.0 first')
+        self.assertEqual(changelog_headings[:2], ['v1.11.0', 'v1.10.0'])
         for path, text in self.markdown.items():
             with self.subTest(document=path):
                 self.assertNotRegex(text, r'(?i)workflow-templates|ask-matt|mattpocock|host-integrator\.md')
                 if path == ROOT / 'CHANGELOG.md':
-                    continue
+                    # Only historical releases may document retired tools and pins.
+                    text = _body(text, 'v1.11.0')
                 self.assertNotRegex(text, r'(?i)\bv1\.(?:9\.[01]|8\.0|7\.[012345]|5\.[01]|4\.2)\b')
 
-                # Only the legacy migration paragraph may refer to the previous release.
-                if path == BRIDGE_DIR / 'README.md':
-                    text = re.sub(r'\*\*Upgrade prerequisite.*?(?=\n\n|\Z)',
-                                  lambda m: m[0].replace('pre-`v1.6.0`', ''), text, flags=re.S)
-                self.assertNotRegex(text, r'(?i)\bv?1\.6\.0\b')
+                self.assertNotRegex(text, r'(?i)\bv?1\.(?:6|10)\.0\b')
+                self.assertNotRegex(text, r'(?:\b(?:codex|claude|agy|opencode|deepseek)|<engine>|<e>|\*)_'
+                                          r'(?:ask|review(?:_start)?|task(?:_start|_status|_cancel)?|worktree_cleanup)\b')
 
     def test_git_version_floor_parity(self):
         for doc in (self.readmes['README.md'], self.bridge, _section(self.setup, 3)):
             self.assertIn('Git >= 2.30 recommended; Git >= 2.20 supported for core worktrees', doc)
         self.assertClauses(self.readmes['README.zh-CN.md'], 'Git >= 2.30', 'Git >= 2.20')
 
+    def test_resource_profile_documentation(self):
+        self.assertClauses(self.bridge, 'Profiles leave the concurrency limit unchanged',
+                           'min(8, cpus // slots)', 'min(4, cpus // (2 * slots))',
+                           '1 build job per slot with 8 concurrent slots')
+
     def test_skill_byte_and_line_budgets(self):
-        self.assertLessEqual(len(self.skill.encode('utf-8')), 12500)
-        self.assertLessEqual((SKILL_DIR / 'SKILL.md').stat().st_size, 19000)
+        self.assertLessEqual(len(self.skill.encode('utf-8')), 12350)
+        self.assertLessEqual((SKILL_DIR / 'SKILL.md').stat().st_size, 12500)
         for name, text in sorted(self.all_skill_files.items()):
             limit = 320 if name == 'SKILL.md' else 650
             for lineno, line in enumerate(text.splitlines(), 1):
@@ -746,16 +753,17 @@ for index, (branch, digest) in enumerate(json.loads(sys.argv[2]).items()):
 
     def _assert_mode_a_checklist(self, section):
         tools = {'<engine>_' + name for name in (
-            'ask', 'task_start', 'task_status', 'task_cancel', 'review', 'review_start'
+            'read', 'write', 'status', 'cancel'
         )} | {'candidate_inspect', 'worktree_cleanup', 'workspace_status'}
-        self.assertRegex(_flow(section), r'\b9 (?:loaded )?tools\b')
+        self.assertRegex(_flow(section), r'\b7 (?:loaded )?tools\b')
         inventory, marker, schema = section.partition('`worktree_cleanup.merged_only`')
         self.assertTrue(marker)
         self.assertCountEqual(re.findall(r'`(<engine>_\w+|candidate_inspect|worktree_cleanup|'
                                          r'workspace_status)`', inventory), tools)
-        self.assertClauses(section, 'serverInfo.version >= 1.9.0', 'worktree_cleanup.merged_only',
-                           'workspace_status and <engine>_task_start.allow_extra_rework')
-        self.assertClauses(schema, 'workspace_status', '<engine>_task_start.allow_extra_rework')
+        self.assertClauses(section, 'serverInfo.version >= 1.11.0', 'worktree_cleanup.merged_only',
+                           'initialize', 'tools/list', 'A version string alone is insufficient')
+        self.assertClauses(schema, 'workspace_status.lock_owner_token', 'candidate_inspect.since_snapshot',
+                           '<engine>_write.allow_extra_rework')
 
     def _assert_candidate_review(self, vcs, skill):
         bullets = re.split(r'(?m)^- ', _section(vcs, 2))
@@ -788,10 +796,55 @@ for index, (branch, digest) in enumerate(json.loads(sys.argv[2]).items()):
         with self.assertRaises(AssertionError):
             self._assert_candidate_review(misplaced, self.skill)
 
+    def _assert_release_tools(self, notes):
+        for token in ('<engine>_read', '<engine>_write', '<engine>_status', '<engine>_cancel',
+                      'workspace_status', 'candidate_inspect', 'worktree_cleanup',
+                      'kind="ask"', 'kind="review"', 'job_id', 'wait_hint', 'ai-bridge-wait',
+                      'answer', 'answer_full_chars', 'answer_truncated',
+                      'ai-bridge-watch', '[ASK]', '[REVIEW]', '[TASK]'):
+            self.assertIn(f'`{token}`', notes)
+
+    def test_breaking_release_notes_and_upgrade_guidance(self):
+        latest = _body(self.changelog, 'v1.11.0')
+        self.assertRegex(self.changelog, r'(?m)^## v1\.11\.0 — Unreleased$')
+        self._assert_release_tools(latest)
+        self.assertClauses(latest, 'Breaking', 'exactly four ordinary tools', 'no aliases',
+                           'detached', '300/900', '1200/1800', '3600/7200', '65536', 'byte cap',
+                           'cannot serve as GO evidence', 'candidate_approve', 'codex_land_full_access',
+                           'claude_land_full_access', 'drain all jobs', 'Preserve old state',
+                           'Never share state across versions', 'restart', 'No compatibility fallback')
+        for name, heading in RELEASE_HEADINGS.items():
+            with self.subTest(document=name):
+                overview = self.readmes[name]
+                self.assertIn('release-v1.11.0-blue', overview)
+                links = {(dest, fragment) for dest, fragment, _ in _links(overview)}
+                other = 'README.md' if name == 'README.zh-CN.md' else 'README.zh-CN.md'
+                self.assertIn((other, ''), links)
+                for anchor in ('quick-setup', 'register-as-an-mcp-server', 'exposed-tools-per-enabled-engine-e'):
+                    self.assertIn(('mcp/ai-bridge-mcp/README.md', anchor), links)
+                notes = _body(overview, heading)
+                self._assert_release_tools(notes)
+                self.assertClauses(notes, 'serverInfo.version >= 1.11.0', 'tools/list')
+                self.assertIn('[CHANGELOG.md](CHANGELOG.md)', notes)
+                install = _body(overview, '3.', 3)
+                before = install.split('```', 1)[0]
+                self.assertClauses(before, 'GO_WORK_SHA', '$env:GO_WORK_SHA')
+                self.assertClauses(install, 'AI_BRIDGE_STATE_DIR', 'tools/list')
+                if name == 'README.zh-CN.md':
+                    self.assertClauses(before, '停止派发', '所有任务及子进程', '保留旧安装', '不得共享状态')
+                    self.assertClauses(install, '重启桥接服务和客户端会话')
+                    self.assertClauses(notes, '四个常规工具', '不能作为 GO 证据', '在派发前停止',
+                                       '禁止使用别名、删减字段或静默回退')
+                else:
+                    self.assertClauses(before, 'drain all jobs and child processes', 'Preserve the old installation',
+                                       'Never share state across versions')
+                    self.assertClauses(install, 'Restart the bridge server and client sessions')
+                    self.assertClauses(notes, 'four ordinary tools', 'cannot count as GO evidence')
+
     def test_release_and_mode_a_capabilities(self):
         for text in (*self.readmes.values(), self.changelog, self.skill, self.setup):
-            self.assertRegex(text, r'\bv1\.10\.0\b')
-        self.assertClauses(self.bridge, 'serverInfo.version >= 1.9.0', 'Tool Parameters & v1.10.0 Micro-Rework')
+            self.assertRegex(text, r'\bv1\.11\.0\b')
+        self.assertClauses(self.bridge, 'serverInfo.version >= 1.11.0', 'Tool Parameters & v1.11.0 Micro-Rework')
         for overview_name in ('README.md', 'README.zh-CN.md'):
             self.assertIn('mcp/ai-bridge-mcp/README.md#exposed-tools-per-enabled-engine-e', self.readmes[overview_name])
             self.assertIn('CHANGELOG.md', self.readmes[overview_name])
@@ -799,9 +852,8 @@ for index, (branch, digest) in enumerate(json.loads(sys.argv[2]).items()):
             checklist, = [p for p in doc.split('\n\n') if 'serverInfo.version' in p]
             self._assert_mode_a_checklist(checklist)
             for token in re.finditer(r'`([^`]+)`', checklist):
-                if token[1] not in ('initialize', 'tools/list'):
-                    with self.subTest(capability=token[1], offset=token.start()), self.assertRaises(AssertionError):
-                        self._assert_mode_a_checklist(checklist[:token.start()] + '`missing`' + checklist[token.end():])
+                with self.subTest(capability=token[1], offset=token.start()), self.assertRaises(AssertionError):
+                    self._assert_mode_a_checklist(checklist[:token.start()] + '`missing`' + checklist[token.end():])
         # Verify actual server.py AST parity for serverInfo version, named tool schemas, and selection tuple.
         server_tree = ast.parse(self.server_source, filename='server.py')
         tools_node = next(
@@ -828,15 +880,16 @@ for index, (branch, digest) in enumerate(json.loads(sys.argv[2]).items()):
         ws_tok_kw = {item.arg: item.value.value for item in ws_props['lock_owner_token'].keywords
                      if isinstance(item.value, ast.Constant)}
         self.assertEqual(ws_tok_kw.get('pattern'), r'^[A-Za-z0-9._:@/+-]{1,256}$')
-        for cname in ('worktree_cleanup', 'codex_worktree_cleanup'):
-            self.assertIn(cname, tool_calls)
-            c_props = {k.value: v for k, v in zip(tool_calls[cname].args[2].keys,
-                                                  tool_calls[cname].args[2].values)}
-            self.assertIn('merged_only', c_props)
-            merged_call = c_props['merged_only']
-            self.assertEqual(merged_call.args[0].value, 'boolean')
-            kw = {item.arg: item.value.value for item in merged_call.keywords if isinstance(item.value, ast.Constant)}
-            self.assertIs(kw.get('default'), False)
+        self.assertEqual(set(tool_calls), {'workspace_status', 'candidate_inspect', 'worktree_cleanup',
+                                           'candidate_approve'})
+        cleanup = tool_calls['worktree_cleanup']
+        c_props = dict(zip(map(ast.literal_eval, cleanup.args[2].keys), cleanup.args[2].values))
+        self.assertEqual(set(c_props), {'repo_path', 'worktree_path', 'branch_name', 'merged_only'})
+        self.assertEqual(ast.literal_eval(cleanup.args[3]), ['repo_path', 'worktree_path', 'branch_name'])
+        merged_call = c_props['merged_only']
+        self.assertEqual(merged_call.args[0].value, 'boolean')
+        kw = {item.arg: item.value.value for item in merged_call.keywords if isinstance(item.value, ast.Constant)}
+        self.assertIs(kw.get('default'), False)
         # Verify per-engine tool generation loop uses `_engine + suffix` AND verify actual tools_for('all') inventory.
         engine_loop = next(
             node for node in server_tree.body
@@ -851,26 +904,30 @@ for index, (branch, digest) in enumerate(json.loads(sys.argv[2]).items()):
                     and isinstance(sub.args[0].left, ast.Name) and sub.args[0].left.id == '_engine'
                     and isinstance(sub.args[0].right, ast.Constant) and isinstance(sub.args[0].right.value, str)):
                 generated_suffixes.add(sub.args[0].right.value)
-        expected_suffixes = ('_ask', '_review', '_review_start', '_task', '_task_start', '_task_status', '_task_cancel')
-        for suffix in expected_suffixes:
-            self.assertIn(suffix, generated_suffixes, f'Missing generated engine tool suffix {suffix}')
+        expected_suffixes = {'_read', '_write', '_status', '_cancel'}
+        self.assertEqual(generated_suffixes, expected_suffixes | {'_land_full_access'})
         probe = subprocess.run(
             [sys.executable, '-c',
              'import json, sys; sys.path.insert(0, sys.argv[1]); import runner, server; '
-             'print(json.dumps({"engines": list(runner.ENGINES), "tools": [t["name"] for t in server.tools_for("all")]}))',
+             'print(json.dumps({"engines": list(runner.ENGINES), "tools": server.tools_for("all")}))',
              str(BRIDGE_DIR)],
             env=_probe_env(),
             stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True, timeout=15, check=True)
         inv = json.loads(probe.stdout)
         expected_engines = ['codex', 'agy', 'claude', 'opencode', 'deepseek']
         self.assertEqual(inv['engines'], expected_engines)
-        expected_tools = ({'workspace_status', 'candidate_inspect', 'worktree_cleanup', 'codex_worktree_cleanup'}
+        expected_tools = ({'workspace_status', 'candidate_inspect', 'worktree_cleanup'}
                           | {eng + suffix for eng in expected_engines for suffix in expected_suffixes})
         self.assertEqual(len(inv['tools']), len(expected_tools), 'Duplicate or unexpected tools in default all inventory')
-        self.assertEqual(set(inv['tools']), expected_tools, 'Default all tool inventory mismatch')
+        self.assertCountEqual([tool['name'] for tool in inv['tools']], expected_tools)
+        for tool in inv['tools']:
+            engine, action = tool['name'].split('_', 1)
+            if engine in expected_engines:
+                with self.subTest(tool=tool['name']):
+                    self._assert_ordinary_schema(engine, action, tool)
         server_info = re.search(r"'serverInfo'\s*:\s*\{[^}]*\}", self.server_source)
         self.assertIsNotNone(server_info)
-        self.assertRegex(server_info[0], r"'version'\s*:\s*'1\.10\.0'")
+        self.assertRegex(server_info[0], r"'version'\s*:\s*'1\.11\.0'")
         self.assertIn("('worktree_cleanup', 'candidate_inspect', 'workspace_status')", self.server_source)
         # Verify TASK exposes allow_extra_rework and extra_rework_reason across engines.
         task_node = next(
@@ -882,12 +939,74 @@ for index, (branch, digest) in enumerate(json.loads(sys.argv[2]).items()):
         self.assertIn('extra_rework_reason', task_kw)
         self.assertEqual(task_kw['allow_extra_rework'].args[0].value, 'boolean')
         self.assertEqual(task_kw['extra_rework_reason'].args[0].value, 'string')
-        # Verify async task_start defaults to 3600s (60 min) with 7200s max.
+        # Verify detached write defaults to 3600s (60 min) with 7200s max.
         self.assertIn("timeout_sec=prop('number', exclusiveMinimum=0, maximum=7200, default=3600)", self.server_source)
+
+    def test_mode_a_schema_guidance(self):
+        setup = _section(self.setup, 3)
+        self.assertClauses(setup, 'require complete live schema proof', 'aliases and synchronous model calls',
+                           'kind (enum ask or review) and cwd', 'server validates by field presence',
+                           'wait_sec (0..120, default 0)', 'graceful (boolean, default false)',
+                           'drain_sec (0..120, default 30)')
+        docs = {'setup': setup, 'bridge': _body(self.bridge, 'Exposed Tools', 3)}
+        docs.update({name: _body(self.readmes[name], heading) for name, heading in RELEASE_HEADINGS.items()})
+        for name, doc in docs.items():
+            rows = [line for line in doc.splitlines() if line.startswith('- `<engine>_')]
+            self.assertEqual(len(rows), 3)
+            requires = '必填' if name == 'README.zh-CN.md' else 'requires'
+            self.assertClauses(rows[0], f'<engine>_read {requires} kind', 'ask', 'review', 'cwd', 'prompt',
+                               'instructions', 'expected_digest', 'uncommitted', 'base', 'commit', 'since_snapshot')
+            self.assertClauses(rows[1], f'<engine>_write {requires}', 'prompt', 'repo_path', 'base_ref', 'branch_name',
+                               'worktree_root', 'keep_worktree', 'allowed_paths', 'resume_worktree', 'expected_digest',
+                               'allow_extra_rework', 'extra_rework_reason')
+            fields = set(re.findall(r'`(\w+)`', ' '.join(rows[:2])))
+            self.assertTrue({'model', 'reasoning_effort', 'effort', 'title', 'timeout_sec'} <= fields)
+            self.assertClauses(rows[2], '<engine>_status', '<engine>_cancel', 'job_id', 'wait_sec', 'graceful', 'drain_sec')
+            if name in ('bridge', 'README.md'):
+                self.assertClauses(doc, 'Reject mismatches in both directions', 'stop before dispatch',
+                                   'No aliases, field stripping or silent fallback')
+
+    def _assert_ordinary_schema(self, engine, action, tool):
+        effort = 'reasoning_effort' if engine == 'codex' else 'effort'
+        options = {'model', effort, 'title', 'timeout_sec'}
+        required, optional = {
+            'read': ({'kind', 'cwd'}, options | {'prompt', 'instructions', 'expected_digest', 'base',
+                                                 'commit', 'uncommitted', 'since_snapshot'}),
+            'write': ({'prompt', 'repo_path'}, options | {'base_ref', 'branch_name', 'worktree_root',
+                      'keep_worktree', 'allowed_paths', 'resume_worktree', 'expected_digest',
+                      'allow_extra_rework', 'extra_rework_reason'}),
+            'status': ({'job_id'}, {'wait_sec'}),
+            'cancel': ({'job_id'}, {'graceful', 'drain_sec'}),
+        }[action]
+        schema = tool['inputSchema']
+        self.assertEqual(set(schema), {'type', 'properties', 'required', 'additionalProperties'})
+        self.assertEqual(schema['type'], 'object')
+        self.assertIs(schema['additionalProperties'], False)
+        self.assertCountEqual(schema['required'], required)
+        props = schema['properties']
+        self.assertEqual(set(props), required | optional)
+        self.assertIs(tool['annotations']['readOnlyHint'], action in ('read', 'status'))
+        if action == 'read':
+            self.assertCountEqual(props['kind']['enum'], ['ask', 'review'])
+            timeout = props['timeout_sec']
+            self.assertNotIn('default', timeout)
+            self.assertEqual((timeout['exclusiveMinimum'], timeout['maximum']), (0, 1800))
+            self.assertClauses(timeout['description'], 'ask defaults to 300 seconds (max 900)',
+                               'review to 1200 (max 1800)')
+        elif action == 'write':
+            self.assertEqual(props['timeout_sec'], dict(type='number', exclusiveMinimum=0, maximum=7200, default=3600))
+            self.assertIs(props['allow_extra_rework']['default'], False)
+            self.assertEqual(props['extra_rework_reason']['maxLength'], 500)
+        elif action == 'status':
+            self.assertEqual(props['wait_sec'], dict(type='number', minimum=0, maximum=120, default=0))
+        else:
+            self.assertEqual(props['graceful'], dict(type='boolean', default=False))
+            self.assertEqual(props['drain_sec'], dict(type='number', minimum=0, maximum=120, default=30))
 
     def test_install_upgrade_subshells_verify_pinned_sha_before_checkout(self):
         repo = '"$HOME/.local/share/go-work"'
-        check = f'''test "$(git -C {repo} rev-parse 'v1.10.0^{{commit}}')" = "$EXPECTED_SHA"'''
+        register = 'agy mcp add ai-codex -- python3 "$HOME/.local/share/go-work/mcp/ai-bridge-mcp/server.py" --mode codex'
+        check = f'''test "$(git -C {repo} rev-parse 'v1.11.0^{{commit}}')" = "$EXPECTED_SHA"'''
         checkout = f'git -C {repo} checkout --detach "$EXPECTED_SHA"'
         pins = set()
         install_blocks = []
@@ -913,6 +1032,8 @@ for index, (branch, digest) in enumerate(json.loads(sys.argv[2]).items()):
                     self.assertEqual(len(assignments), 1)
                     self.assertRegex(assignments[0], rf'^EXPECTED_SHA="(?:{re.escape(BASH_ENV_PIN)}|[0-9a-f]{{40}})"$')
                     pins.add(assignments[0])
+                    self.assertEqual(commands[1:4], [assignments[0], 'test "${#EXPECTED_SHA}" -eq 40',
+                                                     'test -z "${EXPECTED_SHA//[0123456789abcdef]/}"'])
                     self.assertEqual(commands.count(check), 1)
                     self.assertEqual([c for c in commands if ' checkout ' in c], [checkout])
                     self.assertLess(commands.index(assignments[0]), commands.index(check))
@@ -923,7 +1044,7 @@ for index, (branch, digest) in enumerate(json.loads(sys.argv[2]).items()):
                             self.assertGreater(i, commands.index(checkout))
                         if line.startswith('git clone '):
                             actions.append('clone')
-                            self.assertRegex(line, r'--no-checkout\b.*--branch v1\.10\.0\b')
+                            self.assertRegex(line, r'--no-checkout\b.*--branch v1\.11\.0\b')
                             self.assertTrue(line.endswith(repo))
                             self.assertLess(i, commands.index(check))
                         if ' fetch ' in line:
@@ -933,12 +1054,13 @@ for index, (branch, digest) in enumerate(json.loads(sys.argv[2]).items()):
                             self.assertIn('test -z "$dirty"', commands[:i])
                             self.assertLess(commands.index(f'dirty="$(git -C {repo} status --short)"'),
                                             commands.index('test -z "$dirty"'))
-                            self.assertTrue(line.endswith('origin tag v1.10.0'))
+                            self.assertTrue(line.endswith('origin tag v1.11.0'))
                             self.assertLess(i, commands.index(check))
+                    self.assertEqual([c for c in commands if 'mcp add' in c],
+                                     [register] if name in RELEASE_HEADINGS and not is_upgrade else [])
                     install_blocks.append((name, body, is_upgrade))
-            overview = name in ('README.md', 'README.zh-CN.md')
-            self.assertCountEqual(actions, ['clone'] if overview else ['clone', 'fetch'])
-        self.assertEqual(len(install_blocks), 4)
+            self.assertEqual(actions, ['clone', 'fetch'])
+        self.assertEqual(len(install_blocks), 6)
         self.assertEqual(len(pins), 1, 'Install and upgrade must agree on the release pin')
         # Verify ALL shell blocks across README.md, README.zh-CN.md, mcp/ai-bridge-mcp/README.md, and AGENTS.md
         # contain zero `#` comments or `<...>` redirects, and execute cleanly under bash.
@@ -972,7 +1094,7 @@ for index, (branch, digest) in enumerate(json.loads(sys.argv[2]).items()):
                     bash_pins.extend(re.findall(r'(?m)^\s*EXPECTED_SHA="([^"\n]+)"\s*$', body))
             blocks = [body for lang, body in FENCE_RE.findall(text) if lang == 'powershell']
             overview = name in ('README.md', 'README.zh-CN.md')
-            self.assertEqual(len(blocks), 1 if overview else 4)
+            self.assertEqual(len(blocks), 2 if overview else 4)
             for body in blocks:
                 self.assertNotRegex(body, r'(?i)<v[^>\n]*>')
             if not overview:
@@ -988,7 +1110,7 @@ for index, (branch, digest) in enumerate(json.loads(sys.argv[2]).items()):
                                    assignments[0])
                 self.assertIsNotNone(pin, assignments[0])
                 if pin[2] is None:
-                    self.assertIn("throw 'Set GO_WORK_SHA to the verified v1.10.0 release commit SHA'", body)
+                    self.assertIn("throw 'Set GO_WORK_SHA to the verified v1.11.0 release commit SHA'", body)
                 ordered = [
                     assignments[0],
                     r"if ($expectedSha -cnotmatch '\A[0-9a-f]{40}\z') { throw ",
@@ -997,13 +1119,13 @@ for index, (branch, digest) in enumerate(json.loads(sys.argv[2]).items()):
                 if upgrade:
                     ordered += ['$dirty = git -C $repo status --short',
                                 'if ($LASTEXITCODE -ne 0 -or $dirty) { throw ',
-                                'git -C $repo fetch --tags --depth 1 origin tag v1.10.0']
+                                'git -C $repo fetch --tags --depth 1 origin tag v1.11.0']
                 else:
-                    ordered.append('git clone -c core.autocrlf=false --no-checkout --branch v1.10.0 --depth 1 '
+                    ordered.append('git clone -c core.autocrlf=false --no-checkout --branch v1.11.0 --depth 1 '
                                    r'https://github.com/AiTaste/go-work.git "$env:LOCALAPPDATA\go-work"')
                 ordered += [
                     'if ($LASTEXITCODE -ne 0) { throw ',
-                    "$actualSha = git -C $repo rev-parse 'v1.10.0^{commit}'",
+                    "$actualSha = git -C $repo rev-parse 'v1.11.0^{commit}'",
                     'if ($LASTEXITCODE -ne 0 -or $actualSha -cne $expectedSha) { throw ',
                     'git -C $repo -c core.autocrlf=false checkout --detach $expectedSha',
                     'if ($LASTEXITCODE -ne 0) { throw ',
@@ -1014,17 +1136,17 @@ for index, (branch, digest) in enumerate(json.loads(sys.argv[2]).items()):
                     self.assertIn(f"'/bin/ai-bridge-{tool}.cmd'", body)
                     ordered.append(rf'Set-Content -LiteralPath "$bin\ai-bridge-{tool}.cmd" '
                                    rf"""-Encoding Ascii -Value '@py -3 "%~dp0..\mcp\ai-bridge-mcp\{tool}.py" %*'""")
-                if overview:
-                    ordered.append(register)
+                if overview and not upgrade:
+                    ordered.extend([register, "if ($LASTEXITCODE -ne 0) { throw 'Registration failed' }"])
                 remaining = body
                 for command in ordered:
                     _, found, remaining = remaining.partition(command)
                     self.assertTrue(found, f'{name}: missing or out of order: {command}')
                 self.assertEqual(body.count('checkout --detach'), 1)
-                self.assertEqual(body.count('agy mcp add'), int(overview))
+                self.assertEqual(body.count('agy mcp add'), int(overview and not upgrade))
                 scripts.append((name, body, upgrade, pin[2]))
-        self.assertEqual(len(scripts), 4)
-        self.assertEqual(len(bash_pins), 4)
+        self.assertEqual(len(scripts), 6)
+        self.assertEqual(len(bash_pins), 6)
         pins = set(bash_pins) | {sha or BASH_ENV_PIN for _, _, _, sha in scripts}
         self.assertEqual(len(pins), 1, 'All Bash and PowerShell blocks must use the same release pin')
         if sys.platform == 'win32':
@@ -1093,7 +1215,7 @@ $json = ConvertTo-Json -InputObject @($results) -Depth 4 -Compress
         encoded = base64.b64encode(runner_ps.encode('utf-16le')).decode('ascii')
         initial = ['status', 'fetch'] if upgrade else ['clone']
         checked = initial + ['rev-parse']
-        success = checked + ['checkout'] + (['agy'] if name in ('README.md', 'README.zh-CN.md') else [])
+        success = checked + ['checkout'] + (['agy'] if name in RELEASE_HEADINGS and not upgrade else [])
         target_sha = sha or 'a' * 40
         mismatch = 'b' * 40 if target_sha != 'b' * 40 else 'a' * 40
         cases = {'ok': success, 'sha-mismatch': checked, 'rev-parse-fail': checked,
@@ -1166,12 +1288,27 @@ $json = ConvertTo-Json -InputObject @($results) -Depth 4 -Compress
         self.assertTrue(path.is_file())
         workflow = path.read_text(encoding='utf-8')
         self.assertRegex(workflow, r'(?m)^permissions:\n  contents: read\n+jobs:')
+        self.assertEqual(re.findall(r'^  (\w+):$', workflow.split('\njobs:\n')[1], re.M), ['scope', 'test'])
+        scope, workflow = workflow.split('\n  test:\n')
+        self.assertIn("if: github.event_name == 'push' && github.ref == 'refs/heads/main'", scope)
+        self.assertIn('permissions:\n      contents: read\n      actions: read', scope)
+        self.assertNotRegex(scope + workflow, r'(?m): write(?:-all)?\s*$')
+        self.assertNotIn('actions: read', workflow)
+        self.assertIn('persist-credentials: false', scope)
+        self.assertIn("steps.classify.outcome == 'success' && steps.classify.outputs.docs_only == 'true'", scope)
+        self.assertIn('python3 -I -B mcp/ai-bridge-mcp/ci_scope.py', scope)
+        self.assertIn('needs: scope\n    if: ${{ !cancelled() }}', workflow)
+        self.assertIn("needs.scope.result == 'success' && needs.scope.outputs.docs_only == 'true'", workflow)
+        for step in ('Discover all suites with a clean environment', 'Check with synthetic heartbeat and pause paths'):
+            self.assertIn(f"- name: {step}\n        if: env.DOCS_ONLY != 'true'", workflow)
+        self.assertIn("Check Skill and release contracts\n        if: env.DOCS_ONLY == 'true'", workflow)
         self.assertIn('runs-on: ${{ matrix.os }}', workflow)
         self.assertIn('fail-fast: false', workflow)
         matrix = re.search(r'(?m)^      matrix:\n        os: \[([^\]]+)\]', workflow)
         self.assertIsNotNone(matrix)
         self.assertCountEqual(matrix[1].split(', '), ['ubuntu-latest', 'macos-15-intel', 'windows-latest'])
-        self.assertIn('python: ["3.11"]', workflow)
+        self.assertIn('        python: ["3.11"]\n', workflow)
+        self.assertEqual(workflow.count('- os: '), 2)
         for system in ('ubuntu-24.04', 'windows-latest'):
             self.assertIn(f'- os: {system}\n            python: "3.9"', workflow)
         self.assertIn('PYTHONDONTWRITEBYTECODE: "1"', workflow)
@@ -1226,7 +1363,7 @@ $json = ConvertTo-Json -InputObject @($results) -Depth 4 -Compress
                 if any(re.match(r'git\s+.*\b(?:clone|fetch)\b', c) for c in raw_lines):
                     is_upgrade = any(' fetch ' in c for c in raw_lines)
                     install_blocks.append((name, body, is_upgrade))
-        self.assertEqual(len(install_blocks), 4)
+        self.assertEqual(len(install_blocks), 6)
         copyable_shell_blocks = self._collect_all_copyable_shell_blocks()
         self._verify_install_blocks_in_shells(
             install_blocks, copyable_shell_blocks,
@@ -1243,7 +1380,7 @@ $json = ConvertTo-Json -InputObject @($results) -Depth 4 -Compress
             '  printf "git %s\\n" "$*" >> "$log"\n'
             '  case "$*" in\n'
             '    *"status --short"*) [ "${STUB_STATUS_RC:-0}" -eq 0 ] || return "$STUB_STATUS_RC"; printf "%s" "${STUB_STATUS_OUT:-}"; return 0 ;;\n'
-            '    *"rev-parse v1.10.0^{commit}"*) printf "%s\\n" "${STUB_REV_SHA:-}" ; return 0 ;;\n'
+            '    *"rev-parse v1.11.0^{commit}"*) printf "%s\\n" "${STUB_REV_SHA:-}" ; return 0 ;;\n'
             '    *) return 0 ;;\n'
             '  esac\n'
             '}\n'
@@ -1269,7 +1406,9 @@ $json = ConvertTo-Json -InputObject @($results) -Depth 4 -Compress
                 for shell_name, argv in shells:
                     cases = [('ok', target_sha, 0, '', True), ('sha-mismatch', bad_sha, 0, '', False)]
                     if not m:
-                        cases.append(('missing-sha', target_sha, 0, '', False))
+                        cases += [('missing-sha', target_sha, 0, '', False),
+                                  ('uppercase-sha', 'A' * 40, 0, '', False),
+                                  ('short-sha', 'a' * 39, 0, '', False)]
                     if is_upgrade:
                         cases += [('dirty', target_sha, 0, ' M a.py\n', False),
                                   ('status-fail', target_sha, 128, '', False)]
@@ -1289,6 +1428,8 @@ $json = ConvertTo-Json -InputObject @($results) -Depth 4 -Compress
                             }
                             if case_name == 'missing-sha':
                                 env.pop('GO_WORK_SHA')
+                            elif case_name in ('uppercase-sha', 'short-sha'):
+                                env['GO_WORK_SHA'] = rev_sha
                             proc = subprocess.run(argv, input=stub_header + body + '\n', env=env,
                                                   stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True,
                                                   timeout=10, start_new_session=True)
@@ -1299,8 +1440,11 @@ $json = ConvertTo-Json -InputObject @($results) -Depth 4 -Compress
                                 self.assertEqual(proc.returncode, 0, proc.stderr)
                                 self.assertIn('checkout --detach ' + target_sha, logged)
                                 self.assertIn('ln -sf', logged)
+                                self.assertEqual('agy mcp add' in logged, name in RELEASE_HEADINGS and not is_upgrade)
                             else:
                                 self.assertNotEqual(proc.returncode, 0, f'Expected abort for {case_name}')
+                                if case_name in ('missing-sha', 'uppercase-sha', 'short-sha'):
+                                    self.assertEqual(logged, '')
                                 self.assertNotIn('checkout --detach', logged)
                                 self.assertNotIn('agy mcp add', logged)
                                 self.assertNotIn('ln -sf', logged)
@@ -1408,39 +1552,48 @@ $json = ConvertTo-Json -InputObject @($results) -Depth 4 -Compress
                            'Never ask the Host to calculate or reconstruct a digest manually')
 
     def _assert_host_contract_selection(self, setup, host):
-        self.assertClauses(_section(setup, 3), 'serverInfo.version >= 1.9.0')
+        self.assertClauses(_section(setup, 3), 'serverInfo.version >= 1.11.0',
+                           'Reject both a new client with an older server and an older client with a new server',
+                           'No compatibility fallback', 'Require explicit human confirmation and independently supported work',
+                           'A required bridge capability gap remains blocked until verified',
+                           'drain and reconcile all jobs and settle locks and leases',
+                           'Never share state across versions or reuse old approvals')
+        self.assertClauses(_section(host, 3), 'fall back to native auto only with user confirmation')
         for section in (_section(setup, 3), _section(host, 3)):
             self.assertClauses(
                 section, 'live tools/list before approval or dispatch',
-                'Any remote read, explicit structured preflight or other requested v1.10.0 capability',
-                'requires the current contract. Require separate required_actions and authorized_actions arrays',
+                'Reject older versions, mixed interfaces', 'aliases',
+                'Landing and verify — Require separate required_actions and authorized_actions arrays',
                 'both arrays list remote-read in their item enums', 'Stop if required but unsupported',
-                'Only for unchanged work on a baseline-compatible bridge',
-                'complete legacy schema without required_actions',
-                'only authorized_actions', '[] for local-only runs or supported pre-1.10 actions',
-                'native auto or a user-run upgrade only with explicit human confirmation',
+                'Declare all needs in required_actions', '[] for local-only runs',
                 'No fallback for hidden or malformed schemas, missing consent or required new capabilities',
                 'Never strip fields or retry under a weaker contract',
             )
+            self.assertNotRegex(_flow(section), r'(?i)legacy schema|baseline-compatible|only authorized_actions')
 
     def test_host_contract_selection_and_rejected_mutations(self):
         docs = dict(setup=self.setup, host=self.host)
         self._assert_host_contract_selection(**docs)
         mutations = [
             ('live `tools/list` before approval or dispatch', 'the version string'),
-            ('Any remote read, explicit structured preflight', 'Authenticated remote reads'),
+            ('Reject older versions, mixed interfaces', 'Accept older versions, mixed interfaces'),
+            ('Require separate `required_actions` and `authorized_actions` arrays', 'Use only `authorized_actions`'),
             ('both arrays list `remote-read`', 'either array lists `remote-read`'),
             ('Stop if required but unsupported', 'Retry without preflight'),
-            ('Only for unchanged work on a baseline-compatible bridge', 'For all work'),
-            ('complete legacy schema without `required_actions`', 'hidden schema'),
-            ('only `authorized_actions`', 'only `required_actions`'),
-            ('`[]` for local-only runs or supported pre-1.10 actions', 'any actions'),
-            ('only with explicit human confirmation', 'automatically'),
+            ('Declare all needs in `required_actions`', 'Declare only supported needs'),
+            ('`[]` for local-only runs', 'any actions'),
             ('No fallback for hidden or malformed schemas', 'Allow fallback for hidden or malformed schemas'),
             ('Never strip fields or retry under a weaker contract', 'Strip unsupported fields and retry'),
         ]
         self._assert_rejected_edits(self._assert_host_contract_selection, docs, [
             (doc, old, new) for doc in docs for old, new in mutations
+        ] + [
+            ('setup', 'No compatibility fallback', 'Allow the complete legacy schema'),
+            ('setup', 'Require explicit human confirmation and independently supported work', 'Switch automatically'),
+            ('host', 'fall back to native `auto` only with user confirmation', 'switch to native automatically'),
+            ('setup', 'an older client with a new server', 'an older client with an older server'),
+            ('setup', 'Never share state across versions or reuse old approvals', 'Reuse prior state and approvals'),
+            ('setup', 'drain and reconcile all jobs and settle locks and leases', 'skip draining'),
         ])
 
     def test_action_preflight_and_grant_boundaries(self):
@@ -1462,28 +1615,58 @@ $json = ConvertTo-Json -InputObject @($results) -Depth 4 -Compress
         # Discover schemas only. Never invoke a Host or an engine for this probe.
         probe = subprocess.run(
             [sys.executable, '-c',
-             'import json, sys; sys.path.insert(0, sys.argv[1]); import server; '
-             'print(json.dumps(server.tools_for("all")))', str(BRIDGE_DIR)],
+             'import json, sys; sys.path.insert(0, sys.argv[1]); import jobs, runner, server; '
+             'hints = {e: jobs.wait_hint(e, "a" * 32) for e in runner.ENGINES}; '
+             'print(json.dumps([server.tools_for("all"), hints]))', str(BRIDGE_DIR)],
             env=dict(_probe_env(), AI_BRIDGE_ALLOW_FULL_ACCESS='1'),
             stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True, timeout=15, check=True)
         hosts = []
         actions = set(_constant_values(BRIDGE_DIR / 'jobs.py', ('LAND_ACTIONS',))['LAND_ACTIONS'])
         self.assertEqual(actions, {'push', 'remote-deploy', 'load-test', 'physical-device',
                                    'credentialed', 'remote-read'})
-        for tool in json.loads(probe.stdout):
+        tools, hints = json.loads(probe.stdout)
+        expected = {'workspace_status', 'candidate_inspect', 'worktree_cleanup', 'candidate_approve',
+                    'codex_land_full_access', 'claude_land_full_access'}
+        expected.update(e + suffix for e in self.models for suffix in ('_read', '_write', '_status', '_cancel'))
+        self.assertCountEqual([t['name'] for t in tools], expected)
+        for tool in tools:
             name = tool['name']
-            if name.endswith(('_task_start', '_review_start', '_land_full_access')):
-                self.assertClauses(tool['description'], 'ai-bridge-wait --job-id', 'task_status(wait_sec=0)',
-                                   'wait_sec=90..120')
+            if name == 'candidate_approve':
+                required = {'repo_path', 'worktree_path', 'expected_digest', 'note'}
+                self.assertCountEqual(tool['inputSchema']['required'], required)
+                self.assertEqual(set(tool['inputSchema']['properties']), required)
+            if name.endswith(('_read', '_write', '_land_full_access')):
+                engine = name.split('_')[0]
+                self._assert_wait_guidance(engine, tool['description'])
             if name.endswith('_land_full_access'):
                 hosts.append(name)
                 schema = tool['inputSchema']
+                self.assertCountEqual(schema['required'], ['repo_path', 'prompt'])
+                self.assertCountEqual(schema['properties']['run_kind']['enum'], ['landing', 'verify'])
+                self.assertEqual(schema['properties']['run_kind']['default'], 'landing')
+                self.assertEqual(set(schema['properties']), {
+                    'repo_path', 'prompt', 'model', 'reasoning_effort' if engine == 'codex' else 'effort',
+                    'title', 'timeout_sec', 'run_kind', 'candidate_worktrees', 'expected_digests',
+                    'required_actions', 'authorized_actions',
+                })
                 for key in ('required_actions', 'authorized_actions'):
                     self.assertNotIn(key, schema['required'])
                     field = schema['properties'][key]
                     self.assertEqual(field['type'], 'array')
                     self.assertCountEqual(field['items']['enum'], actions)
         self.assertCountEqual(hosts, ['codex_land_full_access', 'claude_land_full_access'])
+        # A tool description can mention cancellation outside the returned receipt's hint.
+        self.assertEqual(set(hints), set(self.models))
+        for engine, hint in hints.items():
+            self.assertIn('ai-bridge-wait --job-id ' + 'a' * 32, hint)
+            self._assert_wait_guidance(engine, hint)
+
+    def _assert_wait_guidance(self, engine, text):
+        self.assertIn('ai-bridge-wait --job-id', text)
+        self.assertRegex(text, rf'\b{engine}_cancel\b')
+        self.assertNotRegex(text, r'_task_(?:status|cancel)\b')
+        for wait in ('0', '90..120'):
+            self.assertRegex(text, rf'\b{engine}_status\((?:job_id[^()]*,\s*)?wait_sec={re.escape(wait)}\)')
 
     def _assert_no_obsolete_ledgers(self, doc):
         self.assertNotRegex(_flow(doc), r'(?i)CURRENT-STATUS\.md|docs/TODO\.md|\bplugins?\s+[ABC]\b|'
@@ -1528,12 +1711,6 @@ $json = ConvertTo-Json -InputObject @($results) -Depth 4 -Compress
         self.assertClauses(_body(self.changelog, 'v1.7.1'),
                            '20–30m', '3600s', '7200s', 'resume_count', 'rework_cap_warning',
                            'allow_extra_rework=true', 'extra_rework_reason', 'Review 2-Strike')
-        self.assertClauses(_body(overview, "What's New in `v1.10.0`"),
-                           'Schema-First', 'required_actions', 'remote-read', 'wait_hint',
-                           'AI_BRIDGE_NICE', 'AI_BRIDGE_BUILD_JOBS', 'CHANGELOG.md')
-        self.assertClauses(_body(overview_zh, '`v1.10.0` 核心更新'),
-                           'required_actions', 'remote-read', 'wait_hint',
-                           'AI_BRIDGE_NICE', 'AI_BRIDGE_BUILD_JOBS', 'CHANGELOG.md')
         core = _section(self.handoff, 1)
         self.assertClauses(core, 'AGENTS.md', 'Worker Environment', 'local/master-handoff-YYYYMMDD.md',
                            'local/handoff-<topic>-YYYYMMDD.md', 'local/<phase>-criteria.json',
@@ -1791,6 +1968,56 @@ $json = ConvertTo-Json -InputObject @($results) -Depth 4 -Compress
                            'omit Block 2 if no privileged handoff remains',
                            'omit Block 3 if no incomplete Active Milestone remains')
 
+    def _assert_detached_reads(self, vcs, bridge):
+        dispatch = _section(vcs, 2)
+        params = _body(bridge, 'Tool Parameters', 3)
+        dashboard = _body(bridge, 'Zero-Token Waiting & Live Dashboard')
+        for doc in (dispatch, _body(bridge, 'Exposed Tools', 3)):
+            self.assertClauses(doc, '{ok:true, job_id, engine, mode, status, wait_hint, ...}',
+                               'ask, review, task, land or verify')
+        self.assertClauses(dispatch, 'Validate inputs, engine ownership and preflight before dispatch',
+                           'OpenCode policy, DeepSeek profile and Windows command length',
+                           '*_status and *_cancel in prompts', 'primary wait for all five modes',
+                           'Omit inapplicable fields entirely, even if false, empty or null',
+                           'Reject blank successful ask or review output', 'Failure or cancellation clears answers',
+                           '*_read(kind="ask") is read-only, accepts a non-Git directory',
+                           'requires a nonblank prompt only beyond shared fields', 'No candidate or review fields',
+                           'Default timeout 300s (max 900s)', 'answer, answer_full_chars and answer_truncated',
+                           '65536 characters, head plus tail, also byte-capped', 'Ask cannot be evidence of GO',
+                           '*_read(kind="review") accepts optional instructions, expected_digest and at most one of',
+                           'uncommitted, base, commit or since_snapshot. Never pass prompt',
+                           'Keep prompts, answers and raw output out of ordinary logs, watch and recent views')
+        self.assertClauses(params, 'The <e>_read schema is flat', 'checks fields by presence before dispatch',
+                           'Ask requires a nonblank prompt and rejects every review field',
+                           'even uncommitted=false or empty instructions',
+                           'Review rejects prompt and multiple scope keys, even if one is false',
+                           'A non-Git directory is valid for read-only ask', 'answer_full_chars', 'answer_truncated',
+                           'head and tail within 65536 characters and a separate serialized byte cap',
+                           'Ask returns no candidate or review fields and can never count as GO evidence',
+                           'Blank output fails both ask and review even on CLI exit 0',
+                           'Failure or cancellation clears the answer')
+        self.assertClauses(dashboard, 'Primary wait for ask, review, task, land and verify',
+                           '<e>_status(job_id, wait_sec=0) once per completed ID', '<e>_cancel(job_id)',
+                           '[ASK], [REVIEW], [TASK]', 'engine, title, status and elapsed time',
+                           'Detail mode adds model and effort')
+        self.assertClauses(bridge, 'Ordinary logs, watch and the recent index (recent.json) exclude prompts, '
+                           'answers and raw CLI output')
+
+    def test_detached_reads_and_rejected_mutations(self):
+        docs = dict(vcs=self.vcs, bridge=self.bridge)
+        self._assert_detached_reads(**docs)
+        self._assert_rejected_edits(self._assert_detached_reads, docs, [
+            ('vcs', 'Ask cannot be evidence of GO', 'Ask can establish GO'),
+            ('vcs', 'Never pass `prompt`', 'Optionally pass `prompt`'),
+            ('vcs', 'head plus tail, also byte-capped', 'first characters only'),
+            ('vcs', 'even if false, empty or null', 'unless false'),
+            ('bridge', 'even `uncommitted=false` or empty `instructions`', 'except false or empty fields'),
+            ('bridge', 'Failure or cancellation clears the answer', 'Keep partial answers'),
+            ('bridge', 'Blank output fails both ask and review', 'Accept blank answers'),
+            ('bridge', 'exclude prompts, answers and raw CLI output', 'include raw output'),
+            ('bridge', 'Detail mode adds model and effort', 'Detail mode shows prompts'),
+        ])
+
     def test_dispatch_cadence_and_mixed_version_gate(self):
         self.assertClauses(_section(self.vcs, 2), 'Workers and Reviewers', 'upfront', '.git/index.lock is read-only',
                            'Never retry git commit', 'Leave reviewed uncommitted edits for Host-Integrator',
@@ -1799,8 +2026,8 @@ $json = ConvertTo-Json -InputObject @($results) -Depth 4 -Compress
                            'Keep Host-only and sandbox-limited checks pending',
                            'Record both digests per [host-local.md](./host-local.md) §3',
                            'ai-bridge-wait --mode any', 'wait_sec=90..120',
-                           '*_task_status(job_id, wait_sec=0) once per completed ID to reconcile',
-                           '*_task_start', 'configured model and effort',
+                           '*_status(job_id, wait_sec=0) once per completed ID to reconcile',
+                           '*_write', 'configured model and effort',
                            'timeout_sec from worker_timeout_sec', 'branch_name="ai-bridge/[topic/]<track>"',
                            'keep_worktree=true', 'allowed_paths', 'Respect bridge caps',
                            'Inspect unknowns before redispatch; after timeout or cancellation, '
@@ -1837,9 +2064,9 @@ $json = ConvertTo-Json -InputObject @($results) -Depth 4 -Compress
         self.assertClauses(self.bridge, 'Read-only workspace_status may skip', 'It never repairs state',
                            'worktree path is absent', 'no worktree registration', 'branch ref is absent',
                            'No owned snapshot refs still exist in Git',
-                           'legacy manifests lacking snapshot_oids qualify only when every listed ref is absent',
+                           'neither manifest-listed refs (direct or symbolic, even if snapshot_oids is missing)',
                            'unlisted refs under refs/ai-bridge-snap/<snapshot_key>/',
-                           'No active or unsettled job or synchronous review targets the candidate',
+                           'No active or unsettled job (including a review) targets the candidate',
                            'explicit worktree_cleanup additionally serializes under dispatch and exclusive candidate leases',
                            "merged_only=false reconciles the vanished candidate's manifest to removed",
                            'and removes its .checkout sidecar',
@@ -2448,7 +2675,7 @@ $json = ConvertTo-Json -InputObject @($results) -Depth 4 -Compress
         self.assertClauses(self.vcs, 'default 3600s, max 7200s', 'slice-targeted tests',
                            'default timeout 1200s (max 1800s)', 'Keep reviews static read-only by default',
                            'inspect existing contract tests')
-        self.assertClauses(self.bridge, '3600 async (max 7200)', '1200 async (max 1800)',
+        self.assertClauses(self.bridge, '3600 async (max 7200)', '1200 async (max 1800)', '300 async (max 900)',
                            'worker_timeout_sec (default 3600s, max 7200s)')
         self.assertIn('| `--timeout-sec` | Finite `0 < seconds <= 7200`, default `3600` |', self.bridge)
 
@@ -2889,16 +3116,27 @@ $json = ConvertTo-Json -InputObject @($results) -Depth 4 -Compress
         self.assertClauses(self.host, 'defaults to 20 unpaginated entries')
         self.assertNotIn('and resume_worktree', _flow(_body(self.skill, 'Step 3')))
         agents_text = self.markdown[ROOT / 'AGENTS.md']
-        self.assertClauses(agents_text, '1200s default / 1800s max', 'slice-targeted tests',
+        self.assertClauses(agents_text, 'codex_read(kind="review", cwd=...)', 'v1.11.0 live schemas',
+                           'reconcile via codex_status', '1200s default / 1800s max', 'slice-targeted tests',
                            'static, contract-aware')
-        # Scope legacy recovery assertions strictly to the Upgrade prerequisite paragraph.
-        m_upg = re.search(r'\*\*Upgrade prerequisite.*?(?:\n\n|\Z)', text, flags=re.S)
-        self.assertIsNotNone(m_upg, 'Missing Upgrade prerequisite paragraph')
-        upg = m_upg.group(0)
-        self.assertClauses(upg, 'pre-v1.6.0 → v1.10.0', 'tools/list', 'snapshot_sha', 'git symbolic-ref --quiet <ref> exits 1',
-                           'git rev-parse --verify --end-of-options', 'stopping and preserving any mismatched, symbolic, or unverifiable ref',
-                           'initial 1.5 release', 'lacks merged_only', 'stop before destructive removal',
-                           'preserve unmerged work', 'restart the bridge server process so it reloads that previous code')
+        # Recovery instructions must precede the first install block.
+        register = _body(text, 'Register as an MCP Server', 3)
+        upg = register.split('```', 1)[0].partition('#### macOS and Linux')[0]
+        self.assertClauses(upg, 'Upgrade prerequisite for v1.11.0 (breaking)',
+                           'Stop new dispatch and drain all tasks, questions, reviews, landings and verification jobs',
+                           'Confirm terminal settlement, including child processes',
+                           'If anything remains active, unsettled or unknown, stop the upgrade',
+                           'Preserve unresolved candidates, branches, snapshot refs, receipts and private history',
+                           'Check the running version’s tools/list first', 'initial 1.5 release', 'lacks merged_only',
+                           'stop before destructive removal and preserve unmerged work',
+                           'verify merged ancestry', 'snapshot_sha', 'git symbolic-ref --quiet <ref> must exit 1',
+                           'git rev-parse --verify --end-of-options <ref> must return the expected object ID',
+                           'preserve any mismatched, symbolic or unverifiable ref',
+                           'Never share state across versions', 'fresh private AI_BRIDGE_STATE_DIR',
+                           'Replace the Bridge, Skill (including references), watch, wait and all callers together',
+                           'Restart the bridge server and client sessions', 'via tools/list before resuming work',
+                           'Reject mixed versions in either direction', 'For rollback, drain again',
+                           'Restart the bridge server process so it reloads that previous code')
         # Validate zero-write vs reconciling dashboard fences independently.
         dash_sec = _body(text, 'Zero-Token Waiting & Live Dashboard')
         _, sep0, after_zero_hdr = dash_sec.partition('Strictly zero-write / read-only inspection')
@@ -2923,17 +3161,21 @@ $json = ConvertTo-Json -InputObject @($results) -Depth 4 -Compress
         self._assert_bridge_operator_clauses(self.bridge)
         # Negative mutations: removing whole upgrade paragraph, individual safeguards, or mutating either dashboard block must fail.
         def _mut_upg(s, old, new):
-            return re.sub(r'(\*\*Upgrade prerequisite.*?(?:\n\n|\Z))',
+            return re.sub(r'(\*\*Upgrade prerequisite.*?)(?=\n#### |\Z)',
                           lambda m: m.group(1).replace(old, new), s, count=1, flags=re.S)
         mutations = [
             ('allow_batch_meta', lambda s: s.replace('all cmd metacharacters', 'some cmd metacharacters')),
             ('drop_verify_default', lambda s: s.replace('PYTHONDONTWRITEBYTECODE=1', 'PYTHONDONTWRITEBYTECODE=0')),
             ('strip_upgrade_para', lambda s: re.sub(r'\*\*Upgrade prerequisite.*?\n\n', '\n\n', s, count=1, flags=re.S)),
             ('drop_tools_list', lambda s: _mut_upg(s, '`tools/list`', 'schema')),
+            ('drop_reload_schema', lambda s: _mut_upg(s, 'via `tools/list`', 'via configuration')),
+            ('skip_drain', lambda s: _mut_upg(s, 'Stop new dispatch and drain', 'Keep dispatching')),
+            ('allow_shared_state', lambda s: _mut_upg(s, 'Never share state', 'Share state')),
+            ('allow_mixed', lambda s: _mut_upg(s, 'Reject mixed versions', 'Allow mixed versions')),
             ('drop_snapshot_sha', lambda s: _mut_upg(s, '`snapshot_sha`', 'receipt')),
-            ('reverse_symref_exit', lambda s: _mut_upg(s, 'exits 1', 'exits 0')),
-            ('drop_mismatch_preserve', lambda s: _mut_upg(s, 'stopping and preserving any mismatched', 'deleting any mismatched')),
-            ('drop_prev_restart', lambda s: _mut_upg(s, '**restart** the bridge server process so it reloads that previous code', 'keep running the server')),
+            ('reverse_symref_exit', lambda s: _mut_upg(s, 'must exit 1', 'must exit 0')),
+            ('drop_mismatch_preserve', lambda s: _mut_upg(s, 'preserve any mismatched', 'deleting any mismatched')),
+            ('drop_prev_restart', lambda s: _mut_upg(s, 'Restart the bridge server process so it reloads that previous code', 'keep running the server')),
             ('drop_destructive_stop', lambda s: s.replace('stop before destructive removal', 'continue with removal')),
             ('pollute_zero_write_dash', lambda s: s.replace('ai-bridge-watch --read-only --once', 'ai-bridge-watch --once', 1)),
             ('hollow_recon_dash', lambda s: re.sub(r'(Default reconciling dashboard.*?```bash\n).*?(```)', r'\1true\n\2', s, count=1, flags=re.S)),
@@ -2953,16 +3195,26 @@ $json = ConvertTo-Json -InputObject @($results) -Depth 4 -Compress
                            'Effort-suffixed model IDs', 'rewrites known family suffixes to match --effort')
         self.assertNotIn('conflicts with separate --effort', _flow(self.vcs))
 
-    def test_nine_documented_suites(self):
+    def test_fifteen_documented_suites(self):
         section = _body(self.bridge, 'Run Unit Tests')
         expected = {'test_bridge', 'test_wait', 'test_resume_review', 'test_stage_verify',
                     'test_watch', 'test_runner_v160', 'test_platform_compat', 'test_worktree_win',
-                    'test_skill_consistency'}
-        self.assertEqual({p.stem for p in BRIDGE_DIR.glob('test_*.py')}, expected)
+                    'test_skill_consistency', 'test_api', 'test_ask', 'test_doctor', 'test_native',
+                    'test_resources', 'test_ci_scope'}
+        self.assertClauses(section, 'Discovery covers 15 suites', 'five test jobs', 'separate read-only job',
+                           'full clean discovery (including Skill contracts)', 'filtered synthetic checks',
+                           'Only if command -v git resolves to the stock /usr/bin/git shim',
+                           '/usr/bin/xcrun --find git', 'trusted absolute executable path',
+                           'same version and build as /usr/bin/git --version', 'prefix just the test command',
+                           'Never export the change, edit shell profiles or change system defaults')
+        self.assertIn("python3 -m unittest discover -s mcp/ai-bridge-mcp -p 'test_*.py'", section)
         self.assertCountEqual(re.findall(r'`(test_\w+)\.py`', section), expected)
         commands = [body for _, body in FENCE_RE.findall(section) if 'unittest test_' in body]
         self.assertEqual(len(commands), 1)
-        self.assertCountEqual(re.findall(r'\btest_\w+', commands[0]), expected)
+        command = re.fullmatch(r'\(cd mcp/ai-bridge-mcp && python3 -m unittest (test_\w+(?: test_\w+)*)\)\s*', commands[0])
+        self.assertIsNotNone(command)
+        self.assertCountEqual(command[1].split(), expected)
+        self.assertEqual({p.stem for p in BRIDGE_DIR.glob('test_*.py')}, expected)
 
 
 if __name__ == '__main__':

@@ -35,7 +35,7 @@ Apply the bounded one-time pre-side-effect harness fix in [host-local.md](./host
 
 Register cleanup in `trap`/`finally` **before** opening debug ports, changing quota, creating remote temporary state or starting load. Capture the baseline and rollback plan. Verify restoration and list any unfinished cleanup in the handoff.
 
-- Watch `AI_BRIDGE_PAUSE_FILE` and stop at a safe boundary. `*_task_cancel(job_id, graceful=True, drain_sec=N)` requests a cooperative drain before SIGTERM → 3s → SIGKILL. `graceful` defaults to false and `N` defaults to 30 (0..120). Check `graceful_cancel` and `graceful_drained`. A pause request cannot guarantee remote cleanup.
+- Watch `AI_BRIDGE_PAUSE_FILE` and stop at a safe boundary. `*_cancel(job_id, graceful=True, drain_sec=N)` requests a cooperative drain before SIGTERM → 3s → SIGKILL. `graceful` defaults to false and `N` defaults to 30 (0..120). Check `graceful_cancel` and `graceful_drained`. A pause request cannot guarantee remote cleanup.
 - Publish a JSON heartbeat to `AI_BRIDGE_PROGRESS_FILE` (regular file, <=4096 bytes, read with `O_NOFOLLOW`). Use `stage` matching `^[a-z0-9_:-]{1,40}$` and optional integer `progress` in 0..100. Status exposes `stage`, `stage_progress` and allowlisted `command_category`. Keep arguments, paths and secrets out.
 - **External failure stop** — Any remote write failure (push, deploy, grant, restart), core health/restore failure or operational failure after side effects stops the run with **ZERO retries**. Clean up and execute documented rollback. Report `rolled_back` after confirmed rollback or `remote_failed` if unresolved or unconfirmed. Escalate to the human. A healthy deployment missing a performance or device target finishes cleanup and reports `landed` + `fail`.
 

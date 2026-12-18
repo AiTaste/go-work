@@ -4,7 +4,7 @@
 
 English · [简体中文](README.zh-CN.md)
 
-[![Release](https://img.shields.io/badge/release-v1.10.0-blue)](CHANGELOG.md)
+[![Release](https://img.shields.io/badge/release-v1.11.0-blue)](CHANGELOG.md)
 [![License: MIT](https://img.shields.io/badge/license-MIT-green)](LICENSE)
 [![Platforms](https://img.shields.io/badge/platforms-macOS%20%7C%20Linux%20%7C%20Windows-lightgrey)](mcp/ai-bridge-mcp/README.md)
 [![Python](https://img.shields.io/badge/MCP%20bridge-Python%203.9%2B%20%7C%20zero--deps-informational)](mcp/ai-bridge-mcp/README.md)
@@ -53,6 +53,8 @@ Three slash commands cover the full lifecycle:
 
 ## Quick Start
 
+> **Upgrading the bridge?** `v1.11.0` is a breaking release. Follow the [upgrade procedure](mcp/ai-bridge-mcp/README.md#register-as-an-mcp-server) before replacing the Skill.
+
 ### 1. Install the `go-work` Skill (Zero Dependencies, Works Immediately)
 
 - **Universal (`skills.sh` — works with Claude Code, Codex, Antigravity, Cursor, Windsurf, Copilot, OpenCode)**:
@@ -81,15 +83,19 @@ Invoke `/go-work` in your AI coding session. On the first run, it asks **at most
 
 - **Prerequisites**: macOS, Linux (POSIX), or native Windows (no WSL2); Python >= 3.9 (zero third-party packages); authenticated CLI(s) for the engine(s) you enable; Git >= 2.30 recommended; Git >= 2.20 supported for core worktrees. On Windows, use Git for Windows and the `py -3` launcher.
 
-Both blocks below verify the pinned `v1.10.0` release commit SHA (`10907207bdf07d2ce923ba4cad66dde64d7d6bea`) before checkout, register `ai-codex`, and install `ai-bridge-watch` and `ai-bridge-wait`.
+**Before upgrading**, stop dispatch and drain all jobs and child processes with the old version. Reconcile results and resolve pending candidates. If you cannot confirm that all work has settled, pause the upgrade. Then stop the old server, clients and helpers. Preserve the old installation, worktrees, snapshots, receipts and private state. Never share state across versions.
 
-**macOS and Linux (Bash / zsh)** — Put `~/.local/bin` on `PATH` and restart your AI session once:
+**Verify the release.** Once published, obtain the `v1.11.0` release commit SHA from an independent trusted source. Set `GO_WORK_SHA` (PowerShell `$env:GO_WORK_SHA`) to all 40 lowercase hex digits. Never derive it from the tag being checked. Run just one block for your platform, either a fresh install or the upgrade below. Fresh installs also register `ai-codex` and install `ai-bridge-watch` and `ai-bridge-wait`.
+
+**Fresh install · macOS and Linux (Bash / zsh)** — Put `~/.local/bin` on `PATH` and restart your AI session once:
 
 ```bash
 ( set -euo pipefail
-  EXPECTED_SHA="10907207bdf07d2ce923ba4cad66dde64d7d6bea"
-  git clone --no-checkout --branch v1.10.0 --depth 1 https://github.com/AiTaste/go-work.git "$HOME/.local/share/go-work"
-  test "$(git -C "$HOME/.local/share/go-work" rev-parse 'v1.10.0^{commit}')" = "$EXPECTED_SHA"
+  EXPECTED_SHA="${GO_WORK_SHA:?Set GO_WORK_SHA to the verified v1.11.0 release commit SHA}"
+  test "${#EXPECTED_SHA}" -eq 40
+  test -z "${EXPECTED_SHA//[0123456789abcdef]/}"
+  git clone --no-checkout --branch v1.11.0 --depth 1 https://github.com/AiTaste/go-work.git "$HOME/.local/share/go-work"
+  test "$(git -C "$HOME/.local/share/go-work" rev-parse 'v1.11.0^{commit}')" = "$EXPECTED_SHA"
   git -C "$HOME/.local/share/go-work" checkout --detach "$EXPECTED_SHA"
   agy mcp add ai-codex -- python3 "$HOME/.local/share/go-work/mcp/ai-bridge-mcp/server.py" --mode codex
   mkdir -p "$HOME/.local/bin"
@@ -100,20 +106,20 @@ Both blocks below verify the pinned `v1.10.0` release commit SHA (`10907207bdf07
 ```
 
 <details>
-<summary><strong>Windows (PowerShell)</strong> — click to expand SHA-verified install &amp; shim script</summary>
+<summary><strong>Fresh install · Windows (PowerShell)</strong> — click to expand SHA-verified install &amp; shim script</summary>
 
 Add `"$env:LOCALAPPDATA\go-work\bin"` to your user `PATH` and restart your AI session once:
 
 ```powershell
 & {
     $ErrorActionPreference = 'Stop'
-    $expectedSha = '10907207bdf07d2ce923ba4cad66dde64d7d6bea'
-    if ($expectedSha -cnotmatch '\A[0-9a-f]{40}\z') { throw 'Invalid pinned v1.10.0 release commit SHA' }
+    $expectedSha = [string]$env:GO_WORK_SHA
+    if ($expectedSha -cnotmatch '\A[0-9a-f]{40}\z') { throw 'Set GO_WORK_SHA to the verified v1.11.0 release commit SHA' }
     if (-not $env:LOCALAPPDATA) { throw 'LOCALAPPDATA is required' }
     $repo = "$env:LOCALAPPDATA\go-work"
-    git clone -c core.autocrlf=false --no-checkout --branch v1.10.0 --depth 1 https://github.com/AiTaste/go-work.git "$env:LOCALAPPDATA\go-work"
+    git clone -c core.autocrlf=false --no-checkout --branch v1.11.0 --depth 1 https://github.com/AiTaste/go-work.git "$env:LOCALAPPDATA\go-work"
     if ($LASTEXITCODE -ne 0) { throw 'Clone failed' }
-    $actualSha = git -C $repo rev-parse 'v1.10.0^{commit}'
+    $actualSha = git -C $repo rev-parse 'v1.11.0^{commit}'
     if ($LASTEXITCODE -ne 0 -or $actualSha -cne $expectedSha) { throw 'Release SHA mismatch' }
     git -C $repo -c core.autocrlf=false checkout --detach $expectedSha
     if ($LASTEXITCODE -ne 0) { throw 'Checkout failed' }
@@ -132,6 +138,64 @@ Add `"$env:LOCALAPPDATA\go-work\bin"` to your user `PATH` and restart your AI se
     if ($LASTEXITCODE -ne 0) { throw 'Registration failed' }
 }
 ```
+
+</details>
+
+<details>
+<summary><strong>Upgrade an existing installation (clean checkout only)</strong></summary>
+
+**macOS / Linux (Bash / zsh)**
+
+```bash
+( set -euo pipefail
+  EXPECTED_SHA="${GO_WORK_SHA:?Set GO_WORK_SHA to the verified v1.11.0 release commit SHA}"
+  test "${#EXPECTED_SHA}" -eq 40
+  test -z "${EXPECTED_SHA//[0123456789abcdef]/}"
+  dirty="$(git -C "$HOME/.local/share/go-work" status --short)"
+  test -z "$dirty"
+  git -C "$HOME/.local/share/go-work" fetch --tags --depth 1 origin tag v1.11.0
+  test "$(git -C "$HOME/.local/share/go-work" rev-parse 'v1.11.0^{commit}')" = "$EXPECTED_SHA"
+  git -C "$HOME/.local/share/go-work" checkout --detach "$EXPECTED_SHA"
+  mkdir -p "$HOME/.local/bin"
+  chmod +x "$HOME/.local/share/go-work/mcp/ai-bridge-mcp/watch.py" "$HOME/.local/share/go-work/mcp/ai-bridge-mcp/wait.py"
+  ln -sf "$HOME/.local/share/go-work/mcp/ai-bridge-mcp/watch.py" "$HOME/.local/bin/ai-bridge-watch"
+  ln -sf "$HOME/.local/share/go-work/mcp/ai-bridge-mcp/wait.py" "$HOME/.local/bin/ai-bridge-wait"
+)
+```
+
+**Windows (PowerShell)**
+
+```powershell
+& {
+    $ErrorActionPreference = 'Stop'
+    $expectedSha = [string]$env:GO_WORK_SHA
+    if ($expectedSha -cnotmatch '\A[0-9a-f]{40}\z') { throw 'Set GO_WORK_SHA to the verified v1.11.0 release commit SHA' }
+    if (-not $env:LOCALAPPDATA) { throw 'LOCALAPPDATA is required' }
+    $repo = "$env:LOCALAPPDATA\go-work"
+    if (-not (Test-Path -LiteralPath "$repo\.git" -PathType Container)) { throw 'Missing go-work checkout' }
+    $dirty = git -C $repo status --short
+    if ($LASTEXITCODE -ne 0 -or $dirty) { throw 'A clean checkout is required' }
+    git -C $repo fetch --tags --depth 1 origin tag v1.11.0
+    if ($LASTEXITCODE -ne 0) { throw 'Fetch failed' }
+    $actualSha = git -C $repo rev-parse 'v1.11.0^{commit}'
+    if ($LASTEXITCODE -ne 0 -or $actualSha -cne $expectedSha) { throw 'Release SHA mismatch' }
+    git -C $repo -c core.autocrlf=false checkout --detach $expectedSha
+    if ($LASTEXITCODE -ne 0) { throw 'Checkout failed' }
+    [void][IO.Directory]::CreateDirectory("$repo\.git\info")
+    $exclude = "$repo\.git\info\exclude"
+    foreach ($rule in '/bin/ai-bridge-wait.cmd', '/bin/ai-bridge-watch.cmd') {
+        if (-not (Test-Path -LiteralPath $exclude) -or (Get-Content -LiteralPath $exclude) -cnotcontains $rule) {
+            Add-Content -LiteralPath $exclude -Encoding Ascii -Value '', $rule
+        }
+    }
+    $bin = "$env:LOCALAPPDATA\go-work\bin"
+    [void][IO.Directory]::CreateDirectory($bin)
+    Set-Content -LiteralPath "$bin\ai-bridge-wait.cmd" -Encoding Ascii -Value '@py -3 "%~dp0..\mcp\ai-bridge-mcp\wait.py" %*'
+    Set-Content -LiteralPath "$bin\ai-bridge-watch.cmd" -Encoding Ascii -Value '@py -3 "%~dp0..\mcp\ai-bridge-mcp\watch.py" %*'
+}
+```
+
+The upgrade updates the checkout and both helpers. Update the Skill (including references), callers and prompts to the same release. Verify registration paths and permissions. Set a fresh private `AI_BRIDGE_STATE_DIR` for the server and its utilities. Restart the bridge server and client sessions, then check live schemas with `tools/list` before dispatch. For rollback, drain again, restore matching components and their own state, and restart.
 
 </details>
 
@@ -179,11 +243,23 @@ Works with **Claude Code**, **Codex**, **Antigravity (`agy`)**, **Cursor**, **Wi
 
 ---
 
-## What's New in `v1.10.0`
+## What's New in `v1.11.0` · Breaking changes
 
-- **Schema-First & fresh evidence gates** — Freeze shared contracts before splitting tracks, verify real producer-to-consumer flows and raw normal/failing inputs, and batch compatible same-goal hotfixes safely.
-- **Bridge preflight & resource controls** — Separate `required_actions` from `authorized_actions` (splitting `remote-read` and `credentialed`), return `wait_hint` on async starts, and opt into `AI_BRIDGE_NICE` / `AI_BRIDGE_BUILD_JOBS`.
-- **Cleaner sibling inspection & POSIX launch cleanup** — Read-only `candidate_inspect` isolates unrelated settled sibling history in the same repo, and POSIX launch-failure cleanup preserves active child registration.
+Each enabled engine exposes just four ordinary tools. Use `<engine>_read` for questions and reviews or `<engine>_write` to edit an isolated Git worktree. Every model call is detached. With the returned `job_id`, follow `wait_hint` to run `ai-bridge-wait`, then get the result with the owning engine’s `<engine>_status`. Use its `<engine>_cancel` to stop early.
+
+- **Questions and reviews** — `kind="ask"` is read-only and works outside Git. On success, check `answer`, its original length (`answer_full_chars`) and the clipping flag (`answer_truncated`). An answer cannot count as GO evidence. Use `kind="review"` to review Git changes.
+- **Progress and privacy** — `ai-bridge-watch` distinguishes `[ASK]`, `[REVIEW]` and `[TASK]`. Ordinary logs, the dashboard and recent jobs omit prompts, answers and raw output.
+
+<details>
+<summary>Mode A schema checklist</summary>
+
+Require `serverInfo.version >= 1.11.0` when available. Always check `tools/list` for the four ordinary tools and three shared tools `workspace_status`, `candidate_inspect` and `worktree_cleanup`. Reject mismatches in both directions and stop before dispatch. No aliases, field stripping or silent fallback.
+
+- `<engine>_read` requires `kind` and `cwd`. The server validates fields by presence. Beyond common options, `ask` takes only a nonblank `prompt`. A `review` rejects `prompt` and accepts optional `instructions`, `expected_digest` and at most one of `uncommitted`, `base`, `commit` or `since_snapshot`.
+- `<engine>_write` requires `prompt` and `repo_path`. Options include `base_ref`, `branch_name`, `worktree_root`, `keep_worktree`, `allowed_paths`, `resume_worktree`, `expected_digest`, `allow_extra_rework` and `extra_rework_reason`. Both read and write accept `model`, `effort` (`reasoning_effort` for Codex), `title` and `timeout_sec`.
+- `<engine>_status` and `<engine>_cancel` require `job_id`. Status accepts `wait_sec`. Cancel accepts `graceful` and `drain_sec`.
+
+</details>
 
 Read the full release history in **[CHANGELOG.md](CHANGELOG.md)**.
 

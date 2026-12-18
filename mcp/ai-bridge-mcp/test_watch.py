@@ -637,6 +637,8 @@ class DisplayTests(unittest.TestCase):
         for brief in (False, True):
             for fields, marker in (({'mode': 'land'}, '[FULL-ACCESS]'),
                                    ({'mode': 'review'}, '[REVIEW]'),
+                                   ({'mode': 'ask', 'cwd': str(Path.cwd())}, '[ASK]'),
+                                   ({'mode': 'task'}, '[TASK]'),
                                    ({'mode': 'verify'}, '[VERIFY]'),
                                    ({'run_kind': 'verify'}, '[VERIFY]')):
                 with self.subTest(brief=brief, fields=fields):
@@ -644,6 +646,19 @@ class DisplayTests(unittest.TestCase):
                     self.assertIn(marker + ' dashboard task', output)
                     if not brief:
                         self.detail_block(output)
+
+    def test_ask_without_worktree_fields_exposes_only_public_progress(self):
+        for brief in (False, True):
+            output = self.render_row(brief=brief, mode='ask', engine='claude', model='model-one',
+                                     branch_name=None, changed_files_count=None, cwd=str(Path.cwd()),
+                                     worktree_path='', prompt='PRIVATE-in', answer='PRIVATE-out',
+                                     recent_events=['PRIVATE-raw', 'thinking'])
+            for label in ('[ASK] dashboard task', 'claude', 'RUNNING'):
+                self.assertIn(label, output)
+            self.assertNotIn('PRIVATE', output)
+            if not brief:
+                self.assertIn('model-one/high', self.detail_block(output)[2])
+                self.assertIn('Events: thinking', output)
 
     def test_brief_heartbeat_only_for_running_jobs(self):
         for status in ('done', 'failed', 'cancelled'):
@@ -728,6 +743,8 @@ class DisplayTests(unittest.TestCase):
                        changed_files_count=0, recent_events=[], worker_pid=123, worktree_path=r'C:\Work')
             with mock.patch.object(pc, 'process_identity', return_value=('dead', None)):
                 self.assertEqual(poller.classify(row, row['job_id']), 'running')
+                ask = dict(row, mode='ask', cwd=r'C:\Work', worktree_path='')
+                self.assertEqual(poller.classify(ask, row['job_id']), 'running')
             with windows_snapshot(row):
                 self.assertIn('portable', module['render'](once=True))
 

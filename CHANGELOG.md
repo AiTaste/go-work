@@ -4,6 +4,27 @@ All notable changes to `go-work` (`skills/go-work/` and `mcp/ai-bridge-mcp/`) ar
 
 ---
 
+## v1.11.0 — Unreleased
+
+### Breaking bridge changes
+
+- Each enabled engine exposes exactly four ordinary tools. Use `<engine>_read` for questions and reviews, `<engine>_write` for isolated Git edits, and the owning engine’s `<engine>_status` and `<engine>_cancel` to retrieve results or stop jobs by `job_id`. Legacy tools and synchronous calls are gone. There are no aliases.
+- Every model call is detached. A successful start returns `ok`, `job_id`, `engine`, `mode`, `status` and `wait_hint`. Follow the hint with `ai-bridge-wait` for `ask`, `review`, `task`, `land` and `verify`, then check terminal status. Dispatch alone cannot establish GO.
+- The read tool requires `kind` and `cwd`. With `kind="ask"`, supply a nonblank `prompt` and omit all review fields. With `kind="review"`, omit `prompt` and optionally supply `instructions`, `expected_digest` and at most one of `uncommitted`, `base`, `commit` or `since_snapshot`. The server checks field presence even for false or empty values.
+- Both start tools accept `model`, `effort` (`reasoning_effort` for Codex), `title` and `timeout_sec`. Default and maximum times in seconds are 300/900 for ask, 1200/1800 for review and 3600/7200 for write. Preflight checks include OpenCode policy, DeepSeek profiles and Windows input length limits.
+
+### Results and safeguards
+
+- Read-only ask works outside Git. Successful terminal status returns `answer`, `answer_full_chars` (original character count) and `answer_truncated`. Clipping retains the head and tail within 65536 characters and a separate byte cap. Ask produces no candidate or review fields and cannot serve as GO evidence. Blank ask or review output fails even on exit 0. Failure or cancellation clears the answer.
+- `ai-bridge-watch` shows `[ASK]`, `[REVIEW]` and `[TASK]` with engine, title, status and elapsed time. Detail mode adds model and effort. Ordinary logs, watch and recent jobs omit prompts, answers and raw output.
+- Shared tools `workspace_status`, `candidate_inspect` and `worktree_cleanup` remain available. Full access still gates `candidate_approve`, `codex_land_full_access` and `claude_land_full_access`. Engine ownership, locks, leases, scope checks, digests, approvals and rollback protections still apply.
+
+### Upgrade
+
+Follow the [upgrade procedure](mcp/ai-bridge-mcp/README.md#register-as-an-mcp-server). Stop dispatch and drain all jobs and child processes under the old version. Resolve outstanding candidates before switching. Preserve old state, worktrees, snapshots and receipts. Never share state across versions. Upgrade the bridge, Skill, helpers and callers together using the independently verified release SHA. Set a fresh private `AI_BRIDGE_STATE_DIR`, restart the server and clients, and verify `tools/list`. Reject mismatches in either direction before dispatch. No compatibility fallback.
+
+---
+
 ## v1.10.0 — 2026-12-18
 
 ### Workflow & Governance

@@ -13,6 +13,7 @@ import threading
 import unittest
 from unittest import mock
 
+import jobs
 import platform_compat as pc
 import runner
 import server
@@ -299,7 +300,7 @@ sys.exit(1)
             with self.assertRaisesRegex(wt.BridgeError, 'junction'):
                 wt.candidate_digest(str(self.repo), ref=self.base)
 
-    def test_windows_sync_task_preserves_job_and_identity_on_interruption(self):
+    def test_windows_detached_task_preserves_job_and_identity_on_interruption(self):
         identity = dict(pid=81, pgid=81, uid='S-1-5-21-12', started='win:100')
         observed = []
 
@@ -310,13 +311,33 @@ sys.exit(1)
             observed.append(wt._read_manifest_file(mp))
             raise KeyboardInterrupt
 
+        with mock.patch.object(jobs, '_launch_worker') as launch:
+            started = server.execute('codex_write', dict(repo_path=str(self.repo), prompt='fixture',
+                                                         worktree_root=str(wt.uid_tmp_root() / 'trees')))
+        launch.assert_called_once()
+        jid, data, payload, engine = launch.call_args.args
+        self.assertEqual((started['job_id'], started['mode'], engine), (jid, 'task', 'codex'))
+        jobs.atomic(jobs.job_path(jid), dict(data, worker_pid=80, worker_identity='fixture'))
+        name = pc.job_object_name(jid)
+
+        def checkout(argv, cwd, *args, job_name, **kwargs):
+            self.assertEqual(job_name, name)
+            self.assertEqual(wt._read_manifest_file(wt.manifest_path(cwd))['unsettled_job_name'], name)
+            wt.git(cwd, 'reset', '--hard', 'HEAD')
+            return {'ok': True}, {}
+
         win = mock.Mock(wraps=pc, IS_WINDOWS=True)
-        with mock.patch.object(server, 'pc', win), mock.patch.object(runner, 'run_engine', side_effect=interrupt) as run:
+        win.query_job_object_pids.return_value = 'alive', [81]
+        win.process_identity.return_value = 'alive', identity
+        with mock.patch.dict(os.environ), mock.patch.object(jobs, 'pc', win), \
+                mock.patch.object(runner, '_execute', side_effect=checkout), \
+                mock.patch.object(runner, 'run_engine', side_effect=interrupt) as run:
             with self.assertRaises(KeyboardInterrupt):
-                server.execute('codex_task', dict(repo_path=str(self.repo), prompt='fixture',
-                                                  worktree_root=str(wt.uid_tmp_root() / 'trees')))
-        name = run.call_args.kwargs['job_name']
-        self.assertEqual(name, pc.job_object_name(win.job_object_name.call_args.args[0]))
+                jobs.worker(jid, payload, threading.Event())
+        self.assertEqual(run.call_args.kwargs['job_name'], name)
+        receipt = jobs.load(jid)
+        self.assertEqual(receipt['status'], 'unsettled')
+        self.assertEqual((receipt['cli_pid'], receipt['cli_identity']), (81, jobs._win_birth(identity)))
         before, spawned = observed
         self.assertEqual(before['state'], 'in_use')
         self.assertEqual(before['unsettled_job_name'], name)
@@ -327,9 +348,13 @@ sys.exit(1)
             self.assertEqual(record['unsettled_pgid'], 81)
             self.assertEqual(record['unsettled_job_name'], name)
             self.assertEqual(record['unsettled_identity'], identity)
-        with self.windows_git() as platform:
-            platform.query_job_object_pids.return_value = 'dead', []
-            platform.process_identity.return_value = 'dead', None
+        with self.windows_git() as platform, mock.patch.object(jobs, 'pc', win):
+            platform.query_job_object_pids.return_value = 'alive', [81]
+            with self.assertRaisesRegex(wt.BridgeError, 'unsettled subprocess group'):
+                wt.cleanup(str(self.repo), path, before['branch_name'])
+            platform.query_job_object_pids.reset_mock()
+            win.query_job_object_pids.return_value = platform.query_job_object_pids.return_value = 'dead', []
+            win.process_identity.return_value = platform.process_identity.return_value = 'dead', None
             result = server.execute('worktree_cleanup', dict(repo_path=str(self.repo), worktree_path=path,
                                                            branch_name=before['branch_name']))
             self.assertTrue(result['cleaned'])

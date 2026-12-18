@@ -66,8 +66,12 @@ def task_subject(row):
         marker = '[FULL-ACCESS] '
     elif row.get('mode') == 'verify' or row.get('run_kind') == 'verify':
         marker = '[VERIFY] '
+    elif row.get('mode') == 'ask':
+        marker = '[ASK] '
     elif row.get('mode') == 'review':
         marker = '[REVIEW] '
+    elif row.get('mode') == 'task':
+        marker = '[TASK] '
     else:
         marker = ''
     return marker + _task_subject(row)
@@ -88,6 +92,8 @@ def _task_subject(row):
         elif row.get('title_source') == 'historical_test_directory':
             title += ' (historical: from test dir)'
         return title
+    if row.get('mode') in ('ask', 'review'):
+        return 'untitled'
     branch = row.get('branch_name', '').removeprefix('ai-bridge/')
     return safe(branch or 'untitled') + ' (historical: from branch)'
 
@@ -175,6 +181,8 @@ def heartbeat(row):
         tags.append('[pausing]')
     stage = row.get('stage')
     stage = safe(stage).strip() if isinstance(stage, str) else ''
+    if row.get('mode') in ('ask', 'review') and not re.fullmatch(r'[a-z0-9_:-]{1,40}', stage):
+        stage = ''
     if stage:
         progress = row.get('stage_progress')
         suffix = ' %d%%' % progress if type(progress) is int and 0 <= progress <= 100 else ''
@@ -223,10 +231,12 @@ def _valid_row(row, job_id):
             return False
     except OverflowError:
         return False
-    return (all(isinstance(row.get(key), str) for key in ('branch_name', 'phase', 'reasoning_effort'))
+    tree_valid = (isinstance(row.get('branch_name'), str)
+                  and type(row.get('changed_files_count')) is int and row['changed_files_count'] >= 0)
+    return (all(isinstance(row.get(key), str) for key in ('phase', 'reasoning_effort'))
             and isinstance(row.get('recent_events'), list)
             and (row.get('model') is None or isinstance(row['model'], str))
-            and type(row.get('changed_files_count')) is int and row['changed_files_count'] >= 0)
+            and (row.get('mode') == 'ask' or tree_valid))
 
 
 def _snapshot_rows():
@@ -292,29 +302,39 @@ def render(color=False, limit=DEFAULT_LIMIT, brief=False, once=False,
         if not _valid_row(row, job_id):
             continue
         elapsed = max(0, row.get('finished_epoch', time.time()) - row['started_epoch'])
+        engine = row.get('engine') if row.get('engine') in runner.ENGINES else 'unknown'
+        read = row.get('mode') in ('ask', 'review')
         extra = heartbeat(row) if not brief or row['status'] == 'running' else ''
         extra = tint(extra, 'muted') if extra else ''
         if brief:
             lines.append(tint(timestamp(row.get('started_epoch'), row.get('started_at')), 'muted') + '  ' +
                          tint('%-9s' % PHASES.get(row['status'], safe(row['status'])), row['status']) + ' ' +
                          tint('%6s' % ('%dm%02ds' % divmod(int(elapsed), 60)), 'muted') + '  ' +
-                         tint(safe(row['job_id'])[:8], 'muted') + '  ' + tint(task_subject(row), 'title') +
+                         tint(safe(row['job_id'])[:8], 'muted') + '  ' + engine + '  ' +
+                         tint(task_subject(row), 'title') +
                          extra)
             continue
+        phase = PHASES.get(row['phase'], 'UNKNOWN')
         events = row['recent_events'][-3:]
+        if read:
+            events = [event for event in events if event in (
+                'starting ask', 'starting review', 'thinking', 'running command', 'command finished',
+                'editing files', 'calling tool', 'searching web', 'drafting response',
+                'model reported error (details suppressed)', 'model completed, finalizing')]
         actions = tint(' -> ', 'muted').join(tint(safe(event), 'muted' if i < len(events) - 1 else row['status'])
                     for i, event in enumerate(events)) or tint('no events yet', 'muted')
         model_label = safe(row.get('model') or 'cli-default') + '/' + safe(row['reasoning_effort'])
         lines += [tint(safe(row['job_id']), 'muted') + '  ' +
                   tint(PHASES.get(row['status'], safe(row['status'])), row['status']) +
-                  '  Title: ' + tint(task_subject(row), 'title'),
+                  '  Engine: ' + engine + '  Title: ' + tint(task_subject(row), 'title'),
                   '  Start: ' + tint(timestamp(row.get('started_epoch'), row.get('started_at')), 'muted') +
                   '  End: ' + tint('in progress' if row['status'] == 'running' else timestamp(row.get('finished_epoch')), 'muted') +
                   '  Elapsed: ' + tint('%dm%02ds' % divmod(int(elapsed), 60), row['status']),
-                  '  Branch: ' + tint(safe(row['branch_name']), 'muted') +
+                  ('' if read else '  Branch: ' + tint(safe(row['branch_name']), 'muted')) +
                   '  Model: ' + tint(model_label, 'model') +
-                  '  Phase: ' + tint(PHASES.get(row['phase'], safe(row['phase'])), row['status']) +
-                  '  Files: ' + tint(str(row['changed_files_count']), 'changed' if row['changed_files_count'] else 'muted') +
+                  '  Phase: ' + tint(phase, row['status']) +
+                  ('' if read else '  Files: ' + tint(str(row['changed_files_count']),
+                                                     'changed' if row['changed_files_count'] else 'muted')) +
                   extra,
                   '  Events: ' + actions]
         lines.append('')

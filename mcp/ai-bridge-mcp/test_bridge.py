@@ -33,8 +33,16 @@ def deny_group_settlement(marker):
         with mock.patch.object(pc, 'settle_process_tree', side_effect=deny_cli):
             yield
     else:
-        with mock.patch.object(runner.os, 'killpg', side_effect=PermissionError(1, 'EPERM')), \
-                mock.patch.object(runner.os, 'kill', side_effect=PermissionError(1, 'EPERM')):
+        def deny_after_spawn(signal_process):
+            def guarded(*args):
+                if marker.exists():
+                    raise PermissionError(1, 'EPERM')
+                return signal_process(*args)
+            return guarded
+
+        # The detached worker also runs Git checkout. Only deny settlement of the fixture CLI.
+        with mock.patch.object(runner.os, 'killpg', side_effect=deny_after_spawn(os.killpg)), \
+                mock.patch.object(runner.os, 'kill', side_effect=deny_after_spawn(os.kill)):
             yield
 
 
@@ -77,6 +85,26 @@ def file_link(link, target):
 def cli_settings(args):
     value = args[args.index('--settings') + 1]
     return json.loads(Path(value).read_bytes() if pc.IS_WINDOWS else value)
+
+
+def run_job(name, args):
+    """Exercise real dispatch, worker and receipt code in-process with fixture engines."""
+    with mock.patch.object(jobs, '_launch_worker') as launch:
+        started = server.execute(name, args)
+    launch.assert_called_once()
+    jid, data, payload, _ = launch.call_args.args
+    jobs.atomic(jobs.job_path(jid), data)
+    with mock.patch.dict(os.environ):
+        jobs.worker(jid, payload, threading.Event())
+    return {**started, **jobs.view(jobs.load(jid))}
+
+
+def review_result(engine, args):
+    """Exercise native review and tracker internals, including exceptions before compaction."""
+    with jobs.active_sync_review(args['cwd'], engine) as tracker:
+        result = jobs.run_review(jobs.prepare_review(engine, args), server.CONTRACT)
+        tracker.finish(result)
+        return result
 
 
 class BridgeTests(unittest.TestCase):
@@ -329,7 +357,7 @@ class BridgeTests(unittest.TestCase):
             for invoke in (lambda: runner.opencode_exec('q', str(self.root), 10, model='provider/model#'),
                            lambda: runner.run_engine('opencode', 'q', str(self.root), 10,
                                                      model='provider/model#', effort='none'),
-                           lambda: server.execute('opencode_ask', dict(prompt='q', cwd=str(self.root)))):
+                           lambda: runner.run_engine('opencode', 'q', str(self.root), 300, write=False)):
                 with self.subTest(invoke=invoke):
                     result = invoke()
                     self.assertTrue(result['ok'])
@@ -352,7 +380,7 @@ class BridgeTests(unittest.TestCase):
                         'AI_BRIDGE_DEEPSEEK_WRITE_PROFILE': profile,
                         'AI_BRIDGE_DEEPSEEK_READONLY_PROFILE': profile}):
                     for invoke in (lambda: jobs.start('deepseek', arguments, 'contract'),
-                                   lambda: server.execute('deepseek_task', arguments),
+                                   lambda: server.execute('deepseek_write', arguments),
                                    lambda: runner.deepseek_exec('q', str(self.root), 10, write=True),
                                    lambda: runner.deepseek_exec('q', str(self.root), 10)):
                         with self.assertRaises(runner.BridgeError):
@@ -558,7 +586,7 @@ class BridgeTests(unittest.TestCase):
         for version in ('2025-11-25', '2025-06-18'):
             s, sink = self.handshake(version=version)
             self.assertEqual(json.loads(sink.getvalue())['result']['protocolVersion'], version)
-            self.assertEqual(json.loads(sink.getvalue())['result']['serverInfo']['version'], '1.10.0')
+            self.assertEqual(json.loads(sink.getvalue())['result']['serverInfo']['version'], '1.11.0')
             self.assertTrue(s.ready)
 
     def test_version_fallback(self):
@@ -572,9 +600,8 @@ class BridgeTests(unittest.TestCase):
         self.assertEqual(json.loads(sink.getvalue())['error']['code'], -32002)
 
     def test_schema_modes_and_defaults(self):
-        # Seven tools per engine, three shared tools and the codex compatibility alias.
-        for mode, count in (('codex', 11), ('agy', 10), ('claude', 10), ('opencode', 10),
-                            ('deepseek', 10), ('both', 18), ('claude,deepseek', 17), ('all', 39)):
+        for mode, count in (('codex', 7), ('agy', 7), ('claude', 7), ('opencode', 7),
+                            ('deepseek', 7), ('both', 11), ('claude,deepseek', 11), ('all', 23)):
             with self.subTest(mode=mode):
                 specs = server.tools_for(mode)
                 self.assertEqual(len(specs), count)
@@ -596,18 +623,18 @@ class BridgeTests(unittest.TestCase):
         s, sink = self.handshake('agy')
         sink.seek(0)
         sink.truncate()
-        s.dispatch({'jsonrpc': '2.0', 'id': 2, 'method': 'tools/call', 'params': {'name': 'codex_ask', 'arguments': {}}})
+        s.dispatch({'jsonrpc': '2.0', 'id': 2, 'method': 'tools/call', 'params': {'name': 'codex_read', 'arguments': {}}})
         self.assertEqual(json.loads(sink.getvalue())['error']['code'], -32602)
 
     def test_async_tools_and_launch_receipts_prefer_local_wait(self):
         def check(text, engine, job_id=''):
             self.assertIn('ai-bridge-wait --job-id ' + job_id, text)
-            self.assertIn(engine + '_task_status(wait_sec=0) once', text)
+            self.assertIn(engine + '_status(wait_sec=0) once', text)
             self.assertIn('wait_sec=90..120', text)
             self.assertIn('unavailable', text)
 
         for spec in server.TOOLS:
-            if spec['name'].endswith(('_task_start', '_review_start', '_land_full_access')):
+            if spec['name'].endswith(('_write', '_read', '_land_full_access')):
                 with self.subTest(tool=spec['name']):
                     check(spec['description'], spec['name'].split('_')[0])
         repo, _ = self.repo()
@@ -616,13 +643,18 @@ class BridgeTests(unittest.TestCase):
              mock.patch.object(worktree, 'create', return_value=record), \
              mock.patch.object(jobs, '_launch_worker'):
             for name, args in (
-                    ('codex_task_start', dict(prompt='task', repo_path=str(repo))),
-                    ('codex_review_start', dict(cwd=str(repo))),
+                    ('codex_write', dict(prompt='task', repo_path=str(repo))),
+                    ('codex_read', dict(kind='ask', cwd=str(self.root), prompt='inspect')),
+                    ('codex_read', dict(kind='review', cwd=str(repo))),
                     ('claude_land_full_access', dict(prompt='verify', repo_path=str(repo), run_kind='verify'))):
                 with self.subTest(name=name):
                     row = server.execute(name, args)
                     self.assertTrue(row['ok'])
-                    check(row['wait_hint'], name.split('_')[0], row['job_id'])
+                    engine = name.split('_')[0]
+                    self.assertEqual(row['engine'], engine)
+                    self.assertEqual(row['mode'], args.get('kind', args.get('run_kind', 'task')))
+                    self.assertEqual(row['status'], 'running')
+                    check(row['wait_hint'], engine, row['job_id'])
 
     def test_missing_authorization_is_structured_mcp_tool_error(self):
         args = dict(prompt='verify', repo_path=str(self.root), run_kind='verify',
@@ -687,7 +719,7 @@ class BridgeTests(unittest.TestCase):
             self.assertTrue(spec['annotations']['openWorldHint'])
             self.assertTrue(spec['annotations']['destructiveHint'])
             self.assertIn('NO SANDBOX', spec['description'])
-            self.assertEqual(len(server.tools_for('codex')), 13)
+            self.assertEqual(len(server.tools_for('codex')), 9)
 
     def test_full_access_runner_arguments_and_env_passthrough(self):
         captured = {}
@@ -912,17 +944,17 @@ class BridgeTests(unittest.TestCase):
         for value in ('1', '2', '-1', 'garbage', ''):
             with mock.patch.dict(os.environ, {'AI_BRIDGE_DEPTH': value}), mock.patch.object(worktree, 'create') as create:
                 with self.assertRaises(runner.BridgeError):
-                    server.execute('codex_task', {'prompt': 'x', 'repo_path': str(self.root)})
+                    server.execute('codex_write', {'prompt': 'x', 'repo_path': str(self.root)})
                 create.assert_not_called()
 
     def test_argument_validation(self):
-        spec = next(t for t in server.TOOLS if t['name'] == 'codex_ask')
+        spec = next(t for t in server.TOOLS if t['name'] == 'codex_read')
         for a in ({'cwd': str(self.root)}, {'prompt': 'x', 'cwd': str(self.root), 'bad': 1},
                   {'prompt': 'x', 'cwd': str(self.root), 'timeout_sec': True},
                   {'prompt': 'x', 'cwd': str(self.root), 'timeout_sec': float('nan')},
                   {'prompt': 'x', 'cwd': str(self.root), 'timeout_sec': 901}):
             with self.subTest(a=a), self.assertRaises(runner.BridgeError):
-                server.validate(spec, a)
+                server.validate(spec, dict(a, kind='ask'))
         with self.assertRaises(runner.BridgeError):
             runner.cwd_path('relative')
 
@@ -1105,7 +1137,7 @@ class BridgeTests(unittest.TestCase):
     def test_cross_engine_review_routes_to_selected_engine(self):
         repo, _ = self.repo()
         with mock.patch.object(runner, 'run_engine', return_value={'ok': True, 'answer': 'looks clean'}) as run:
-            r = server.execute('claude_review', {'cwd': str(repo), 'uncommitted': True})
+            r = run_job('claude_read', {'kind': 'review', 'cwd': str(repo), 'uncommitted': True})
         self.assertTrue(r['ok'])
         self.assertEqual(r['review'], 'looks clean')
         self.assertEqual(run.call_args.args[0], 'claude')
@@ -1185,7 +1217,7 @@ class BridgeTests(unittest.TestCase):
         s3.active[12] = threading.Event()
         with mock.patch.object(server, 'execute', return_value={'ok': True, 'answer': 'ok'}), \
              mock.patch.object(runner, 'metadata', side_effect=OSError('disk full')):
-            s3.call(12, 'codex_ask', {}, s3.active[12])
+            s3.call(12, 'codex_read', {}, s3.active[12])
         resp3 = json.loads(sink3.getvalue())
         self.assertEqual(resp3['id'], 12)
         self.assertFalse(resp3['result']['isError'])
@@ -1198,8 +1230,8 @@ class BridgeTests(unittest.TestCase):
             Path(args[args.index('-o') + 1]).write_text('read-only result')
             return {'ok': True}, {}
         with mock.patch.object(runner, 'run_cli', side_effect=fake):
-            self.assertTrue(server.execute('codex_ask', {'cwd': str(repo), 'prompt': 'inspect'})['ok'])
-            self.assertTrue(server.execute('codex_review', {'cwd': str(repo), 'instructions': 'inspect'})['ok'])
+            self.assertTrue(runner.run_engine('codex', 'inspect', str(repo), 300, write=False)['ok'])
+            self.assertTrue(review_result('codex', {'cwd': str(repo), 'instructions': 'inspect'})['ok'])
 
     def test_agy_arguments_defaults_and_readonly_deny(self):
         def fake(engine, args, cwd, timeout, stdin='', cancel=None, **kw):
@@ -1287,7 +1319,7 @@ class BridgeTests(unittest.TestCase):
     def test_review_conflicts_and_injection(self):
         for extra in ({'base': 'HEAD', 'commit': '1234567'}, {'commit': '--help'}, {'base': '-bad'}):
             with self.assertRaises(runner.BridgeError):
-                server.execute('codex_review', dict(cwd=str(self.root), **extra))
+                server.execute('codex_read', dict(kind='review', cwd=str(self.root), **extra))
 
     def test_review_explicit_config_and_custom_fallback(self):
         repo, git = self.repo()
@@ -1307,13 +1339,13 @@ class BridgeTests(unittest.TestCase):
             Path(args[args.index('-o') + 1]).write_text('clean')
             return {'ok': True}, {'stdout': ''}
         with mock.patch.object(runner, 'run_cli', side_effect=fake_review):
-            r = server.execute('codex_review', {'cwd': str(repo), 'commit': sha,
+            r = review_result('codex', {'cwd': str(repo), 'commit': sha,
                                                 'model': 'example-codex', 'reasoning_effort': 'low'})
             self.assertTrue(r['ok'])
             self.assertEqual(r['review'], 'clean')
             self.assertEqual(r['reasoning_effort'], 'low')
         with mock.patch.object(runner, 'codex_exec', return_value={'ok': True, 'answer': 'review'}) as run:
-            r = server.execute('codex_review', {'cwd': str(repo), 'commit': sha, 'instructions': 'check errors'})
+            r = review_result('codex', {'cwd': str(repo), 'commit': sha, 'instructions': 'check errors'})
             self.assertIn(sha, run.call_args.args[0])
             self.assertEqual(r['review'], 'review')
 
@@ -1376,7 +1408,7 @@ class BridgeTests(unittest.TestCase):
             return {'ok': True, 'answer': 'done', 'exit_code': 0, 'timed_out': False,
                     'duration_ms': 1, 'reasoning_effort': 'high'}
         with mock.patch.object(runner, 'codex_exec', side_effect=fake):
-            r = server.execute('codex_task', {'prompt': 'x', 'repo_path': str(repo),
+            r = run_job('codex_write', {'prompt': 'x', 'repo_path': str(repo),
                                               'worktree_root': str(repo / 'ignored'), 'keep_worktree': False})
         self.assertTrue(r['cleaned'])
         self.assertIn('proof.txt', r['status_short'])
@@ -1386,7 +1418,7 @@ class BridgeTests(unittest.TestCase):
     def test_task_failure_still_cleanup(self):
         repo, _ = self.repo()
         with mock.patch.object(runner, 'codex_exec', side_effect=OSError('fail')):
-            r = server.execute('codex_task', {'prompt': 'x', 'repo_path': str(repo),
+            r = run_job('codex_write', {'prompt': 'x', 'repo_path': str(repo),
                                               'worktree_root': str(repo / 'ignored'), 'keep_worktree': False})
         self.assertFalse(r['ok'])
         self.assertTrue(r['cleaned'])
@@ -1395,19 +1427,19 @@ class BridgeTests(unittest.TestCase):
         repo, _ = self.repo()
         with mock.patch.object(runner, 'codex_exec', return_value={'ok': True, 'answer': 'done'}), \
              mock.patch.object(worktree, 'stats', side_effect=OSError('failed')):
-            r = server.execute('codex_task', {'prompt': 'x', 'repo_path': str(repo),
+            r = run_job('codex_write', {'prompt': 'x', 'repo_path': str(repo),
                                               'worktree_root': str(repo / 'ignored'), 'keep_worktree': False})
         self.assertFalse(r['ok'])
         self.assertTrue(r['cleaned'])
         self.assertIn('worktree_path', r)
         self.assertFalse(Path(r['worktree_path']).exists())
 
-    def test_sync_task_worktree_lease_blocks_concurrent_cleanup(self):
+    def test_worker_task_worktree_lease_blocks_concurrent_cleanup(self):
         repo, _ = self.repo()
         captured = {}
         def fake(prompt, cwd, *args, **kwargs):
             captured['cwd'] = cwd
-            # While synchronous task is executing, cleanup from another caller must be refused.
+            # While the worker is executing, cleanup from another caller must be refused.
             with self.assertRaises(runner.BridgeError):
                 worktree.cleanup(str(repo), cwd, captured['branch'])
             return {'ok': True, 'answer': 'done', 'exit_code': 0, 'timed_out': False,
@@ -1419,10 +1451,10 @@ class BridgeTests(unittest.TestCase):
             return rec
         with mock.patch.object(worktree, 'create', side_effect=capture_create), \
              mock.patch.object(runner, 'codex_exec', side_effect=fake):
-            r = server.execute('codex_task', {'prompt': 'x', 'repo_path': str(repo),
+            r = run_job('codex_write', {'prompt': 'x', 'repo_path': str(repo),
                                               'worktree_root': str(repo / 'ignored'), 'keep_worktree': True})
         self.assertTrue(r['ok'])
-        # After synchronous task releases the lease, cleanup succeeds.
+        # After the worker releases the lease, cleanup succeeds.
         self.assertTrue(worktree.cleanup(str(repo), r['worktree_path'], r['branch_name'])['cleaned'])
 
     def assert_stopped(self, pid):
@@ -1470,23 +1502,23 @@ class BridgeTests(unittest.TestCase):
         self.assertEqual(json.loads(p.stdout.readline())['id'], 1)
         request({'jsonrpc': '2.0', 'method': 'notifications/initialized'})
         request({'jsonrpc': '2.0', 'id': 2, 'method': 'tools/list'})
-        self.assertEqual(len(json.loads(p.stdout.readline())['result']['tools']), 10)
+        self.assertEqual(len(json.loads(p.stdout.readline())['result']['tools']), 7)
         p.stdin.close()
         self.assertEqual(p.wait(timeout=5), 0)
         p.stdout.close()
         p.stderr.close()
 
     def test_server_eof_and_sigterm_cancel_active_subprocess(self):
+        # EOF and SIGTERM interrupt the active status wait. Detached jobs have independent lifetimes.
         for termination in ('eof', 'sigterm'):
             with self.subTest(termination=termination):
                 pidfile = self.root / (termination + '.pid')
                 script = (
-                    "import sys,runpy,os;sys.path.insert(0,%r);import runner\n" % str(Path(server.__file__).parent) +
-                    "def fake(prompt,cwd,timeout,**kw):\n" +
-                    " r,o=runner._execute([sys.executable,'-c',%r],cwd,timeout,dict(os.environ),cancel=kw['cancel'])\n" % (
-                        "import os,time;open(%r,'w').write(str(os.getpid()));time.sleep(60)" % str(pidfile)) +
-                    " r['answer']='';return r\n" +
-                    "runner.codex_exec=fake;sys.argv=[%r,'--mode','codex'];runpy.run_path(%r,run_name='__main__')" % (server.__file__, server.__file__)
+                    "import sys,runpy,os;sys.path.insert(0,%r);import runner,jobs\n" % str(Path(server.__file__).parent) +
+                    "def fake(job_id,wait_sec,engine,cancel):\n" +
+                    " return runner._execute([sys.executable,'-c',%r],%r,60,dict(os.environ),cancel=cancel)[0]\n" % (
+                        "import os,time;open(%r,'w').write(str(os.getpid()));time.sleep(60)" % str(pidfile), str(self.root)) +
+                    "jobs.status=fake;sys.argv=[%r,'--mode','codex'];runpy.run_path(%r,run_name='__main__')" % (server.__file__, server.__file__)
                 )
                 p = subprocess.Popen([sys.executable, '-c', script], stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=subprocess.PIPE)
                 def send(m):
@@ -1497,7 +1529,7 @@ class BridgeTests(unittest.TestCase):
                     self.assertEqual(json.loads(p.stdout.readline())['id'], 1)
                     send({'jsonrpc': '2.0', 'method': 'notifications/initialized'})
                     send({'jsonrpc': '2.0', 'id': 2, 'method': 'tools/call',
-                          'params': {'name': 'codex_ask', 'arguments': {'prompt': 'x', 'cwd': str(self.root), 'timeout_sec': 60}}})
+                          'params': {'name': 'codex_status', 'arguments': {'job_id': 'a' * 32, 'wait_sec': 60}}})
                     deadline = time.monotonic() + 5
                     while not pidfile.exists() and time.monotonic() < deadline:
                         time.sleep(.05)
@@ -1915,7 +1947,7 @@ class BridgeTests(unittest.TestCase):
 
     def test_wait_sec_120_contract_in_schema_validation_and_status(self):
         for engine in runner.ENGINES:
-            spec = next(s for s in server.TOOLS if s['name'] == engine + '_task_status')
+            spec = next(s for s in server.TOOLS if s['name'] == engine + '_status')
             self.assertEqual(spec['inputSchema']['properties']['wait_sec']['maximum'], 120)
             for wait in (0, 120, 120.0):
                 server.validate(spec, dict(job_id='a' * 32, wait_sec=wait))
@@ -1939,7 +1971,7 @@ class BridgeTests(unittest.TestCase):
                 worktree.stats(record)
         with mock.patch.object(worktree, 'content_digest', side_effect=[before, after]), \
              mock.patch.object(runner, 'run_engine', return_value={'ok': True, 'answer': 'GO'}):
-            result = server.execute('claude_review', dict(cwd=str(repo), base=base))
+            result = review_result('claude', dict(cwd=str(repo), base=base))
         self.assertFalse(result['ok'])
         self.assertTrue(result['candidate_mutated'])
         self.assertEqual(result['candidate_digest_before'], result['candidate_digest_after'])
@@ -2020,7 +2052,7 @@ class BridgeTests(unittest.TestCase):
             # 1. Mismatched expected_digest fails fast BEFORE invoking any engine.
             with mock.patch.object(runner, 'run_engine') as run_eng:
                 with self.assertRaises(runner.BridgeError):
-                    server.execute('claude_review', {
+                    server.execute('claude_read', {'kind': 'review',
                         'cwd': str(wt), 'base': record['base_sha'],
                         'expected_digest': 'sha256:' + '0' * 64,
                     })
@@ -2028,7 +2060,7 @@ class BridgeTests(unittest.TestCase):
 
             # 2. Matching expected_digest succeeds and returns bound candidate_digest.
             with mock.patch.object(runner, 'run_engine', return_value={'ok': True, 'answer': 'GO'}):
-                res = server.execute('claude_review', {
+                res = run_job('claude_read', {'kind': 'review',
                     'cwd': str(wt), 'base': record['base_sha'], 'expected_digest': digest,
                 })
             self.assertTrue(res['ok'])
@@ -2041,7 +2073,7 @@ class BridgeTests(unittest.TestCase):
                 (wt / 'original.txt').write_text('tampered during review\n')
                 return {'ok': True, 'answer': 'GO'}
             with mock.patch.object(runner, 'run_engine', side_effect=mutating_reviewer):
-                bad = server.execute('claude_review', {'cwd': str(wt), 'base': record['base_sha']})
+                bad = run_job('claude_read', {'kind': 'review', 'cwd': str(wt), 'base': record['base_sha']})
             self.assertFalse(bad['ok'])
             self.assertTrue(bad['candidate_mutated'])
             self.assertEqual(bad['candidate_digest_before'], digest)
@@ -2066,7 +2098,7 @@ class BridgeTests(unittest.TestCase):
                 worktree.candidate_digest(str(wt), target='base', ref=record['base_sha'])
             with mock.patch.object(runner, 'run_engine') as run_eng:
                 with self.assertRaises(runner.BridgeError):
-                    server.execute('claude_review', {'cwd': str(wt), 'base': record['base_sha']})
+                    server.execute('claude_read', {'kind': 'review', 'cwd': str(wt), 'base': record['base_sha']})
                 self.assertFalse(run_eng.called)
 
             # Clear assume-unchanged and revert, then test mid-review assume-unchanged bypass attempt.
@@ -2079,7 +2111,7 @@ class BridgeTests(unittest.TestCase):
                 return {'ok': True, 'answer': 'GO'}
             with mock.patch.object(runner, 'run_engine', side_effect=mid_review_assume_unchanged):
                 with self.assertRaises(runner.BridgeError):
-                    server.execute('claude_review', {
+                    review_result('claude', {
                         'cwd': str(wt), 'base': record['base_sha'], 'expected_digest': clean_digest,
                     })
 
@@ -2110,7 +2142,7 @@ class BridgeTests(unittest.TestCase):
                 worktree.stats(record)
             with mock.patch.object(runner, 'run_engine') as run_eng:
                 with self.assertRaises(runner.BridgeError):
-                    server.execute('claude_review', {'cwd': str(wt), 'base': record['base_sha']})
+                    server.execute('claude_read', {'kind': 'review', 'cwd': str(wt), 'base': record['base_sha']})
                 self.assertFalse(run_eng.called)
         finally:
             if pc.IS_WINDOWS:
@@ -2214,7 +2246,7 @@ class BridgeTests(unittest.TestCase):
                 worktree.stats(record)
             with mock.patch.object(runner, 'run_engine') as run_eng:
                 with self.assertRaises(runner.BridgeError):
-                    server.execute('claude_review', {'cwd': str(wt), 'base': record['base_sha']})
+                    server.execute('claude_read', {'kind': 'review', 'cwd': str(wt), 'base': record['base_sha']})
                 self.assertFalse(run_eng.called)
         finally:
             if pc.IS_WINDOWS:
@@ -2263,7 +2295,7 @@ class BridgeTests(unittest.TestCase):
                 return {'ok': True, 'answer': 'GO'}
             with mock.patch.object(runner, 'run_engine', side_effect=mutate_empty_gitlink_sha):
                 with self.assertRaises(runner.BridgeError):
-                    server.execute('claude_review', {
+                    review_result('claude', {
                         'cwd': str(wt2), 'base': rec2['base_sha'], 'expected_digest': clean_digest,
                     })
             with self.assertRaises(runner.BridgeError):
@@ -2332,10 +2364,10 @@ class BridgeTests(unittest.TestCase):
         self.assertTrue(res['ok'])
         self.assertLess(elapsed, 5)
 
-    def test_sync_task_unsettled_group_blocks_auto_and_manual_cleanup_until_exit(self):
+    def test_worker_task_unsettled_group_blocks_auto_and_manual_cleanup_until_exit(self):
         repo, _ = self.repo()
-        child_pidfile = self.root / 'sync-unsettled-child.pid'
-        fake_codex = self.root / 'fake-codex-unsettled-sync'
+        child_pidfile = self.root / 'worker-unsettled-child.pid'
+        fake_codex = self.root / 'fake-codex-unsettled-worker'
         child_code = (
             f'import os, signal, time; signal.signal(signal.SIGTERM, signal.SIG_IGN); '
             f'open({str(child_pidfile)!r}, "w").write(str(os.getpid())); time.sleep(60)'
@@ -2352,8 +2384,8 @@ class BridgeTests(unittest.TestCase):
         try:
             with mock.patch.dict(os.environ, {'AI_BRIDGE_CODEX_BIN': str(fake_codex)}), \
                  deny_group_settlement(child_pidfile):
-                res = server.execute('codex_task', {
-                    'prompt': 'sync unsettled test', 'repo_path': str(repo),
+                res = run_job('codex_write', {
+                    'prompt': 'worker unsettled test', 'repo_path': str(repo), 'worktree_root': str(repo / 'ignored'),
                     'keep_worktree': False, 'timeout_sec': 10,
                 })
             self.assertFalse(res['ok'])
@@ -2382,6 +2414,8 @@ class BridgeTests(unittest.TestCase):
                     pass
                 self.assert_stopped(cpid)
         # Once the process group has actually exited, cleanup succeeds cleanly.
+        if pc.IS_WINDOWS:
+            self.assertEqual(jobs.reconcile(res['job_id'])['status'], 'failed')
         cleaned = server.execute('worktree_cleanup', {
             'repo_path': str(repo),
             'worktree_path': res['worktree_path'],
@@ -2395,7 +2429,7 @@ class BridgeTests(unittest.TestCase):
         # 1. Pre-launch ENOSPC in begin_run -> MUST NOT spawn any engine process.
         with mock.patch.object(worktree, '_write_manifest', side_effect=OSError(28, 'No space left on device')), \
              mock.patch.object(runner, 'run_engine') as run_eng:
-            res_pre = server.execute('codex_task', {
+            res_pre = run_job('codex_write', {
                 'prompt': 'enospc pre-launch', 'repo_path': str(repo), 'keep_worktree': True,
             })
         self.assertFalse(res_pre['ok'])
@@ -2420,18 +2454,18 @@ class BridgeTests(unittest.TestCase):
         fake_codex.chmod(0o755)
         fake_codex = fixture_cli(fake_codex)
         real_write = worktree._write_manifest
-        writes = {'n': 0}
         def fail_after_begin_run(mp, rec):
-            writes['n'] += 1
-            if writes['n'] >= 2:
+            # Allow checkout bookkeeping and begin_run, then fail every model-stage write.
+            if engine.called:
                 raise OSError(28, 'No space left on device')
             return real_write(mp, rec)
         try:
             with mock.patch.dict(os.environ, {'AI_BRIDGE_CODEX_BIN': str(fake_codex)}), \
+                 mock.patch.object(runner, 'run_engine', wraps=runner.run_engine) as engine, \
                  mock.patch.object(worktree, '_write_manifest', side_effect=fail_after_begin_run), \
                  deny_group_settlement(child_pidfile):
-                res = server.execute('codex_task', {
-                    'prompt': 'enospc post-launch', 'repo_path': str(repo),
+                res = run_job('codex_write', {
+                    'prompt': 'enospc post-launch', 'repo_path': str(repo), 'worktree_root': str(repo / 'ignored'),
                     'keep_worktree': False, 'timeout_sec': 10,
                 })
             self.assertFalse(res['ok'])
@@ -2445,7 +2479,8 @@ class BridgeTests(unittest.TestCase):
             cpid = int(child_pidfile.read_text().strip())
             if pc.IS_WINDOWS:
                 self.assert_stopped(cpid)
-                # Only begin_run reached disk. Its named Job still proves exit without a PID.
+                # Windows requires reconciliation against the named Job before releasing the manifest.
+                self.assertEqual(jobs.reconcile(res['job_id'])['status'], 'failed')
                 cleanup_args = dict(repo_path=str(repo), worktree_path=res['worktree_path'],
                                     branch_name=res['branch_name'])
                 self.assertTrue(server.execute('worktree_cleanup', cleanup_args)['cleaned'])
@@ -2750,17 +2785,17 @@ class BridgeTests(unittest.TestCase):
         sink.truncate()
         env = {'AI_BRIDGE_CLAUDE_EFFORT': 'invalid', 'AI_BRIDGE_CODEX_EFFORT': 'invalid',
                'AI_BRIDGE_CODEX_MODEL': 'bad model'}
-        args = dict(prompt='ask', cwd=str(self.root), model='cli-default', reasoning_effort='high')
+        args = dict(kind='ask', prompt='ask', cwd=str(self.root), model='cli-default', reasoning_effort='high')
         with mock.patch.dict(os.environ, env), \
-             mock.patch.object(runner, 'run_engine', return_value={'ok': True, 'answer': 'ok'}) as run:
+             mock.patch.object(jobs, 'start_ask', return_value={'ok': True}) as run:
             s.dispatch(dict(jsonrpc='2.0', id=20, method='tools/call',
-                            params=dict(name='codex_ask', arguments=args)))
+                            params=dict(name='codex_read', arguments=args)))
             for thread in s.threads:
                 thread.join(2)
                 self.assertFalse(thread.is_alive())
             response = json.loads(sink.getvalue())
             self.assertFalse(response['result']['isError'])
-            self.assertEqual(run.call_args.kwargs['model'], 'cli-default')
+            self.assertEqual(run.call_args.args[1]['model'], 'cli-default')
             sink.seek(0)
             sink.truncate()
             with mock.patch.object(jobs, 'inspect_candidate', return_value={'ok': True}):
@@ -2790,7 +2825,8 @@ class BridgeTests(unittest.TestCase):
         record = dict(branch_name='branch', base_sha='base')
         digest = dict(candidate_head_sha='head', candidate_digest='digest')
         receipt = dict(repo_path='repo', worktree_path=path, branch_name='branch', base_sha='base',
-                       head_sha='head', candidate_digest='digest', consumed_by=None)
+                       head_sha='head', candidate_digest='digest', consumed_by=None,
+                       resume_count=0, latest_snapshot_oid=None)
         now = 1700000000
         for approved in (float('nan'), float('inf'), -float('inf'), True, False, now + 2,
                          now - jobs.APPROVAL_TTL - 1, None, 'today'):
@@ -2869,27 +2905,23 @@ class BridgeTests(unittest.TestCase):
                     if 'init' in values:
                         self.assertNotIn('-b', values)
 
-    def test_f30_f31_ask_review_schema_and_execution_default_to_150(self):
-        snapshot = dict(candidate_digest='sha256:' + '0' * 64)
-        for engine in runner.ENGINES:
-            for action in ('ask', 'review'):
-                name = engine + '_' + action
-                spec = next(s for s in server.tools_for(engine) if s['name'] == name)
-                timeout = spec['inputSchema']['properties']['timeout_sec']
-                self.assertEqual(timeout['default'], 150)
-                self.assertEqual(timeout['maximum'], 900)
-                for override in (None, 42):
-                    args = dict(cwd=str(self.root))
-                    args.update({'prompt': 'ask'} if action == 'ask' else {})
-                    if override is not None:
-                        args['timeout_sec'] = override
-                    with mock.patch.object(worktree, 'candidate_digest', return_value=snapshot), \
-                         mock.patch.object(runner, 'run_engine', return_value={'ok': True, 'answer': 'ok'}) as run, \
-                         mock.patch.object(runner, 'codex_review_exec', return_value={'ok': True}) as review:
-                        server.execute(name, args)
-                        codex_review = engine == 'codex' and action == 'review'
-                        call = review.call_args if codex_review else run.call_args
-                        self.assertEqual(call.args[1 if codex_review else 3], override or 150)
+    def test_read_timeout_defaults_and_overrides_reach_worker_metadata(self):
+        repo, _ = self.repo()
+        env = dict(AI_BRIDGE_ALLOW_OPENCODE_APP_POLICY='1', AI_BRIDGE_DEEPSEEK_READONLY_PROFILE='fixture')
+        with mock.patch.dict(os.environ, env), mock.patch.object(jobs, '_launch_worker') as launch:
+            for engine in runner.ENGINES:
+                for kind, default in (('ask', 300), ('review', 1200)):
+                    for override in (None, 42):
+                        with self.subTest(engine=engine, kind=kind, override=override):
+                            args = dict(kind=kind, cwd=str(repo))
+                            if kind == 'ask':
+                                args['prompt'] = 'ask'
+                            if override is not None:
+                                args['timeout_sec'] = override
+                            launch.reset_mock()
+                            server.execute(engine + '_read', args)
+                            launch.assert_called_once()
+                            self.assertEqual(launch.call_args.args[1]['timeout_sec'], override or default)
 
     def test_dogfood02_stdio_concurrency_cap_two_and_slot_reuse(self):
         s, sink = self.handshake('codex')
@@ -2908,7 +2940,7 @@ class BridgeTests(unittest.TestCase):
 
         def request(rid):
             s.dispatch(dict(jsonrpc='2.0', id=rid, method='tools/call',
-                            params=dict(name='codex_ask', arguments=dict(prompt='test', cwd=str(self.root)))))
+                            params=dict(name='codex_read', arguments=dict(kind='ask', prompt='test', cwd=str(self.root)))))
 
         with mock.patch.object(server, 'execute', side_effect=blocked) as execute:
             try:
@@ -2975,7 +3007,7 @@ jobs.worker(sys.argv[3],payload,stop)
             return popen(argv, *args, **kwargs)
         with mock.patch.object(jobs.subprocess, 'Popen', side_effect=launch_proc):
             started = time.monotonic()
-            result = server.execute(engine + '_task_start',
+            result = server.execute(engine + '_write',
                                     dict(dict(prompt='dry run', repo_path=str(repo), worktree_root=str(repo / 'ignored')), **extra))
             latency = time.monotonic() - started
         self.addCleanup(lambda: jobs.cancel(result['job_id'], engine))
@@ -2990,10 +3022,10 @@ jobs.worker(sys.argv[3],payload,stop)
         self.assertEqual(start['status'], 'running')
         self.assertEqual(start['reasoning_effort'], 'high')
         jid = start['job_id']
-        running = server.execute('codex_task_status', {'job_id': jid})
+        running = server.execute('codex_status', {'job_id': jid})
         self.assertEqual(running['status'], 'running')
         self.assertNotIn('summary', running)
-        final = server.execute('codex_task_status', {'job_id': jid, 'wait_sec': 10})
+        final = server.execute('codex_status', {'job_id': jid, 'wait_sec': 10})
         self.assertEqual(final['status'], 'done', final)
         self.assertEqual(final['summary'], 'ASYNC_OK')
         self.assertEqual(git('status', '--porcelain'), '')
@@ -3022,7 +3054,7 @@ jobs.worker(sys.argv[3],payload,stop)
     def test_async_cancel_idempotent(self):
         start, _, _, _ = self.launch(prompt='slow-test')
         jid = start['job_id']
-        end = server.execute('codex_task_cancel', {'job_id': jid})
+        end = server.execute('codex_cancel', {'job_id': jid})
         self.assertEqual(end['status'], 'cancelled', end)
         self.assertEqual(jobs.cli_group_state(jobs.load(jid)), 'dead')
         self.assertEqual(jobs.cancel(jid)['status'], 'cancelled')
@@ -3041,7 +3073,7 @@ jobs.worker(sys.argv[3],payload,stop)
 
     def test_async_agy_and_auto_cleanup(self):
         start, _, _, _ = self.launch(engine='agy', keep_worktree=False)
-        end = server.execute('agy_task_status', {'job_id': start['job_id'], 'wait_sec': 10})
+        end = server.execute('agy_status', {'job_id': start['job_id'], 'wait_sec': 10})
         self.assertEqual(end['status'], 'done', end)
         self.assertTrue(end['cleaned'])
         self.assertFalse(Path(start['worktree_path']).exists())
@@ -3068,10 +3100,10 @@ jobs.worker(sys.argv[3],payload,stop)
     def test_async_invalid_id_wait_and_unknown(self):
         for jid in ('../secret', '', 'abc'):
             with self.assertRaises(runner.BridgeError):
-                server.execute('codex_task_status', {'job_id': jid})
+                server.execute('codex_status', {'job_id': jid})
         for wait in (-1, 121, True, float('nan'), float('inf')):
             with self.assertRaises(runner.BridgeError):
-                server.execute('codex_task_status', {'job_id': 'a' * 32, 'wait_sec': wait})
+                server.execute('codex_status', {'job_id': 'a' * 32, 'wait_sec': wait})
         with self.assertRaises(runner.BridgeError):
             jobs.status('a' * 32)
 
@@ -3144,9 +3176,12 @@ server.Server('codex',server.Transport(sys.stdin.buffer,sys.stdout.buffer)).serv
             call(1, 'initialize', {'protocolVersion': '2025-11-25'})
             p.stdin.write(b'{"jsonrpc":"2.0","method":"notifications/initialized"}\n')
             p.stdin.flush()
-            reply = call(2, 'tools/call', {'name': 'codex_task_start',
+            reply = call(2, 'tools/call', {'name': 'codex_write',
                                            'arguments': {'prompt': 'dry run', 'repo_path': str(repo), 'worktree_root': str(repo / 'ignored')}})
-            start = json.loads(reply['result']['content'][0]['text'])
+            receipt = json.loads(reply['result']['content'][0]['text'])
+            self.assertTrue(receipt['ok'], receipt)
+            self.assertIn('job_id', receipt)
+            start = receipt
             self.assertEqual(start['status'], 'running')
             p.stdin.close()
             self.assertEqual(p.wait(timeout=3), 0)
@@ -3454,7 +3489,7 @@ server.Server('codex',server.Transport(sys.stdin.buffer,sys.stdout.buffer)).serv
         with mock.patch.dict(os.environ, {'AI_BRIDGE_MAX_CONCURRENT_JOBS': '1'}):
             start, _, repo, _ = self.launch(prompt='slow-test')
             with self.assertRaises(runner.BridgeError):
-                server.execute('codex_task_start', {'prompt': 'second', 'repo_path': str(repo),
+                server.execute('codex_write', {'prompt': 'second', 'repo_path': str(repo),
                                                     'worktree_root': str(repo / 'ignored')})
             jobs.cancel(start['job_id'])
 
@@ -3713,7 +3748,7 @@ server.Server('codex',server.Transport(sys.stdin.buffer,sys.stdout.buffer)).serv
         def attempt():
             barrier.wait()
             try:
-                res = server.execute('codex_task_start', {'prompt': 'slow-test', 'repo_path': str(repo),
+                res = server.execute('codex_write', {'prompt': 'slow-test', 'repo_path': str(repo),
                                                           'worktree_root': str(repo / 'ignored')})
                 with lock:
                     outcomes.append(('ok', res))
@@ -4123,58 +4158,58 @@ server.Server('codex',server.Transport(sys.stdin.buffer,sys.stdout.buffer)).serv
         saved_after = jobs.load(spawned['job_id'])
         worktree.cleanup(str(repo), saved_after['worktree_path'], saved_after['branch_name'])
 
-    def test_sync_and_async_tasks_enforce_allowed_paths_and_bind_digest_to_review(self):
+    def test_in_process_and_detached_tasks_enforce_allowed_paths_and_bind_digest_to_review(self):
         repo, git = self.repo()
         (repo / 'pkg').mkdir()
         (repo / 'pkg' / 'mod.py').write_text('v = 1\n')
         git('add', '.')
         git('commit', '-m', 'add pkg')
 
-        # 1. Sync task with allowed_paths + out-of-scope edit detection + review digest match.
-        def sync_fake(engine, prompt, cwd, timeout, **kw):
+        # 1. In-process worker with allowed_paths + out-of-scope edit detection + review digest match.
+        def worker_fake(engine, prompt, cwd, timeout, **kw):
             self.assertIn('Allowed write paths: pkg', prompt)
             (Path(cwd) / 'pkg' / 'mod.py').write_text('v = 2\n')
             (Path(cwd) / 'original.txt').write_text('sneaky outside edit\n')
             return {'ok': True, 'answer': 'SYNC_DONE'}
-        with mock.patch.object(runner, 'run_engine', side_effect=sync_fake):
-            sync_res = server.execute('codex_task', {
+        with mock.patch.object(runner, 'run_engine', side_effect=worker_fake):
+            worker_res = run_job('codex_write', {
                 'prompt': 'edit pkg', 'repo_path': str(repo),
                 'allowed_paths': ['pkg'], 'keep_worktree': True,
             })
         try:
-            self.assertTrue(sync_res['ok'])
-            self.assertFalse(sync_res['scope_ok'])
-            self.assertEqual(sync_res['out_of_scope_files'], ['original.txt'])
-            self.assertEqual(sync_res['out_of_scope_count'], 1)
-            self.assertRegex(sync_res['candidate_digest'], r'^sha256:[a-f0-9]{64}$')
+            self.assertTrue(worker_res['ok'])
+            self.assertFalse(worker_res['scope_ok'])
+            self.assertEqual(worker_res['out_of_scope_files'], ['original.txt'])
+            self.assertEqual(worker_res['out_of_scope_count'], 1)
+            self.assertRegex(worker_res['candidate_digest'], r'^sha256:[a-f0-9]{64}$')
             with mock.patch.object(runner, 'run_engine', return_value={'ok': True, 'answer': 'FLAGGED'}):
-                rev = server.execute('claude_review', {
-                    'cwd': sync_res['worktree_path'], 'base': sync_res['base_sha'],
-                    'expected_digest': sync_res['candidate_digest'],
+                rev = run_job('claude_read', {'kind': 'review',
+                    'cwd': worker_res['worktree_path'], 'base': worker_res['base_sha'],
+                    'expected_digest': worker_res['candidate_digest'],
                 })
             self.assertTrue(rev['ok'])
-            self.assertEqual(rev['candidate_digest'], sync_res['candidate_digest'])
+            self.assertEqual(rev['candidate_digest'], worker_res['candidate_digest'])
         finally:
-            worktree.cleanup(str(repo), sync_res['worktree_path'], sync_res['branch_name'])
+            worktree.cleanup(str(repo), worker_res['worktree_path'], worker_res['branch_name'])
 
         # 2. Async task with allowed_paths staying in scope -> scope_ok True & candidate_digest in status.
         fake_bin = self.root / 'fake-codex-scoped'
         fake_bin = codex_fixture(fake_bin, 'ASYNC_SCOPED_OK', "Path('pkg/mod.py').write_bytes(b'v = 3\\n')")
         with mock.patch.dict(os.environ, {'AI_BRIDGE_CODEX_BIN': str(fake_bin)}):
-            started = server.execute('codex_task_start', {
+            started = server.execute('codex_write', {
                 'prompt': 'edit pkg async', 'repo_path': str(repo),
                 'allowed_paths': ['./pkg/'], 'keep_worktree': True, 'timeout_sec': 30,
             })
             self.assertEqual(started['allowed_paths'], ['pkg'])
             try:
-                done = server.execute('codex_task_status', {'job_id': started['job_id'], 'wait_sec': 20})
+                done = server.execute('codex_status', {'job_id': started['job_id'], 'wait_sec': 20})
                 self.assertEqual(done['status'], 'done', done)
                 self.assertTrue(done['scope_ok'])
                 self.assertEqual(done['out_of_scope_files'], [])
                 self.assertEqual(done['changed_files'], ['pkg/mod.py'])
                 self.assertRegex(done['candidate_digest'], r'^sha256:[a-f0-9]{64}$')
                 with mock.patch.object(runner, 'run_engine', return_value={'ok': True, 'answer': 'GO'}):
-                    rev2 = server.execute('claude_review', {
+                    rev2 = run_job('claude_read', {'kind': 'review',
                         'cwd': done['worktree_path'], 'base': started['base_sha'],
                         'expected_digest': done['candidate_digest'],
                     })
@@ -4284,7 +4319,7 @@ server.Server('codex',server.Transport(sys.stdin.buffer,sys.stdout.buffer)).serv
                 worktree.cleanup(str(repo), rec['worktree_path'], rec['branch_name'])
             with self.assertRaises(runner.BridgeError):
                 server.execute('codex_land_full_access', args)
-            done = server.execute('codex_task_status', {'job_id': started['job_id'], 'wait_sec': 20})
+            done = server.execute('codex_status', {'job_id': started['job_id'], 'wait_sec': 20})
             self.assertEqual(done['status'], 'done', done)
             self.assertEqual(done['mode'], 'land')
             self.assertIn('landing_status: landed', done['summary'])
@@ -4550,7 +4585,7 @@ class DashboardTests(unittest.TestCase):
 
     def test_optional_title_schema_both_modes(self):
         for engine in runner.ENGINES:
-            spec = next(t for t in server.tools_for(engine) if t['name'] == engine + '_task_start')
+            spec = next(t for t in server.tools_for(engine) if t['name'] == engine + '_write')
             server.validate(spec, {'prompt': 'dry run', 'repo_path': '/tmp', 'title': 'verify copy'})
             with self.assertRaises(runner.BridgeError):
                 server.validate(spec, {'prompt': 'x', 'repo_path': '/tmp', 'title': 'x' * 201})

@@ -5,16 +5,13 @@ Supports: codex, agy, claude (Claude Code), opencode, deepseek (DeepSeek Harness
 Zero third-party dependencies (Python 3.9+ standard library only).
 """
 import argparse
-import contextlib
 import json
-import math
 import os
 import re
 import signal
 import sys
 import threading
 import time
-import uuid
 import jobs
 import platform_compat as pc
 import runner
@@ -101,9 +98,18 @@ TASK = dict(COMMON, repo_path=PATH_PROP, base_ref=prop('string', default='HEAD')
                                     description='Explicit override required on 3rd+ resume_worktree (resume_count >= 2); requires extra_rework_reason'),
             extra_rework_reason=prop('string', minLength=1, maxLength=worktree.EXTRA_REWORK_REASON_LIMIT,
                                      description='Short rationale required when allow_extra_rework=true (validated only, never written to metadata logs)'),
-            timeout_sec=prop('number', exclusiveMinimum=0, maximum=1800, default=600))
-ASK = dict(COMMON, cwd=PATH_PROP,
-           timeout_sec=prop('number', exclusiveMinimum=0, maximum=900, default=150))
+            title=prop('string', minLength=1, maxLength=200,
+                       description='Optional short dashboard title. Omit for a neutral title.'),
+            timeout_sec=prop('number', exclusiveMinimum=0, maximum=7200, default=3600))
+REVIEW_TARGETS = {'base', 'commit', 'uncommitted', 'since_snapshot'}
+READ = dict(COMMON, kind=prop('string', enum=['ask', 'review']), cwd=PATH_PROP,
+            base=prop('string', minLength=1), commit=prop('string', pattern=r'^[a-fA-F0-9]{7,40}$'),
+            uncommitted=prop('boolean'), since_snapshot=prop('string', minLength=1, maxLength=256),
+            instructions=prop('string', maxLength=131072),
+            expected_digest=dict(TASK['expected_digest'], description='Optional candidate_digest for review'),
+            title=TASK['title'],
+            timeout_sec=prop('number', exclusiveMinimum=0, maximum=1800,
+                             description='ask defaults to 300 seconds (max 900), review to 1200 (max 1800).'))
 
 
 def tool(name, description, properties, required, readonly=False, open_world=False):
@@ -138,10 +144,6 @@ TOOLS = [
          {'repo_path': PATH_PROP, 'worktree_path': PATH_PROP, 'branch_name': prop('string'),
           'merged_only': prop('boolean', default=False)},
          ['repo_path', 'worktree_path', 'branch_name']),
-    tool('codex_worktree_cleanup', 'Alias of worktree_cleanup (retained for backwards compatibility).',
-         {'repo_path': PATH_PROP, 'worktree_path': PATH_PROP, 'branch_name': prop('string'),
-          'merged_only': prop('boolean', default=False)},
-         ['repo_path', 'worktree_path', 'branch_name']),
     tool('candidate_approve',
          'Record the Leader\'s explicit Step 4 GO for one exact candidate snapshot. Required before any '
          '<engine>_land_full_access landing call (run_kind="landing"; verify requires zero approvals); bound to repo, '
@@ -150,44 +152,28 @@ TOOLS = [
          {'repo_path': PATH_PROP, 'worktree_path': PATH_PROP,
           'expected_digest': prop('string', minLength=71, maxLength=71, pattern=r'^sha256:[a-f0-9]{64}$'),
           'note': prop('string', minLength=1, maxLength=1000,
-                       description='Short GO verdict, e.g. "GO: full review + codex_review, no P0/P1"')},
+                       description='Short GO verdict, e.g. "GO: full review + codex_read(kind=review), no P0/P1"')},
          ['repo_path', 'worktree_path', 'expected_digest', 'note']),
 ]
 
 for _engine in runner.ENGINES:
     _ek = effort_key(_engine)
     _drop = 'effort' if _engine == 'codex' else 'reasoning_effort'
-    _ask_props = {k: v for k, v in ASK.items() if k != _drop}
+    _read_props = {k: v for k, v in READ.items() if k != _drop}
     _task_props = {k: v for k, v in TASK.items() if k != _drop}
-    _start_props = dict(_task_props,
-                        title=prop('string', minLength=1, maxLength=200,
-                                   description='Optional short dashboard task title; defaults to neutral <engine>-task-<id> when omitted'),
-                        timeout_sec=prop('number', exclusiveMinimum=0, maximum=7200, default=3600))
-    _review_props = {'cwd': PATH_PROP, 'base': prop('string'), 'commit': prop('string'),
-                     'uncommitted': prop('boolean'), 'since_snapshot': prop('string', minLength=1, maxLength=256),
-                     'model': COMMON['model'], _ek: COMMON[_ek],
-                     'instructions': prop('string', maxLength=131072),
-                     'expected_digest': prop('string', minLength=71, maxLength=71,
-                                             pattern=r'^sha256:[a-f0-9]{64}$',
-                                             description='Optional candidate_digest from task output; fails fast on mismatch'),
-                     'timeout_sec': prop('number', exclusiveMinimum=0, maximum=900, default=150)}
     TOOLS.extend([
-        tool(_engine + '_ask', f'Ask {_engine} in a read-only sandbox. Recursive bridge calls are refused.',
-             _ask_props, ['prompt', 'cwd'], True),
-        tool(_engine + '_review', f'Independent read-only review via {_engine}. Choose at most one of base/commit/uncommitted/since_snapshot.',
-             _review_props, ['cwd'], True),
-        tool(_engine + '_review_start', f'Start detached read-only {_engine} review. ' + jobs.wait_hint(_engine),
-             dict(_review_props, title=prop('string', minLength=1, maxLength=200),
-                  timeout_sec=prop('number', exclusiveMinimum=0, maximum=1800, default=1200)), ['cwd'], True),
-        tool(_engine + '_task', f'Run {_engine} synchronously in an owned isolated Git worktree. Never push or edit main workspace.',
+        tool(_engine + '_read', f'Start a detached read-only {_engine} job. kind=ask requires prompt only '
+             '(non-Git directories allowed, never GO evidence). kind=review forbids prompt and accepts '
+             'instructions, expected_digest and at most one of base/commit/uncommitted/since_snapshot. '
+             f'Cancel with {_engine}_cancel. ' + jobs.wait_hint(_engine),
+             _read_props, ['kind', 'cwd'], True),
+        tool(_engine + '_write', f'Start a detached {_engine} task in an owned isolated Git worktree. '
+             f'Cancel with {_engine}_cancel. ' + jobs.wait_hint(_engine),
              _task_props, ['prompt', 'repo_path']),
-        tool(_engine + '_task_start', f'Start detached {_engine} task. Use {_engine}_task_cancel to stop. '
-             + jobs.wait_hint(_engine),
-             _start_props, ['prompt', 'repo_path']),
-        tool(_engine + '_task_status', 'Compact progress and final summary only; no intermediate logs.',
+        tool(_engine + '_status', 'Compact progress and terminal result for an owned job. No intermediate logs.',
              {'job_id': prop('string', minLength=1, maxLength=64),
               'wait_sec': prop('number', minimum=0, maximum=120, default=0)}, ['job_id'], True),
-        tool(_engine + '_task_cancel', f'Cancel owned detached {_engine} task and settle its process group.',
+        tool(_engine + '_cancel', f'Cancel owned detached {_engine} job and settle its process group.',
              {'job_id': prop('string', minLength=1, maxLength=64),
               'graceful': prop('boolean', default=False),
               'drain_sec': prop('number', minimum=0, maximum=120, default=30)}, ['job_id']),
@@ -215,7 +201,7 @@ for _engine in runner.ENGINES:
             'full user privileges (can run any command, push, or reach the network). Exposed only when the machine '
             'owner set AI_BRIDGE_ALLOW_FULL_ACCESS=1. Lands only digest-verified reviewed candidates. '
             'run_kind=verify requires zero candidates and approvals; detects HEAD or tracked-tree mutations. '
-            f'Verify forbids remote writes. Stop with {_engine}_task_cancel. ' + jobs.wait_hint(_engine),
+            f'Verify forbids remote writes. Stop with {_engine}_cancel. ' + jobs.wait_hint(_engine),
             _land_props, ['prompt', 'repo_path'], open_world=True))
 
 
@@ -243,9 +229,6 @@ def _selected_tools(mode):
             continue
         if name in ('worktree_cleanup', 'candidate_inspect', 'workspace_status'):
             selected.append(spec)
-        elif name == 'codex_worktree_cleanup':
-            if 'codex' in enabled:
-                selected.append(spec)
         elif name.split('_', 1)[0] in enabled:
             selected.append(spec)
     return selected
@@ -314,39 +297,39 @@ def validate(spec, values):
             raise runner.BridgeError('invalid value for ' + key)
         if kind == 'number':
             if key in ('wait_sec', 'drain_sec'):
-                if not math.isfinite(value) or not 0 <= value <= 120:
+                if not 0 <= value <= 120:
                     raise runner.BridgeError(key + ' outside allowed range')
             else:
                 runner.timeout_value(value, rule['maximum'])
+    # Flat schemas cannot express kind-specific presence rules or a conditional timeout.
+    if spec['name'].endswith('_read'):
+        if values['kind'] == 'ask':
+            if not values.get('prompt', '').strip():
+                raise runner.BridgeError('ask requires a nonblank prompt')
+            if REVIEW_TARGETS.intersection(values) or 'instructions' in values or 'expected_digest' in values:
+                raise runner.BridgeError('ask forbids review arguments')
+            runner.timeout_value(values.get('timeout_sec', 300), 900)
+        else:
+            if 'prompt' in values:
+                raise runner.BridgeError('review forbids prompt')
+            if len(REVIEW_TARGETS.intersection(values)) > 1:
+                raise runner.BridgeError('base, commit, uncommitted and since_snapshot are mutually exclusive')
 
 
-def review(engine, a, cancel):
-    with jobs.active_sync_review(a['cwd'], engine) as tracker:
-        owned = worktree.owned_worktree_paths(a['cwd'])
-        if owned:
-            with contextlib.ExitStack() as leases:
-                for wt in owned:
-                    leases.enter_context(worktree.hold_lease(wt, exclusive=False, nonblocking=True))
-                if worktree.owned_worktree_paths(a['cwd']) != owned:
-                    raise runner.BridgeError('worktree ownership changed before review')
-                worktree._assert_owned_manifests_idle(owned)
-                jobs._assert_no_conflicting_writer(owned)
-                ctx = jobs.prepare_review(engine, a)
-                res = jobs.run_review(ctx, CONTRACT, cancel=cancel)
-                tracker.finish(res)
-                return res
-        jobs._assert_no_conflicting_writer(jobs._unowned_conflict_targets(a['cwd']))
-        ctx = jobs.prepare_review(engine, a)
-        res = jobs.run_review(ctx, CONTRACT, cancel=cancel)
-        tracker.finish(res)
-        return res
+def _preflight(engine, args, *, write):
+    runner.resource_controls()
+    runner.selection(engine, args.get('model'), args.get(effort_key(engine)))
+    prompt = args.get('prompt', args.get('instructions', ''))
+    runner.preflight_engine(engine, CONTRACT + '\n' + prompt, write=write)
 
 
 def execute(name, a, cancel=None):
     runner.depth()
-    spec = next(t for t in TOOLS if t['name'] == name)
+    spec = next((t for t in TOOLS if t['name'] == name), None)
+    if spec is None:
+        raise runner.BridgeError('unknown tool for bridge v1.11.0')
     validate(spec, a)
-    if name in ('worktree_cleanup', 'codex_worktree_cleanup'):
+    if name == 'worktree_cleanup':
         return worktree.cleanup(**a)
     if name == 'candidate_approve':
         return jobs.approve_candidate(a)
@@ -359,108 +342,23 @@ def execute(name, a, cancel=None):
         # Defense in depth: refuse even if a caller bypasses tools/list filtering.
         runner.require_full_access(engine)
         return jobs.start_land(engine, a, VERIFY_CONTRACT if a.get('run_kind') == 'verify' else LAND_CONTRACT)
-    if action == 'review_start':
-        return jobs.start_review(engine, a, CONTRACT)
-    if action == 'review':
-        return review(engine, a, cancel)
-    if action == 'task_start':
-        return jobs.start(engine, a, CONTRACT)
-    if action == 'task_status':
+    if action == 'status':
         return jobs.status(a['job_id'], a.get('wait_sec', 0), engine, cancel)
-    if action == 'task_cancel':
+    if action == 'cancel':
         return jobs.cancel(a['job_id'], engine, graceful=a.get('graceful', False), drain_sec=a.get('drain_sec', 30))
-    if action == 'task':
-        runner.resource_controls()
-    ek = effort_key(engine)
-    model, effort = runner.selection(engine, a.get('model'), a.get(ek))
-    prompt = CONTRACT + '\n' + a['prompt']
-    if action == 'ask':
-        return runner.run_engine(engine, prompt, runner.cwd_path(a['cwd']), a.get('timeout_sec', 150),
-                                 model=model, effort=effort, write=False, cancel=cancel)
-    # Pre-check write opt-ins before creating a worktree on synchronous tasks.
-    if engine == 'opencode' and os.environ.get('AI_BRIDGE_ALLOW_UNSANDBOXED_WRITE') != '1':
-        raise runner.BridgeError('opencode write tasks require AI_BRIDGE_ALLOW_UNSANDBOXED_WRITE=1')
-    if engine == 'deepseek':
-        runner.require_deepseek_profile(write=True)
-    worktree.validate_resume_args(a)
-    with contextlib.ExitStack() as leases:
-        if 'resume_worktree' in a:
-            path = a['resume_worktree']
-            leases.enter_context(worktree.hold_ancestor_leases(path))
-            if jobs.active_job_for_worktree(path):
-                raise runner.BridgeError('worktree has active or unsettled job')
-            jobs.drain_worktree_resume_rollbacks(path)
-            record = worktree.prepare_resume(a['repo_path'], path, a['expected_digest'],
-                                             allowed_paths=a.get('allowed_paths'),
-                                             allow_extra_rework=a.get('allow_extra_rework', False),
-                                             extra_rework_reason=a.get('extra_rework_reason'))
-        else:
-            record = worktree.create(a['repo_path'], a.get('base_ref', 'HEAD'), a.get('branch_name'),
-                                     a.get('worktree_root'), allowed_paths=a.get('allowed_paths'))
-            leases.enter_context(worktree.hold_lease(record['worktree_path']))
-        result = dict(ok=False, exit_code=None, timed_out=False, duration_ms=0,
-                      worktree_path=record['worktree_path'], branch_name=record['branch_name'], base_sha=record['base_sha'])
-        result.update({key: record[key] for key in jobs.RESUME_FIELDS + jobs.RESUME_OPTIONAL_FIELDS if key in record})
-        if record.get('allowed_paths'):
-            result['allowed_paths'] = record['allowed_paths']
-        allowed = record.get('resume_allowed_paths', record.get('allowed_paths'))
-        scope_note = ('\nAllowed write paths: ' + ', '.join(allowed) if allowed else '')
-        sync_job_name = pc.job_object_name(uuid.uuid4().hex) if pc.IS_WINDOWS else None
-        spawned = {'pid': None, 'identity': None}
-        run_unsettled = False
-        began = False
-        try:
-            worktree.begin_run(record['worktree_path'], job_name=sync_job_name)
-            began = True
-            run_unsettled = pc.IS_WINDOWS  # Keep the Job name on interruption during launch.
-
-            def _on_spawn(pid, identity=None):
-                spawned.update(pid=pid, identity=identity)
-                worktree.record_run_pgid(record['worktree_path'], pid, job_name=sync_job_name, identity=identity)
-
-            try:
-                result.update(runner.run_engine(
-                    engine, prompt + '\nOnly edit this isolated worktree: ' + record['worktree_path'] + scope_note,
-                    record['worktree_path'], a.get('timeout_sec', 600),
-                    model=model, effort=effort, write=True, cancel=cancel, on_spawn=_on_spawn, job_name=sync_job_name))
-                result['summary'] = result.pop('answer', '')
-                run_unsettled = bool(result.get('unsettled'))
-            except Exception:
-                run_unsettled = spawned['pid'] is not None
-                result.update(ok=False, error='task runner failed; worktree identity retained for recovery')
-                if run_unsettled:
-                    result.update(unsettled=True, unsettled_pgid=spawned['pid'])
-        except Exception:
-            result.update(ok=False, error='failed to persist conservative worktree state before launch')
-        finally:
-            try:
-                if began:
-                    worktree.end_run(record['worktree_path'], unsettled=run_unsettled,
-                                     pgid=result.get('unsettled_pgid') or spawned['pid'],
-                                     job_name=sync_job_name, identity=spawned['identity'])
-                if record.get('resumed') and spawned['pid'] is None and not run_unsettled:
-                    jobs._rollback_unused_resume(record)
-            except Exception:
-                result.update(ok=False, unsettled=True, error='failed to persist worktree state; owned worktree retained')
-                if spawned['pid'] is not None:
-                    result['unsettled_pgid'] = result.get('unsettled_pgid') or spawned['pid']
-            try:
-                result.update(worktree.stats(record))
-                if record.get('resumed') and spawned['pid'] is not None:
-                    jobs.add_resume_delta(result, record)
-            except Exception:
-                result['ok'] = False
-                if not result.get('unsettled'):
-                    result['error'] = 'worktree statistics failed; worktree identity retained for recovery'
-        if result.get('unsettled'):
-            result.update(ok=False, cleaned=False, cleanup_error='subprocess group unsettled; owned worktree retained')
-    if not result.get('unsettled') and not record.get('resumed') and not a.get('keep_worktree', True):
-        try:
-            worktree.cleanup(record['repo_path'], record['worktree_path'], record['branch_name'])
-            result['cleaned'] = True
-        except Exception:
-            result.update(ok=False, cleaned=False, cleanup_error='cleanup failed; owned worktree retained for recovery')
-    return result
+    if action == 'read':
+        args = a.copy()
+        kind = args.pop('kind')
+        _preflight(engine, args, write=False)
+        runner.cwd_path(args['cwd'])
+        if kind == 'ask':
+            return jobs.start_ask(engine, args, CONTRACT)
+        return jobs.start_review(engine, args, CONTRACT)
+    if action == 'write':
+        _preflight(engine, a, write=True)
+        worktree.validate_resume_args(a)
+        return jobs.start(engine, a, CONTRACT)
+    raise runner.BridgeError('unsupported tool')
 
 
 class FrameError(ValueError):
@@ -621,8 +519,9 @@ class Server:
                                        'offered': params['protocolVersion'], 'negotiated': version}
             self.initialized = True
             self.reply(rid, {'protocolVersion': version, 'capabilities': {'tools': {'listChanged': False}},
-                             'serverInfo': {'name': 'ai-bridge-mcp', 'version': '1.10.0'},
-                             'instructions': 'Local isolated multi-agent bridge. Never invoke recursively.'})
+                             'serverInfo': {'name': 'ai-bridge-mcp', 'version': '1.11.0'},
+                             'instructions': 'Local isolated multi-agent bridge. Never invoke recursively. '
+                                             'Drain jobs before upgrading. Do not share state across versions.'})
         elif method == 'server/discover':
             self.error(rid, -32601, 'method not found')
         elif not self.ready:
@@ -642,7 +541,7 @@ class Server:
                 self.error(rid, -32000, 'invalid bridge configuration: ' + str(exc))
                 return
             if name not in available:
-                self.error(rid, -32602, 'tool unavailable in this mode')
+                self.error(rid, -32602, 'tool unavailable in this mode or bridge version (v1.11.0)')
                 return
             with self.lock:
                 if len(self.active) >= 2 or rid in self.active:

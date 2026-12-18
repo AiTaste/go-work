@@ -9,7 +9,34 @@ permissions:
   contents: read
 
 jobs:
+  scope:
+    if: github.event_name == 'push' && github.ref == 'refs/heads/main'
+    runs-on: ubuntu-latest
+    permissions:
+      contents: read
+      actions: read
+    outputs:
+      docs_only: ${{ steps.classify.outcome == 'success' && steps.classify.outputs.docs_only == 'true' }}
+    steps:
+      - uses: actions/checkout@v4
+        id: history
+        continue-on-error: true
+        with:
+          fetch-depth: 0
+          persist-credentials: false
+      - id: classify
+        if: steps.history.outcome == 'success'
+        continue-on-error: true
+        timeout-minutes: 2
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: python3 -I -B mcp/ai-bridge-mcp/ci_scope.py
+
   test:
+    # Run even when scope was skipped (PR) or unavailable. Keep check names stable.
+    needs: scope
+    if: ${{ !cancelled() }}
+    name: test (${{ matrix.os }}, ${{ matrix.python }})
     runs-on: ${{ matrix.os }}
     strategy:
       fail-fast: false
@@ -24,11 +51,14 @@ jobs:
             python: "3.9"
     env:
       PYTHONDONTWRITEBYTECODE: "1"
+      DOCS_ONLY: ${{ needs.scope.result == 'success' && needs.scope.outputs.docs_only == 'true' }}
     defaults:
       run:
         shell: bash
     steps:
       - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
         env:
           # Preserve the Skill's byte budget on Git for Windows.
           GIT_CONFIG_COUNT: "1"
@@ -43,15 +73,19 @@ jobs:
           from pathlib import Path
           for path in sorted(Path("mcp/ai-bridge-mcp").glob("*.py")):
               compile(path.read_text(encoding="utf-8"), str(path), "exec")
+      # Full discovery already runs this suite, including the install command contracts.
       - name: Check Skill and release contracts
+        if: env.DOCS_ONLY == 'true'
         working-directory: mcp/ai-bridge-mcp
         run: python -m unittest -v test_skill_consistency
       - name: Discover all suites with a clean environment
+        if: env.DOCS_ONLY != 'true'
         timeout-minutes: 60
         run: |
           unset AI_BRIDGE_PROGRESS_FILE AI_BRIDGE_PAUSE_FILE
           python -m unittest discover -s mcp/ai-bridge-mcp -p "test_*.py"
       - name: Check with synthetic heartbeat and pause paths
+        if: env.DOCS_ONLY != 'true'
         timeout-minutes: 60
         env:
           AI_BRIDGE_PROGRESS_FILE: ${{ runner.temp }}/dummy.p

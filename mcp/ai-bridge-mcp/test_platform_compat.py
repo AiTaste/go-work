@@ -32,15 +32,15 @@ class NativeFiles(unittest.TestCase):
     def test_defaults(self):
         home = self.root
         self.assertEqual(pc.DEVNULL_PATH, os.devnull)
-        self.assertEqual(pc.default_state_dir({'AI_BRIDGE_STATE_DIR': str(home)}), home)
+        self.assertEqual(pc.default_state_dir({'AI_BRIDGE_STATE_DIR': str(home)}), home / 'v1.11')
         self.assertEqual(pc.default_worktree_base(home), home / ('ai-bridge-worktrees-' + pc.current_user_id()))
         if pc.IS_WINDOWS:
             self.assertTrue(pc.current_user_id().startswith('S-1-'))
-            self.assertEqual(pc.default_state_dir({}, home), home / 'AppData/Local/ai-bridge-mcp')
+            self.assertEqual(pc.default_state_dir({}, home), home / 'AppData/Local/ai-bridge-mcp/v1.11')
             self.assertTrue(all(pc.is_abs_path(p) for p in pc.default_system_path().split(';')))
         else:
             self.assertEqual(pc.current_user_id(), str(os.getuid()))
-            self.assertEqual(pc.default_state_dir({}, home), home / '.local/state/ai-bridge-mcp')
+            self.assertEqual(pc.default_state_dir({}, home), home / '.local/state/ai-bridge-mcp/v1.11')
             self.assertEqual(pc.default_system_path(home),
                              str(home / '.local/bin') + ':/usr/local/bin:/usr/bin:/bin:/usr/sbin:/sbin')
             self.assertEqual(pc.windows_essential_env({'TEMP': '/x'}), {})
@@ -48,6 +48,94 @@ class NativeFiles(unittest.TestCase):
             self.assertEqual(pc.prepare_windows_command(['a.cmd', '%x%']), (['a.cmd', '%x%'], None))
             self.assertIsNone(pc.find_executable('sh', ':.:bin'))
             self.assertEqual(pc.find_executable('sh', ':.:/bin'), '/bin/sh')
+
+    def test_versioned_state_import_and_first_use(self):
+        # Import afresh so the module-level STATE values use only the fixture home.
+        probe = """
+import sys
+from pathlib import Path
+sys.path.insert(0, sys.argv[1])
+import doctor, jobs, runner, wait, watch, worktree
+expected = Path(sys.argv[2])
+assert runner.STATE == worktree.STATE == doctor.root() == expected
+absent = expected if sys.argv[3] in ('upgrade', 'retained') else expected.parent
+assert not absent.exists()
+assert watch._snapshot_rows() == []
+try:
+    wait.open_jobs_dir()
+except wait.WaitError:
+    pass
+else:
+    raise AssertionError('wait found jobs outside the selected state')
+assert not absent.exists()
+assert jobs.directory() == expected / 'jobs'
+jobs.atomic(jobs.job_path('a' * 32), dict(job_id='a' * 32, mode='ask', status='done',
+            phase='done', started_epoch=1, reasoning_effort='high', recent_events=[]))
+with wait.open_jobs_dir() as pin:
+    assert pin.listdir() == ['a' * 32 + '.json']
+assert [row['job_id'] for row in watch._snapshot_rows()] == ['a' * 32]
+"""
+        for case in ('fresh', 'upgrade', 'override', 'retained'):
+            with self.subTest(case=case):
+                home = self.root / case
+                env = {k: os.environ[k] for k in ('SYSTEMROOT', 'WINDIR', 'PATH', 'TMPDIR') if k in os.environ}
+                env.update(HOME=str(home), USERPROFILE=str(home), LOCALAPPDATA=str(home / 'local'))
+                old = home / ('local' if pc.IS_WINDOWS else '.local/state') / 'ai-bridge-mcp'
+                expected = old / 'v1.11'
+                if case in ('override', 'retained'):
+                    old = home / 'private' / 'explicit'
+                    env['AI_BRIDGE_STATE_DIR'] = str(old)
+                    expected = old / 'v1.11'
+                if case in ('upgrade', 'retained'):
+                    legacy = pc.ensure_private_dir(old / 'jobs') / ('b' * 32 + '.json')
+                    legacy.write_bytes(b'legacy')
+                subprocess.run([sys.executable, '-I', '-B', '-c', probe, str(Path(__file__).resolve().parent),
+                                str(expected), case], env=env, check=True, timeout=15)
+                pc.verify_owner(expected, is_dir=True)
+                if case in ('upgrade', 'retained'):
+                    self.assertEqual(legacy.read_bytes(), b'legacy')
+                    self.assertEqual(list(legacy.parent.iterdir()), [legacy])
+                if case == 'override':
+                    self.assertFalse((home / ('local' if pc.IS_WINDOWS else '.local/state') / 'ai-bridge-mcp').exists())
+
+    @unittest.skipIf(pc.IS_WINDOWS, 'POSIX writable base permissions')
+    def test_insecure_version_parent_blocks_even_read_only_startup(self):
+        base = self.root / 'shared'
+        base.mkdir()
+        base.chmod(0o775)
+        env = dict(os.environ, AI_BRIDGE_STATE_DIR=str(base))
+        for existing in (False, True):
+            if existing:
+                (base / 'v1.11').mkdir(mode=0o700)
+            with self.subTest(existing=existing):
+                probe = subprocess.run([sys.executable, '-B', '-c', 'import runner'],
+                                       cwd=Path(__file__).parent, env=env, capture_output=True, timeout=10)
+                self.assertNotEqual(probe.returncode, 0)
+                self.assertIn(b'unsafe owner or permissions', probe.stderr)
+                self.assertEqual(stat.S_IMODE(base.stat().st_mode), 0o775)
+                self.assertEqual((base / 'v1.11').exists(), existing)
+
+    @unittest.skipUnless(pc.IS_WINDOWS, 'Windows state base DACL')
+    def test_shared_version_parent_blocks_read_only_startup(self):
+        base = pc.ensure_private_dir(self.root / 'shared')
+        # Grant DELETE_CHILD to a synthetic SID only, confined to this fixture.
+        sddl = f'D:P(A;;FA;;;{pc.current_user_id()})(A;;0x40;;;S-1-5-21-100-200-300-1234)'
+        sd = ct.c_void_p()
+        pc._check(pc._security.ConvertStringSecurityDescriptorToSecurityDescriptorW(sddl, 1, ct.byref(sd), None))
+        try:
+            pc._set_private_dacl(base, pc._SecurityAttributes(ct.sizeof(pc._SecurityAttributes), sd, False))
+        finally:
+            pc._kernel.LocalFree(sd)
+        env = dict(os.environ, AI_BRIDGE_STATE_DIR=str(base))
+        for existing in (False, True):
+            if existing:
+                pc.ensure_private_dir(base / 'v1.11')
+            with self.subTest(existing=existing):
+                probe = subprocess.run([sys.executable, '-B', '-c', 'import runner'],
+                                       cwd=Path(__file__).parent, env=env, capture_output=True, timeout=10)
+                self.assertNotEqual(probe.returncode, 0)
+                self.assertIn(b'unsafe state base DACL', probe.stderr)
+                self.assertEqual((base / 'v1.11').exists(), existing)
 
     def test_lock_contention(self):
         path = self.root / 'test.lock'
@@ -599,6 +687,40 @@ class PosixLogic(unittest.TestCase):
 class WindowsLogic(unittest.TestCase):
     HANDLE = 0x123456789 if ct.sizeof(ct.c_void_p) == 8 else 0x1234567
 
+    def test_state_base_acl_grants(self):
+        self.security.EqualSid.return_value = False
+        self.security.IsWellKnownSid.return_value = False
+        acl = (ct.c_uint16 * 4)(2, 8, 1, 0)
+        ace = (ct.c_uint32 * 5)(20 << 16, 0, 0, 0, 0)
+
+        def get_ace(ptr, index, out):
+            self.assertEqual(index, 0)
+            out._obj.value = ct.addressof(ace)
+            return True
+
+        self.security.GetAce.side_effect = get_ace
+        def check():
+            pc._check_state_acl(ct.addressof(acl), 123)
+
+        with self.assertRaises(PermissionError):
+            pc._check_state_acl(None, 123)
+        for mask in (2, 4, 0x40, 0x10000, 0x40000, 0x80000, 0x10000000, 0x40000000):
+            ace[1] = mask
+            with self.assertRaises(PermissionError):
+                check()
+        ace[1] = 0x1200a9  # read + execute
+        check()
+        ace[1] = 0x1f01ff
+        ace[0] |= 0x800  # inherit-only
+        check()
+        ace[0] &= ~0x800
+        self.security.EqualSid.return_value = True
+        check()
+        self.security.EqualSid.return_value = False
+        for trusted in (22, 26):
+            self.security.IsWellKnownSid.side_effect = lambda sid, kind: kind == trusted
+            check()
+
     def setUp(self):
         self.kernel, self.security = mock.Mock(), mock.Mock()
         self.kernel.CloseHandle.return_value = 1
@@ -625,8 +747,9 @@ class WindowsLogic(unittest.TestCase):
         env = {'LocalAppData': 'local', 'SystemRoot': r'C:\Windows', 'Temp': 't',
                'HTTP_PROXY': 'a', 'https_proxy': 'b', 'All_Proxy': 'c', 'no_proxy': 'd'}
         self.assertEqual(pc.windows_essential_env(dict(env, IGNORED='x', PATH='z')), env)
-        self.assertEqual(pc.default_state_dir(env, home), Path('local') / 'ai-bridge-mcp')
-        self.assertEqual(pc.default_state_dir({}, home), home / 'AppData/Local/ai-bridge-mcp')
+        self.assertEqual(pc.default_state_dir(env, home), Path('local') / 'ai-bridge-mcp/v1.11')
+        self.assertEqual(pc.default_state_dir({}, home), home / 'AppData/Local/ai-bridge-mcp/v1.11')
+        self.assertEqual(pc.default_state_dir(dict(env, ai_bridge_state_dir='exact'), home), Path('exact') / 'v1.11')
         with mock.patch.object(os.path, 'isdir', return_value=True):
             paths = pc.default_system_path(r'C:\Work', dict(env, **{'ProgramFiles(x86)': r'c:\program files'}))
         dirs = paths.split(';')

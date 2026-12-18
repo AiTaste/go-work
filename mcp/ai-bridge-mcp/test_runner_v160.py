@@ -7,6 +7,7 @@ import subprocess
 import sys
 import tempfile
 import textwrap
+import threading
 import unittest
 from unittest import mock
 
@@ -65,7 +66,7 @@ sys.exit(1)
             self.codex.write_text(f'@echo off\n"{sys.executable}" "%~dp0codex.py" %*\n')
         else:
             self.codex.chmod(0o700)
-        result = server.execute('codex_ask', dict(cwd=str(self.root), prompt=prompt, timeout_sec=10))
+        result = runner.run_engine('codex', server.CONTRACT + '\n' + prompt, str(self.root), 10)
         self.assertIs(result['ok'], False)
         self.assertEqual(result['exit_code'], 1)
         log = Path(result['log_path']).read_text()
@@ -89,6 +90,93 @@ sys.exit(1)
 
     def test_codex_discards_partial_answer_on_failure(self):
         self.assert_codex_failure('401 unauthorized', 'auth', answer='PRIVATE_PARTIAL')
+
+    def test_read_answers_keep_original_characters_and_private_progress(self):
+        prompt = 'PRIVATE_PROMPT'
+        answer = '  PRIVATE_ANSWER\n' + '中' * 65536 + '\nPRIVATE_TAIL  '
+        events = []
+
+        def execute(argv, *args, **kw):
+            if engine == 'codex':
+                Path(argv[argv.index('-o') + 1]).write_bytes(answer.encode())
+                kw['progress'](b'{"type":"item.completed","item":{"type":"agent_message",'
+                               b'"text":"PRIVATE_ANSWER PRIVATE_PROMPT"}}\n')
+                stdout = ''
+            elif engine == 'opencode':
+                stdout = '\n'.join(json.dumps({'type': 'text', 'text': part}, ensure_ascii=False)
+                                   for part in (answer[:32768], answer[32768:]))
+            elif engine == 'deepseek':
+                stdout = answer + '\r\n'
+            else:
+                stdout = json.dumps({'result': answer}, ensure_ascii=False)
+            return {'ok': True, 'exit_code': 0}, {'stdout': stdout, 'stderr': prompt}
+
+        for engine in runner.ENGINES:
+            with self.subTest(engine=engine), mock.patch.object(runner, 'resolve_binary', return_value=sys.executable), \
+                    mock.patch.object(runner, '_execute', side_effect=execute):
+                result = runner.run_engine(engine, prompt, str(self.root), 10,
+                                           progress=server.jobs.Progress(lambda *event: events.append(event)))
+                self.assertTrue(result['ok'])
+                self.assertEqual(len(result['answer']), len(answer))
+                self.assertEqual(result['answer'], answer)
+                self.assertNotIn('PRIVATE_', Path(result['log_path']).read_text(encoding='utf-8'))
+        self.assertTrue(events)
+        self.assertNotIn('PRIVATE_', repr(events))
+
+    def test_read_rejects_whitespace_only_success(self):
+        def run(engine, args, *rest, **kw):
+            if engine == 'codex':
+                Path(args[args.index('-o') + 1]).write_bytes(b' \n\t')
+            stdout = json.dumps({'type': 'result', 'result': ' \n\t'})
+            return {'ok': True}, {'stdout': stdout, 'stderr': ''}
+
+        for engine in runner.ENGINES:
+            with self.subTest(engine=engine), mock.patch.object(runner, 'run_cli', side_effect=run):
+                result = runner.run_engine(engine, 'fixture', str(self.root), 5)
+                self.assertFalse(result['ok'])
+                self.assertEqual(result['answer'], '')
+
+    def test_deepseek_padded_failure_cannot_become_plain_text(self):
+        stdout = '\u3000{"status":"failed","answer":"PRIVATE_PARTIAL"}\u3000\n'
+        with mock.patch.object(runner, 'run_cli', return_value=({'ok': True}, {'stdout': stdout, 'stderr': ''})):
+            result = runner.run_engine('deepseek', 'fixture', str(self.root), 5)
+        self.assertFalse(result['ok'])
+        self.assertEqual(result['answer'], '')
+        self.assertNotIn('PRIVATE_PARTIAL', repr(result))
+
+    def test_read_cancellation_at_exit_suppresses_answer(self):
+        cancel = threading.Event()
+
+        def run(*args, **kw):
+            kw['cancel'].set()
+            return {'ok': True}, {'stdout': '{"result":"PRIVATE_PARTIAL"}', 'stderr': ''}
+
+        with mock.patch.object(runner, 'run_cli', side_effect=run):
+            result = runner.run_engine('claude', 'fixture', str(self.root), 5, cancel=cancel)
+        self.assertFalse(result['ok'])
+        self.assertEqual(result['answer'], '')
+        self.assertNotIn('PRIVATE_PARTIAL', repr(result))
+
+    def test_policy_preflight_before_launch(self):
+        for engine, read_gate, write_gate in (
+                ('opencode', 'AI_BRIDGE_ALLOW_OPENCODE_APP_POLICY', 'AI_BRIDGE_ALLOW_UNSANDBOXED_WRITE'),
+                ('deepseek', 'AI_BRIDGE_DEEPSEEK_READONLY_PROFILE', 'AI_BRIDGE_DEEPSEEK_WRITE_PROFILE')):
+            for write, required, other in ((False, read_gate, write_gate), (True, write_gate, read_gate)):
+                with self.subTest(engine=engine, write=write), mock.patch.dict(os.environ, {other: '1'}, clear=True), \
+                        mock.patch.object(runner, 'run_cli') as launch:
+                    with self.assertRaisesRegex(runner.BridgeError, required):
+                        runner.preflight_engine(engine, 'fixture', write=write)
+                    with self.assertRaisesRegex(runner.BridgeError, required):
+                        runner.run_engine(engine, 'fixture', str(self.root), 5, write=write)
+                    launch.assert_not_called()
+                    os.environ[required] = '1'
+                    runner.preflight_engine(engine, 'fixture', write=write)
+        with mock.patch.object(pc, 'IS_WINDOWS', True):
+            for prompt in ('x' * 30001, '\U0001f310' * 15001, '"' * 15001):
+                with self.assertRaisesRegex(runner.BridgeError, '30000 chars'):
+                    runner.preflight_engine('deepseek', prompt)
+            runner.preflight_engine('deepseek', 'x' * 30000)
+            runner.preflight_engine('opencode', 'x' * 40000)
 
     def test_codex_transport_failure_does_not_return_answer_or_review(self):
         def failed_run(engine, args, *rest, **kwargs):

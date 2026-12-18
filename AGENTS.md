@@ -9,7 +9,8 @@
 2. **Complex / multi-file / multi-module tasks — use `/go-work`**:
    - New features, cross-module refactors (`worktree.py` + `jobs.py` + `server.py` + `runner.py` + `skills/go-work/`), or multi-wave release work use `/go-work` vertical slicing, isolated worktrees, and Host-Integrator landing. Workers/micro-rework run only slice-targeted tests and fast static checks, leaving the clean full run and focused synthetic run for verification/landing.
 3. **Mandatory pre-release MCP GPT audit gate (most important rule)**:
-   - After completing **any** feature, refactor, or release work on this repository (whether done directly or via `/go-work`), **always** invoke the `ai-codex` MCP server (`codex_review_start`, `1200s` default / `1800s` max; split into focused passes when the diff spans both Python bridge code and Skill/docs so full reasoning depth finishes cleanly within the review window) for a strict, static, contract-aware adversarial independent GPT audit across the full release diff.
+   - After completing **any** feature, refactor, or release work on this repository (whether done directly or via `/go-work`), **always** invoke the `ai-codex` MCP server (`codex_read(kind="review", cwd=...)`, `1200s` default / `1800s` max; split into focused passes when the diff spans both Python bridge code and Skill/docs so full reasoning depth finishes cleanly within the review window) for a strict, static, contract-aware adversarial independent GPT audit across the full release diff.
+   - Check the v1.11.0 live schemas in [setup.md](skills/go-work/references/setup.md) §3 first. Wait for each detached audit and reconcile via `codex_status`. An ask, a launch receipt or incomplete coverage cannot establish GO. Stop on version mismatch or unavailable review.
    - **Evaluate GPT findings rationally (anti-nitpick triage)**: GPT frequently nitpicks contrived, purely synthetic edge cases that virtually never occur in real CLI/Git/MCP usage (e.g., extreme synthetic fuzz inputs or microsecond mutations injected inside mock callbacks). Fix every **confirmed, practically triggerable P0 and P1** directly (security/sandbox holes, credential leaks, real races, contract regressions) and re-run the affected pass(es); do **not** blindly follow GPT down endless patch rabbit holes for theoretical scenarios that will not happen in practice — explicitly log them as dismissed/P2 Won't Fix with brief rationale.
    - **Never** tag, `git push`, sync `~/.agents/skills/go-work/`, or upgrade `~/.local/share/go-work` before all passes have **0 real P0 / 0 real P1** and `GATE: GO` (with any dismissed theoretical nitpicks explicitly accounted for).
 
@@ -30,7 +31,7 @@ Release-range formatting check (export `PREV_TAG` to the previous release tag fi
 git diff --check "${PREV_TAG:?Set PREV_TAG to the previous release tag}..HEAD"
 ```
 
-Run all nine suites once in a clean environment for landing or release. For individual fixes, run the affected tests first. Reuse results for unchanged code on the same platform and environment.
+Run all discovered suites once in a clean environment for landing or release. For individual fixes, run the affected tests first. Reuse results for unchanged code on the same platform and environment.
 
 ```bash
 env -u AI_BRIDGE_PROGRESS_FILE -u AI_BRIDGE_PAUSE_FILE TMPDIR=/tmp PYTHONDONTWRITEBYTECODE=1 \
@@ -53,7 +54,7 @@ Optional fast Skill, documentation and shell checks, also covered by clean disco
 ## 3. Repository Redlines
 
 - Keep `gpt-6.1-sol` as the repository's built-in Codex default in `runner.py`, `setup.md`, and READMEs; personal model overrides live only in machine-local configs outside Git.
-- Keep `skills/go-work/SKILL.md` `<= 19,000` bytes and every Skill line `<= 650` characters.
+- Keep `skills/go-work/SKILL.md` `<= 12,500` bytes and every Skill line `<= 650` characters.
 - Keep **zero** Snyk remote-execution triggers (`http://`, `https://`, `github.com`, `git clone`, `git fetch`, `mcp add`, `ln -sf`, `chmod`, `server.py`, `curl `, `wget `, `pip install`, `npm install`, `npx `) anywhere under `skills/go-work/`.
 - Keep `local/` VCS-ignored with zero tracked files; never commit secrets or personal machine state.
 - For releases, tag Commit 1 (`vX.Y.Z`) with `${GO_WORK_SHA:?...}` in README install/upgrade blocks, then create Commit 2 on `main` pinning Commit 1's exact 40-char hex SHA (keeping `skills/go-work/` and `mcp/ai-bridge-mcp/*.py` byte-identical between tag and `HEAD`).

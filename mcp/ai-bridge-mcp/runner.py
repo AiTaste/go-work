@@ -30,7 +30,23 @@ import uuid
 import platform_compat as pc
 
 HOME = Path.home()
-STATE = pc.default_state_dir()
+
+
+def _state_directory():
+    path = pc.default_state_dir()
+    # A private version directory can still be replaced through a writable parent.
+    # Inspect the base without creating it or modifying permissions during import.
+    if not pc.is_abs_path(path) or len(path.parts) < 3:
+        raise ValueError('bridge state base must be an absolute non-root directory')
+    try:
+        with pc.open_pinned_dir(path.parent, state_base=True):
+            pass
+    except FileNotFoundError:
+        pass  # First write creates the missing components with private permissions.
+    return path
+
+
+STATE = _state_directory()
 MAX_OUTPUT = 4 * 1024 * 1024
 EFFORTS = ('low', 'medium', 'high', 'xhigh')
 MODEL_PATTERN = re.compile(r'[A-Za-z0-9][A-Za-z0-9._/:#-]{0,127}\Z')
@@ -652,6 +668,11 @@ def minimal_env(next_depth, engine=None, extra=None):
     for key in ('AI_BRIDGE_PROGRESS_FILE', 'AI_BRIDGE_PAUSE_FILE'):
         if key in os.environ:
             env[key] = os.environ[key]
+    # Freeze profile defaults for detached supervisors using their existing
+    # operator settings. Never pass the profile or raw controls to engines.
+    if next_depth == 0 and os.environ.get('AI_BRIDGE_RESOURCE_PROFILE', 'off') != 'off':
+        nice, jobs = resource_controls()
+        env.update(AI_BRIDGE_NICE=str(nice), AI_BRIDGE_BUILD_JOBS=str(jobs))
     if extra:
         env.update(extra)
     return env
@@ -688,6 +709,8 @@ def _operator_count(name, minimum, maximum):
     raw = os.environ.get(name)
     if raw is None:
         return None
+    if name == 'AI_BRIDGE_MAX_CONCURRENT_JOBS':
+        raw = raw.strip()  # Match jobs.max_concurrent_jobs().
     # Bound the conversion even on Python versions without an integer digit limit.
     digits = raw.lstrip('0') or '0'
     if raw.isascii() and raw.isdecimal() and len(digits) <= len(str(maximum)):
@@ -698,9 +721,21 @@ def _operator_count(name, minimum, maximum):
 
 
 def resource_controls():
-    """Validate operator settings before dispatch and again at engine launch."""
+    """Return the engine nice adjustment and build parallelism, or None for unset controls."""
+    profile = os.environ.get('AI_BRIDGE_RESOURCE_PROFILE', 'off')
+    if profile not in ('off', 'balanced', 'low-impact'):
+        raise BridgeError('AI_BRIDGE_RESOURCE_PROFILE must be off, balanced or low-impact')
     nice = _operator_count('AI_BRIDGE_NICE', 0, 19)
     jobs = _operator_count('AI_BRIDGE_BUILD_JOBS', 1, 1024)
+    if profile != 'off':
+        # Divide the full (balanced) or half (low-impact) CPU budget across
+        # all dispatch slots, independent of how many are busy right now.
+        slots = _operator_count('AI_BRIDGE_MAX_CONCURRENT_JOBS', 1, 32) or 8
+        default_nice, divisor, cap = (5, 1, 8) if profile == 'balanced' else (10, 2, 4)
+        if nice is None:
+            nice = default_nice
+        if jobs is None:
+            jobs = max(1, min(cap, (os.cpu_count() or 1) // (divisor * slots)))
     return nice, jobs
 
 
@@ -714,8 +749,9 @@ def run_cli(engine, args, cwd, timeout, stdin='', cancel=None, progress=None, ex
     env = minimal_env(current_depth + 1, engine=engine, extra=extra_env)
     kw = _spawn_kwargs(on_spawn, job_name)
     # Apply only to the engine, after full-access extras. Supervisors also use minimal_env.
-    env.pop('AI_BRIDGE_NICE', None)
-    env.pop('AI_BRIDGE_BUILD_JOBS', None)
+    for key in ('AI_BRIDGE_RESOURCE_PROFILE', 'AI_BRIDGE_MAX_CONCURRENT_JOBS',
+                'AI_BRIDGE_NICE', 'AI_BRIDGE_BUILD_JOBS'):
+        env.pop(key, None)
     if nice:
         kw['nice'] = nice
     if jobs:
@@ -2450,26 +2486,35 @@ def _parse_opencode_output(raw):
             texts.append(event['result'])
     if not parsed_any:
         return '', 'OpenCode returned no JSON events'
-    return ''.join(texts).strip(), None
+    return ''.join(texts), None
 
 
-def opencode_exec(prompt, cwd, timeout, model=None, effort=None, write=False, cancel=None, on_spawn=None, job_name=None):
-    """Run OpenCode with explicit opt-in gates and inline OPENCODE_CONFIG_CONTENT policy.
-
-    Because OpenCode merges user/project agent configs and MCP declarations with last-match-wins
-    precedence and runs shell commands without an OS kernel filesystem sandbox, BOTH read-only
-    and write invocations fail closed by default unless explicitly opted in:
-      - Read-only (ask/review): requires AI_BRIDGE_ALLOW_OPENCODE_APP_POLICY=1
-      - Write (task/task_start): requires AI_BRIDGE_ALLOW_UNSANDBOXED_WRITE=1
-    """
-    depth()
-    model, effort = selection('opencode', model, effort)
+def preflight_engine(engine, prompt, write=False):
+    """Check policy and the assembled prompt before dispatch and again before launch."""
+    if engine not in ENGINES:
+        raise BridgeError('unknown engine')
+    if engine == 'deepseek':
+        if pc.IS_WINDOWS:
+            # CreateProcess counts UTF-16 units, including argument escaping.
+            quoted = subprocess.list2cmdline([prompt])
+            if len(quoted.encode('utf-16-le', errors='surrogatepass')) > 60000:
+                raise BridgeError('deepseek prompt exceeds Windows command-line limit (30000 chars); shorten the prompt')
+        return require_deepseek_profile(write=write)
+    if engine != 'opencode':
+        return
     if not write and os.environ.get('AI_BRIDGE_ALLOW_OPENCODE_APP_POLICY') != '1':
         raise BridgeError('opencode read-only tasks require AI_BRIDGE_ALLOW_OPENCODE_APP_POLICY=1 '
                           '(inherited OpenCode agent/MCP configs can override top-level permissions)')
     if write and os.environ.get('AI_BRIDGE_ALLOW_UNSANDBOXED_WRITE') != '1':
         raise BridgeError('opencode write tasks require AI_BRIDGE_ALLOW_UNSANDBOXED_WRITE=1 '
                           '(OpenCode has no OS kernel sandbox for shell commands)')
+
+
+def opencode_exec(prompt, cwd, timeout, model=None, effort=None, write=False, cancel=None, on_spawn=None, job_name=None):
+    """Run OpenCode with explicit opt-in gates and inline OPENCODE_CONFIG_CONTENT policy."""
+    depth()
+    model, effort = selection('opencode', model, effort)
+    preflight_engine('opencode', prompt, write=write)
     effective_model = model[:-1] if model.endswith('#') else (model if '#' in model else model + '#' + effort)
     ro_perms = {
         '*': 'deny',
@@ -2510,10 +2555,10 @@ def opencode_exec(prompt, cwd, timeout, model=None, effort=None, write=False, ca
         result, output = run_cli('opencode', args + [prompt], cwd, timeout, cancel=cancel, **kw)
     result.update(model=effective_model, effort=effort)
     text, parse_err = _parse_opencode_output(output['stdout'])
-    result['answer'] = text
+    result['answer'] = text.strip() if write else text
     if parse_err and result['ok']:
         result.update(ok=False, error=parse_err)
-    elif result['ok'] and not result['answer']:
+    elif result['ok'] and not result['answer'].strip():
         result.update(ok=False, error='OpenCode returned no final text output')
     if not result['ok']:
         _classify_failure('opencode', result, output, prompt)
@@ -2537,10 +2582,8 @@ def require_deepseek_profile(write=False):
 def deepseek_exec(prompt, cwd, timeout, model=None, effort=None, write=False, cancel=None, on_spawn=None, job_name=None):
     """Run dsh with an explicit verified profile; headless defaults to workspace-write."""
     depth()
-    if pc.IS_WINDOWS and len(prompt) > 30000:
-        raise BridgeError('deepseek prompt exceeds Windows command-line limit (30000 chars); shorten the prompt')
+    profile = preflight_engine('deepseek', prompt, write=write)
     model, effort = selection('deepseek', model, effort)
-    profile = require_deepseek_profile(write=write)
     args = ['--profile', profile, prompt]
     extra_env = {'DEEPSEEK_EFFORT': effort}
     if model != CLI_DEFAULT:
@@ -2548,9 +2591,16 @@ def deepseek_exec(prompt, cwd, timeout, model=None, effort=None, write=False, ca
     kw = _spawn_kwargs(on_spawn, job_name)
     result, output = run_cli('deepseek', args, cwd, timeout, cancel=cancel, extra_env=extra_env, **kw)
     result.update(model=model, effort=effort)
-    raw = output['stdout'].strip()
+    # Plain dsh output has one transport line ending. Preserve any other
+    # whitespace in read answers so the receipt can count the original text.
+    raw = output['stdout']
+    if write:
+        raw = raw.strip()
+    elif raw.endswith('\n'):
+        raw = raw[:-1].removesuffix('\r')
     try:
-        value = json.loads(raw)
+        # Keep detecting failure envelopes padded with non-JSON whitespace.
+        value = json.loads(raw.strip())
         if isinstance(value, dict):
             if _is_failed_envelope(value):
                 result.update(ok=False, answer='', error='DeepSeek Harness reported an error')
@@ -2562,7 +2612,7 @@ def deepseek_exec(prompt, cwd, timeout, model=None, effort=None, write=False, ca
         result.update(ok=False, answer='', error='DeepSeek Harness returned invalid JSON result')
     except ValueError:
         result['answer'] = raw
-    if result['ok'] and not result['answer']:
+    if result['ok'] and not result['answer'].strip():
         result.update(ok=False, error='DeepSeek Harness returned no output')
     if not result['ok']:
         _classify_failure('deepseek', result, output, prompt)
@@ -2584,8 +2634,17 @@ def run_engine(engine, prompt, cwd, timeout, model=None, effort=None, write=Fals
     if engine == 'codex':
         if progress:
             kw['progress'] = progress
-        return codex_exec(prompt, cwd, timeout, reasoning_effort=effort, **kw)
-    fn = globals()[engine + '_exec']
-    if engine == 'opencode' and model is not None and model.endswith('#') and effort == 'none':
-        effort = None
-    return fn(prompt, cwd, timeout, effort=effort, **kw)
+        result = codex_exec(prompt, cwd, timeout, reasoning_effort=effort, **kw)
+    else:
+        fn = globals()[engine + '_exec']
+        if engine == 'opencode' and model is not None and model.endswith('#') and effort == 'none':
+            effort = None
+        result = fn(prompt, cwd, timeout, effort=effort, **kw)
+    # jobs owns receipt sizing. Preserve the entire successful answer up to
+    # the existing hard transport limit, including leading and trailing space.
+    if not write and result['ok']:
+        if cancel is not None and cancel.is_set():
+            result.update(ok=False, answer='', error='request cancelled')
+        elif not result['answer'].strip():
+            result.update(ok=False, answer='', error=engine + ' returned a blank answer')
+    return result

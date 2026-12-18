@@ -29,8 +29,10 @@ except ModuleNotFoundError as exc:
 
         @staticmethod
         def _has_active_ownership(row):
-            target = (row.get('mode') == 'review' and isinstance(row.get('cwd'), str)
+            target = (row.get('mode') in ('ask', 'review') and isinstance(row.get('cwd'), str)
                       and pc.is_abs_path(row['cwd']))
+            if row.get('mode') == 'ask' and not target:
+                return False
             candidates = row.get('candidates')
             paths = [row.get('worktree_path')]
             if isinstance(candidates, list):

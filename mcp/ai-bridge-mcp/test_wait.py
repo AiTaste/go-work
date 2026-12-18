@@ -73,7 +73,7 @@ class WaitTests(unittest.TestCase):
         self.temp = tempfile.TemporaryDirectory(prefix='ai-bridge-wait-tests-')
         self.addCleanup(self.temp.cleanup)
         self.root = Path(os.path.realpath(self.temp.name))
-        self.state = self.root / 'state'
+        self.state = self.root / 'state' / 'v1.11'
         self.receipts = self.state / 'jobs'
         self.receipts.mkdir(parents=True)
         self.addCleanup(mock.patch.stopall)
@@ -115,7 +115,7 @@ class WaitTests(unittest.TestCase):
         if pc.IS_WINDOWS:
             essential['USERPROFILE'] = str(self.root)
         return {**essential, 'PATH': str(Path(sys.executable).parent) + os.pathsep + os.defpath,
-                'AI_BRIDGE_STATE_DIR': str(state or self.state), 'LC_ALL': 'C'}
+                'AI_BRIDGE_STATE_DIR': str(state or self.state.parent), 'LC_ALL': 'C'}
 
     def child(self, *argv, state=None):
         return subprocess.run([*([sys.executable] if pc.IS_WINDOWS else []), str(SCRIPT), *argv], cwd=str(self.root),
@@ -288,6 +288,19 @@ class WaitTests(unittest.TestCase):
         self.assertGreaterEqual(elapsed, 0.06)
         self.assertLess(elapsed, 0.5)
 
+    def test_detached_ask_cwd_is_ownership_and_output_is_status_only(self):
+        self.receipt(mode='ask', cwd=str(self.root), worktree_path='', prompt=SECRET, answer=SECRET)
+        self.assertEqual(self.status(), 'running')
+        self.worker.return_value = self.worker_group.return_value = self.cli_group.return_value = 'dead'
+        self.assertEqual(self.status(), 'needs_reconcile')
+        self.receipt(mode='ask', status='done', cwd=str(self.root), worktree_path='', answer=SECRET)
+        code, out, err = self.invoke(['--job-id', JID])
+        self.assertEqual((code, err), (0, ''))
+        self.assertEqual(json.loads(out)['statuses'], {JID: 'done'})
+        self.assertNotIn(SECRET, out)
+        self.receipt(mode='ask', cwd='relative')
+        self.assertEqual(self.status(), 'needs_reconcile')
+
     def test_missing_active_ownership_settles_without_process_probe(self):
         self.receipt(worktree_path='')
         started = time.monotonic()
@@ -399,7 +412,7 @@ class WaitTests(unittest.TestCase):
 
         def open_and_swap(path, flags, *args, **kwargs):
             fd = real_open(path, flags, *args, **kwargs)
-            if path == 'state' and kwargs.get('dir_fd') is not None and not swapped:
+            if path == self.state.name and kwargs.get('dir_fd') is not None and not swapped:
                 self.state.rename(self.root / 'pinned')
                 link_directory(self.state, outside)
                 swapped.append(True)
