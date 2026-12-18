@@ -371,6 +371,133 @@ sys.exit(1)
                 self.assertEqual(res['answer'], '')
 
 
+class EngineLaunchTests(unittest.TestCase):
+    build_keys = ('GOMAXPROCS', 'CARGO_BUILD_JOBS', 'CMAKE_BUILD_PARALLEL_LEVEL', 'RAYON_NUM_THREADS')
+
+    def setUp(self):
+        tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(tmp.cleanup)
+        self.cwd = str(Path(tmp.name).resolve())
+        env = {key: os.environ[key] for key in ('SYSTEMROOT', 'WINDIR', 'TEMP', 'TMP')
+               if pc.IS_WINDOWS and key in os.environ}
+        env.update(PATH=self.cwd, AI_BRIDGE_CODEX_BIN=sys.executable, MAKEFLAGS='private', UNRELATED='private')
+        for patch in (mock.patch.dict(os.environ, env, clear=True),
+                      mock.patch.object(runner, 'metadata', return_value='log')):
+            patch.start()
+            self.addCleanup(patch.stop)
+
+    @unittest.skipIf(pc.IS_WINDOWS, 'POSIX priority')
+    def test_child_priority_environment_and_session(self):
+        probe = subprocess.run([sys.executable, '-I', '-S', '-c',
+                                'import os\ntry: os.nice(3)\nexcept PermissionError: raise SystemExit(77)'],
+                               timeout=5)
+        if probe.returncode == 77:
+            os.environ['AI_BRIDGE_NICE'] = '3'
+            notified = []
+            with self.assertRaisesRegex(PermissionError, 'scheduling priority'):
+                runner.run_cli('codex', ['-I', '-c', 'pass'], self.cwd, 5, on_spawn=notified.append)
+            self.assertEqual(notified, [])
+            return
+        self.assertEqual(probe.returncode, 0)
+        self.check_child(3)
+
+    @unittest.skipIf(pc.IS_WINDOWS, 'POSIX session')
+    def test_build_only_child_environment_and_session(self):
+        self.check_child(0)
+
+    def check_child(self, adjustment):
+        before = os.getpriority(os.PRIO_PROCESS, 0)
+        os.environ.update(AI_BRIDGE_NICE=f'0{adjustment}', AI_BRIDGE_BUILD_JOBS='0008')
+        script = """import json, os, sys
+print(json.dumps([os.getpriority(os.PRIO_PROCESS, 0), os.getpid(), os.getpgrp(),
+                  sys.argv[1:], dict(os.environ)]))"""
+        pids = []
+        with mock.patch.object(subprocess, 'Popen', wraps=subprocess.Popen) as spawn:
+            result, output = runner.run_cli('codex', ['-I', '-c', script, 'a b', '$literal'],
+                                            self.cwd, 10, on_spawn=pids.append)
+        self.assertEqual(os.getpriority(os.PRIO_PROCESS, 0), before)
+        self.assertFalse(spawn.call_args.kwargs.get('shell'))
+        self.assertIsNone(spawn.call_args.kwargs.get('preexec_fn'))
+        self.assertTrue(result['ok'], result)
+        nice, pid, group, args, env = json.loads(output['stdout'])
+        self.assertEqual(nice, min(before + adjustment, 19))
+        self.assertEqual(pids, [pid])
+        self.assertEqual(group, pid)
+        self.assertEqual(args, ['a b', '$literal'])
+        self.assertEqual([env[k] for k in self.build_keys], ['8'] * 4)
+        self.assertEqual(env['GIT_TERMINAL_PROMPT'], '0')
+        self.assertEqual(env['SSH_ASKPASS_REQUIRE'], 'never')
+        self.assertEqual(env['HOME'], str(runner.HOME))
+        self.assertEqual(env['AI_BRIDGE_DEPTH'], '1')
+        self.assertFalse({'AI_BRIDGE_NICE', 'AI_BRIDGE_BUILD_JOBS', 'MAKEFLAGS', 'UNRELATED'} & env.keys())
+        self.assertNotIn('GOMAXPROCS', os.environ)
+        self.assertNotIn('GIT_TERMINAL_PROMPT', os.environ)
+
+    @unittest.skipIf(pc.IS_WINDOWS, 'POSIX priority helper')
+    def test_only_exec_success_publishes_pid_even_if_engine_prints_helper_error(self):
+        os.environ['AI_BRIDGE_NICE'] = '3'
+        notified = []
+        with mock.patch.object(pc, '_NICE_EXEC', 'import os\nos.nice = lambda n: 0\n' + pc._NICE_EXEC):
+            result, _ = runner.run_cli('codex', ['-I', '-c',
+                                               'raise SystemExit("unable to lower engine scheduling priority")'],
+                                       self.cwd, 5, on_spawn=notified.append)
+        self.assertEqual(result['exit_code'], 1)
+        self.assertEqual(len(notified), 1)
+
+    def test_default_and_zero_keep_direct_launch(self):
+        for setting in ({}, {'AI_BRIDGE_NICE': '0'}):
+            with self.subTest(setting=setting), mock.patch.dict(os.environ, setting), \
+                    mock.patch.object(runner, '_execute', return_value=({}, {'stdout': '', 'stderr': ''})) as run:
+                runner.run_cli('codex', ['exec'], self.cwd, 5)
+                self.assertEqual(run.call_args.args[0], [runner.resolve_binary('codex'), 'exec'])
+                self.assertFalse(run.call_args.kwargs.get('nice'))
+                env = run.call_args.args[3]
+                self.assertFalse(set(self.build_keys) & env.keys())
+                self.assertFalse({'AI_BRIDGE_NICE', 'MAKEFLAGS', 'GIT_TERMINAL_PROMPT', 'SSH_ASKPASS_REQUIRE'} & env.keys())
+
+    def test_priority_only_uses_operator_value_and_keeps_raw_settings_private(self):
+        os.environ['AI_BRIDGE_NICE'] = '19'
+        extra = {'AI_BRIDGE_NICE': '0', 'AI_BRIDGE_BUILD_JOBS': '1'}
+        with mock.patch.object(runner, '_execute', return_value=({}, {'stdout': '', 'stderr': ''})) as run:
+            runner.run_cli('codex', [], self.cwd, 5, extra_env=extra)
+        self.assertEqual(run.call_args.kwargs['nice'], 19)
+        env = run.call_args.args[3]
+        self.assertFalse((set(self.build_keys) | extra.keys()) & env.keys())
+        self.assertEqual(env['GIT_TERMINAL_PROMPT'], '0')
+        self.assertEqual(env['SSH_ASKPASS_REQUIRE'], 'never')
+
+    def test_full_access_build_limits_override_extras_only_for_engine(self):
+        os.environ.update(AI_BRIDGE_ALLOW_FULL_ACCESS='1', AI_BRIDGE_FULL_ACCESS_PASS_ENV='GOMAXPROCS,MAKEFLAGS',
+                          GOMAXPROCS='88', AI_BRIDGE_BUILD_JOBS='01024', SSH_AUTH_SOCK='fixture')
+        self.assertFalse(set(self.build_keys) & runner.minimal_env(0, 'claude').keys())
+        with mock.patch.object(runner, 'STATE', Path(self.cwd) / 'state'), \
+                mock.patch.object(runner, 'resolve_binary', return_value=sys.executable), \
+                mock.patch.object(runner, '_execute', return_value=(
+                    {'ok': True}, {'stdout': '{"result":"ok"}', 'stderr': ''})) as run:
+            runner.claude_exec('fixture', self.cwd, 5, write=True, full_access=True,
+                               extra_env={'CARGO_BUILD_JOBS': '77'})
+        env = run.call_args.args[3]
+        self.assertEqual([env[k] for k in self.build_keys], ['1024'] * 4)
+        self.assertEqual(env['SSH_AUTH_SOCK'], 'fixture')
+        self.assertEqual(env['SSH_ASKPASS_REQUIRE'], 'never')
+        self.assertNotIn('AI_BRIDGE_BUILD_JOBS', env)
+        self.assertNotIn('MAKEFLAGS', env)
+        self.assertEqual(os.environ['GOMAXPROCS'], '88')
+
+    def test_invalid_settings_are_private_and_prevent_launch(self):
+        for key, bad, bounds in (('AI_BRIDGE_NICE', '20', '0..19'), ('AI_BRIDGE_BUILD_JOBS', '1025', '1..1024')):
+            values = [bad, '', ' 1', '2\n', '-1', '+3', '1_0', '1.0', '４', '١', 'PRIVATE', '9' * 5000]
+            if key == 'AI_BRIDGE_BUILD_JOBS':
+                values.append('000')
+            for index, value in enumerate(values):
+                with self.subTest(key=key, index=index), mock.patch.dict(os.environ, {key: value}), \
+                        mock.patch.object(runner, '_execute', return_value=({}, {'stdout': '', 'stderr': ''})) as run:
+                    with self.assertRaises(runner.BridgeError) as error:
+                        runner.run_cli('codex', [], self.cwd, 5)
+                    self.assertEqual(str(error.exception), f'{key} must be an ASCII decimal integer in {bounds}')
+                    run.assert_not_called()
+
+
 class RunnerPlatformTests(unittest.TestCase):
     def test_native_runner_stdin_and_progress(self):
         with tempfile.TemporaryDirectory() as tmp, \

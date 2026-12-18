@@ -6,6 +6,8 @@ Load only for remote, multi-host, load, deploy or physical-device runs. Apply [h
 
 Saved allowances apply only to native operations, bounded Leader probes and AFK reversible resets within the approved scope. Never use saved allowances for `mcp-full` `authorized_actions`. Require explicit user authorization **this turn** for each such action.
 
+Before any probe, include remote reads in `required_actions` for `mcp-full` per [host-local.md](./host-local.md) §3. Authenticated reads require both `remote-read` and `credentialed`. Verify forbids remote writes, including setup and resets.
+
 Only on explicitly approved test hosts may AFK reset the clipboard, temp files or session test processes. Allow only reversible resets. Log prior state, restore it and record receipts. Keep all security gates and verify restrictions in force.
 
 ## 1. Single Tested Harness Source & Anti-Patterns
@@ -27,7 +29,7 @@ Apply the bounded one-time pre-side-effect harness fix in [host-local.md](./host
 - Before any expensive or externally visible step (including grants, deployment or device install), run a `<5s` same-protocol reachability probe from every participating host, including local, to every target. Use UDP STUN for a UDP relay. TCP or SSH cannot establish UDP reachability.
 - Before prep lasting **>2 min** or scaling load, and after every service restart or `pprof` toggle, check clocks, an internal process readiness signal and **1-unit real E2E business transaction** through the full path. Require the same readiness and smoke baseline before disruptive changes. Bound the smoke to authorized actions. Keep writeful smoke outside verify.
 - Abort within ~30s on probe failure. Before side effects return `blocked` with `block_cause: env` after restoration. After side effects follow §3.
-- Offline/mock sandbox green proves code-level scope only, never real-environment acceptance. UI and real-environment milestones MUST include real-target verification in `criteria.json` and Host acceptance. For UI, check target/non-HTTPS origin boot and realistic worst-case state/viewport visual checks. Record device, environment and evidence separately from build and deployment results.
+- Offline/mock sandbox green proves code-level scope only, never real-environment acceptance. UI and real-environment milestones MUST include real-target verification in `criteria.json` and Host acceptance. Confirm the deployed artifact matches the intended build and apply [host-local.md](./host-local.md) §2 on that target. For UI, check target/non-HTTPS origin boot, exercise new interactions and perform worst-case state/viewport visual checks. Record device, environment and evidence separately from build and deployment results.
 
 ## 3. Remote Critical Sections, Signals & Rollback
 
@@ -41,10 +43,4 @@ Register cleanup in `trap`/`finally` **before** opening debug ports, changing qu
 
 ## 4. Anti-Thrash Circuit Breaker (Tier-R Additions)
 
-Apply the universal Anti-Thrash Circuit Breaker in [host-local.md](./host-local.md) §5 after **2 consecutive landing runs** abort before business acceptance due to `env`, `harness` or scaffolding with **0 core output**, even with different causes:
-
-1. Run one read-only full-chain verify/diagnose and a full static harness audit.
-2. Batch all scaffold and readiness fixes. Keep tracked edits outside verify.
-3. Require a passing **1-unit real E2E smoke** per §2 before resuming full landing. Escalate if authorization or evidence is missing.
-
-Record consecutive aborts, phases, causes and smoke evidence in receipts and the handoff. Matching causes twice still require human intervention under [host-local.md](./host-local.md) §5. External failures still stop immediately with zero retries.
+Follow [host-local.md](./host-local.md) §5 when **2 consecutive landing runs** abort before business acceptance with **0 core output** due to environment, harness or scaffolding, even with different causes. Run one read-only full-chain verify/diagnose and a full static harness audit. Batch all scaffold and readiness fixes. Require a passing **1-unit real E2E smoke** per §2 before resuming full landing. Escalate missing authorization or evidence. The immediate external failure stop in §3 still applies.

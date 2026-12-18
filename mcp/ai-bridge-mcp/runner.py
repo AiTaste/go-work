@@ -498,7 +498,8 @@ def stop_group(proc, grace=3, *, job_handle=None, identity=None):
         raise BridgeError('failed to settle subprocess group')
 
 
-def _execute(argv, cwd, timeout, env, stdin='', cancel=None, progress=None, on_spawn=None, job_name=None):
+def _execute(argv, cwd, timeout, env, stdin='', cancel=None, progress=None, on_spawn=None, job_name=None,
+             *, nice=0):
     """Internal seam for tests; public callers execute only validated engine binaries."""
     if cancel is not None and cancel.is_set():
         return dict(ok=False, exit_code=None, timed_out=False, error='request cancelled'), {'stdout': '', 'stderr': ''}
@@ -507,7 +508,7 @@ def _execute(argv, cwd, timeout, env, stdin='', cancel=None, progress=None, on_s
     start = time.monotonic()
     proc, job_handle = pc.spawn_isolated_popen(
         argv, cwd=cwd, env=env, stdin=subprocess.PIPE, stdout=subprocess.PIPE,
-        stderr=subprocess.PIPE, job_name=job_name)
+        stderr=subprocess.PIPE, job_name=job_name, nice=nice, startup_timeout=min(timeout, 5))
     pipes_started = False
     try:
         identity = pc.process_identity(proc.pid)[1] if pc.IS_WINDOWS else None
@@ -683,14 +684,41 @@ def _windows_command_error(engine, message):
     return prefix + '; use a native .exe for multiline prompts or special characters'
 
 
+def _operator_count(name, minimum, maximum):
+    raw = os.environ.get(name)
+    if raw is None:
+        return None
+    # Bound the conversion even on Python versions without an integer digit limit.
+    digits = raw.lstrip('0') or '0'
+    if raw.isascii() and raw.isdecimal() and len(digits) <= len(str(maximum)):
+        value = int(digits)
+        if minimum <= value <= maximum:
+            return value
+    raise BridgeError(f'{name} must be an ASCII decimal integer in {minimum}..{maximum}')
+
+
 def run_cli(engine, args, cwd, timeout, stdin='', cancel=None, progress=None, extra_env=None,
             on_spawn=None, job_name=None, *, stdin_text=None):
     current_depth = depth()
+    nice = _operator_count('AI_BRIDGE_NICE', 0, 19)
+    jobs = _operator_count('AI_BRIDGE_BUILD_JOBS', 1, 1024)
     binary = resolve_binary(engine)
     cwd = cwd_path(cwd)
     check_required_process()
     env = minimal_env(current_depth + 1, engine=engine, extra=extra_env)
     kw = _spawn_kwargs(on_spawn, job_name)
+    # Apply only to the engine, after full-access extras. Supervisors also use minimal_env.
+    env.pop('AI_BRIDGE_NICE', None)
+    env.pop('AI_BRIDGE_BUILD_JOBS', None)
+    if nice:
+        kw['nice'] = nice
+    if jobs:
+        env.pop('MAKEFLAGS', None)
+        for key in ('GOMAXPROCS', 'CARGO_BUILD_JOBS', 'CMAKE_BUILD_PARALLEL_LEVEL', 'RAYON_NUM_THREADS'):
+            env[key] = str(jobs)
+    if nice or jobs:
+        # Limit interactive Git/SSH prompts without changing login state or OS keychain policy.
+        env.update(GIT_TERMINAL_PROMPT='0', SSH_ASKPASS_REQUIRE='never')
     if progress:
         kw['progress'] = progress
     if stdin_text is not None:

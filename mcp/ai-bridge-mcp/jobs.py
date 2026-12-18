@@ -41,7 +41,7 @@ REVIEW_FIELDS = ('since_snapshot', 'snapshot_sha', 'delta_files_count', 'candida
 DEFAULT_MAX_CONCURRENT = 8
 HARD_MAX_CONCURRENT = 32
 RECENT_INDEX_LIMIT = 64
-LAND_ACTIONS = ('push', 'remote-deploy', 'load-test', 'physical-device', 'credentialed')
+LAND_ACTIONS = ('push', 'remote-deploy', 'load-test', 'physical-device', 'credentialed', 'remote-read')
 VERIFY_FORBIDDEN_ACTIONS = ('push', 'remote-deploy')
 LAND_MAX_TIMEOUT = 7200
 LAND_MAX_CANDIDATES = 16
@@ -672,7 +672,7 @@ def worker_env(engine=None, job_id=None):
                 'AI_BRIDGE_ALLOW_UNSANDBOXED_WRITE', 'AI_BRIDGE_ALLOW_OPENCODE_APP_POLICY',
                 'AI_BRIDGE_OPENCODE_OMIT_STANDALONE',
                 'AI_BRIDGE_DEEPSEEK_READONLY_PROFILE', 'AI_BRIDGE_DEEPSEEK_WRITE_PROFILE',
-                'AI_BRIDGE_MAX_CONCURRENT_JOBS'):
+                'AI_BRIDGE_MAX_CONCURRENT_JOBS', 'AI_BRIDGE_NICE', 'AI_BRIDGE_BUILD_JOBS'):
         if key in os.environ:
             env[key] = os.environ[key]
     for eng in runner.ENGINES:
@@ -971,6 +971,11 @@ def _assert_no_conflicting_writer(owned, exclude_job_id=None):
             raise runner.BridgeError('worktree has active or unsettled job ' + active + '; wait or cancel first')
 
 
+def wait_hint(engine, job_id='<job_id>'):
+    return (f'Prefer ai-bridge-wait --job-id {job_id}, then call {engine}_task_status(wait_sec=0) once '
+            f'for the completed job. If ai-bridge-wait is unavailable, use {engine}_task_status(wait_sec=90..120).')
+
+
 def start_review(engine, args, contract):
     runner.depth()
     if engine == 'deepseek':
@@ -1000,7 +1005,7 @@ def start_review(engine, args, contract):
             data['owned_worktree'] = str(owned[-1])
             data['owned_worktrees'] = [str(w) for w in owned]
         _launch_worker(job_id, data, dict(mode='review', context=context, contract=contract), engine)
-    return dict(ok=True, mode='review', **{key: data[key] for key in (
+    return dict(ok=True, mode='review', wait_hint=wait_hint(engine, job_id), **{key: data[key] for key in (
         'job_id', 'status', 'phase', 'cwd', 'worktree_path', 'branch_name', 'changed_files_count',
         'model', 'reasoning_effort', 'started_at')})
 
@@ -1193,8 +1198,8 @@ def start(engine, arguments, contract):
                     if mp.exists() and record['snapshot_ref'] in json.loads(mp.read_text(encoding='utf-8')).get('snapshot_refs', []):
                         _rollback_unused_resume(record)
             raise
-    ret = dict(ok=True, **{key: data[key] for key in ('job_id', 'status', 'worktree_path',
-               'branch_name', 'base_sha', 'model', 'reasoning_effort', 'started_at')})
+    ret = dict(ok=True, wait_hint=wait_hint(engine, job_id), **{key: data[key] for key in (
+        'job_id', 'status', 'worktree_path', 'branch_name', 'base_sha', 'model', 'reasoning_effort', 'started_at')})
     if data.get('allowed_paths'):
         ret['allowed_paths'] = data['allowed_paths']
     ret.update({key: data[key] for key in RESUME_FIELDS + RESUME_OPTIONAL_FIELDS if key in data})
@@ -1827,7 +1832,7 @@ def _workspace_worktrees(state_fd, repo, errors):
     return owned, orphans
 
 
-def _workspace_job_targets(data, *, orphan_result=False):
+def _workspace_job_targets(data, *, orphan_result=False, omit_context=False):
     mode = data.get('mode')
     paths = []
     for key in ('repo_path', 'worktree_path', 'cwd', 'owned_worktree'):
@@ -1842,7 +1847,11 @@ def _workspace_job_targets(data, *, orphan_result=False):
             if key == 'owned_worktree' and val is None:
                 continue
             raise ValueError('invalid empty or null path field')
-        paths.append(_workspace_path(val))
+        path = _workspace_path(val)
+        # Only after _disjoint_sibling has verified the repository and landing placeholder.
+        if omit_context and (key == 'repo_path' or (mode == 'land' and key == 'worktree_path')):
+            continue
+        paths.append(path)
     if 'owned_worktrees' in data:
         owned = data['owned_worktrees']
         if not isinstance(owned, list):
@@ -1883,7 +1892,40 @@ def _orphan_job_targets(data):
             yield _workspace_path(candidate['worktree_path'])
 
 
-def _workspace_jobs(state_fd, repo, owned, reasons, errors, *, candidate_only=False, orphans=None, cleanup_repo=None):
+def _disjoint_sibling(data, result, targets, inspect_repo):
+    """After job identity, path and metadata validation, prove independent candidate scope."""
+    if not data.get('repo_path') or not _paths_same_entry(_workspace_path(data['repo_path']), inspect_repo):
+        return False
+    mode = data.get('mode', 'task')
+    if mode == 'land':
+        # Legacy landings predate run_kind and full_access. Never infer a landing from the
+        # root path alone. An explicit candidate inventory and exact placeholder are required.
+        if (data.get('run_kind', 'landing') != 'landing' or data.get('full_access', True) is not True
+                or not data.get('candidates')
+                or not _paths_same_entry(_workspace_path(data['worktree_path']), inspect_repo)
+                or any(_paths_same_entry(inspect_repo, t) for t in targets)):
+            return False
+    elif (mode not in ('task', 'review') or 'run_kind' in data
+          or data.get('full_access', False) is not False or data.get('candidates')):
+        return False
+    pending = ('unsettled', 'launch_pending', 'manifest_release_pending', 'resume_rollback_pending')
+    for row in (data, result):
+        if not isinstance(row, dict):
+            continue
+        if any(row.get(key, False) is not False for key in pending):
+            return False
+        if any(key in row and row[key] not in TERMINAL for key in ('status', 'terminal_status')):
+            return False
+    # Keep every explicit path, even if also named as the repository or a landing placeholder.
+    paths = _workspace_job_targets(data, omit_context=True)
+    if isinstance(result, dict) and any(k in result for k in (
+            'repo_path', 'worktree_path', 'cwd', 'owned_worktree', 'owned_worktrees', 'candidates')):
+        paths.extend(_workspace_job_targets(result, orphan_result=True))
+    return not any(_paths_overlap(p, t) for p in paths for t in targets)
+
+
+def _workspace_jobs(state_fd, repo, owned, reasons, errors, *, candidate_only=False, orphans=None, cleanup_repo=None,
+                    inspect_repo=None, inspect_causes=None):
     orphans = orphans or set()
     targets = {_workspace_path(p) for p in owned | orphans | {repo}}
     active = []
@@ -1909,6 +1951,7 @@ def _workspace_jobs(state_fd, repo, owned, reasons, errors, *, candidate_only=Fa
             errors.add(('unsafe_jobs', 'job:' + jid))
 
     for jid in sorted(jobs_by_id.keys() | results.keys() | recent_ids):
+        cause = 'recent_orphan' if jid not in results else 'orphan_result'
         try:
             rdata = results.get(jid)
             if jid not in jobs_by_id:
@@ -1920,24 +1963,35 @@ def _workspace_jobs(state_fd, repo, owned, reasons, errors, *, candidate_only=Fa
                     raise ValueError
                 continue
             data = jobs_by_id[jid]
+            cause = 'unreadable_job' if data is None else 'invalid_metadata'
             if not isinstance(data, dict) or data.get('job_id') != jid:
                 raise ValueError
             status = data.get('status')
+            cause = 'invalid_paths'
             paths = _workspace_job_targets(data)
+            cause = 'invalid_metadata'
             if status in TERMINAL and not any(_paths_overlap(p, t) for p in paths for t in targets):
                 continue
             if not _job_meta_valid(data):
                 raise ValueError
             if jid in results:
+                cause = 'unreadable_result' if rdata is None else 'invalid_pair'
                 if status == 'running':
                     if not _result_self_consistent(rdata) or rdata.get('unsettled') or rdata.get('terminal_status') == 'unsettled':
                         raise ValueError
                 elif not _receipt_pair_valid(data, rdata):
+                    if (inspect_repo is not None and status in TERMINAL
+                            and _disjoint_sibling(data, rdata, targets, inspect_repo)):
+                        continue
                     raise ValueError
             elif status == 'done':
+                cause = 'missing_result'
+                if inspect_repo is not None and _disjoint_sibling(data, None, targets, inspect_repo):
+                    continue
                 raise ValueError
             if status in TERMINAL:
                 continue
+            cause = 'active_ownership'
             if not _has_active_ownership(data):
                 reasons.add('needs_reconcile')
                 raise ValueError
@@ -1976,6 +2030,8 @@ def _workspace_jobs(state_fd, repo, owned, reasons, errors, *, candidate_only=Fa
                 if status == 'running' and not pid_alive(data.get('worker_pid')):
                     reasons.add('needs_reconcile')
         except _STATE_ERRORS:
+            if inspect_causes is not None:
+                inspect_causes.add(cause)
             errors.add(('unsafe_jobs', 'job:' + jid))
     active.extend(_workspace_sync_reviews(state_fd, targets, errors, active_paths))
     for path in orphans:
@@ -2139,9 +2195,10 @@ def _approval_path(worktree_path):
     return root / (hashlib.sha256(pc.normalize_path_key(worktree_path).encode()).hexdigest() + '.json')
 
 
-def _readonly_active_job_for_worktree(worktree_path, *, candidate_only=True, repo_path=None):
+def _readonly_active_job_for_worktree(worktree_path, *, candidate_only=True, repo_path=None, inspect_repo=None):
     """Check activity without reconciling jobs. Missing worktrees also guard repository landing and verification."""
     target = _workspace_path(str(Path(worktree_path).resolve()))
+    causes = set() if inspect_repo is not None else None
     errors = set()
     reasons = set()
     try:
@@ -2149,13 +2206,24 @@ def _readonly_active_job_for_worktree(worktree_path, *, candidate_only=True, rep
             if state_fd is None:
                 return None
             active = _workspace_jobs(state_fd, str(target), set(), reasons, errors, candidate_only=candidate_only,
-                                     cleanup_repo=repo_path)
+                                     cleanup_repo=repo_path, inspect_repo=inspect_repo, inspect_causes=causes)
     except _STATE_ERRORS as exc:
         raise runner.BridgeError('unable to safely verify active jobs during inspection') from exc
     if active:
         return active[0]
     if errors:
-        raise runner.BridgeError('corrupt or unreadable job state; manual reconciliation required')
+        message = 'corrupt or unreadable job state; manual reconciliation required'
+        if causes is not None:
+            # Only fixed labels may cross the inspection boundary. Never include names, IDs or exceptions.
+            for _, item in errors:
+                if item.startswith('sync_review:'):
+                    causes.add('sync_review')
+                elif item == 'jobs:unreadable':
+                    causes.add('jobs_directory')
+                elif item == 'job:recent.json':
+                    causes.add('invalid_recent')
+            message += ' (' + ', '.join(sorted(causes or {'invalid_record'})) + ')'
+        raise runner.BridgeError(message)
     return None
 
 
@@ -2163,10 +2231,11 @@ def _load_owned_candidate(repo, raw_path, *, readonly=False):
     """Return (path, manifest record) for an owned, idle candidate on its registered branch."""
     record = worktree.owned_manifest(repo, raw_path, create=not readonly)
     path = record['worktree_path']
-    checker = (_readonly_active_job_for_worktree
-               if (readonly and active_job_for_worktree is _ORIG_ACTIVE_JOB_FOR_WORKTREE)
-               else active_job_for_worktree)
-    if checker(path):
+    if readonly and active_job_for_worktree is _ORIG_ACTIVE_JOB_FOR_WORKTREE:
+        active = _readonly_active_job_for_worktree(path, inspect_repo=repo)
+    else:
+        active = active_job_for_worktree(path)
+    if active:
         raise runner.BridgeError('candidate worktree has an active or unsettled job')
     return path, record
 
@@ -2421,12 +2490,16 @@ def _lease_candidates(repo, worktrees):
     return worktree.acquire_ancestor_leases(paths)
 
 
-def _land_prompt(contract, user_prompt, candidates, actions, repo, branch):
-    listing = '\n'.join('- ' + c['branch_name'] + ' @ ' + c['worktree_path'] + ' (' + c['candidate_digest'] + ')'
-                        for c in candidates)
+def _land_prompt(contract, user_prompt, candidates, actions, repo, branch, *, required=None):
+    listing = ''
+    if candidates:
+        listing = '\nReviewed candidates (land exactly these):\n' + '\n'.join(
+            f"- {c['branch_name']} @ {c['worktree_path']} (base {c['base_sha']}, HEAD {c['head_sha']})"
+            for c in candidates)
+    declared = 'not supplied (legacy request)' if required is None else json.dumps(sorted(required))
     allowed = ', '.join(actions) if actions else 'none (local landing and verification only)'
-    return (contract + '\nRepository: ' + repo + '\nTarget branch: ' + branch +
-            '\nReviewed candidates (land exactly these):\n' + listing +
+    return (contract + '\nRepository: ' + repo + '\nTarget branch: ' + branch + listing +
+            '\nDeclared required_actions: ' + declared +
             '\nAuthorized external actions: ' + allowed + '\n\n' + user_prompt)
 
 
@@ -2656,6 +2729,19 @@ def _hash_tracked_entry(root, path, mode, digest, budget, depth, seen, pin=None)
         os.close(dfd)
 
 
+def _land_actions(arguments, key):
+    actions = arguments.get(key, [])
+    if not isinstance(actions, list) or len(actions) > len(LAND_ACTIONS):
+        raise runner.BridgeError(key + ' must be a list of at most ' + str(len(LAND_ACTIONS)) + ' actions')
+    if any(not isinstance(action, str) or action not in LAND_ACTIONS for action in actions):
+        raise runner.BridgeError(key + ' entries must be one of: ' + ', '.join(LAND_ACTIONS))
+    # v1.9 clients may repeat grants; normalize them without widening authority.
+    unique = set(actions)
+    if key == 'required_actions' and len(unique) != len(actions):
+        raise runner.BridgeError('required_actions must contain unique actions')
+    return unique
+
+
 def start_land(engine, arguments, contract):
     """Start a detached NO-SANDBOX host landing job (operator opt-in only)."""
     runner.depth()
@@ -2668,15 +2754,18 @@ def start_land(engine, arguments, contract):
     digests = arguments.get('expected_digests', [])
     if verify and (not isinstance(worktrees, list) or not isinstance(digests, list) or worktrees or digests):
         raise runner.BridgeError('verify requires zero candidate_worktrees and expected_digests')
+    authorized = _land_actions(arguments, 'authorized_actions')
+    required = _land_actions(arguments, 'required_actions')
+    if verify and not (authorized | required).isdisjoint(VERIFY_FORBIDDEN_ACTIONS):
+        raise runner.BridgeError('verify forbids remote write actions: ' + ', '.join(VERIFY_FORBIDDEN_ACTIONS))
+    missing = sorted(required - authorized)
+    if missing:
+        return dict(ok=False, error_code='missing_authorization', missing_actions=missing, job_started=False,
+                    error='Missing explicit authorization for: ' + ', '.join(missing))
+    actions = sorted(authorized)
     model, effort = runner.selection(engine, arguments.get('model'),
         arguments.get('reasoning_effort' if engine == 'codex' else 'effort'))
     timeout = runner.timeout_value(arguments.get('timeout_sec', 3600), LAND_MAX_TIMEOUT)
-    actions = arguments.get('authorized_actions') or []
-    if not isinstance(actions, list) or any(a not in LAND_ACTIONS for a in actions):
-        raise runner.BridgeError('authorized_actions entries must be one of: ' + ', '.join(LAND_ACTIONS))
-    actions = sorted(set(actions))
-    if verify and any(a in VERIFY_FORBIDDEN_ACTIONS for a in actions):
-        raise runner.BridgeError('verify forbids remote write actions: ' + ', '.join(VERIFY_FORBIDDEN_ACTIONS))
     repo = worktree.repository(arguments['repo_path'])
     job_id = uuid.uuid4().hex
     with dispatch_locked():
@@ -2709,11 +2798,9 @@ def start_land(engine, arguments, contract):
                 data['owned_worktrees'] = [str(w) for w in sorted(owned)]
             if verify:
                 data['pre_verify_snapshot'] = before
-            payload = dict(mode=mode, repo_path=repo, candidates=candidates,
-                           prompt=(contract + '\nRepository: ' + repo + '\nTarget branch: ' + branch +
-                                   '\nAuthorized external actions: ' + (', '.join(actions) or 'none') +
-                                   '\n\n' + arguments['prompt']) if verify else
-                           _land_prompt(contract, arguments['prompt'], candidates, actions, repo, branch))
+            prompt = _land_prompt(contract, arguments['prompt'], candidates, actions, repo, branch,
+                                  required=required if 'required_actions' in arguments else None)
+            payload = dict(mode=mode, repo_path=repo, candidates=candidates, prompt=prompt)
             # Consume approvals before launch so a receipt can never authorize two landings.
             for c in candidates:
                 ap = _approval_path(c['worktree_path'])
@@ -2731,7 +2818,7 @@ def start_land(engine, arguments, contract):
         'repo_path': repo, 'branch_name': branch, 'base_sha': head, 'authorized_actions': actions,
         'candidates': [{'worktree_path': c['worktree_path'], 'candidate_digest': c['candidate_digest']}
                        for c in candidates]})
-    return dict(ok=True, mode=mode, run_kind=run_kind, full_access=True,
+    return dict(ok=True, mode=mode, run_kind=run_kind, full_access=True, wait_hint=wait_hint(engine, job_id),
                 warning='NO SANDBOX: this job can run arbitrary commands with your user privileges',
                 candidates=candidates, authorized_actions=actions,
                 **{key: data[key] for key in ('job_id', 'status', 'repo_path', 'branch_name', 'base_sha',

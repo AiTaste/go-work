@@ -3,6 +3,7 @@ import json
 import os
 from pathlib import Path
 import subprocess
+import sys
 import threading
 import time
 import unittest
@@ -319,6 +320,44 @@ class ResumeTests(Fixture):
         self.assertEqual(jobs.load(job_id)['status'], 'failed')
         self.assertEqual(worktree.git(repo, 'for-each-ref', '--format=%(refname)', 'refs/ai-bridge-snap/'), '')
         self.assertEqual(json.loads(worktree.manifest_path(path).read_text())['status'], 'idle')
+
+    @unittest.skipIf(pc.IS_WINDOWS, 'POSIX priority helper')
+    def test_nice_resume_rollback_only_before_engine_exec(self):
+        repo, _, record, path = self.candidate()
+        (path / 'original.txt').write_text('preserve edits')
+        args = dict(repo_path=str(repo), resume_worktree=str(path), expected_digest=self.digest(record),
+                    prompt='owned fixture')
+        deny = 'import os\ndef deny(n): raise PermissionError\nos.nice = deny\n'
+        allow = 'import os\nos.nice = lambda n: 0\n'
+        missing = str(self.root / 'missing-engine')
+        with mock.patch.dict(os.environ, AI_BRIDGE_NICE='3'), \
+                mock.patch.object(jobs, 'active_job_for_worktree', return_value=None):
+            for asynchronous, setup, binary in ((False, deny, sys.executable), (True, allow, missing)):
+                with self.subTest(asynchronous=asynchronous), \
+                        mock.patch.object(pc, '_NICE_EXEC', setup + pc._NICE_EXEC), \
+                        mock.patch.object(runner, 'resolve_binary', return_value=binary), \
+                        mock.patch.object(runner, '_notify_spawn', wraps=runner._notify_spawn) as notify:
+                    if asynchronous:
+                        job_id, payload = self.task_job(self.resumed(record))
+                        jobs.worker(job_id, payload, threading.Event())
+                        row = jobs.load(job_id)
+                        self.assertEqual(row['status'], 'failed')
+                        self.assertFalse(row.get('cli_pid'))
+                    else:
+                        self.assertFalse(server.execute('codex_task', args)['ok'])
+                    manifest = json.loads(worktree.manifest_path(path).read_text())
+                    self.assertEqual(manifest['resume_count'], 0)
+                    self.assertEqual(manifest['status'], 'idle')
+                    self.assertEqual(worktree.git(repo, 'for-each-ref', '--format=%(refname)', 'refs/ai-bridge-snap/'), '')
+                    notify.assert_not_called()
+            # An actual engine exec followed by CLI error must consume a rework.
+            with mock.patch.object(pc, '_NICE_EXEC', allow + pc._NICE_EXEC), \
+                    mock.patch.object(runner, 'resolve_binary', return_value=sys.executable):
+                result = server.execute('codex_task', args)
+            self.assertFalse(result['ok'])
+            self.assertNotEqual(result['exit_code'], 0)
+            self.assertEqual(json.loads(worktree.manifest_path(path).read_text())['resume_count'], 1)
+            self.assertEqual(self.digest(record), args['expected_digest'])
 
     def test_resume_active_job_and_opt_in_refused_before_snapshot(self):
         repo, _, rec, path = self.candidate()

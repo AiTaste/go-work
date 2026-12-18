@@ -478,6 +478,37 @@ time.sleep(20)
 
 
 class PosixLogic(unittest.TestCase):
+    @unittest.skipIf(pc.IS_WINDOWS, 'POSIX priority helper')
+    def test_priority_helper_failure_reaps_before_return_and_closes_pipes(self):
+        popen = subprocess.Popen
+        for setup, failure in (
+                ('import os\ndef deny(n): raise PermissionError\nos.nice = deny\n' + pc._NICE_EXEC, PermissionError),
+                ('import os\nos.nice = lambda n: 0\n' + pc._NICE_EXEC, OSError),
+                ('raise SystemExit(19)', OSError),
+                ('import time\ntime.sleep(30)', TimeoutError)):
+            children = []
+            def spawn(*args, **kwargs):
+                children.append(popen(*args, **kwargs))
+                return children[-1]
+            with self.subTest(setup=setup), mock.patch.object(pc, '_NICE_EXEC', setup), \
+                    mock.patch.object(subprocess, 'Popen', side_effect=spawn):
+                with self.assertRaises(failure):
+                    pc.spawn_isolated_popen(['/missing-engine'], cwd=None, env={}, nice=1,
+                                            stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=subprocess.PIPE,
+                                            startup_timeout=0.2 if failure is TimeoutError else 5)
+                proc, = children
+                self.assertIsNotNone(proc.returncode)
+                self.assertTrue(all(s.closed for s in (proc.stdin, proc.stdout, proc.stderr)))
+
+    @unittest.skipIf(pc.IS_WINDOWS, 'POSIX')
+    def test_priority_requires_absolute_paths_and_never_accepts_a_raise(self):
+        with mock.patch.object(subprocess, 'Popen') as popen:
+            for binary, nice in (('tool', 1), (sys.executable, -1), (sys.executable, 20)):
+                with self.subTest(binary=binary, nice=nice), self.assertRaises(ValueError):
+                    pc.spawn_isolated_popen([binary], cwd=None, env={}, stdin=None,
+                                            stdout=None, stderr=None, nice=nice)
+            popen.assert_not_called()
+
     @unittest.skipIf(pc.IS_WINDOWS, 'POSIX')
     def test_leader_exits_during_graceful_drain(self):
         leader = dict(pid=42, pgid=42, uid=pc.current_user_id(), started='first')
@@ -947,6 +978,25 @@ class WindowsLogic(unittest.TestCase):
                 pc.create_job_object('test')
             self.assertEqual(self.kernel.CloseHandle.call_count, 3)
             self.assertEqual(self.kernel.SetInformationJobObject.call_count, 2)
+
+    def test_nice_preserves_idle_parent_and_suspended_assignment(self):
+        with mock.patch.object(subprocess, 'CREATE_NEW_PROCESS_GROUP', 512, create=True), \
+                mock.patch.object(subprocess, 'CREATE_NO_WINDOW', 0x8000000, create=True), \
+                mock.patch.object(subprocess, 'BELOW_NORMAL_PRIORITY_CLASS', 0x4000, create=True), \
+                mock.patch.object(subprocess, 'IDLE_PRIORITY_CLASS', 0x40, create=True), \
+                mock.patch.object(subprocess, 'Popen') as popen, \
+                mock.patch.object(pc, 'create_job_object', return_value=self.HANDLE), \
+                mock.patch.object(pc, 'assign_process_to_job') as assign, \
+                mock.patch.object(pc, '_resume_primary_thread') as resume:
+            for parent, expected in ((0x20, 0x4000), (0x40, 0x40)):
+                with self.subTest(parent=parent):
+                    self.kernel.GetPriorityClass.return_value = parent
+                    proc, job = pc.spawn_isolated_popen([r'C:\tools\cli.exe'], cwd=None, env={}, nice=19,
+                                                        stdin=None, stdout=None, stderr=None)
+                    self.assertEqual(popen.call_args.kwargs['creationflags'], 0x8000204 | expected)
+                    self.assertNotIn('nice', popen.call_args.kwargs)
+                    assign.assert_called_with(job, proc)
+                    resume.assert_called_with(proc.pid)
 
     def test_spawn_assignment_failure(self):
         def launch():

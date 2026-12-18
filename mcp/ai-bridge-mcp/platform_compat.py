@@ -25,6 +25,7 @@ if IS_WINDOWS:
     import msvcrt
 else:
     import fcntl
+    import select
 
 _ESSENTIAL = frozenset("""
     SYSTEMROOT WINDIR SYSTEMDRIVE COMSPEC PATHEXT OS PROCESSOR_ARCHITECTURE
@@ -161,6 +162,7 @@ _kernel = _security = None
 if IS_WINDOWS:
     _kernel = _bind('kernel32', {
         'GetCurrentProcess': (_PTR,),
+        'GetPriorityClass': (_DWORD, _PTR),
         'CloseHandle': (_BOOL, _PTR),
         'LocalFree': (_PTR, _PTR),
         'CreateFileW': (_PTR, _WSTR, _DWORD, _DWORD, _PTR, _DWORD, _DWORD, _PTR),
@@ -1091,13 +1093,96 @@ def _resume_primary_thread(pid):
     raise OSError('missing primary thread')
 
 
+# A fresh isolated interpreter can safely adjust its own priority in a threaded
+# supervisor. Restore the signals Python ignores, then exec in the same session
+# and PID without a shell, PATH lookup or Python startup hooks from the workspace.
+_NICE_EXEC = """
+import os, signal, sys
+status = int(sys.argv[1])
+os.set_inheritable(status, False)
+try:
+    os.nice(int(sys.argv[2]))
+except PermissionError:
+    os.write(status, b'D')
+    os._exit(1)
+for name in ('SIGPIPE', 'SIGXFZ', 'SIGXFSZ'):
+    if hasattr(signal, name):
+        signal.signal(getattr(signal, name), signal.SIG_DFL)
+os.write(status, b'R')
+try:
+    os.execv(sys.argv[3], sys.argv[3:])
+except BaseException:
+    os.write(status, b'E')
+    os._exit(1)
+"""
+
+
+def _spawn_nice_posix(argv, kwargs, nice, timeout):
+    """Don't publish the helper as a CLI until its private exec pipe closes."""
+    deadline = time.monotonic() + timeout
+    reader, writer = os.pipe()
+    proc = None
+    try:
+        try:
+            kwargs['pass_fds'] = (*kwargs.get('pass_fds', ()), writer)
+            proc = subprocess.Popen([sys.executable, '-I', '-S', '-c', _NICE_EXEC,
+                                     str(writer), str(nice), *argv], **kwargs)
+        finally:
+            os.close(writer)
+        poll = select.poll()
+        poll.register(reader, select.POLLIN)
+
+        def read_status():
+            if not poll.poll(max(0, int((deadline - time.monotonic()) * 1000))):
+                raise TimeoutError('engine startup timed out')
+            return os.read(reader, 1)
+
+        # Require readiness *and* close-on-exec EOF. EOF alone also happens
+        # when interpreter startup fails. A real engine's exit code is irrelevant.
+        first = read_status()
+        if first == b'D':
+            raise PermissionError('unable to lower engine scheduling priority')
+        if first != b'R' or read_status() != b'':
+            raise OSError('priority helper failed to execute engine')
+        return proc
+    except BaseException:
+        if proc is not None:
+            # The new session leader is still our unreaped child. Kill its
+            # group before wait so its PGID cannot have been recycled.
+            try:
+                try:
+                    os.killpg(proc.pid, signal.SIGKILL)
+                except ProcessLookupError:
+                    pass
+                except PermissionError:
+                    # Darwin can return EPERM for an already-exited group.
+                    # Popen.kill checks the unreaped child before signaling.
+                    proc.kill()
+                finally:
+                    proc.wait(timeout=2)
+            finally:
+                for stream in (proc.stdin, proc.stdout, proc.stderr):
+                    if stream is not None:
+                        stream.close()
+        raise
+    finally:
+        os.close(reader)
+
+
 def spawn_isolated_popen(argv, *, cwd, env, stdin, stdout, stderr, job_name: str | None = None,
-                         kill_on_close: bool = True, **kwargs) -> tuple[subprocess.Popen, int | None]:
+                         kill_on_close: bool = True, nice: int = 0, startup_timeout: float = 5,
+                         **kwargs) -> tuple[subprocess.Popen, int | None]:
     if kwargs.get('shell') or kwargs.get('executable') is not None:
         raise ValueError('isolated commands require direct execution')
+    if type(nice) is not int or not 0 <= nice <= 19:
+        raise ValueError('invalid priority adjustment')
     kwargs.update(cwd=cwd, env=env, stdin=stdin, stdout=stdout, stderr=stderr, close_fds=True)
     if not IS_WINDOWS:
         kwargs['start_new_session'] = True
+        if nice:
+            if not os.path.isabs(sys.executable) or not os.path.isabs(argv[0]):
+                raise ValueError('priority adjustment requires absolute executable paths')
+            return _spawn_nice_posix(argv, kwargs, nice, startup_timeout), None
         return subprocess.Popen(argv, **kwargs), None
     # Resolve once so PATH changes cannot substitute a batch file after validation.
     binary = _resolve_windows(os.fsdecode(argv[0]), _win_env(env))
@@ -1107,6 +1192,10 @@ def spawn_isolated_popen(argv, *, cwd, env, stdin, stdout, stderr, job_name: str
     # CREATE_SUSPENDED closes the descendant-escape window before assignment.
     kwargs['creationflags'] = (kwargs.get('creationflags', 0) | subprocess.CREATE_NEW_PROCESS_GROUP
                                | subprocess.CREATE_NO_WINDOW | 4)
+    if nice:
+        parent = _check(_kernel.GetPriorityClass(_kernel.GetCurrentProcess()))
+        kwargs['creationflags'] |= (subprocess.IDLE_PRIORITY_CLASS if parent == subprocess.IDLE_PRIORITY_CLASS
+                                    else subprocess.BELOW_NORMAL_PRIORITY_CLASS)
     job = create_job_object(job_name, kill_on_close=kill_on_close)
     proc = None
     try:

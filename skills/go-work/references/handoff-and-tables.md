@@ -44,6 +44,8 @@ Use five lines in the active handoff. Aim for 100–200 words and expand for com
 
 Freeze observable behavior, module contracts, invariants, compatibility and acceptance. Workers choose internal helper decomposition, private naming and local implementation details.
 
+Before splitting producer and consumer tracks, bind both to a shared canonical schema in the Design Brief or freeze exact field names, nesting, types, errors, defaults and edge-case examples under **Contracts / invariants**. Never guess the contract from mocks or invent mock payloads to fill gaps. If unclear, complete a contract-first slice before splitting. Under **Acceptance / evidence**, name the primary flow that connects both real endpoints and its expected result.
+
 Every affected Worker brief (initial, resumed, rework or replacement) must include the relevant frozen contracts, invariants and acceptance criteria inline. A decision ID is optional. Never send only a `local/` path or “see handoff”. Omit unrelated notes.
 
 On conflict, the Worker pauses affected work and reports the conflicting clause, code location or reproducible evidence, and blast radius to the Leader for a decision. Workers must never unilaterally weaken contracts, edit acceptance criteria or relax tests. If the Leader revises a shared contract, update the handoff, re-notify all affected tracks and re-check prior results for validity. Independent work may continue.
@@ -54,7 +56,7 @@ On conflict, the Worker pauses affected work and reports the conflicting clause,
 
 Record once in `AGENTS.md` so Workers and Host-Integrators inherit it: repo-local toolchain paths, required flags, host-only suites (e.g., Playwright/Chromium under macOS Seatbelt), read-only dependency dirs Workers may use but never rebuild (e.g., `node_modules`), and ignored build-output dirs the Host cleans (`obj/`, `bin/`, generated `artifacts/`). Machine-specific absolute paths live in VCS-ignored `local/go-work.json`.
 
-For large repos, document L1 slice-targeted fast checks for Workers, optional L2 cross-module smoke (≤5 min) and L3 full `/go-work regress`. Record the canonical L2 command in `AGENTS.md` at cold start. When enabled, the Host runs it every 2–3 landing cycles during Step 4.5a to catch cross-module drift. Ordinary repos with fast suites run them once post-merge.
+For large repos, document L1 slice-targeted fast checks, L2 cross-module smoke (≤5 min) and opt-in L3 full `/go-work regress`. At cold start record the canonical L2 command and any repo-mandated cheap runtime guards in `AGENTS.md`. When enabled, routine L2 runs every 2–3 landing cycles during Step 4.5a. Risk triggers in [host-local.md](./host-local.md) §2 override that cadence. Run ordinary fast suites once post-merge.
 
 ### Multi-Topic / Multi-AI Repositories
 
@@ -89,7 +91,7 @@ Required for any milestone spanning **>1 round** (optional for 1-round tasks), a
 
 - **Statuses**: `pending`, `passing`, `blocked`, `waived`.
 - **Reversible**: `blocked → pending | passing` when unblocked; **`passing → pending | blocked`** immediately on regression or stale evidence.
-- **Evidence-bound `passing`**: bind exact `ref`, `env` (sandbox/host/device), `command`, `result`, and ISO-8601 UTC `verified_at`. Older `ref` or superseded deploy = stale (`passing → pending`).
+- **Evidence-bound `passing`** — Bind exact `ref`, `env` (sandbox/host/device), `command`, `result`, and ISO-8601 UTC `verified_at`. Identify the input, processing chain, effective config, shipped artifact and target where relevant in the existing evidence or linked report. Omit secrets. Older `ref` or superseded deploy = stale (`passing → pending`). Drift in any of those dependencies invalidates affected evidence even at the same ref. Rerun affected checks before restoring `passing`.
 - **Waivers**: record human-approved waivers as `waived` with reason—never `passing`. Never delete or weaken `criterion` text without user approval.
 - **Rotation & termination**: when all items are fresh `passing` or `waived`, submit a **Milestone Sign-Off Proposal**. Only after **human sign-off**: archive criteria and any active Tier-R Hosts pointer in the handoff, then either open the next authorized milestone or record `No active milestone — awaiting new goal` and stop without inventing a next phase.
 
@@ -129,11 +131,11 @@ Only when unmerged code or worktrees await landing outside this session's privil
 
 Above the copyable prompt, give a **one-line note in the user's language** explaining why and where to paste it. For example, “The changes passed review, but this session cannot merge them. Paste the prompt below into a privileged terminal session.”
 
-Inside the prompt, start with a mutex warning to avoid parallel cleanup or reset in the Leader window. Point to named handoff sections for the checklist and require the [host-local.md](./host-local.md) §4 receipt. Keep chat short. Include the following in the handoff.
+Inside the prompt, start with a mutex warning to avoid parallel cleanup or reset in the Leader window. Point to named handoff sections for the checklist. Apply [host-local.md](./host-local.md) §§3–4, including the ban on manual bridge digest reconstruction and empty `HOME` workarounds. Require the 16-field receipt. Keep chat short. Include the following in the handoff.
 
 - Applicable [host-local.md](./host-local.md) §1 rules verbatim, including merged bridge cleanup. For Tier-R only add [host-remote.md](./host-remote.md) safeguards.
 - Workspace paths, branches, disjoint directories, reviewed digests, re-approval per [host-local.md](./host-local.md) §3, ignored outputs and target-branch drift commits.
-- Exact native checks per track including former `[sandbox-boundary]` suites, mandatory post-merge joint verification, manifest updates and review of all integration edits.
+- Separate pre-merge checks per track from mandatory post-merge joint verification. Specify native commands including former `[sandbox-boundary]` suites, applicable [host-local.md](./host-local.md) §2 gates, manifest updates and review of all integration edits.
 - Git commit per branch and merge, or SVN update, serialized add/remove, status, changelist diff, any clone patches and commit. Apply [vcs-and-mode-b.md](./vcs-and-mode-b.md) ownership checks. Include authorized deploy/device steps, safety redlines and applicable ledger and tracked doc updates with actual receipts.
 
 ### Block 3 — Next Leader Handoff Prompt / 下一任总控接力

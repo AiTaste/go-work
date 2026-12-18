@@ -44,7 +44,7 @@ FENCE_RE = re.compile(
     r'^[ \t]*```([\w-]*)[ \t]*\n(.*?)^[ \t]*```[ \t]*$',
     re.MULTILINE | re.DOTALL,
 )
-BASH_ENV_PIN = '${GO_WORK_SHA:?Set GO_WORK_SHA to the verified v1.9.1 release commit SHA}'
+BASH_ENV_PIN = '${GO_WORK_SHA:?Set GO_WORK_SHA to the verified v1.10.0 release commit SHA}'
 POWERSHELL_ENV_PIN = '[string]$env:GO_WORK_SHA'
 
 
@@ -308,7 +308,7 @@ class SkillConsistencyTests(unittest.TestCase):
         for path, text in self.markdown.items():
             with self.subTest(document=path):
                 self.assertNotRegex(text, r'(?i)workflow-templates|ask-matt|mattpocock|'
-                                          r'host-integrator\.md|\bv1\.(?:9\.0|8\.0|7\.[012345]|5\.[01]|4\.2)\b')
+                                          r'host-integrator\.md|\bv1\.(?:9\.[01]|8\.0|7\.[012345]|5\.[01]|4\.2)\b')
 
                 # Only the legacy migration paragraph may refer to the previous release.
                 if path == BRIDGE_DIR / 'README.md':
@@ -664,18 +664,18 @@ for index, (branch, digest) in enumerate(json.loads(sys.argv[2]).items()):
                     self.assertClauses(mode_a, '只用一种工具的 Git 用户', '可启用自己的桥接服务',
                                        'Codex 配 ai-codex', 'Claude Code 配 ai-claude',
                                        '篡改检测（candidate_digest）',
-                                       '自动越界检测（allowed_paths，复审拦截且 full-access 审批合入硬拒绝）',
-                                       '增量小修（resume_worktree + since_snapshot）', 'ai-bridge-watch 实时看板')
+                                       '自动越界检测（allowed_paths，越界阻止 GO 且 full-access 审批合入硬拒绝）',
+                                       '仍可执行只读复审', '增量小修（resume_worktree + since_snapshot）', 'ai-bridge-watch 实时看板')
                     self.assertClauses(mode_b, '零安装即用', 'SVN 仓库', '没有无头 CLI 的 IDE',
                                        '重型原生宿主工具链', '首选')
                 else:
                     self.assertClauses(mode_a, 'single-tool Git users enable their own bridge',
                                        'Codex with ai-codex', 'Claude Code with ai-claude',
                                        'tamper detection (candidate_digest)',
-                                       'automatic scope-violation detection (allowed_paths, blocking review and '
+                                       'automatic scope-violation detection (allowed_paths, blocking GO and '
                                        'rejecting full-access approval/landing)',
                                        'incremental micro-rework (resume_worktree + since_snapshot)',
-                                       'ai-bridge-watch live dashboard')
+                                       'ai-bridge-watch live dashboard', 'Scope failures still allow read-only review execution')
                     self.assertClauses(mode_b, 'is the first choice for', 'zero-install', 'SVN repositories',
                                        'IDEs without a headless CLI', 'heavy native host toolchains')
 
@@ -782,8 +782,8 @@ for index, (branch, digest) in enumerate(json.loads(sys.argv[2]).items()):
 
     def test_release_and_mode_a_capabilities(self):
         for text in (*self.readmes.values(), self.skill, self.setup):
-            self.assertRegex(text, r'\bv1\.9\.1\b')
-        self.assertClauses(self.bridge, 'serverInfo.version >= 1.9.0', 'Tool Parameters & v1.9.1 Micro-Rework')
+            self.assertRegex(text, r'\bv1\.10\.0\b')
+        self.assertClauses(self.bridge, 'serverInfo.version >= 1.9.0', 'Tool Parameters & v1.10.0 Micro-Rework')
         for doc in (_section(self.setup, 3), _body(self.bridge, 'Exposed Tools', 3),
                     _body(self.readmes['README.md'], '2.', 3)):
             checklist, = [p for p in doc.split('\n\n') if 'serverInfo.version' in p]
@@ -860,7 +860,7 @@ for index, (branch, digest) in enumerate(json.loads(sys.argv[2]).items()):
         self.assertEqual(set(inv['tools']), expected_tools, 'Default all tool inventory mismatch')
         server_info = re.search(r"'serverInfo'\s*:\s*\{[^}]*\}", self.server_source)
         self.assertIsNotNone(server_info)
-        self.assertRegex(server_info[0], r"'version'\s*:\s*'1\.9\.1'")
+        self.assertRegex(server_info[0], r"'version'\s*:\s*'1\.10\.0'")
         self.assertIn("('worktree_cleanup', 'candidate_inspect', 'workspace_status')", self.server_source)
         # Verify TASK exposes allow_extra_rework and extra_rework_reason across engines.
         task_node = next(
@@ -877,7 +877,7 @@ for index, (branch, digest) in enumerate(json.loads(sys.argv[2]).items()):
 
     def test_install_upgrade_subshells_verify_pinned_sha_before_checkout(self):
         repo = '"$HOME/.local/share/go-work"'
-        check = f'''test "$(git -C {repo} rev-parse 'v1.9.1^{{commit}}')" = "$EXPECTED_SHA"'''
+        check = f'''test "$(git -C {repo} rev-parse 'v1.10.0^{{commit}}')" = "$EXPECTED_SHA"'''
         checkout = f'git -C {repo} checkout --detach "$EXPECTED_SHA"'
         pins = set()
         install_blocks = []
@@ -913,7 +913,7 @@ for index, (branch, digest) in enumerate(json.loads(sys.argv[2]).items()):
                             self.assertGreater(i, commands.index(checkout))
                         if line.startswith('git clone '):
                             actions.append('clone')
-                            self.assertRegex(line, r'--no-checkout\b.*--branch v1\.9\.1\b')
+                            self.assertRegex(line, r'--no-checkout\b.*--branch v1\.10\.0\b')
                             self.assertTrue(line.endswith(repo))
                             self.assertLess(i, commands.index(check))
                         if ' fetch ' in line:
@@ -923,7 +923,7 @@ for index, (branch, digest) in enumerate(json.loads(sys.argv[2]).items()):
                             self.assertIn('test -z "$dirty"', commands[:i])
                             self.assertLess(commands.index(f'dirty="$(git -C {repo} status --short)"'),
                                             commands.index('test -z "$dirty"'))
-                            self.assertTrue(line.endswith('origin tag v1.9.1'))
+                            self.assertTrue(line.endswith('origin tag v1.10.0'))
                             self.assertLess(i, commands.index(check))
                     install_blocks.append((name, body, is_upgrade))
             self.assertCountEqual(actions, ['clone'] if name == 'README.md' else ['clone', 'fetch'])
@@ -977,7 +977,7 @@ for index, (branch, digest) in enumerate(json.loads(sys.argv[2]).items()):
                                    assignments[0])
                 self.assertIsNotNone(pin, assignments[0])
                 if pin[2] is None:
-                    self.assertIn("throw 'Set GO_WORK_SHA to the verified v1.9.1 release commit SHA'", body)
+                    self.assertIn("throw 'Set GO_WORK_SHA to the verified v1.10.0 release commit SHA'", body)
                 ordered = [
                     assignments[0],
                     r"if ($expectedSha -cnotmatch '\A[0-9a-f]{40}\z') { throw ",
@@ -986,13 +986,13 @@ for index, (branch, digest) in enumerate(json.loads(sys.argv[2]).items()):
                 if upgrade:
                     ordered += ['$dirty = git -C $repo status --short',
                                 'if ($LASTEXITCODE -ne 0 -or $dirty) { throw ',
-                                'git -C $repo fetch --tags --depth 1 origin tag v1.9.1']
+                                'git -C $repo fetch --tags --depth 1 origin tag v1.10.0']
                 else:
-                    ordered.append('git clone -c core.autocrlf=false --no-checkout --branch v1.9.1 --depth 1 '
+                    ordered.append('git clone -c core.autocrlf=false --no-checkout --branch v1.10.0 --depth 1 '
                                    r'https://github.com/AiTaste/go-work.git "$env:LOCALAPPDATA\go-work"')
                 ordered += [
                     'if ($LASTEXITCODE -ne 0) { throw ',
-                    "$actualSha = git -C $repo rev-parse 'v1.9.1^{commit}'",
+                    "$actualSha = git -C $repo rev-parse 'v1.10.0^{commit}'",
                     'if ($LASTEXITCODE -ne 0 -or $actualSha -cne $expectedSha) { throw ',
                     'git -C $repo -c core.autocrlf=false checkout --detach $expectedSha',
                     'if ($LASTEXITCODE -ne 0) { throw ',
@@ -1226,7 +1226,7 @@ $json = ConvertTo-Json -InputObject @($results) -Depth 4 -Compress
             '  printf "git %s\\n" "$*" >> "$log"\n'
             '  case "$*" in\n'
             '    *"status --short"*) [ "${STUB_STATUS_RC:-0}" -eq 0 ] || return "$STUB_STATUS_RC"; printf "%s" "${STUB_STATUS_OUT:-}"; return 0 ;;\n'
-            '    *"rev-parse v1.9.1^{commit}"*) printf "%s\\n" "${STUB_REV_SHA:-}" ; return 0 ;;\n'
+            '    *"rev-parse v1.10.0^{commit}"*) printf "%s\\n" "${STUB_REV_SHA:-}" ; return 0 ;;\n'
             '    *) return 0 ;;\n'
             '  esac\n'
             '}\n'
@@ -1363,11 +1363,11 @@ $json = ConvertTo-Json -InputObject @($results) -Depth 4 -Compress
         self.assertClauses(_section(setup, 1), 'AI_BRIDGE_ALLOW_FULL_ACCESS=1',
                            '<engine>_land_full_access is actually loaded',
                            'candidate_approve for landing', 'Codex and Claude',
-                           'otherwise fall back to "auto"')
+                           'Pause in AFK, otherwise fall back to "auto" only with user confirmation')
         self.assertClauses(_section(host, 3), 'AI_BRIDGE_ALLOW_FULL_ACCESS=1',
                            'loaded <engine>_land_full_access tool',
                            'loaded candidate_approve for landing', 'Codex and Claude',
-                           'otherwise fall back to native auto')
+                           'Pause in AFK, otherwise fall back to native auto only with user confirmation')
 
     def test_mcp_full_loaded_tool_fallback_and_rejected_mutations(self):
         docs = dict(setup=self.setup, host=self.host)
@@ -1380,6 +1380,57 @@ $json = ConvertTo-Json -InputObject @($results) -Depth 4 -Compress
             ('host', ' (plus loaded `candidate_approve` for landing; exposed only on Codex and Claude)', ''),
             ('host', 'otherwise fall back to native `auto`', 'otherwise proceed anyway'),
         ])
+
+    def _assert_action_preflight(self, setup, host):
+        self.assertClauses(_section(setup, 3), 'required_actions and authorized_actions arrays',
+                           '[] for local-only', 'required_actions to be a subset of authorized_actions',
+                           'both arrays list remote-read', 'credentialed', 'Verify permits no remote writes',
+                           'Stop the affected operation if the schema is missing, incomplete or hidden')
+        self.assertClauses(_section(host, 3), 'Authenticated remote reads need both remote-read and credentialed',
+                           'Needs never grant permission', 'no OS enforcement',
+                           'Never ask the Host to calculate or reconstruct a digest manually')
+
+    def test_action_preflight_and_grant_boundaries(self):
+        docs = dict(setup=self.setup, host=self.host)
+        self._assert_action_preflight(**docs)
+        self._assert_rejected_edits(self._assert_action_preflight, docs, [
+            ('setup', 'a subset of', 'a superset of'),
+            ('setup', 'both arrays list', 'either array lists'),
+            ('host', 'need both `remote-read` and `credentialed`', 'need `credentialed`'),
+            ('host', 'Needs never grant permission', 'Needs grant permission'),
+        ])
+        for key in ('LAND_CONTRACT', 'VERIFY_CONTRACT'):
+            self.assertClauses(self.server[key], 'required_actions', 'authorized_actions',
+                               'missing_authorization', 'remote-read', 'credentialed', 'no OS enforcement')
+        self.assertClauses(self.server['LAND_CONTRACT'], 'Do not recreate internal bridge digests')
+        self.assertClauses(self.bridge, 'missing_authorization', 'missing_actions', 'job_started', 'wait_hint')
+
+    def test_live_host_schema_and_wait_guidance(self):
+        # Discover schemas only. Never invoke a Host or an engine for this probe.
+        probe = subprocess.run(
+            [sys.executable, '-c',
+             'import json, sys; sys.path.insert(0, sys.argv[1]); import server; '
+             'print(json.dumps(server.tools_for("all")))', str(BRIDGE_DIR)],
+            env=dict(_probe_env(), AI_BRIDGE_ALLOW_FULL_ACCESS='1'),
+            stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True, timeout=15, check=True)
+        hosts = []
+        actions = set(_constant_values(BRIDGE_DIR / 'jobs.py', ('LAND_ACTIONS',))['LAND_ACTIONS'])
+        self.assertEqual(actions, {'push', 'remote-deploy', 'load-test', 'physical-device',
+                                   'credentialed', 'remote-read'})
+        for tool in json.loads(probe.stdout):
+            name = tool['name']
+            if name.endswith(('_task_start', '_review_start', '_land_full_access')):
+                self.assertClauses(tool['description'], 'ai-bridge-wait --job-id', 'task_status(wait_sec=0)',
+                                   'wait_sec=90..120')
+            if name.endswith('_land_full_access'):
+                hosts.append(name)
+                schema = tool['inputSchema']
+                for key in ('required_actions', 'authorized_actions'):
+                    self.assertNotIn(key, schema['required'])
+                    field = schema['properties'][key]
+                    self.assertEqual(field['type'], 'array')
+                    self.assertCountEqual(field['items']['enum'], actions)
+        self.assertCountEqual(hosts, ['codex_land_full_access', 'claude_land_full_access'])
 
     def _assert_no_obsolete_ledgers(self, doc):
         self.assertNotRegex(_flow(doc), r'(?i)CURRENT-STATUS\.md|docs/TODO\.md|\bplugins?\s+[ABC]\b|'
@@ -1409,10 +1460,12 @@ $json = ConvertTo-Json -InputObject @($results) -Depth 4 -Compress
         )
         for doc in (*self.documents.values(), overview, bridge_without_migration_note):
             self.assertNotRegex(doc, r'(?i)\b(?:five|5)-table|\btables? [1-5]\b|五表')
-        for highlights in (_body(overview, 'v1.9.1 Highlights'), _body(overview, 'v1.9.1 亮点', 3)):
-            self.assertClauses(highlights, 'SKILL.md', 'L2', '2–3', '3–4', 'Auto-Gear', 'perf:', 'NTFS',
+        for highlights in (_body(overview, 'v1.10.0 Highlights'), _body(overview, 'v1.10.0 亮点', 3)):
+            self.assertClauses(highlights, 'Schema-First', 'required_actions', 'remote-read', 'wait_hint',
+                               'AI_BRIDGE_NICE', 'AI_BRIDGE_BUILD_JOBS',
+                               'SKILL.md', 'L2', '2–3', '3–4', 'Auto-Gear', 'perf:', 'NTFS',
                                '.cmd', 'COMSPEC', 'run_kind=verify', 'PYTHONDONTWRITEBYTECODE=1')
-        self.assertClauses(overview, 'v1.9.1 Highlights', 'v1.9.1 亮点',
+        self.assertClauses(overview, 'v1.10.0 Highlights', 'v1.10.0 亮点',
                            '4 项核心记录 + 可选的 Tier-R Hosts',
                            '20–30m', '3600s', '7200s', 'resume_count', 'rework_cap_warning',
                            'allow_extra_rework=true', 'extra_rework_reason', 'Review 2-Strike')
@@ -1595,6 +1648,11 @@ $json = ConvertTo-Json -InputObject @($results) -Depth 4 -Compress
                            'No extra planning agent, mandatory standalone file or extra approval round', 'TEMPLATE',
                            'Freeze observable behavior, module contracts, invariants, compatibility and acceptance',
                            'Workers choose internal helper decomposition, private naming and local implementation details')
+        self.assertClauses(_body(skill, 'Step 2'), 'Schema-First')
+        self.assertClauses(brief, 'Before splitting producer and consumer tracks', 'shared canonical schema',
+                           'freeze exact field names, nesting, types, errors, defaults and edge-case examples',
+                           'Never guess the contract from mocks', 'contract-first slice',
+                           'both real endpoints and its expected result')
         self.assertClauses(brief, 'Every affected Worker brief (initial, resumed, rework or replacement) must include '
                            'the relevant frozen contracts, invariants and acceptance criteria inline',
                            'Never send only a local/ path or “see handoff”', 'Omit unrelated notes',
@@ -1631,6 +1689,8 @@ $json = ConvertTo-Json -InputObject @($results) -Depth 4 -Compress
             ('handoff', 'Mechanical renames across many files need none', ''),
             ('handoff', 'Never scaffold an ADR directory by default.', ''),
             ('handoff', 're-notify all affected tracks', 'notify the current Worker only'),
+            ('handoff', 'types, errors, defaults', 'types'),
+            ('handoff', 'Never guess the contract from mocks', 'Infer the contract from mocks'),
             ('handoff', '- Compatibility / rollback:', '- Implementation:'),
         ])
 
@@ -1811,6 +1871,63 @@ $json = ConvertTo-Json -InputObject @($results) -Depth 4 -Compress
             )
         ] + [
             ('skill', 'Read [setup.md](./references/setup.md) §1', 'Skip setup'),
+        ])
+
+    def _assert_integration_gates(self, host, handoff, regress):
+        # The real-flow acceptance requirements apply to *both* Host run kinds.
+        common = _section(host, 2).split('### Landing', 1)[0]
+        self.assertClauses(common, 'actual producer output to the real consumer', 'including UI rendering',
+                           'Mock only unaffected external dependencies', 'preprocessing', 'filters',
+                           'real normal sample', 'real failing sample', 'fresh raw input', 'final output',
+                           'Never substitute cached intermediates', 'actual launch path', 'each affected child',
+                           'final shipped artifact', 'Exercise new interactions', 'independent runs')
+        landing = _body(host, 'Landing', 3)
+        self.assertClauses(landing, 'mandatory runtime guards even outside', 'docs-only fast path',
+                           'Run L2 cross-module smoke (≤5 min) immediately', 'shared contract changes',
+                           'policy or filter', 'config or process', 'core algorithm or gate',
+                           'first integration across tracks', 'smallest equivalent integration check')
+        self.assertClauses(_body(handoff, 'Immutable Phase Criteria', 3),
+                           'processing chain', 'effective config', 'shipped artifact',
+                           'invalidates affected evidence even at the same ref', 'before restoring passing')
+        self.assertClauses(_section(host, 4), 'required evidence is missing or stale',
+                           'fail takes priority over partial')
+        self.assertClauses(_section(regress, 3), 'L3 is opt-in', 'Never infer a live pass from mocks',
+                           'missing or stale evidence', 'failure overrides partial')
+
+    def test_real_integration_and_risk_triggers(self):
+        docs = dict(host=self.host, handoff=self.handoff, regress=self.regress)
+        self._assert_integration_gates(**docs)
+        self._assert_rejected_edits(self._assert_integration_gates, docs, [
+            ('host', 'Mock only unaffected external dependencies', 'Mock the API'),
+            ('host', 'Never substitute cached intermediates', 'Prefer cached intermediates'),
+            ('host', 'real normal sample', 'synthetic sample'),
+            ('host', 'each affected child', 'the parent'),
+            ('host', 'final shipped artifact', 'source'),
+            ('host', '(≤5 min) immediately', '(≤5 min) at release'),
+            ('handoff', 'invalidates affected evidence even at the same ref', 'does not affect evidence'),
+            ('regress', 'Never infer a live pass from mocks', 'Accept mocks'),
+        ])
+
+    def _assert_hotfix_batch(self, skill, vcs):
+        self.assertClauses(_body(skill, 'Step 2'), 'compatible same-goal hotfixes', 'Never wait for future fixes')
+        self.assertClauses(_body(skill, 'Step 4.5', 3), 'Verify never replaces review')
+        dispatch = _section(vcs, 2)
+        self.assertClauses(dispatch, 'one owned isolated Worker slice', 'highest applicable risk',
+                           'Reuse an owned idle candidate', 'Never widen scope or reset caps',
+                           'High-risk changes need independent review before landing',
+                           'one single-use candidate_approve per GO candidate', 'Avoid duplicate logs')
+        native = _body(vcs, 'Mode B Native Auto-Gear', 3)
+        groups = re.findall(r'^#### (N[1-8](?:–N[1-8])?)\b', native, re.M)
+        self.assertEqual(groups, ['N1–N2', 'N3–N7', 'N8'])
+
+    def test_hotfix_batch_preserves_review_and_ownership(self):
+        docs = dict(skill=self.skill, vcs=self.vcs)
+        self._assert_hotfix_batch(**docs)
+        self._assert_rejected_edits(self._assert_hotfix_batch, docs, [
+            ('skill', 'Never wait for future fixes', 'Wait for the next fix'),
+            ('vcs', 'highest applicable risk', 'lowest risk'),
+            ('vcs', 'independent review before landing', 'verification after delivery'),
+            ('vcs', 'per GO candidate', 'per batch'),
         ])
 
     def _assert_workflow_upgrades(self, skill, handoff, host, setup, vcs, regress):
@@ -2605,6 +2722,9 @@ $json = ConvertTo-Json -InputObject @($results) -Depth 4 -Compress
         # Require the reference section itself to be complete. Also reject unknown
         # variables introduced in examples elsewhere in the README.
         reference = _body(self.bridge, 'Optional Environment Variables', 3)
+        self.assertClauses(reference, 'AI_BRIDGE_NICE', 'AI_BRIDGE_BUILD_JOBS', 'GOMAXPROCS',
+                           'CARGO_BUILD_JOBS', 'CMAKE_BUILD_PARALLEL_LEVEL', 'RAYON_NUM_THREADS',
+                           'GIT_TERMINAL_PROMPT', 'SSH_ASKPASS_REQUIRE')
         self.assertLessEqual(fixture_names, names | injected)
         self.assertEqual(names | injected, _environment_names(reference, engines))
         self.assertEqual(names | injected, _environment_names(self.bridge, engines))
@@ -2706,7 +2826,7 @@ $json = ConvertTo-Json -InputObject @($results) -Depth 4 -Compress
         m_upg = re.search(r'\*\*Upgrade prerequisite.*?(?:\n\n|\Z)', text, flags=re.S)
         self.assertIsNotNone(m_upg, 'Missing Upgrade prerequisite paragraph')
         upg = m_upg.group(0)
-        self.assertClauses(upg, 'pre-v1.6.0 → v1.9.1', 'tools/list', 'snapshot_sha', 'git symbolic-ref --quiet <ref> exits 1',
+        self.assertClauses(upg, 'pre-v1.6.0 → v1.10.0', 'tools/list', 'snapshot_sha', 'git symbolic-ref --quiet <ref> exits 1',
                            'git rev-parse --verify --end-of-options', 'stopping and preserving any mismatched, symbolic, or unverifiable ref',
                            'initial 1.5 release', 'lacks merged_only', 'stop before destructive removal',
                            'preserve unmerged work', 'restart the bridge server process so it reloads that previous code')

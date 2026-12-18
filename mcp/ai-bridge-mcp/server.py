@@ -32,16 +32,25 @@ RECEIPT_FIELDS = ('landing_status', 'acceptance_verdict', 'block_cause', 'remote
                   'blockers_or_anomalies')
 RECEIPT_CONTRACT = ('Finish with one final non-fenced receipt block of at most 20 lines (each `field: value`, '
                     'no conflicting duplicate keys): ' + ', '.join(RECEIPT_FIELDS) + '.')
-LAND_CONTRACT = ('FULL-ACCESS HOST LANDING (NO SANDBOX, operator opt-in). Land exactly the reviewed candidate worktrees '
-                 'listed below into the target branch: verify each candidate natively, merge, update any deferred shared '
+ACTION_CONTRACT = ('Perform only external actions explicitly granted by the user this turn in authorized_actions '
+                   'below. This prompt contract has no OS enforcement. Before expensive work, preflight all needed '
+                   'actions, including any omitted from required_actions. If a grant is missing, stop and report '
+                   'landing_status: blocked, remote_side_effects: none and missing_authorization with the missing '
+                   'actions. Requirements never grant permission. The remote-read and credentialed grants are '
+                   'independent. Clients using required_actions must declare and obtain both for authenticated '
+                   'remote reads. ')
+LAND_CONTRACT = ('FULL-ACCESS HOST LANDING (NO SANDBOX, operator opt-in). ' + ACTION_CONTRACT +
+                 'Use native Git to verify the worktree path, branch, base ancestry and HEAD of each candidate '
+                 'against the listing before merging. Do not recreate internal bridge digests. The bridge verifies them. '
+                 'Merge exactly the reviewed candidate worktrees below into the target branch, update any deferred shared '
                  'manifests, run post-merge joint verification, then leave clean, already-merged bridge worktrees intact '
                  'for the Leader to remove via worktree_cleanup(..., merged_only=True) after this landing settles with '
                  'landing_status: landed (at AI_BRIDGE_DEPTH=0, under a reacquired landing lock), or remove clean, '
                  'already-merged non-bridge worktrees via git worktree remove '
                  'plus git branch -d. Never read or mutate private bridge state files or invoke bridge tools under '
                  'AI_BRIDGE_DEPTH=1. Do not edit candidates except to resolve merge conflicts, and report every '
-                 'integration edit. Only perform external actions listed as authorized below; git push, remote SSH or '
-                 'deploys, load tests, physical-device changes, and credentialed operations are forbidden unless listed. '
+                 'integration edit. Check explicit grants for pushes, remote reads and deploys, load tests, '
+                 'physical-device changes and credentialed operations. '
                  'Never print, copy, or exfiltrate secrets or credentials. Do not invoke other AI tools, spawn agents, or '
                  'use MCP bridges. If a pre-merge or landing gate fails before any remote side effect, stop with '
                  'landing_status: blocked (remote_side_effects: none), restore the target branch and candidate state, '
@@ -61,9 +70,9 @@ VERIFY_CONTRACT = ('FULL-ACCESS HOST VERIFY-ONLY (NO SANDBOX, operator opt-in). 
                    '(never remove unmerged or active worktrees). Keep local verification artifacts '
                    'untracked or ignored. HEAD and tracked-tree mutations will be flagged as violations, '
                    'including assume-unchanged and skip-worktree flags. Remote writes (git push, remote deploy, '
-                   'quota/grant mutation, or service restart) are strictly forbidden; only perform read-only or '
-                   'diagnostic external actions explicitly listed as authorized below. Never print or read '
-                   'credentials. Do not invoke other AI tools, spawn agents, or use MCP bridges. '
+                   'quota/grant mutation, or service restart) are strictly forbidden. Only read-only or diagnostic '
+                   'external actions are eligible. ' + ACTION_CONTRACT +
+                   'Never print or read credentials. Do not invoke other AI tools, spawn agents, or use MCP bridges. '
                    'Honor AI_BRIDGE_PAUSE_FILE by stopping at a safe boundary; publish structured stages to '
                    'AI_BRIDGE_PROGRESS_FILE. Report run_kind: verify and docs_updated: local/ only; '
                    'keep all documentation updates untracked or ignored, with zero tracked writes. ' + RECEIPT_CONTRACT)
@@ -78,6 +87,8 @@ COMMON = {'prompt': prop('string', minLength=1, maxLength=131072),
           'effort': prop('string', enum=list(runner.EFFORTS)),
           'reasoning_effort': prop('string', enum=list(runner.EFFORTS))}
 PATH_PROP = prop('string', minLength=1, description='Existing absolute directory path')
+ACTION_LIST = prop('array', minItems=0, maxItems=len(jobs.LAND_ACTIONS),
+                   items=prop('string', enum=list(jobs.LAND_ACTIONS)))
 TASK = dict(COMMON, repo_path=PATH_PROP, base_ref=prop('string', default='HEAD'),
             resume_worktree=PATH_PROP,
             expected_digest=prop('string', pattern=r'^sha256:[a-f0-9]{64}$', minLength=71, maxLength=71),
@@ -165,12 +176,13 @@ for _engine in runner.ENGINES:
              _ask_props, ['prompt', 'cwd'], True),
         tool(_engine + '_review', f'Independent read-only review via {_engine}. Choose at most one of base/commit/uncommitted/since_snapshot.',
              _review_props, ['cwd'], True),
-        tool(_engine + '_review_start', f'Start detached read-only {_engine} review; poll task_status for the receipt.',
+        tool(_engine + '_review_start', f'Start detached read-only {_engine} review. ' + jobs.wait_hint(_engine),
              dict(_review_props, title=prop('string', minLength=1, maxLength=200),
                   timeout_sec=prop('number', exclusiveMinimum=0, maximum=1800, default=1200)), ['cwd'], True),
         tool(_engine + '_task', f'Run {_engine} synchronously in an owned isolated Git worktree. Never push or edit main workspace.',
              _task_props, ['prompt', 'repo_path']),
-        tool(_engine + '_task_start', f'Start detached {_engine} task; returns immediately. Poll status; use cancel to stop.',
+        tool(_engine + '_task_start', f'Start detached {_engine} task. Use {_engine}_task_cancel to stop. '
+             + jobs.wait_hint(_engine),
              _start_props, ['prompt', 'repo_path']),
         tool(_engine + '_task_status', 'Compact progress and final summary only; no intermediate logs.',
              {'job_id': prop('string', minLength=1, maxLength=64),
@@ -191,9 +203,10 @@ for _engine in runner.ENGINES:
                                                 items=prop('string', minLength=71, maxLength=71,
                                                            pattern=r'^sha256:[a-f0-9]{64}$'),
                                                 description='candidate_digest per candidate, same order; any byte change refuses landing'),
-                       'authorized_actions': prop('array', minItems=0, maxItems=len(jobs.LAND_ACTIONS),
-                                                  items=prop('string', enum=list(jobs.LAND_ACTIONS)),
-                                                  description='External actions the user explicitly authorized this turn (prompt-level contract, not OS-enforced)'),
+                       'authorized_actions': dict(ACTION_LIST, description='External actions explicitly authorized '
+                                                  'by the user this turn (prompt contract without OS enforcement).'),
+                       'required_actions': dict(ACTION_LIST, uniqueItems=True, description='Optional preflight list. Missing grants '
+                                                'block launch. Authenticated reads require remote-read and credentialed.'),
                        'title': prop('string', minLength=1, maxLength=200),
                        'timeout_sec': prop('number', exclusiveMinimum=0, maximum=jobs.LAND_MAX_TIMEOUT, default=3600)}
         TOOLS.append(tool(
@@ -202,7 +215,7 @@ for _engine in runner.ENGINES:
             'full user privileges (can run any command, push, or reach the network). Exposed only when the machine '
             'owner set AI_BRIDGE_ALLOW_FULL_ACCESS=1. Lands only digest-verified reviewed candidates. '
             'run_kind=verify requires zero candidates and approvals; detects HEAD or tracked-tree mutations. '
-            f'Poll with {_engine}_task_status; stop with {_engine}_task_cancel.',
+            f'Verify forbids remote writes. Stop with {_engine}_task_cancel. ' + jobs.wait_hint(_engine),
             _land_props, ['prompt', 'repo_path'], open_world=True))
 
 
@@ -295,6 +308,8 @@ def validate(spec, values):
                         raise runner.BridgeError('invalid element format for ' + key)
                     if 'enum' in item_rule and item not in item_rule['enum']:
                         raise runner.BridgeError('invalid element value for ' + key)
+            if rule.get('uniqueItems') and len(set(value)) != len(value):
+                raise runner.BridgeError('duplicate element for ' + key)
         if 'enum' in rule and value not in rule['enum']:
             raise runner.BridgeError('invalid value for ' + key)
         if kind == 'number':
@@ -604,7 +619,7 @@ class Server:
                                        'offered': params['protocolVersion'], 'negotiated': version}
             self.initialized = True
             self.reply(rid, {'protocolVersion': version, 'capabilities': {'tools': {'listChanged': False}},
-                             'serverInfo': {'name': 'ai-bridge-mcp', 'version': '1.9.1'},
+                             'serverInfo': {'name': 'ai-bridge-mcp', 'version': '1.10.0'},
                              'instructions': 'Local isolated multi-agent bridge. Never invoke recursively.'})
         elif method == 'server/discover':
             self.error(rid, -32601, 'method not found')

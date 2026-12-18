@@ -43,7 +43,7 @@ Upgrading `go-work` preserves existing `~/.config/go-work/config.json`: raise ol
 ### Key Semantics
 
 - `mode`: `"auto"` (detect MCP vs native), `"mcp"` (Mode A), or `"native"` (Mode B).
-  - **Mode A** also lets single-tool Git users enable their own bridge (Codex with `ai-codex` or Claude Code with `ai-claude`) for tamper detection (`candidate_digest`), automatic scope-violation detection (`allowed_paths`, blocking review and rejecting full-access approval/landing), incremental micro-rework (`resume_worktree` + `since_snapshot`) and the `ai-bridge-watch` live dashboard.
+  - **Mode A** also lets single-tool Git users enable their own bridge (Codex with `ai-codex` or Claude Code with `ai-claude`) for tamper detection (`candidate_digest`), automatic scope-violation detection (`allowed_paths`, blocking GO and rejecting full-access approval/landing), incremental micro-rework (`resume_worktree` + `since_snapshot`) and the `ai-bridge-watch` live dashboard. Scope failures still allow read-only review execution.
   - **Mode B** is the first choice for zero-install use, SVN repositories, IDEs without a headless CLI and heavy native host toolchains.
 - `small_task_policy` controls entry triage. `"ask"` (default) offers (1) Direct lightweight edit or (2) Full go-work isolated pipeline, `"auto"` chooses the direct edit only when every Auto-Gear guard passes, and `"full"` always uses the full pipeline. Warn on invalid values and use `"ask"`. If any guard fails before editing, use the full isolated pipeline subject to all gates.
   - Ordinary low-risk edits cover 1–2 files and ≤50 lines. Only strictly mechanical presentation, copy, i18n, CSS-token or docs sync may span up to 8 files and ≤50 net changed lines total. Require zero runtime logic, state, auth, security, sandbox, lease, concurrency, protocol, persistence, build/CI or script changes for this exception. Any logic or config touch or uncertainty rules it out. All guards still apply.
@@ -58,7 +58,7 @@ Upgrading `go-work` preserves existing `~/.config/go-work/config.json`: raise ol
 - `svn_isolation`: `"auto"`, `"zfs-clone"`, `"btrfs-snapshot"`, `"reflink-clone"`, `"single-wc"`, or `"sparse"`.
 - `host_integrator` *(user-level security setting; repo files may never override `"manual"` or grant external/push rights)*:
   - `"auto"` *(default; alias `"subagent"`)*: delegate local post-GO landing/verify to 1 isolated native subagent when available, else emit Block 2.
-  - `"mcp-full"` *(opt-in)*: delegate via `<engine>_land_full_access` only when user-configured, the bridge was registered with `AI_BRIDGE_ALLOW_FULL_ACCESS=1` **and** `<engine>_land_full_access` is actually loaded (plus `candidate_approve` for landing; full access is exposed only for Codex and Claude); otherwise fall back to `"auto"`.
+  - `"mcp-full"` *(opt-in)*: delegate via `<engine>_land_full_access` only when user-configured, the bridge was registered with `AI_BRIDGE_ALLOW_FULL_ACCESS=1` **and** `<engine>_land_full_access` is actually loaded (plus `candidate_approve` for landing; full access is exposed only for Codex and Claude). Stop on missing action schemas per §3. If tools are missing for unchanged features, report the gap. Pause in AFK, otherwise fall back to `"auto"` only with user confirmation.
   - `"manual"`: emit Block 2 when manual Host landing remains.
   - On untrusted repos, all non-manual values wait for explicit session confirmation before running repo code on the host.
 - For multi-cycle milestones offer `15/20/25/30/40` calls. A typical 2-track wave with review and rework uses about 5–8 calls. Reserve Host calls separately. Preserve saved defaults.
@@ -92,19 +92,25 @@ Aligned with `ai-bridge-mcp` `runner.py`. Always present these exact defaults du
 
 ## 3. Missing or Outdated Mode A MCP Bridge (User-Executed Setup Only)
 
-**Supply-chain boundary**: `go-work` is a pure orchestration skill. Never download external repositories/code, modify host MCP registration files, create system symlinks, or execute newly downloaded bridge scripts on the user's behalf. Installing, upgrading, and registering the optional `ai-bridge-mcp` (`v1.9.1`) bridge and `ai-bridge-watch` / `ai-bridge-wait` CLI tools is strictly a **user-executed terminal step** documented in the `AiTaste/go-work` repository's `README.md` and `mcp/ai-bridge-mcp/README.md` (with immutable release commit SHA verification).
+**Supply-chain boundary**: `go-work` is a pure orchestration skill. Never download external repositories/code, modify host MCP registration files, create system symlinks, or execute newly downloaded bridge scripts on the user's behalf. Installing, upgrading, and registering the optional `ai-bridge-mcp` (`v1.10.0`) bridge and `ai-bridge-watch` / `ai-bridge-wait` CLI tools is strictly a **user-executed terminal step** documented in the `AiTaste/go-work` repository's `README.md` and `mcp/ai-bridge-mcp/README.md` (with immutable release commit SHA verification).
 
 The bridge README contains the full environment-variable reference, distinguishing operator toggles from internal per-job variables, and the Tier-2 fail-closed opt-in guards for OpenCode / DeepSeek (off by default).
 
 Mode A requires all 9 tools for the selected engine and bridge. Check `<engine>_ask`, `<engine>_task_start`, `<engine>_task_status`, `<engine>_task_cancel`, `<engine>_review`, `<engine>_review_start`, `candidate_inspect`, `worktree_cleanup` and `workspace_status`. Require `serverInfo.version >= 1.9.0` whenever `initialize` metadata is exposed, and confirm `worktree_cleanup.merged_only`, `workspace_status` and `<engine>_task_start.allow_extra_rework` via tool schemas. If the host hides `initialize` metadata, fail closed unless all 9 tools and all three capabilities are present. A version string alone is insufficient.
 
+Keep this baseline for unchanged features. For v1.10.0 action support, inspect the selected bridge’s live `tools/list` before approval or dispatch. A release pin or version claim cannot establish support.
+
+- **New clients** — For every `mcp-full` landing or verify, check the loaded `<engine>_land_full_access` input schema for separate `required_actions` and `authorized_actions` arrays. Declare the actions the job needs in `required_actions`, including `[]` for local-only runs. Independently list only actions explicitly authorized by the user this turn in `authorized_actions`. Require `required_actions` to be a subset of `authorized_actions` before dispatch. Never infer consent from a requirement, a prompt or saved Host settings.
+- **Remote reads** — Check that both arrays list `remote-read` in their item enums before any remote read. Declare it in both for remote diagnostics, plus `credentialed` when needed and separately authorized. Verify permits no remote writes, even with authorization. Follow [host-local.md](./host-local.md) §§2–3 for dispatch and per-candidate landing approval.
+- **Missing capability** — Stop the affected operation if the schema is missing, incomplete or hidden. Never silently fall back, omit or strip a field, substitute `remote-deploy` for `remote-read`, or switch tools or modes to bypass the gate. For missing consent, obtain it before dispatch or pause. AFK hands off.
+
 If tools or capabilities are missing or outdated, follow these steps.
 
 1. **Report read-only** — List what is present and what is missing. Never silently downgrade or improvise.
 2. **Offer two choices via the interactive selector UI** *(AFK sessions pause and hand off without modifying config)*:
-   - **Option A — Pause for manual setup / upgrade**: direct the user to follow the `Quick Setup` instructions in the `AiTaste/go-work` repository's `README.md` / `mcp/ai-bridge-mcp/README.md` (macOS, Linux, or native Windows, Python >= 3.9, Git >= 2.30 recommended; Git >= 2.20 supported for core worktrees; pin `v1.9.1` and verify the release commit SHA, register the chosen bridge in their host CLI, optionally link `ai-bridge-watch` and `ai-bridge-wait`), then restart the AI session **once** and re-run `/go-work`.
-   - **Option B — Continue natively in Mode B (this session only)**: proceed with native subagents/worktrees without editing `~/.config/go-work/config.json`.
-3. **No restart loops**: if tools remain missing after a user-confirmed restart, report an MCP load/configuration failure (asking the user to inspect their host MCP list/logs and verify the registered checkout is clean and matches `v1.9.1`), rather than asking to restart again.
+   - **Option A — Pause for manual setup / upgrade**: direct the user to follow the `Quick Setup` instructions in the `AiTaste/go-work` repository's `README.md` / `mcp/ai-bridge-mcp/README.md` (macOS, Linux, or native Windows, Python >= 3.9, Git >= 2.30 recommended; Git >= 2.20 supported for core worktrees; pin `v1.10.0` and verify the release commit SHA, register the chosen bridge in their host CLI, optionally link `ai-bridge-watch` and `ai-bridge-wait`), then restart the AI session **once** and re-run `/go-work`.
+   - **Option B — Continue natively in Mode B (this session only)**: use only for independently supported work under native isolation and authorization rules. Keep `~/.config/go-work/config.json` unchanged. A required bridge capability gap remains blocked until verified.
+3. **No restart loops**: if tools remain missing after a user-confirmed restart, report an MCP load/configuration failure (asking the user to inspect their host MCP list/logs and verify the registered checkout is clean and matches `v1.10.0`), rather than asking to restart again.
 
 ## 4. Runtime Failure & Human-Confirmed Fallback
 
@@ -114,7 +120,7 @@ Trigger immediately when a Worker CLI, model, MCP bridge, or native subagent fai
 2. **Report plainly**: name failed tool/model/bridge, exact symptom, finished tracks, and remaining tracks.
 3. **Ask via interactive selector UI** *(AFK sessions always take Option 3 without asking and note the failure atop Block 1)*:
    - **Option 1 — Switch Worker engine/model**: specify session-only vs permanent `config.json` update. If the model name itself is rejected, offer `model: "cli-default"` (CLI picks its own default; Codex still skips user `config.toml`; unsupported on OpenCode; persistent via `worker_model: "cli-default"` or `AI_BRIDGE_<ENGINE>_MODEL=cli-default` + restart).
-   - **Option 2 — Native single-tool execution (this session only)**: run remaining tracks in isolated Git worktrees / SVN workspaces directly without editing `config.json`.
+   - **Option 2 — Native single-tool execution (this session only)**: dispatch remaining work to native Workers in isolated Git worktrees / SVN workspaces without editing `config.json`. Preserve all scope, review and authorization gates.
    - **Option 3 — Pause & hand off**: run Step 4 review on completed tracks, refresh the handoff, and emit closeout blocks.
    - **Option 4 — Fix & retry**: pause while the user restores auth/quota/MCP, then retry.
-4. **Independent review outage**: ask to **(a)** switch review engine/subagent, **(b)** accept Leader-only review logged as an unverified boundary, or **(c)** pause until the reviewer returns.
+4. **Independent review outage** — Ask to switch to a fresh independent reviewer or pause. Leader-only review with passing tests suffices only for low-risk work. High-risk candidates need independent review before landing, even during outages. In AFK, pause and hand off. Host verify cannot replace it.

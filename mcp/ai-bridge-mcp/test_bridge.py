@@ -558,7 +558,7 @@ class BridgeTests(unittest.TestCase):
         for version in ('2025-11-25', '2025-06-18'):
             s, sink = self.handshake(version=version)
             self.assertEqual(json.loads(sink.getvalue())['result']['protocolVersion'], version)
-            self.assertEqual(json.loads(sink.getvalue())['result']['serverInfo']['version'], '1.9.1')
+            self.assertEqual(json.loads(sink.getvalue())['result']['serverInfo']['version'], '1.10.0')
             self.assertTrue(s.ready)
 
     def test_version_fallback(self):
@@ -598,6 +598,63 @@ class BridgeTests(unittest.TestCase):
         sink.truncate()
         s.dispatch({'jsonrpc': '2.0', 'id': 2, 'method': 'tools/call', 'params': {'name': 'codex_ask', 'arguments': {}}})
         self.assertEqual(json.loads(sink.getvalue())['error']['code'], -32602)
+
+    def test_async_tools_and_launch_receipts_prefer_local_wait(self):
+        def check(text, engine, job_id=''):
+            self.assertIn('ai-bridge-wait --job-id ' + job_id, text)
+            self.assertIn(engine + '_task_status(wait_sec=0) once', text)
+            self.assertIn('wait_sec=90..120', text)
+            self.assertIn('unavailable', text)
+
+        for spec in server.TOOLS:
+            if spec['name'].endswith(('_task_start', '_review_start', '_land_full_access')):
+                with self.subTest(tool=spec['name']):
+                    check(spec['description'], spec['name'].split('_')[0])
+        repo, _ = self.repo()
+        record = dict(repo_path=str(repo), worktree_path=str(self.root / 'worker'), branch_name='task', base_sha='a' * 40)
+        with mock.patch.dict(os.environ, {'AI_BRIDGE_ALLOW_FULL_ACCESS': '1'}), \
+             mock.patch.object(worktree, 'create', return_value=record), \
+             mock.patch.object(jobs, '_launch_worker'):
+            for name, args in (
+                    ('codex_task_start', dict(prompt='task', repo_path=str(repo))),
+                    ('codex_review_start', dict(cwd=str(repo))),
+                    ('claude_land_full_access', dict(prompt='verify', repo_path=str(repo), run_kind='verify'))):
+                with self.subTest(name=name):
+                    row = server.execute(name, args)
+                    self.assertTrue(row['ok'])
+                    check(row['wait_hint'], name.split('_')[0], row['job_id'])
+
+    def test_missing_authorization_is_structured_mcp_tool_error(self):
+        args = dict(prompt='verify', repo_path=str(self.root), run_kind='verify',
+                    required_actions=['remote-read', 'credentialed'], authorized_actions=['credentialed'])
+        with mock.patch.dict(os.environ, {'AI_BRIDGE_ALLOW_FULL_ACCESS': '1'}), \
+             mock.patch.object(jobs, '_launch_worker') as launch:
+            bridge, sink = self.handshake('codex')
+            bridge.dispatch(dict(jsonrpc='2.0', id=2, method='tools/call',
+                                 params=dict(name='codex_land_full_access', arguments=args)))
+            for thread in bridge.threads:
+                thread.join(timeout=5)
+                self.assertFalse(thread.is_alive())
+            launch.assert_not_called()
+        reply = json.loads(sink.getvalue().splitlines()[-1])
+        self.assertEqual(reply['id'], 2)
+        self.assertTrue(reply['result']['isError'])
+        payload = json.loads(reply['result']['content'][0]['text'])
+        self.assertIs(payload['ok'], False)
+        self.assertIs(payload['job_started'], False)
+        self.assertEqual(payload['error_code'], 'missing_authorization')
+        self.assertEqual(payload['missing_actions'], ['remote-read'])
+
+    def test_land_prompt_uses_native_git_identity_without_internal_digests(self):
+        candidate = dict(branch_name='candidate-branch', worktree_path='/fixture/candidate',
+                         base_sha='a' * 40, head_sha='b' * 40, candidate_digest='sha256:' + '1' * 64,
+                         content_digest='sha256:' + '2' * 64)
+        prompt = jobs._land_prompt(server.LAND_CONTRACT, 'land', [candidate], [], '/fixture', 'main')
+        for key in ('branch_name', 'worktree_path', 'base_sha', 'head_sha'):
+            self.assertIn(candidate[key], prompt)
+        self.assertNotIn('sha256:', prompt)
+        self.assertIn('native Git', prompt)
+        self.assertIn('Do not recreate', prompt)
 
     def test_full_access_land_tool_hidden_unless_operator_opt_in(self):
         names = [t['name'] for t in server.tools_for('all')]
@@ -795,11 +852,26 @@ class BridgeTests(unittest.TestCase):
         with mock.patch.dict(os.environ, {'AI_BRIDGE_ALLOW_FULL_ACCESS': '1'}), \
              mock.patch.object(jobs, '_launch_worker') as launch:
             self._approve(repo, rec, digest)
+            approval = jobs._approval_path(rec['worktree_path'])
+            original = approval.read_bytes()
+            denied = server.execute('codex_land_full_access', dict(base, required_actions=['remote-read']))
+            self.assertEqual(denied['missing_actions'], ['remote-read'])
+            self.assertEqual(approval.read_bytes(), original)
+            launch.assert_not_called()
             with mock.patch.object(jobs, '_verify_land_candidates', side_effect=racing_verify):
-                server.execute('codex_land_full_access', base)
+                started = server.execute('codex_land_full_access', dict(
+                    base, required_actions=['remote-read'], authorized_actions=['remote-read']))
             self.assertIn('leased', seen['error'])
             self.assertTrue(Path(rec['worktree_path']).exists())
             self.assertEqual(launch.call_count, 1)
+            self.assertEqual(json.loads(approval.read_bytes())['consumed_by'], started['job_id'])
+            self.assertIn('ai-bridge-wait --job-id ' + started['job_id'], started['wait_hint'])
+            payload = launch.call_args.args[2]
+            self.assertEqual(payload['candidates'], started['candidates'])
+            self.assertIn('Declared required_actions: ["remote-read"]', payload['prompt'])
+            self.assertEqual(started['candidates'][0]['candidate_digest'], digest)
+            for key in ('candidate_digest', 'content_digest'):
+                self.assertNotIn(started['candidates'][0][key], payload['prompt'])
             # Conversely, a cleanup already holding the lease makes landing refuse before launch.
             self._approve(repo, rec, digest)
             stream = worktree._try_exclusive_lease(Path(rec['worktree_path']).resolve())
@@ -4200,7 +4272,10 @@ server.Server('codex',server.Transport(sys.stdin.buffer,sys.stdout.buffer)).serv
         self.assertIn('landing_status, acceptance_verdict, block_cause', prompt_text)
         self.assertIn('remote_failed', prompt_text)
         self.assertNotIn('native_verification', prompt_text)
-        self.assertIn(digest, prompt_text)
+        self.assertNotIn(digest, prompt_text)
+        self.assertNotIn(started['candidates'][0]['content_digest'], prompt_text)
+        self.assertIn(started['candidates'][0]['head_sha'], prompt_text)
+        self.assertIn('ai-bridge-wait --job-id ' + started['job_id'], started['wait_hint'])
         self.assertIn('Authorized external actions: push', prompt_text)
         logs = list((runner.STATE / 'logs').glob('*-full-access-land*.json'))
         self.assertGreaterEqual(len(logs), 2)

@@ -288,6 +288,104 @@ class WorkspaceStatusTests(_Fixture):
             jobs.atomic(rp, dict(ok=False, terminal_status='failed', **locator))
             check()
 
+    def test_inspect_classifies_blockers_without_leaking_private_metadata(self):
+        repo, _, path, _ = self.external_candidate()
+        jp = jobs.job_path(self.jid)
+        rp = jp.with_suffix('.result.json')
+        self.receipt(repo_path=str(repo), worktree_path=path, status='done', title='secret')
+        args = dict(repo_path=str(repo), worktree_path=path)
+
+        def blocked(*causes):
+            with self.unchanged_state(), self.assertRaises(runner.BridgeError) as caught:
+                server.execute('candidate_inspect', args)
+            self.assertEqual(str(caught.exception),
+                             'corrupt or unreadable job state; manual reconciliation required (' +
+                             ', '.join(sorted(causes)) + ')')
+
+        blocked('missing_result')
+        rp.write_text('secret')
+        blocked('unreadable_result')
+        jobs.atomic(rp, dict(ok=False, terminal_status='failed'))
+        blocked('invalid_pair')
+        self.receipt(repo_path=str(repo), worktree_path='secret', status='done')
+        blocked('invalid_paths')
+        jobs.atomic(jobs.job_path('b' * 32), dict(job_id='b' * 32, status='secret',
+                                                repo_path=str(repo), worktree_path=path))
+        jobs.record_recent('c' * 32)
+        blocked('invalid_paths', 'invalid_metadata', 'recent_orphan')
+        jp.write_text('secret')
+        blocked('unreadable_job', 'invalid_metadata', 'recent_orphan')
+
+    def test_inspect_terminal_sibling_isolated_from_result_damage_only(self):
+        repo, _ = self.repo()
+        path = worktree.create(str(repo))['worktree_path']
+        self.assertIn(repo, Path(path).parents)
+        sibling = str(Path(path).with_name('old-sibling'))
+        args = dict(repo_path=str(repo), worktree_path=path)
+        jp = jobs.job_path(self.jid)
+        rp = jp.with_suffix('.result.json')
+        task = dict(job_id=self.jid, status='done', repo_path=str(repo), worktree_path=sibling)
+        review = dict(task, mode='review', cwd=sibling, worktree_path='')
+        jobs.atomic(jp, task)
+        for missing in (True, False):
+            if not missing:
+                rp.write_text('unreadable')
+            with self.subTest(missing=missing), self.unchanged_state():
+                self.assertTrue(server.execute('candidate_inspect', args)['ok'])
+                self.assertEqual(self.status(repo)['state'], 'unknown')
+        jobs.atomic(rp, dict(ok=False, terminal_status='failed'))
+
+        for row in (task, review, dict(task, mode='task', owned_worktrees=[sibling])):
+            jobs.atomic(jp, row)
+            with self.subTest(row=row), self.unchanged_state():
+                self.assertTrue(server.execute('candidate_inspect', args)['ok'])
+                self.assertEqual(self.status(repo)['state'], 'unknown')
+                with self.assertRaises(runner.BridgeError):
+                    jobs._readonly_active_job_for_worktree(path, repo_path=str(repo))
+
+        for edits in (dict(mode='verify'), dict(mode='land'), dict(mode='unknown'),
+                      dict(full_access=True), dict(status='running'), dict(status='unsettled'),
+                      dict(launch_pending=True), dict(ok=False), dict(unsettled=True),
+                      dict(worktree_path=path), dict(owned_worktree=str(Path(path).parent)),
+                      dict(owned_worktrees=[path]), dict(candidates=[dict(worktree_path=path)]),
+                      dict(cwd=path), dict(cwd='relative'), dict(repo_path=str(repo.parent))):
+            jobs.atomic(jp, dict(task, **edits))
+            with self.subTest(edits=edits), self.unchanged_state(), self.assertRaises(runner.BridgeError):
+                server.execute('candidate_inspect', args)
+
+    def test_inspect_terminal_landing_requires_disjoint_explicit_targets(self):
+        repo, _ = self.repo()
+        path = worktree.create(str(repo))['worktree_path']
+        sibling = str(Path(path).with_name('prior-candidate'))
+        args = dict(repo_path=str(repo), worktree_path=path)
+        jp = jobs.job_path(self.jid)
+        rp = jp.with_suffix('.result.json')
+        land = dict(job_id=self.jid, status='done', mode='land', worktree_path=str(repo),
+                    repo_path=str(repo), candidates=[dict(worktree_path=sibling)])
+        jobs.atomic(rp, dict(summary='legacy'))
+        for row in (land, dict(land, full_access=True, run_kind='landing', owned_worktrees=[sibling])):
+            jobs.atomic(jp, row)
+            with self.subTest(row=row), self.unchanged_state():
+                self.assertTrue(server.execute('candidate_inspect', args)['ok'])
+                self.assertEqual(self.status(repo)['state'], 'unknown')
+                with self.assertRaises(runner.BridgeError):
+                    jobs._readonly_active_job_for_worktree(path, repo_path=str(repo))
+
+        for edits in (dict(mode='verify'), dict(run_kind='verify'), dict(candidates=[]),
+                      dict(candidates=[{}]), dict(candidates=[dict(worktree_path='relative')]),
+                      dict(candidates=[dict(worktree_path=sibling), dict(worktree_path=path)]),
+                      dict(worktree_path=sibling), dict(cwd=path), dict(owned_worktrees=[str(repo)]),
+                      dict(owned_worktree=str(Path(path) / 'sub')), dict(manifest_release_pending=True)):
+            jobs.atomic(jp, dict(land, **edits))
+            with self.subTest(edits=edits), self.unchanged_state(), self.assertRaises(runner.BridgeError):
+                server.execute('candidate_inspect', args)
+        jobs.atomic(jp, land)
+        for result in (dict(launch_pending=True), dict(unsettled=True), dict(terminal_status='running'),
+                       dict(cwd=path), dict(worktree_path='relative'), dict(owned_worktrees=[str(repo)])):
+            jobs.atomic(rp, result)
+            with self.subTest(result=result), self.unchanged_state(), self.assertRaises(runner.BridgeError):
+                server.execute('candidate_inspect', args)
+
     def test_failed_and_cancelled_jobs_can_settle_without_a_result(self):
         repo, _ = self.repo()
         for status, extra in (('failed', dict(reconciled_crash=True)),
@@ -657,7 +755,7 @@ class WorkspaceStatusTests(_Fixture):
                 if framing == 'ndjson':
                     self.assertNotIn(b'\r', proc.stdout)
                 response = server.Transport(io.BytesIO(proc.stdout), io.BytesIO())
-                self.assertEqual(response.read()['result']['serverInfo']['version'], '1.9.1')
+                self.assertEqual(response.read()['result']['serverInfo']['version'], '1.10.0')
                 self.assertIn('workspace_status', [t['name'] for t in response.read()['result']['tools']])
                 reply = response.read()
                 self.assertEqual(reply['id'], '检查')
@@ -687,7 +785,7 @@ class WorkspaceStatusTests(_Fixture):
         bridge.call(2, 'workspace_status', {'repo_path': str(repo)}, threading.Event())
         self.assertFalse(runner.STATE.exists())
         replies = [json.loads(line) for line in sink.getvalue().decode().splitlines()]
-        self.assertEqual(replies[0]['result']['serverInfo']['version'], '1.9.1')
+        self.assertEqual(replies[0]['result']['serverInfo']['version'], '1.10.0')
         payload = json.loads(replies[1]['result']['content'][0]['text'])
         self.assertEqual(payload['state'], 'idle')
 
@@ -1117,6 +1215,17 @@ class StageVerifyTests(_Fixture):
                     self.assertEqual(forwarded[key], env[key])
         with mock.patch.dict(os.environ, {'AI_BRIDGE_PROGRESS_FILE': '/wrong', 'AI_BRIDGE_PAUSE_FILE': '/wrong'}):
             self.assertEqual(jobs.worker_env('codex', self.jid)['AI_BRIDGE_PAUSE_FILE'], str(jobs.pause_path(self.jid)))
+
+    def test_operator_resource_settings_stop_at_worker(self):
+        settings = {'AI_BRIDGE_NICE': '5', 'AI_BRIDGE_BUILD_JOBS': '3'}
+        self.assertTrue(settings.keys().isdisjoint(jobs.worker_env('codex', self.jid)))
+        for full_access in ('0', '1'):
+            with mock.patch.dict(os.environ, settings, AI_BRIDGE_ALLOW_FULL_ACCESS=full_access):
+                worker = jobs.worker_env('codex', self.jid)
+            self.assertEqual({k: worker.get(k) for k in settings}, settings)
+            with mock.patch.dict(os.environ, worker, clear=True):
+                cli = runner.minimal_env(1, engine='codex', extra=runner.full_access_env_extra())
+                self.assertTrue(settings.keys().isdisjoint(cli))
 
     def test_finish_persists_final_stage_and_cleans_flags(self):
         self.receipt()
@@ -1753,13 +1862,92 @@ class StageVerifyTests(_Fixture):
         self.assertTrue(receipt['verify_mutation_detected'])
         self.assertFalse(receipt['ok'])
 
+    def test_action_lists_are_optional_and_validated_at_both_boundaries(self):
+        args = dict(prompt='verify', repo_path=str(self.root), run_kind='verify')
+        actions = {'push', 'remote-deploy', 'load-test', 'physical-device', 'credentialed', 'remote-read'}
+        for engine in runner.FULL_ACCESS_ENGINES:
+            spec = next(t for t in server.TOOLS if t['name'] == engine + '_land_full_access')
+            for key in ('authorized_actions', 'required_actions'):
+                rule = spec['inputSchema']['properties'][key]
+                self.assertEqual(set(rule['items']['enum']), actions)
+                self.assertEqual(rule.get('uniqueItems', False), key == 'required_actions')
+                server.validate(spec, dict(args, **{key: sorted(actions)}))
+                invalid_lists = [None, False, '', {}, 'remote-read', ['other'], [None], [[]],
+                                 ['remote-read'] * (len(actions) + 1)]
+                if key == 'required_actions':
+                    invalid_lists.append(['remote-read'] * 2)
+                for bad in invalid_lists:
+                    invalid = dict(args, **{key: bad})
+                    with self.subTest(key=key, bad=bad), self.assertRaises(runner.BridgeError):
+                        server.validate(spec, invalid)
+                    with self.subTest(key=key, direct=bad), mock.patch.object(worktree, 'repository') as repo:
+                        with self.assertRaises(runner.BridgeError):
+                            jobs.start_land(engine, invalid, server.VERIFY_CONTRACT)
+                        repo.assert_not_called()
+
+    def test_legacy_grants_normalized_without_inventing_requirements(self):
+        repo, _ = self.repo()
+        args = dict(prompt='verify', repo_path=str(repo), run_kind='verify',
+                    authorized_actions=['load-test', 'credentialed', 'load-test'])
+        with mock.patch.object(jobs, '_launch_worker') as launch:
+            row = server.execute('codex_land_full_access', args)
+            self.assertEqual(row['authorized_actions'], ['credentialed', 'load-test'])
+            prompt = launch.call_args.args[2]['prompt']
+            self.assertIn('Declared required_actions: not supplied', prompt)
+            self.assertIn('Authorized external actions: credentialed, load-test\n', prompt)
+            server.execute('codex_land_full_access', dict(args, required_actions=[], authorized_actions=[]))
+            prompt = launch.call_args.args[2]['prompt']
+            self.assertIn('Declared required_actions: []', prompt)
+            self.assertIn('Authorized external actions: none', prompt)
+
+    def test_missing_authorization_precedes_candidate_access_and_job_creation(self):
+        args = dict(prompt='private request', repo_path=str(self.root), candidate_worktrees=['/private/candidate'],
+                    expected_digests=['sha256:' + '1' * 64], required_actions=['remote-read', 'push', 'credentialed'],
+                    authorized_actions=['push'])
+        with mock.patch.object(worktree, 'repository') as repo, mock.patch.object(jobs, '_lease_candidates') as lease, \
+             mock.patch.object(jobs, '_approval_path') as approval, mock.patch.object(jobs, '_launch_worker') as launch:
+            row = server.execute('codex_land_full_access', args)
+            self.assertIs(row['ok'], False)
+            self.assertIs(row['job_started'], False)
+            self.assertEqual(row['error_code'], 'missing_authorization')
+            self.assertEqual(row['missing_actions'], ['credentialed', 'remote-read'])
+            self.assertTrue(row['error'])
+            for private in (args['prompt'], args['repo_path'], args['candidate_worktrees'][0], args['expected_digests'][0]):
+                self.assertNotIn(private, json.dumps(row))
+            for probe in (repo, lease, approval, launch):
+                probe.assert_not_called()
+        self.assertFalse(runner.STATE.exists())
+
+    def test_verify_remote_read_and_credentialed_are_independent(self):
+        repo, _ = self.repo()
+        args = dict(prompt='verify', repo_path=str(repo), run_kind='verify')
+        both = ['credentialed', 'remote-read']
+        with mock.patch.object(jobs, '_launch_worker') as launch:
+            for i, action in enumerate(both):
+                row = server.execute('claude_land_full_access', dict(args, required_actions=both,
+                                                                    authorized_actions=[action]))
+                self.assertEqual(row['missing_actions'], [both[1 - i]])
+                self.assertIs(row['job_started'], False)
+            launch.assert_not_called()
+            for granted in ([], ['remote-read'], ['credentialed'], both):
+                row = server.execute('claude_land_full_access', dict(args, required_actions=granted,
+                                                                    authorized_actions=granted))
+                self.assertTrue(row['ok'])
+                self.assertEqual(row['authorized_actions'], granted)
+            self.assertIn('Authorized external actions: credentialed, remote-read', launch.call_args.args[2]['prompt'])
+        for contract in (server.LAND_CONTRACT, server.VERIFY_CONTRACT):
+            for clause in ('authorized_actions', 'required_actions', 'remote-read', 'credentialed',
+                           'Before expensive work', 'missing_authorization'):
+                self.assertIn(clause, contract)
+
     def test_verify_forbids_remote_write_actions_and_aligns_contract(self):
         repo, _ = self.repo()
         for bad in (['push'], ['remote-deploy'], ['credentialed', 'remote-deploy']):
             with self.subTest(actions=bad), mock.patch.object(jobs, '_launch_worker') as launch:
-                with self.assertRaisesRegex(runner.BridgeError, 'verify forbids remote write actions'):
-                    server.execute('codex_land_full_access', dict(
-                        prompt='verify', repo_path=str(repo), run_kind='verify', authorized_actions=bad))
+                for key in ('authorized_actions', 'required_actions'):
+                    with self.assertRaisesRegex(runner.BridgeError, 'verify forbids remote write actions'):
+                        server.execute('codex_land_full_access', dict(
+                            prompt='verify', repo_path=str(repo), run_kind='verify', **{key: bad}))
                 launch.assert_not_called()
         with mock.patch.object(jobs, '_launch_worker') as launch:
             row = server.execute('codex_land_full_access', dict(
