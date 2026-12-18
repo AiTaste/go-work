@@ -745,6 +745,18 @@ def _settle_launch_failure(job_id, proc, worker_ident=''):
                 worker_ident = current.get('worker_identity')
             current = dict(current, worker_pid=proc.pid, worker_identity=worker_ident)
         _settle_windows_worker(current)
+    elif proc is not None and worker_ident and proc.poll() is None:
+        # Serialize with _set_launch_pending so no new child can enter registration.
+        # During registration, group TERM would also kill the worker's ps probe,
+        # leaving the independent child without a verifiable owner on escalation.
+        try:
+            current = update(job_id, cancel_requested=True, launch_failed=True)
+            if current.get('launch_pending') or (current.get('cli_pid') and not current.get('cli_identity')):
+                proc.terminate()  # Only the direct supervisor. It owns the child Popen.
+                # Outside the lock: identity probe (2s) + child TERM/KILL (3s + 2s).
+                proc.wait(timeout=7)
+        except (OSError, runner.BridgeError, subprocess.TimeoutExpired):
+            pass  # Still settle the whole group below, including exited leaders.
     if proc is not None:
         try:
             if not pc.IS_WINDOWS:
@@ -3562,7 +3574,7 @@ def _finish(job_id, result, terminal, stop):
     with locked(job_id):
         current = load(job_id)
         if terminal != 'unsettled' and (current.get('cancel_requested') or stop.is_set()):
-            terminal = 'cancelled'
+            terminal = 'failed' if current.get('launch_failed') else 'cancelled'
         if terminal == 'unsettled' and result.get('unsettled_pgid') and not current.get('cli_pid'):
             current['cli_pid'] = result['unsettled_pgid']
         if terminal != 'done':

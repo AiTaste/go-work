@@ -4018,12 +4018,31 @@ server.Server('codex',server.Transport(sys.stdin.buffer,sys.stdout.buffer)).serv
         fake_codex = self.root / 'fake-codex-prep'
         fake_codex.write_text('#!/bin/sh\nexit 0\n')
         fake_codex.chmod(0o755)
+        # Hold the worker's real identity probe open across the launch failure.
+        # A group-wide TERM here interrupts ps before the worker can publish ownership.
+        probing = self.root / 'probing-prep'
+        slow_ps = fake_git_dir / 'ps'
+        slow_ps.write_text(
+            '#!/bin/sh\n'
+            'if [ -n "$AI_BRIDGE_JOB_ID" ] && [ "$1" = "-p" ] && '
+            '[ "$4" = "stat=,uid=,pgid=,lstart=" ]; then\n'
+            "  trap 'sleep 0.15; exit 143' TERM\n"
+            f'  echo "$2" > "{probing}"\n'
+            '  sleep 0.5\n'
+            'fi\n'
+            f'exec "{shutil.which("ps")}" "$@"\n'
+        )
+        slow_ps.chmod(0o755)
         cap_prep = {}
         def fail_during_prep(job_id):
             cap_prep['job_id'] = job_id
             deadline_p = time.monotonic() + 10
             while time.monotonic() < deadline_p:
-                if prep_pidfile.exists() and jobs.load(job_id).get('cli_pid'):
+                data = jobs.load(job_id)
+                if (prep_pidfile.exists() and probing.exists() and data.get('cli_pid')
+                        and probing.read_text().strip() == str(data['cli_pid']) and not data.get('cli_identity')):
+                    cap_prep['during_probe'] = True
+                    cap_prep['identity'] = jobs.identity(data['cli_pid'])
                     break
                 time.sleep(0.05)
             self.assertTrue(prep_pidfile.exists(), 'prep git reset did not start')
@@ -4035,10 +4054,19 @@ server.Server('codex',server.Transport(sys.stdin.buffer,sys.stdout.buffer)).serv
                 jobs.start('codex', {'prompt': 'prep-fail', 'repo_path': str(repo),
                                      'keep_worktree': True, 'timeout_sec': 30}, 'CONTRACT')
         prep_pid = int(prep_pidfile.read_text().strip())
+        def cleanup_prep():
+            if cap_prep.get('identity') and jobs.identity(prep_pid) == cap_prep['identity']:
+                with contextlib.suppress(ProcessLookupError):
+                    os.killpg(prep_pid, jobs.signal.SIGKILL)
+        self.addCleanup(cleanup_prep)
+        self.assertTrue(cap_prep.get('during_probe'))
         self.assert_stopped(prep_pid)
         prep_data = jobs.load(cap_prep['job_id'])
         self.assertEqual(prep_data['cli_pid'], prep_pid)
+        self.assertTrue(prep_data.get('cli_identity'))
         self.assertEqual(prep_data['status'], 'failed')
+        result = json.loads(jobs.job_path(cap_prep['job_id']).with_suffix('.result.json').read_text())
+        self.assertTrue(jobs._receipt_pair_valid(prep_data, result))
         worktree.cleanup(str(repo), prep_data['worktree_path'], prep_data['branch_name'])
 
     def test_launch_empty_identity_persists_worker_pid_and_reconcile_keeps_unsettled(self):
