@@ -1,0 +1,91 @@
+# Changelog
+
+All notable changes to `go-work` (`skills/go-work/` and `mcp/ai-bridge-mcp/`) are documented here.
+
+---
+
+## v1.10.0 — 2026-12-18
+
+### Workflow & Governance
+- **Schema-First & real integration**: Agree on exact fields, nesting, errors, defaults, and examples before splitting parallel producer/consumer tracks. Connect the actual producer output to the real consumer and inspect the rendered result; mock only unaffected external dependencies.
+- **Fresh end-to-end evidence**: Replay raw normal and failing samples through the full chain whenever algorithms, preprocessing, policies, filters, or gates change. Verify migrated settings in every affected child process, inspect the shipped artifact on target, and exercise new UI flows. Missing required coverage caps `acceptance_verdict` at `partial`.
+- **Batched compatible fixes**: Combine already-known same-goal hotfixes and fixture sync into one owned isolated slice while preserving the highest applicable review requirement, single-use per-candidate approval for full-access landing, and independent review for high-risk changes before merge.
+- **Risk-triggered L2 integration checks**: Run L2 cross-module smoke (≤5 min) immediately on risk triggers (shared contracts, policy/filter/config/process changes, core algorithms, or first cross-track integration), overriding the routine L2 cadence.
+- **Grouped Mode B `native_idle` checks**: Reorganized the eight Mode B `native_idle` checks (N1–N8) into three scannable stages (`N1–N2`, `N3–N7`, `N8`).
+
+### `ai-bridge-mcp` Bridge & Platform
+- **Structured action preflight (`required_actions` & `remote-read`)**: `<engine>_land_full_access` adds optional `required_actions` (separate from `authorized_actions`) and the `remote-read` action enum. Authenticated remote reads require both `remote-read` and `credentialed` in both arrays. Missing grants fail closed before job launch or approval consumption (`error_code="missing_authorization"`). Verify runs forbid `push` and `remote-deploy` in either list.
+- **Async `wait_hint` & optional resource throttling**: Successful async starts (`*_task_start`, `*_review_start`, `*_land_full_access`) return `wait_hint` pointing to `ai-bridge-wait`. Operators can opt into `AI_BRIDGE_NICE` (`0..19`) and `AI_BRIDGE_BUILD_JOBS` (`1..1024`) to reduce CPU/build contention; invalid values fail closed before dispatch.
+- **Same-repo sibling isolation for `candidate_inspect`**: Read-only `candidate_inspect` skips missing, unreadable, or inconsistent results from settled sibling jobs in the same repository when valid metadata proves disjoint worktree/candidate paths, while keeping `workspace_status`, approval, and cleanup strictly fail-closed.
+- **POSIX launch failure cleanup**: Preserve child registration during POSIX launch-failure teardown so an active `launch_pending` / `cli_pid` window does not strand an unverified process group.
+- **CI focus**: Second test pass with synthetic `AI_BRIDGE_PROGRESS_FILE` / `AI_BRIDGE_PAUSE_FILE` focuses on heartbeat, pause, graceful cancellation, environment, and read-only wait suites across Linux, macOS (`macos-15-intel`), and Windows.
+
+---
+
+## v1.9.1 — 2026-12-16
+
+- **Flagship ~12 KB SSOT `SKILL.md` kernel**: Distilled [skills/go-work/SKILL.md](skills/go-work/SKILL.md) into a compact ~12 KB kernel while routing detailed rules to the 7 modular reference guides under `skills/go-work/references/`.
+- **Restored GO acceptance & warm-cache self-audit guards**: Reinforced full-surface GO criteria, Worker self-audit fix-now guidance, and regression contract tests.
+
+---
+
+## v1.9.0 — 2026-12-16
+
+- **4 Core Ledgers + Optional Tier-R Hosts**: Simplified project memory to four core ledgers (`AGENTS.md`, ignored local handoff, `local/<phase>-criteria.json`, and one repo-wide Regression Matrix in `docs/REGRESSION-MATRIX.md` or `local/regression-matrix.md`) plus optional Tier-R Hosts (`local/<phase>-hosts.md` / legacy `local/<phase>.md`) with explicit separation from `mcp-full` `authorized_actions`.
+- **Routine L2 cadence & fresh-session guidance**: Large repos may schedule routine L2 cross-module smoke (≤5 min) every 2–3 landing cycles; after 3–4 landing cycles or growing context pressure, prefer a fresh session handoff before forced compaction.
+- **Mechanical presentation Auto-Gear**: Ordinary low-risk edits remain bounded to 1–2 files and ≤50 lines; strictly mechanical presentation, copy, i18n, CSS-token, or docs sync may span up to 8 files and ≤50 net changed lines with zero logic or configuration changes while keeping all trust, ownership, idle, and landing-lock checks in force.
+- **Open milestone handling**: When a new goal arrives in the same chat before human sign-off on an unarchived milestone, offer to either sign off & archive now or keep the milestone open under a separate topic.
+- **Regression Matrix `perf:` baselines**: Added quantitative `perf:` entries with units, baseline → target, and test conditions; verification leaves the matrix unchanged and queues updates in the handoff.
+- **Python verification bytecode isolation**: `run_kind=verify` defaults `PYTHONDONTWRITEBYTECODE=1` in the child environment to prevent `.pyc`/`__pycache__` drift.
+- **Windows hardening**: Unbind ignored NTFS junctions before native worktree removal; classify rejected `.cmd`/`.bat` arguments, invalid executable paths, and invalid `COMSPEC` with secret-free diagnostics.
+
+---
+
+## v1.8.0 — 2026-12-15
+
+- **Mode B native Auto-Gear (`native_idle`)**: Added N1–N8 public Git checks bound to `<main-repo-root>` (pre-lock and under landing lock) plus explicit exclusive-use confirmation for small direct edits in native Git checkouts without reading private MCP state.
+- **Step 2 conditional Design Brief**: Freeze risky cross-module contracts, protocols, persistence semantics, and invariants inline in the active handoff and Worker briefs before dispatch.
+- **Step 4.5b requirements-first verification**: Added blind requirements-first verification for critical UI and user flows using a stripped `{id, criterion}` view and the existing 16-field receipt.
+
+---
+
+## v1.7.5 — 2026-12-15
+
+- **Windows Codex read-only sandbox**: Passed `-c windows.sandbox="unelevated"` on all non-`full_access` Windows Codex runs (`read-only` and `workspace-write`) so `--ignore-user-config` never silently blocks read-only commands while OS write restrictions remain enforced.
+- **Operator external `AI_BRIDGE_WORKTREE_ROOT`**: Added support for a validated, user-private external worktree root outside `%LOCALAPPDATA%`/`%TEMP%`, rejecting shared, sticky, world-writable, symlinked, or repository-overlapping roots before hardening permissions.
+
+---
+
+## v1.7.4 — 2026-12-15
+
+- **Native Windows support (no WSL2)**: Ported `ai-bridge-mcp` (`platform_compat.py`, `runner.py`, `worktree.py`, `jobs.py`, `server.py`, `wait.py`, `watch.py`) to native Windows using Python 3.9+ standard library and Win32 `ctypes` (`LockFileEx`, Job Objects with `JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE`, `GetProcessTimes`, Toolhelp32, handle-pinned reads rejecting NTFS junctions/reparse points, BatBadBut-safe `.cmd`/`.bat` launcher, PowerShell SHA-pinned install/upgrade with `.cmd` shims, and 3-OS CI matrix).
+
+---
+
+## v1.7.1 – v1.7.3 — 2026-12-14
+
+- **Cohesive 20–30m slices & 60m default timeout**: Aligned default `worker_timeout_sec`, `*_task_start` `timeout_sec`, `*_land_full_access`, and `ai-bridge-wait` `--timeout-sec` at `3600s` (max `7200s`) with warm-cache Worker self-audit and atomic pre-launch resume snapshot rollback using per-attempt snapshot nonces.
+- **Rework cap guardrail & review convergence**: Exposed `resume_count` across `candidate_inspect`, `*_task_start`, `*_task_status`, and `*_task`; attached `rework_cap_warning` on the 2nd rework (reserved for unresolved security/data-loss P0); blocked 3rd+ reworks fail-closed unless `allow_extra_rework=true` with printable non-empty `extra_rework_reason`; codified Leader triage, `Review 2-Strike`, and delta review convergence.
+
+---
+
+## v1.7.0 — 2026-12-13
+
+- **`/go-work regress`**: Added on-demand scenario-level regression matrix execution without business code edits.
+- **Mixed-version compatibility gate**: Required independent review of both new client → older live server and older client → new server degradation for protocol, wire field, or persisted schema changes.
+- **Fast landing & streamlined closeout**: Added Tier-L fast landing for docs/`AGENTS.md`/`devtools/`-only changes, concurrent read-only reviews on idle worktrees, and silent omission of unnecessary Block 2 / Block 3 closeout prompts (including in-session sign-off without opening a new chat).
+
+---
+
+## v1.5.0 – v1.6.0 — 2026-12-11 – 2026-12-13
+
+- **Incremental micro-rework & async review**: Added `resume_worktree`, `since_snapshot`, `*_review_start`, `workspace_status`, `worktree_cleanup(merged_only=True)`, and narrowed `resume_allowed_paths` history replay.
+- **Zero-token wait & interactive dashboard**: Added strictly read-only `ai-bridge-wait` and upgraded `ai-bridge-watch` with interactive `top`-style controls, `--read-only` mode, structured stage heartbeats (`AI_BRIDGE_PROGRESS_FILE`), `command_category`, and cooperative `graceful` cancel (`AI_BRIDGE_PAUSE_FILE`).
+- **Host verify-only & consistency test suite**: Added `run_kind=verify` with `tracked_tree_snapshot` mutation detection, strict 16-field Host receipt validation, and automated `test_skill_consistency.py` guardrails.
+
+---
+
+## v1.0.0 – v1.4.2 — 2026-12-09 – 2026-12-11
+
+- Initial release of the portable `go-work` Agent Skill (Git & large SVN monorepo isolation) and zero-dependency `ai-bridge-mcp` supporting **Codex**, **Antigravity (`agy`)**, **Claude Code (`claude`)**, **OpenCode (`opencode`)**, and **DeepSeek Harness (`dsh`)**, including the `watch.py` terminal dashboard.
+- Added `allowed_paths` scope checking, `candidate_digest` review binding, `candidate_inspect` and `content_digest` (`v1.4.1`), `cli-default` model sentinel, human-confirmed runtime outage fallbacks, untrusted-repository gates, and opt-in `mcp-full` Host landing with single-use `candidate_approve` GO receipts.

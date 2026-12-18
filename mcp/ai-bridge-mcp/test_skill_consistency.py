@@ -276,11 +276,13 @@ class SkillConsistencyTests(unittest.TestCase):
         cls.vcs = cls.documents['references/vcs-and-mode-b.md']
         cls.readmes = {
             name: (ROOT / name).read_text(encoding='utf-8')
-            for name in ('README.md', 'mcp/ai-bridge-mcp/README.md')
+            for name in ('README.md', 'README.zh-CN.md', 'mcp/ai-bridge-mcp/README.md')
         }
         cls.bridge = cls.readmes['mcp/ai-bridge-mcp/README.md']
+        cls.changelog = (ROOT / 'CHANGELOG.md').read_text(encoding='utf-8')
         cls.markdown = {SKILL_DIR / name: text for name, text in cls.documents.items()}
         cls.markdown.update({ROOT / name: text for name, text in cls.readmes.items()})
+        cls.markdown[ROOT / 'CHANGELOG.md'] = cls.changelog
         cls.markdown[ROOT / 'AGENTS.md'] = (ROOT / 'AGENTS.md').read_text(encoding='utf-8')
         cls.server_source = (BRIDGE_DIR / 'server.py').read_text(encoding='utf-8')
         cls.runner_source = (BRIDGE_DIR / 'runner.py').read_text(encoding='utf-8')
@@ -305,10 +307,15 @@ class SkillConsistencyTests(unittest.TestCase):
                          {Path(path).name for path in EXPECTED_LAYOUT - {'SKILL.md'}})
 
     def test_legacy_names_and_stale_pins_are_absent(self):
+        changelog_headings = re.findall(r'^## (v\d+\.\d+\.\d+)', self.changelog, re.MULTILINE)
+        self.assertTrue(changelog_headings and changelog_headings[0] == 'v1.10.0',
+                        'CHANGELOG.md must list v1.10.0 first')
         for path, text in self.markdown.items():
             with self.subTest(document=path):
-                self.assertNotRegex(text, r'(?i)workflow-templates|ask-matt|mattpocock|'
-                                          r'host-integrator\.md|\bv1\.(?:9\.[01]|8\.0|7\.[012345]|5\.[01]|4\.2)\b')
+                self.assertNotRegex(text, r'(?i)workflow-templates|ask-matt|mattpocock|host-integrator\.md')
+                if path == ROOT / 'CHANGELOG.md':
+                    continue
+                self.assertNotRegex(text, r'(?i)\bv1\.(?:9\.[01]|8\.0|7\.[012345]|5\.[01]|4\.2)\b')
 
                 # Only the legacy migration paragraph may refer to the previous release.
                 if path == BRIDGE_DIR / 'README.md':
@@ -317,8 +324,9 @@ class SkillConsistencyTests(unittest.TestCase):
                 self.assertNotRegex(text, r'(?i)\bv?1\.6\.0\b')
 
     def test_git_version_floor_parity(self):
-        for doc in (*self.readmes.values(), _section(self.setup, 3)):
+        for doc in (self.readmes['README.md'], self.bridge, _section(self.setup, 3)):
             self.assertIn('Git >= 2.30 recommended; Git >= 2.20 supported for core worktrees', doc)
+        self.assertClauses(self.readmes['README.zh-CN.md'], 'Git >= 2.30', 'Git >= 2.20')
 
     def test_skill_byte_and_line_budgets(self):
         self.assertLessEqual(len(self.skill.encode('utf-8')), 12500)
@@ -626,7 +634,6 @@ for index, (branch, digest) in enumerate(json.loads(sys.argv[2]).items()):
 
     def test_flagship_models_match_engine_rows_and_readme(self):
         self.assertEqual(set(self.models), {'codex', 'agy', 'claude', 'opencode', 'deepseek'})
-        root_readme = self.readmes['README.md']
         bridge_readme = self.readmes['mcp/ai-bridge-mcp/README.md']
         for engine, model in sorted(self.models.items()):
             for name, text, marker in (
@@ -638,46 +645,47 @@ for index, (branch, digest) in enumerate(json.loads(sys.argv[2]).items()):
                             if line.startswith('|') and marker in line]
                     self.assertEqual(len(rows), 1, 'Expected one default-model row')
                     self.assertEqual(rows[0].split('|')[3].strip(), '`{}`'.format(model))
-            # The top-level overview shares Claude's short model name with OpenCode;
-            # the detailed tables above must retain the provider-qualified model.
-            overview_model = model
-            if engine == 'opencode':
-                self.assertTrue(model.startswith('anthropic/'))
-                overview_model = model[len('anthropic/'):]
-                self.assertEqual(overview_model, self.models['claude'])
-            with self.subTest(document='README.md', engine=engine):
-                self.assertIn('`{}`'.format(overview_model), root_readme)
+            for doc_name in ('README.md', 'README.zh-CN.md'):
+                with self.subTest(document=doc_name, engine=engine):
+                    rows = [line for line in self.readmes[doc_name].splitlines()
+                            if line.startswith('|') and '(`{}`)'.format(engine) in line]
+                    self.assertEqual(len(rows), 1, 'Expected one engine row for ' + engine)
+                    self.assertIn('`{}`'.format(model), rows[0].split('|')[3])
 
     def test_mode_a_single_tool_git_and_mode_b_first_choice(self):
-        readme = self.readmes['README.md']
-        for name, section in (
-            ('README EN', _body(readme, "What's Inside")),
-            ('README ZH', _body(readme, '中文简介')),
-            ('setup.md', _section(self.setup, 1)),
+        section = _section(self.setup, 1)
+        items = [_flow(item) for item in re.split(r'(?m)^[ \t]*- ', section)]
+        mode_a = next((item for item in items if item.startswith('Mode A ')), '')
+        mode_b = next((item for item in items if item.startswith('Mode B ')), '')
+        self.assertClauses(mode_a, 'single-tool Git users enable their own bridge',
+                           'Codex with ai-codex', 'Claude Code with ai-claude',
+                           'tamper detection (candidate_digest)',
+                           'automatic scope-violation detection (allowed_paths, blocking GO and '
+                           'rejecting full-access approval/landing)',
+                           'incremental micro-rework (resume_worktree + since_snapshot)',
+                           'ai-bridge-watch live dashboard', 'Scope failures still allow read-only review execution')
+        self.assertClauses(mode_b, 'is the first choice for', 'zero-install', 'SVN repositories',
+                           'IDEs without a headless CLI', 'heavy native host toolchains')
+        for doc_name, heading, native_checks, bridge_checks in (
+            ('README.md', 'Two Modes, One Workflow',
+             ('Native Mode (Mode B)', 'Zero install', 'SVN repositories', 'native_idle'),
+             ('Bridge Mode (Mode A', 'single-tool Git users', 'ai-codex', 'ai-claude',
+              'allowed_paths out-of-scope detection blocking GO & full-access approval/landing',
+              'read-only review still allowed', 'candidate_digest', 'resume_worktree',
+              'since_snapshot', 'ai-bridge-watch')),
+            ('README.zh-CN.md', '两种模式，一套工作流',
+             ('原生模式（Mode B）', '零安装', 'SVN 仓库', 'native_idle'),
+             ('MCP 桥接模式（Mode A', '单工具 Git 用户', 'ai-codex', 'ai-claude',
+              'allowed_paths 越界检测阻止 GO 与全权限审批合入', '仍允许只读诊断复审',
+              'candidate_digest', 'resume_worktree', 'since_snapshot', 'ai-bridge-watch')),
         ):
-            with self.subTest(document=name):
-                # Keep each claim in its own mode's bullet, independent of wrapping or emphasis.
-                items = [_flow(item) for item in re.split(r'(?m)^[ \t]*- ', section)]
-                mode_a = next((item for item in items if item.startswith('Mode A ')), '')
-                mode_b = next((item for item in items if item.startswith('Mode B ')), '')
-                if name == 'README ZH':
-                    self.assertClauses(mode_a, '只用一种工具的 Git 用户', '可启用自己的桥接服务',
-                                       'Codex 配 ai-codex', 'Claude Code 配 ai-claude',
-                                       '篡改检测（candidate_digest）',
-                                       '自动越界检测（allowed_paths，越界阻止 GO 且 full-access 审批合入硬拒绝）',
-                                       '仍可执行只读复审', '增量小修（resume_worktree + since_snapshot）', 'ai-bridge-watch 实时看板')
-                    self.assertClauses(mode_b, '零安装即用', 'SVN 仓库', '没有无头 CLI 的 IDE',
-                                       '重型原生宿主工具链', '首选')
-                else:
-                    self.assertClauses(mode_a, 'single-tool Git users enable their own bridge',
-                                       'Codex with ai-codex', 'Claude Code with ai-claude',
-                                       'tamper detection (candidate_digest)',
-                                       'automatic scope-violation detection (allowed_paths, blocking GO and '
-                                       'rejecting full-access approval/landing)',
-                                       'incremental micro-rework (resume_worktree + since_snapshot)',
-                                       'ai-bridge-watch live dashboard', 'Scope failures still allow read-only review execution')
-                    self.assertClauses(mode_b, 'is the first choice for', 'zero-install', 'SVN repositories',
-                                       'IDEs without a headless CLI', 'heavy native host toolchains')
+            with self.subTest(document=doc_name):
+                rows = [line for line in _body(self.readmes[doc_name], heading).splitlines()
+                        if line.startswith('|') and '---' not in line]
+                native_col = ' '.join(row.split('|')[2] for row in rows)
+                bridge_col = ' '.join(row.split('|')[3] for row in rows)
+                self.assertClauses(native_col, *native_checks)
+                self.assertClauses(bridge_col, *bridge_checks)
 
     def test_skill_entry_points_and_mandatory_loads(self):
         index = _body(self.skill, 'References to load')
@@ -781,11 +789,13 @@ for index, (branch, digest) in enumerate(json.loads(sys.argv[2]).items()):
             self._assert_candidate_review(misplaced, self.skill)
 
     def test_release_and_mode_a_capabilities(self):
-        for text in (*self.readmes.values(), self.skill, self.setup):
+        for text in (*self.readmes.values(), self.changelog, self.skill, self.setup):
             self.assertRegex(text, r'\bv1\.10\.0\b')
         self.assertClauses(self.bridge, 'serverInfo.version >= 1.9.0', 'Tool Parameters & v1.10.0 Micro-Rework')
-        for doc in (_section(self.setup, 3), _body(self.bridge, 'Exposed Tools', 3),
-                    _body(self.readmes['README.md'], '2.', 3)):
+        for overview_name in ('README.md', 'README.zh-CN.md'):
+            self.assertIn('mcp/ai-bridge-mcp/README.md#exposed-tools-per-enabled-engine-e', self.readmes[overview_name])
+            self.assertIn('CHANGELOG.md', self.readmes[overview_name])
+        for doc in (_section(self.setup, 3), _body(self.bridge, 'Exposed Tools', 3)):
             checklist, = [p for p in doc.split('\n\n') if 'serverInfo.version' in p]
             self._assert_mode_a_checklist(checklist)
             for token in re.finditer(r'`([^`]+)`', checklist):
@@ -926,10 +936,11 @@ for index, (branch, digest) in enumerate(json.loads(sys.argv[2]).items()):
                             self.assertTrue(line.endswith('origin tag v1.10.0'))
                             self.assertLess(i, commands.index(check))
                     install_blocks.append((name, body, is_upgrade))
-            self.assertCountEqual(actions, ['clone'] if name == 'README.md' else ['clone', 'fetch'])
-        self.assertEqual(len(install_blocks), 3)
+            overview = name in ('README.md', 'README.zh-CN.md')
+            self.assertCountEqual(actions, ['clone'] if overview else ['clone', 'fetch'])
+        self.assertEqual(len(install_blocks), 4)
         self.assertEqual(len(pins), 1, 'Install and upgrade must agree on the release pin')
-        # Verify ALL shell blocks across README.md, mcp/ai-bridge-mcp/README.md, and AGENTS.md
+        # Verify ALL shell blocks across README.md, README.zh-CN.md, mcp/ai-bridge-mcp/README.md, and AGENTS.md
         # contain zero `#` comments or `<...>` redirects, and execute cleanly under bash.
         copyable_shell_blocks = self._collect_all_copyable_shell_blocks()
         with self.subTest(shell='bash'):
@@ -940,12 +951,12 @@ for index, (branch, digest) in enumerate(json.loads(sys.argv[2]).items()):
 
     def test_windows_powershell_install_upgrade_fences(self):
         self._check_powershell_fences(self.readmes)
-        # Exercise the release follow-up commit without rewriting either README.
+        # Exercise the release follow-up commit without rewriting any README.
         if POWERSHELL_ENV_PIN in self.readmes['README.md']:
             sha = '0123456789abcdef' * 2 + '01234567'
             pinned = {}
             for name, text in self.readmes.items():
-                quote = "'" if name == 'README.md' else '"'
+                quote = "'" if name in ('README.md', 'README.zh-CN.md') else '"'
                 pinned[name] = text.replace(BASH_ENV_PIN, sha).replace(POWERSHELL_ENV_PIN, quote + sha + quote)
             self._check_powershell_fences(pinned)
 
@@ -960,7 +971,7 @@ for index, (branch, digest) in enumerate(json.loads(sys.argv[2]).items()):
                 if lang in ('sh', 'bash', 'shell'):
                     bash_pins.extend(re.findall(r'(?m)^\s*EXPECTED_SHA="([^"\n]+)"\s*$', body))
             blocks = [body for lang, body in FENCE_RE.findall(text) if lang == 'powershell']
-            overview = name == 'README.md'
+            overview = name in ('README.md', 'README.zh-CN.md')
             self.assertEqual(len(blocks), 1 if overview else 4)
             for body in blocks:
                 self.assertNotRegex(body, r'(?i)<v[^>\n]*>')
@@ -1012,8 +1023,8 @@ for index, (branch, digest) in enumerate(json.loads(sys.argv[2]).items()):
                 self.assertEqual(body.count('checkout --detach'), 1)
                 self.assertEqual(body.count('agy mcp add'), int(overview))
                 scripts.append((name, body, upgrade, pin[2]))
-        self.assertEqual(len(scripts), 3)
-        self.assertEqual(len(bash_pins), 3)
+        self.assertEqual(len(scripts), 4)
+        self.assertEqual(len(bash_pins), 4)
         pins = set(bash_pins) | {sha or BASH_ENV_PIN for _, _, _, sha in scripts}
         self.assertEqual(len(pins), 1, 'All Bash and PowerShell blocks must use the same release pin')
         if sys.platform == 'win32':
@@ -1082,7 +1093,7 @@ $json = ConvertTo-Json -InputObject @($results) -Depth 4 -Compress
         encoded = base64.b64encode(runner_ps.encode('utf-16le')).decode('ascii')
         initial = ['status', 'fetch'] if upgrade else ['clone']
         checked = initial + ['rev-parse']
-        success = checked + ['checkout'] + (['agy'] if name == 'README.md' else [])
+        success = checked + ['checkout'] + (['agy'] if name in ('README.md', 'README.zh-CN.md') else [])
         target_sha = sha or 'a' * 40
         mismatch = 'b' * 40 if target_sha != 'b' * 40 else 'a' * 40
         cases = {'ok': success, 'sha-mismatch': checked, 'rev-parse-fail': checked,
@@ -1182,6 +1193,7 @@ $json = ConvertTo-Json -InputObject @($results) -Depth 4 -Compress
         copyable_shell_blocks = []
         for doc_label, doc_text in (
             ('README.md', self.readmes['README.md']),
+            ('README.zh-CN.md', self.readmes['README.zh-CN.md']),
             ('mcp/ai-bridge-mcp/README.md', self.bridge),
             ('AGENTS.md', agents_text),
         ):
@@ -1214,7 +1226,7 @@ $json = ConvertTo-Json -InputObject @($results) -Depth 4 -Compress
                 if any(re.match(r'git\s+.*\b(?:clone|fetch)\b', c) for c in raw_lines):
                     is_upgrade = any(' fetch ' in c for c in raw_lines)
                     install_blocks.append((name, body, is_upgrade))
-        self.assertEqual(len(install_blocks), 3)
+        self.assertEqual(len(install_blocks), 4)
         copyable_shell_blocks = self._collect_all_copyable_shell_blocks()
         self._verify_install_blocks_in_shells(
             install_blocks, copyable_shell_blocks,
@@ -1476,47 +1488,61 @@ $json = ConvertTo-Json -InputObject @($results) -Depth 4 -Compress
     def _assert_no_obsolete_ledgers(self, doc):
         self.assertNotRegex(_flow(doc), r'(?i)CURRENT-STATUS\.md|docs/TODO\.md|\bplugins?\s+[ABC]\b|'
                             r'插件\s*[ABC]\b|3 Core Ledgers|Optional Plugins|可选插件|'
-                            r'local/(?!regression-matrix\.md\b)\S*regression-matrix\.md')
+                            r'local/[^\s，。；：、（）()\[\]\'"`]+regression-matrix\.md')
 
     def test_obsolete_ledgers_and_split_matrices_rejected(self):
-        for path, doc in {**self.documents, **self.readmes}.items():
+        for path, doc in {**self.documents, **self.readmes, 'CHANGELOG.md': self.changelog}.items():
             with self.subTest(path=path):
                 self._assert_no_obsolete_ledgers(doc)
         retired_docs = [f'docs/{name}.md' for name in ('CURRENT-STATUS', 'TODO')]
         retired_labels = [f'{prefix} {letter}' for prefix in ('Plugin', '插件') for letter in 'ABC']
         for addition in (*retired_docs, *retired_labels, '3 Core Ledgers',
-                         'local/<topic>-regression-matrix.md', 'local/phase/regression-matrix.md'):
+                         'local/<topic>-regression-matrix.md', 'local/phase/regression-matrix.md',
+                         'local/支付/regression-matrix.md', 'local/阶段-regression-matrix.md'):
             with self.subTest(addition=addition), self.assertRaises(AssertionError):
                 self._assert_no_obsolete_ledgers(self.handoff + '\n' + addition)
+        self._assert_no_obsolete_ledgers('保留 local/regression-matrix.md作为主表')
 
     def test_four_core_ledgers_and_optional_tier_r_hosts(self):
         overview = self.readmes['README.md']
+        overview_zh = self.readmes['README.zh-CN.md']
         for doc in (self.skill.split('---')[1], _body(self.skill, 'Step 1'), _body(self.skill, 'Step 5'),
-                    self.handoff, _body(overview, "What's Inside"), self.bridge, self.documents['references/retro.md']):
+                    self.handoff, _body(overview, 'Built-In Engineering Guardrails'),
+                    self.bridge, self.documents['references/retro.md']):
             self.assertClauses(doc, '4 Core Ledgers + Optional Tier-R Hosts')
+        self.assertClauses(_body(overview_zh, '核心工程护栏'), '4 项核心记录 + 可选 Tier-R Hosts')
         bridge_without_migration_note = re.sub(
             r'\*\*Upgrade prerequisite.*?(?=\n\n|\Z)',
             lambda m: m[0].replace('(formerly Table 4)', ''),
             self.bridge, flags=re.S,
         )
-        for doc in (*self.documents.values(), overview, bridge_without_migration_note):
+        for doc in (*self.documents.values(), overview, overview_zh, self.changelog, bridge_without_migration_note):
             self.assertNotRegex(doc, r'(?i)\b(?:five|5)-table|\btables? [1-5]\b|五表')
-        for highlights in (_body(overview, 'v1.10.0 Highlights'), _body(overview, 'v1.10.0 亮点', 3)):
-            self.assertClauses(highlights, 'Schema-First', 'required_actions', 'remote-read', 'wait_hint',
-                               'AI_BRIDGE_NICE', 'AI_BRIDGE_BUILD_JOBS',
-                               'SKILL.md', 'L2', '2–3', '3–4', 'Auto-Gear', 'perf:', 'NTFS',
-                               '.cmd', 'COMSPEC', 'run_kind=verify', 'PYTHONDONTWRITEBYTECODE=1')
-        self.assertClauses(overview, 'v1.10.0 Highlights', 'v1.10.0 亮点',
-                           '4 项核心记录 + 可选的 Tier-R Hosts',
+        self.assertClauses(_body(self.changelog, 'v1.10.0'),
+                           'Schema-First', 'required_actions', 'remote-read', 'wait_hint',
+                           'AI_BRIDGE_NICE', 'AI_BRIDGE_BUILD_JOBS', 'L2', 'native_idle')
+        self.assertClauses(_body(self.changelog, 'v1.9.1'), 'SKILL.md')
+        self.assertClauses(_body(self.changelog, 'v1.9.0'),
+                           '2–3', '3–4', 'Auto-Gear', 'perf:', 'NTFS', '.cmd', 'COMSPEC',
+                           'run_kind=verify', 'PYTHONDONTWRITEBYTECODE=1')
+        self.assertClauses(_body(self.changelog, 'v1.7.1'),
                            '20–30m', '3600s', '7200s', 'resume_count', 'rework_cap_warning',
                            'allow_extra_rework=true', 'extra_rework_reason', 'Review 2-Strike')
+        self.assertClauses(_body(overview, "What's New in `v1.10.0`"),
+                           'Schema-First', 'required_actions', 'remote-read', 'wait_hint',
+                           'AI_BRIDGE_NICE', 'AI_BRIDGE_BUILD_JOBS', 'CHANGELOG.md')
+        self.assertClauses(_body(overview_zh, '`v1.10.0` 核心更新'),
+                           'required_actions', 'remote-read', 'wait_hint',
+                           'AI_BRIDGE_NICE', 'AI_BRIDGE_BUILD_JOBS', 'CHANGELOG.md')
         core = _section(self.handoff, 1)
-        for doc in (core, overview):
-            self.assertClauses(doc, 'AGENTS.md', 'Worker Environment', 'local/master-handoff-YYYYMMDD.md',
-                               'local/handoff-<topic>-YYYYMMDD.md', 'local/<phase>-criteria.json',
-                               'Regression Matrix', 'local/regression-matrix.md', 'Tier-R Hosts',
-                               'local/<phase>-hosts.md', 'local/<phase>.md',
-                               'docs/REGRESSION-MATRIX.md')
+        self.assertClauses(core, 'AGENTS.md', 'Worker Environment', 'local/master-handoff-YYYYMMDD.md',
+                           'local/handoff-<topic>-YYYYMMDD.md', 'local/<phase>-criteria.json',
+                           'Regression Matrix', 'local/regression-matrix.md', 'Tier-R Hosts',
+                           'local/<phase>-hosts.md', 'local/<phase>.md',
+                           'docs/REGRESSION-MATRIX.md')
+        for doc in (overview, overview_zh):
+            self.assertClauses(doc, 'AGENTS.md', 'local/<phase>-criteria.json',
+                               'docs/REGRESSION-MATRIX.md', 'local/regression-matrix.md', 'Tier-R Hosts')
         self.assertClauses(core, 'fixed and VCS-tracked', 'canonical build/test commands', 'safety redlines',
                            'Cross-session handoff is VCS-ignored', 'Checkpoint each dispatch with job_id, branch',
                            'summary, review verdicts', 'candidate_digest', 'content_digest', 'round_metrics',
@@ -1736,7 +1762,8 @@ $json = ConvertTo-Json -InputObject @($results) -Depth 4 -Compress
         ])
 
     def test_regression_playbook(self):
-        for doc in (self.skill.split('---')[1], _body(self.skill, 'References'), self.readmes['README.md']):
+        for doc in (self.skill.split('---')[1], _body(self.skill, 'References'),
+                    self.readmes['README.md'], self.readmes['README.zh-CN.md']):
             self.assertIn('/go-work regress', doc)
         self.assertIn('[regress.md](./references/regress.md)', _body(self.skill, 'References'))
         self.assertClauses(self.regress, 'docs/REGRESSION-MATRIX.md', 'local/regression-matrix.md', '/go-work regress')
@@ -2360,7 +2387,8 @@ $json = ConvertTo-Json -InputObject @($results) -Depth 4 -Compress
 
     def test_no_broad_trigger_or_perpetual_boilerplate(self):
         for name, text in (('SKILL.md', self.skill), ('handoff', self.handoff),
-                           ('README.md', self.readmes['README.md'])):
+                           ('README.md', self.readmes['README.md']),
+                           ('README.zh-CN.md', self.readmes['README.zh-CN.md'])):
             with self.subTest(document=name):
                 self.assertNotRegex(_flow(text).casefold(), r'or follow-up work|before ending this session'
                                     r'|closeout rule[^.]*verbatim|perpetual 3-block closeout')
@@ -2917,11 +2945,12 @@ $json = ConvertTo-Json -InputObject @($results) -Depth 4 -Compress
                 with self.assertRaises(AssertionError, msg=f'Guard missed mutation {label}'):
                     self._assert_bridge_operator_clauses(mutated)
         overview = self.readmes['README.md']
-        self.assertClauses(overview, 'Parallel work retains full isolation and high-risk work receives '
-                           'independent second review', '并行任务保留完整隔离，高风险任务执行独立二审',
-                           'macOS APFS cp -c -R', 'XFS cp --reflink=always -a',
-                           'default 1 rework loop')
-        self.assertClauses(self.vcs, 'Effort-suffixed model IDs', 'rewrites known family suffixes to match --effort')
+        overview_zh = self.readmes['README.zh-CN.md']
+        self.assertClauses(overview, 'Parallel work keeps isolated workspaces',
+                           'high-risk work always gets independent second review', 'one rework loop')
+        self.assertClauses(overview_zh, '并行任务始终保持工作区隔离', '高风险任务必经独立二审', '单次返工')
+        self.assertClauses(self.vcs, 'macOS APFS cp -c -R', 'XFS cp --reflink=always -a',
+                           'Effort-suffixed model IDs', 'rewrites known family suffixes to match --effort')
         self.assertNotIn('conflicts with separate --effort', _flow(self.vcs))
 
     def test_nine_documented_suites(self):
