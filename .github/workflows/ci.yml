@@ -56,10 +56,4 @@ jobs:
         env:
           AI_BRIDGE_PROGRESS_FILE: ${{ runner.temp }}/dummy.p
           AI_BRIDGE_PAUSE_FILE: ${{ runner.temp }}/dummy.q
-        run: |
-          if [[ "$RUNNER_OS" == "Windows" ]]; then
-            cd mcp/ai-bridge-mcp
-            python -m unittest test_wait test_bridge test_skill_consistency
-          else
-            python -m unittest discover -s mcp/ai-bridge-mcp -p "test_*.py"
-          fi
+        run: python -m unittest discover -s mcp/ai-bridge-mcp -p "test_*.py" -k progress -k pause -k graceful -k environment -k _env_ -k test_wait.

@@ -1169,7 +1169,12 @@ $json = ConvertTo-Json -InputObject @($results) -Depth 4 -Compress
         self.assertIn('unset AI_BRIDGE_PROGRESS_FILE AI_BRIDGE_PAUSE_FILE', workflow)
         for key in ('AI_BRIDGE_PROGRESS_FILE', 'AI_BRIDGE_PAUSE_FILE'):
             self.assertRegex(workflow, rf'(?m)^ +{key}: \S+')
-        self.assertIn('python -m unittest discover -s mcp/ai-bridge-mcp -p "test_*.py"', workflow)
+        discovery = 'python -m unittest discover -s mcp/ai-bridge-mcp -p "test_*.py"'
+        filters = '-k progress -k pause -k graceful -k environment -k _env_ -k test_wait.'
+        self.assertEqual([line.strip() for line in workflow.splitlines() if discovery in line],
+                         [discovery, f'run: {discovery} {filters}'])
+        agents = self.markdown[ROOT / 'AGENTS.md']
+        self.assertIn(f"python3 -m unittest discover -s mcp/ai-bridge-mcp -p 'test_*.py' {filters}", agents)
         self.assertIn('run: python -m unittest -v test_skill_consistency', workflow)
 
     def _collect_all_copyable_shell_blocks(self):

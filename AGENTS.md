@@ -7,7 +7,7 @@
 1. **Simple / localized tasks — edit directly**:
    - Single-file fixes, small doc tweaks, targeted bug patches, and post-audit remediation loops are executed directly by the active agent without launching full `/go-work` multi-track ceremony.
 2. **Complex / multi-file / multi-module tasks — use `/go-work`**:
-   - New features, cross-module refactors (`worktree.py` + `jobs.py` + `server.py` + `runner.py` + `skills/go-work/`), or multi-wave release work use `/go-work` vertical slicing, isolated worktrees, and Host-Integrator landing. Workers/micro-rework run only slice-targeted tests and fast static checks, leaving full dual-env discovery for verification/landing.
+   - New features, cross-module refactors (`worktree.py` + `jobs.py` + `server.py` + `runner.py` + `skills/go-work/`), or multi-wave release work use `/go-work` vertical slicing, isolated worktrees, and Host-Integrator landing. Workers/micro-rework run only slice-targeted tests and fast static checks, leaving the clean full run and focused synthetic run for verification/landing.
 3. **Mandatory pre-release MCP GPT audit gate (most important rule)**:
    - After completing **any** feature, refactor, or release work on this repository (whether done directly or via `/go-work`), **always** invoke the `ai-codex` MCP server (`codex_review_start`, `1200s` default / `1800s` max; split into focused passes when the diff spans both Python bridge code and Skill/docs so full reasoning depth finishes cleanly within the review window) for a strict, static, contract-aware adversarial independent GPT audit across the full release diff.
    - **Evaluate GPT findings rationally (anti-nitpick triage)**: GPT frequently nitpicks contrived, purely synthetic edge cases that virtually never occur in real CLI/Git/MCP usage (e.g., extreme synthetic fuzz inputs or microsecond mutations injected inside mock callbacks). Fix every **confirmed, practically triggerable P0 and P1** directly (security/sandbox holes, credential leaks, real races, contract regressions) and re-run the affected pass(es); do **not** blindly follow GPT down endless patch rabbit holes for theoretical scenarios that will not happen in practice — explicitly log them as dismissed/P2 Won't Fix with brief rationale.
@@ -30,21 +30,21 @@ Release-range formatting check (export `PREV_TAG` to the previous release tag fi
 git diff --check "${PREV_TAG:?Set PREV_TAG to the previous release tag}..HEAD"
 ```
 
-Full 9-suite discovery in a clean environment:
+Run all nine suites once in a clean environment for landing or release. For individual fixes, run the affected tests first. Reuse results for unchanged code on the same platform and environment.
 
 ```bash
 env -u AI_BRIDGE_PROGRESS_FILE -u AI_BRIDGE_PAUSE_FILE TMPDIR=/tmp PYTHONDONTWRITEBYTECODE=1 \
   python3 -m unittest discover -s mcp/ai-bridge-mcp -p 'test_*.py'
 ```
 
-Full 9-suite discovery with synthetic heartbeat/pause env vars:
+With synthetic heartbeat and pause paths, repeat only progress, pause, graceful cancellation, environment and read-only wait checks. Use the same filters as CI. For suspected interactions outside this set, omit the filters to reproduce the full second run.
 
 ```bash
 AI_BRIDGE_PROGRESS_FILE=/tmp/dummy.p AI_BRIDGE_PAUSE_FILE=/tmp/dummy.q TMPDIR=/tmp PYTHONDONTWRITEBYTECODE=1 \
-  python3 -m unittest discover -s mcp/ai-bridge-mcp -p 'test_*.py'
+  python3 -m unittest discover -s mcp/ai-bridge-mcp -p 'test_*.py' -k progress -k pause -k graceful -k environment -k _env_ -k test_wait.
 ```
 
-Skill/doc consistency and interactive shell checks:
+Optional fast Skill, documentation and shell checks, also covered by clean discovery.
 
 ```bash
 (cd mcp/ai-bridge-mcp && PYTHONDONTWRITEBYTECODE=1 python3 -m unittest -v test_skill_consistency)
