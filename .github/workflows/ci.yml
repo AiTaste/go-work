@@ -83,7 +83,27 @@ jobs:
         timeout-minutes: 60
         run: |
           unset AI_BRIDGE_PROGRESS_FILE AI_BRIDGE_PAUSE_FILE
-          python -m unittest discover -s mcp/ai-bridge-mcp -p "test_*.py"
+          set -o pipefail
+          {
+            python -m unittest discover -s mcp/ai-bridge-mcp -p "test_*.py"
+          } 2>&1 | tee "$RUNNER_TEMP/bridge-discovery.log"
+      - name: Report failing tests
+        if: failure() && env.DOCS_ONLY != 'true'
+        shell: python
+        run: |
+          import os, re
+          from pathlib import Path
+          log = Path(os.environ["RUNNER_TEMP"]) / "bridge-discovery.log"
+          if log.is_file():
+              # Only emit test identifiers and source locations, never assertion payloads.
+              text = log.read_text(encoding="utf-8", errors="replace")
+              for block in re.split(r"(?m)^={70}$", text):
+                  match = re.match(r"\n(FAIL|ERROR): (test_\w+) \((test_\w+)\.([\w.]+)\)", block)
+                  if match:
+                      kind, method, module, cls = match.groups()
+                      frames = re.findall(r'File "[^"]*[/\\](test_\w+\.py)", line (\d+)', block)
+                      file, line = frames[-1] if frames else (module + ".py", "1")
+                      print(f"::error file=mcp/ai-bridge-mcp/{file},line={line}::{kind} {module}.{cls} {method}")
       - name: Check with synthetic heartbeat and pause paths
         if: env.DOCS_ONLY != 'true'
         timeout-minutes: 60
