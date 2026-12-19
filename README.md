@@ -51,7 +51,7 @@ Three slash commands cover the full lifecycle:
 
 **Auto Mode** requires an explicit request and lasts only for this session. First use saves detected defaults. Future sessions still require opt-in.
 
-- `/go-work auto` estimates a cumulative `call_cap` after planning, honors a cap you give this turn and makes reversible decisions as work proceeds. Kickoff and pivot notices never pause the run. At either call or landing limit it hands off without adding budget.
+- `/go-work auto` estimates a cumulative `call_cap` after planning, honors a cap you give this turn and makes reversible decisions as work proceeds. Invoking it mid-session switches seamlessly for the rest of the session while preserving the existing budget, spend and in-flight worktrees. Kickoff, switch and pivot notices never pause the run. At either call or landing limit it hands off without adding budget.
 - `/go-work regress auto` runs safe local suites and reports skipped checks and partial coverage.
 - `/go-work retro auto` applies and verifies safe, evidence-backed improvements. Normal closeout never runs a retro automatically.
 

@@ -2048,6 +2048,58 @@ $json = ConvertTo-Json -InputObject @($results) -Depth 4 -Compress
             self.assertNotRegex(_flow(doc).casefold(), r'except at auto mode limits|budget stops override|'
                                 r'takes precedence over normal omission rules|budget stop with no outstanding work')
 
+    def test_auto_mid_session_switch(self):
+        self._check_auto_rules(
+            _section(self.setup, 1),
+            ('Mid-session Auto Mode switch — Invoking /go-work auto (or explicitly requesting Auto Mode) '
+             'partway through an active interactive /go-work session enables Auto Mode for all remaining decisions '
+             'in this session only, without writing ~/.config/go-work/config.json or repo files',
+             'without writing `~/.config/go-work/config.json` or repo files',
+             'after saving activation to `~/.config/go-work/config.json`'),
+            ('Preserve the active goal, handoff ledger, in-flight worktrees, jobs and tracks, spent calls_used '
+             'and landing cycles, and any already-confirmed cumulative call_cap and max_landing_cycles',
+             'already-confirmed cumulative `call_cap`', 'saved default `call_cap`'),
+            ('Never reset spent counts or discard or restart in-flight work',
+             'Never reset spent counts or discard or restart in-flight work',
+             'Reset spent counts and restart in-flight work'),
+            ('Estimate call_cap after Step 2 only if no cap was set yet',
+             'only if no cap was set yet', 'even when a cap was already set'),
+            ('If the switch turn gives an explicit cap, validate 1..100 (stop on invalid limits) and adopt it '
+             'as the cumulative cap without resetting spent counts, re-deriving automatic max_landing_cycles '
+             'when set to "auto"',
+             'without resetting spent counts', 'and reset spent counts'),
+            ('re-deriving automatic max_landing_cycles when set to "auto"',
+             're-deriving automatic `max_landing_cycles` when set to `"auto"`',
+             'keeping stale `max_landing_cycles`'),
+            ('If spent calls or landing cycles already meet or exceed the active limit, stop new dispatches '
+             'and settle outstanding jobs per Step 5',
+             'already meet or exceed the active limit, stop new dispatches',
+             'already meet or exceed the active limit, raise the limit and continue'),
+            ('Resolve any pending non-gated reversible prompt autonomously; never treat mid-session switching '
+             'as approval for untrusted Host execution, exclusive workspace allocation (N2), '
+             'external/privileged actions, manual-Host bypass or milestone sign-off',
+             'never treat mid-session switching as approval',
+             'treat mid-session switching as approval'),
+            ('When switching past Step 2, emit a one-line non-blocking switch notice (mode, limits, spend '
+             'and inherited tracks) instead of repeating the Step 2 kickoff, and log the switch in '
+             'Autonomous Decisions',
+             'instead of repeating the Step 2 kickoff', 'and repeat the Step 2 kickoff'))
+        self._check_auto_rules(
+            _section(self.handoff, 2).split('### Block 1')[0],
+            ('On a mid-session switch into Auto Mode past Step 2, omit a repeat Step 2 kickoff and emit a '
+             'single non-blocking switch notice naming the active mode, inherited or updated call_cap and '
+             'max_landing_cycles, spent budget and in-flight tracks',
+             'omit a repeat Step 2 kickoff', 'repeat the Step 2 kickoff'),
+            ('Preserve the existing handoff ledger and log the mid-session switch in Autonomous Decisions',
+             'Preserve the existing handoff ledger', 'Replace the handoff ledger'))
+        self.assertClauses(
+            self.readmes['README.md'].split('## Quick Start')[0],
+            'Invoking it mid-session switches seamlessly for the rest of the session while preserving '
+            'the existing budget, spend and in-flight worktrees')
+        self.assertClauses(
+            self.readmes['README.zh-CN.md'].split('## 快速上手')[0],
+            '中途输入可无缝切入自动模式，继承既有预算、已耗次数与在途 worktree 而不重启任务')
+
     def _assert_matrix_lifecycle(self, handoff, regress, vcs):
         self.assertIn('## 1. 4 Core Ledgers + Optional Tier-R Hosts', handoff)
         ledgers = _body(handoff, 'Core ledgers', 3)
