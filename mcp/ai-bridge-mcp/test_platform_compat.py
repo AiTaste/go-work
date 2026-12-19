@@ -355,7 +355,35 @@ finally:
                 pin.read_regular_file('junction', max_bytes=1)
             with self.assertRaises(OSError):
                 pin.remove_tree_entry('junction')
-        self.assertTrue(target.is_dir())
+            (target / 'outside').write_bytes(b'intact')
+            pin.unbind_directory_junction('junction')
+        self.assertFalse(os.path.lexists(junction))
+        self.assertEqual((target / 'outside').read_bytes(), b'intact')
+
+    @unittest.skipUnless(pc.IS_WINDOWS, 'NTFS junction attributes')
+    def test_native_readonly_junction(self):
+        target = self.root / 'target'
+        target.mkdir()
+        (target / 'outside').write_bytes(b'intact')
+        subprocess.run([os.environ['COMSPEC'], '/d', '/c', 'mklink', '/J', 'junction', 'target'],
+                       cwd=self.root, check=True, capture_output=True, timeout=10)
+        link = self.root / 'junction'
+
+        def fixture_attributes(attrs):
+            # FILE_BASIC_INFO on the fixture link itself, never on the target.
+            buf = ct.create_string_buffer(struct.pack('<4qI4x', 0, 0, 0, 0, attrs))
+            with pc._owned(pc._create_file(link, 0x100, flags=pc._NOFOLLOW | pc._BACKUP)) as h:
+                pc._check(pc._kernel.SetFileInformationByHandle(h, 0, buf, 40))
+
+        fixture_attributes(1)
+        try:
+            with pc.open_pinned_dir(self.root) as pin:
+                with self.assertRaises(OSError):
+                    pin.unbind_directory_junction('junction')
+                self.assertTrue(pin.lstat('junction').st_file_attributes & 1)
+            self.assertEqual((target / 'outside').read_bytes(), b'intact')
+        finally:
+            fixture_attributes(0x80)
 
     def test_remove_tree(self):
         sub = self.root / 'sub'
@@ -862,7 +890,8 @@ class WindowsLogic(unittest.TestCase):
         return populate
 
     def _inspect(self, target=r'\??\C:\missing', *, tag=0xA0000003, attrs=0x410, tag_attrs=0x410,
-                 file_type=1, final=r'\\?\C:\root\link', payload=None, returned=None, ok=True):
+                 file_type=1, final=r'\\?\C:\root\link', payload=None, returned=None, ok=True,
+                 unbind=False, lingering=False, replaced=False, moved=False):
         self.kernel.reset_mock()
         self.kernel.CreateFileW.return_value = self.HANDLE
         self.kernel.GetFileType.return_value = file_type
@@ -889,16 +918,83 @@ class WindowsLogic(unittest.TestCase):
         self.kernel.DeviceIoControl.side_effect = reparse
         pin = pc.PinnedDir(handle=10, final_path=r'\\?\C:\root')
         with pin, mock.patch.object(pin, '_verify_parent') as verify, \
-                mock.patch.object(pc, '_final_path', return_value=final):
+                mock.patch.object(pc, '_final_path', return_value=final) as resolve:
             try:
+                if unbind:
+                    if replaced:
+                        verify.side_effect = [None, None, PermissionError('replaced')]
+                    if moved:
+                        resolve.side_effect = [final, r'\\?\C:\root\moved']
+
+                    def after_close(name):
+                        self.kernel.CloseHandle.assert_called_once_with(self.HANDLE)
+                        if not lingering:
+                            raise FileNotFoundError
+
+                    with mock.patch.object(pin, 'lstat', side_effect=after_close) as check:
+                        pin.unbind_directory_junction('link')
+                        check.assert_called_once_with('link')
+                    return
                 result = pc.inspect_directory_junction(pin, 'link')
                 if result:
                     self.assertEqual(verify.call_count, 2)
                 return result
             finally:
                 self.kernel.CreateFileW.assert_called_once_with(
-                    r'\\?\C:\root\link', 0x80, 7, None, 3, 0x02200000, None)
+                    r'\\?\C:\root\link', 0x10080 if unbind else 0x80, 3 if unbind else 7,
+                    None, 3, 0x02200000, None)
                 self.kernel.CloseHandle.assert_called_once_with(self.HANDLE)
+
+    def test_unbind_only_writable_local_junction_by_handle(self):
+        self._inspect(unbind=True)
+        disposition = self.kernel.SetFileInformationByHandle
+        disposition.assert_called_once()
+        handle, kind, pointer, size = disposition.call_args.args
+        self.assertEqual((handle, kind, pointer._obj.value, size), (self.HANDLE, 4, 1, 4))
+        with self.assertRaisesRegex(OSError, 'still present'):
+            self._inspect(unbind=True, lingering=True)
+        for invalid in (dict(attrs=0x411), dict(tag_attrs=0x411), dict(attrs=0x400), dict(attrs=0x10),
+                        dict(target='\\??\\Volume{123}\\'), dict(target=r'\??\UNC\host\share'),
+                        dict(tag=0xA000000C), dict(tag=0x8000001B), dict(tag=123), dict(file_type=2),
+                        dict(replaced=True), dict(moved=True), dict(final=r'\\?\C:\other\link')):
+            with self.subTest(invalid=invalid), self.assertRaises(PermissionError):
+                self._inspect(unbind=True, **invalid)
+            disposition.assert_not_called()
+            self.kernel.SetFileAttributesW.assert_not_called()
+
+    def test_recursive_delete_shared_backoff_and_replacement(self):
+        def busy(code):
+            error = OSError('busy')
+            error.winerror = code
+            return error
+
+        directory = pc._FileInfo(attributes=0x10, volume=4, index_low=21)
+        file = pc._FileInfo(volume=4, index_low=22)
+        root = pc.PinnedDir(handle=10)
+        disposition = self.kernel.SetFileInformationByHandle
+        for replaced in (False, True):
+            with self.subTest(replaced=replaced), mock.patch.object(pc.time, 'sleep') as sleep, \
+                    mock.patch.object(pc.PinnedDir, '_verify_parent') as verify, \
+                    mock.patch.object(pc.PinnedDir, '_open_child', side_effect=[
+                        (11, directory, 'sub'), (13, file, 'leaf')]), \
+                    mock.patch.object(pc, '_file_info', side_effect=lambda h: file if h == 13 else directory), \
+                    mock.patch.object(pc, '_final_path', side_effect=lambda h: 'leaf' if h == 13 else 'sub'):
+                children = [pc.PinnedDir(handle=20+i, identity=directory.identity) for i in range(5)]
+                for i, child in enumerate(children):
+                    child.listdir = mock.Mock(return_value=[] if i else ['leaf'])
+                if replaced:
+                    children[1].identity = (4, 99)
+                root.open_subdir = mock.Mock(side_effect=children)
+                disposition.reset_mock()
+                disposition.side_effect = [busy(5), busy(32), 1] + [busy(145)] * 5
+                with self.assertRaisesRegex(OSError, 'replaced' if replaced else 'busy'):
+                    root.remove_tree_entry('sub')
+                self.assertEqual(sleep.call_count, 3 if replaced else 5)
+                self.assertLessEqual(sum(c.args[0] for c in sleep.call_args_list), 1.5)
+                self.assertGreater(verify.call_count, sleep.call_count)
+                self.assertEqual(disposition.call_count, 4 if replaced else 7)
+                self.kernel.CloseHandle.assert_any_call(11)
+                self.kernel.CloseHandle.assert_any_call(13)
 
     def test_inspect_local_junction_without_target_lookup(self):
         for target in (r'\??\C:\missing', r'\??\d:\deps\缓存', '\\??\\Z:\\'):

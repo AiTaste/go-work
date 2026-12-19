@@ -404,6 +404,265 @@ sys.exit(1)
         advance_head(self.repo, head)
         self._assert_dependency_refused(self.repo, head)
 
+    def _cleanup_fixture(self):
+        (self.repo / '.gitignore').write_bytes(b'deps/\ncache/\n')
+        wt.git(self.repo, 'add', '.gitignore')
+        self.base = advance_head(self.repo, self.base)
+        rec = self.create()
+        path = Path(rec['worktree_path'])
+        digest = wt.candidate_digest(path, ref=self.base)['candidate_digest']
+        snap = wt.prepare_resume(str(self.repo), str(path), digest)
+        (path / 'deps').mkdir()
+        (path / 'cache' / 'deps').mkdir(parents=True)
+        return (str(self.repo), str(path), rec['branch_name']), path, wt.manifest_path(path), snap
+
+    def test_cleanup_inventory_and_manifest_fail_before_mutation(self):
+        args, path, mp, snap = self._cleanup_fixture()
+        before = mp.read_bytes()
+        with self.windows_git() as platform, mock.patch.object(wt, '_write_manifest') as write, \
+                mock.patch.object(wt, 'remove_snapshot_ref') as delete, \
+                mock.patch.object(pc.PinnedDir, 'unbind_directory_junction') as unbind:
+            platform.is_reparse_point.side_effect = lambda p: Path(p).name == 'deps'
+            platform.inspect_directory_junction.return_value = True
+            for limit, value in (('MAX_CLEANUP_ENTRIES', 1), ('MAX_CLEANUP_DEPTH', 1),
+                                 ('MAX_CLEANUP_JUNCTIONS', 1), ('MAX_STATE_BYTES', len(before))):
+                with self.subTest(limit=limit), mock.patch.object(wt, limit, value), self.assertRaises(wt.BridgeError):
+                    wt.cleanup(*args)
+            platform.inspect_directory_junction.return_value = False
+            with self.assertRaisesRegex(wt.BridgeError, 'unsupported'):
+                wt.cleanup(*args)
+            platform.inspect_directory_junction.return_value = True
+            open_subdir = pc.PinnedDir.open_subdir
+
+            def deny_cache(pin, name):
+                if name == 'cache':
+                    raise PermissionError
+                return open_subdir(pin, name)
+
+            with mock.patch.object(pc.PinnedDir, 'open_subdir', deny_cache), \
+                    self.assertRaisesRegex(wt.BridgeError, 'inaccessible'):
+                wt.cleanup(*args)
+            (path / 'cache' / '.git').mkdir()
+            with self.assertRaisesRegex(wt.BridgeError, 'nested'):
+                wt.cleanup(*args)
+            write.assert_not_called()
+            delete.assert_not_called()
+            unbind.assert_not_called()
+        self.assertEqual(mp.read_bytes(), before)
+        self.assertEqual(wt.git(self.repo, 'rev-parse', snap['snapshot_ref']), snap['snapshot_sha'])
+
+    def test_merged_only_cleanup_refuses_hidden_untracked_file_before_mutation(self):
+        args, path, mp, snap = self._cleanup_fixture()
+        wt.git(path, 'config', 'status.showUntrackedFiles', 'no')
+        (path / 'untracked.txt').write_bytes(b'user data')
+        self.assertEqual(wt.git(path, 'status', '--porcelain'), '')
+        before = mp.read_bytes()
+        with self.windows_git() as platform, mock.patch.object(pc.PinnedDir, 'unbind_directory_junction') as unbind:
+            platform.is_reparse_point.side_effect = lambda p: Path(p).name == 'deps'
+            platform.inspect_directory_junction.return_value = True
+            with self.assertRaisesRegex(wt.BridgeError, 'merged_only cleanup requires a clean working tree'):
+                wt.cleanup(*args, merged_only=True)
+            unbind.assert_not_called()
+        self.assertEqual(mp.read_bytes(), before)
+        self.assertEqual(wt.git(self.repo, 'rev-parse', snap['snapshot_ref']), snap['snapshot_sha'])
+
+    def test_cleanup_phases_and_retry_keep_merged_only(self):
+        args, path, mp, snap = self._cleanup_fixture()
+        events = []
+        git, write = wt.git, wt._write_manifest
+
+        def observe_write(target, record):
+            write(target, record)
+            self.assertEqual(record['state'], record['status'])
+            events.append(record['state'])
+
+        def observe_git(repo, *cmd):
+            self.assertNotIn('--force', cmd)
+            self.assertNotIn('-D', cmd)
+            if cmd[:2] == ('worktree', 'remove'):
+                events.append('remove')
+                if events.count('remove') == 1:
+                    raise wt.BridgeError('permanent Git error')
+            elif cmd[:2] == ('branch', '-d'):
+                events.append('branch')
+            elif cmd[0] == 'update-ref':
+                events.append('snapshot')
+            return git(repo, *cmd)
+
+        def unbind(pin, leaf):
+            self.assertEqual(wt._read_manifest_file(mp)['state'], 'removing')
+            parent = Path(pin.final_path)
+            events.append(parent.name)
+            (parent / leaf).rmdir()
+
+        with self.windows_git() as platform, mock.patch.object(wt, '_write_manifest', observe_write), \
+                mock.patch.object(wt, 'git', observe_git), mock.patch.object(pc.PinnedDir, 'unbind_directory_junction', unbind):
+            platform.is_reparse_point.side_effect = lambda p: Path(p).name == 'deps'
+            platform.inspect_directory_junction.return_value = True
+            with self.assertRaisesRegex(wt.BridgeError, 'permanent'):
+                wt.cleanup(*args, merged_only=True)
+            self.assertEqual(events, ['removing', 'cache', path.name, 'snapshot', 'remove'])
+            self.assertFalse(git(self.repo, 'for-each-ref', snap['snapshot_ref']))
+            self.assertTrue(wt.cleanup(*args)['merged_only'])
+        self.assertEqual(events[5:], ['removing', 'remove', 'branch', 'removed'])
+        self.assertEqual(wt._read_manifest_file(mp)['status'], 'removed')
+
+    def test_cleanup_retry_refuses_reused_branch(self):
+        rec = self.create()
+        path = Path(rec['worktree_path'])
+        args = str(self.repo), str(path), rec['branch_name']
+        write = wt._write_manifest
+
+        def fail_final(mp, record):
+            if record['state'] == 'removed':
+                raise OSError('write interrupted')
+            write(mp, record)
+
+        with mock.patch.object(wt, '_write_manifest', fail_final), self.assertRaisesRegex(OSError, 'interrupted'):
+            wt.cleanup(*args)
+        self.assertFalse(path.exists())
+        new_head = advance_head(self.repo, self.base)
+        wt.git(self.repo, 'branch', rec['branch_name'], new_head)
+        with self.assertRaisesRegex(wt.BridgeError, 'branch changed'):
+            wt.cleanup(*args)
+        self.assertEqual(wt.git(self.repo, 'rev-parse', rec['branch_name']), new_head)
+
+    def test_cleanup_unbind_failure_retains_snapshot(self):
+        args, path, mp, snap = self._cleanup_fixture()
+        with self.windows_git() as platform, mock.patch.object(pc.PinnedDir, 'unbind_directory_junction',
+                                                               side_effect=PermissionError):
+            platform.is_reparse_point.side_effect = lambda p: Path(p).name == 'deps'
+            platform.inspect_directory_junction.return_value = True
+            with self.assertRaisesRegex(wt.BridgeError, 'unbind'):
+                wt.cleanup(*args)
+        self.assertEqual(wt._read_manifest_file(mp)['state'], 'removing')
+        self.assertTrue(path.exists())
+        self.assertEqual(wt.git(self.repo, 'rev-parse', snap['snapshot_ref']), snap['snapshot_sha'])
+
+    def test_cleanup_windows_git_lock_diagnostics(self):
+        actual = subprocess.run
+        for transient in (False, True):
+            rec = self.create()
+            path = rec['worktree_path']
+            calls = []
+
+            def simulate(cmd, **kwargs):
+                if 'remove' in cmd and 'worktree' in cmd:
+                    calls.append(cmd)
+                    self.assertNotIn('--force', cmd)
+                    if len(calls) == 1:
+                        error = ("error: failed to delete 'tree': Directory not empty" if transient
+                                 else "fatal: 'tree' contains modified or untracked files")
+                        return subprocess.CompletedProcess(cmd, 1, '', error)
+                return actual(cmd, **kwargs)
+
+            with self.subTest(transient=transient), self.windows_git(), mock.patch.object(wt, 'time', wraps=wt.time) as clock, \
+                    mock.patch.object(subprocess, 'run', simulate):
+                args = str(self.repo), path, rec['branch_name']
+                if transient:
+                    self.assertTrue(wt.cleanup(*args, merged_only=True)['cleaned'])
+                    clock.sleep.assert_called_once()
+                    self.assertEqual(len(calls), 2)
+                else:
+                    with self.assertRaises(wt.BridgeError):
+                        wt.cleanup(*args, merged_only=True)
+                    clock.sleep.assert_not_called()
+                    self.assertEqual(len(calls), 1)
+
+    def test_partial_add_does_not_claim_checkout_for_removal(self):
+        git = wt.git
+
+        def interrupt(repo, *cmd):
+            result = git(repo, *cmd)
+            if cmd[:2] == ('worktree', 'add'):
+                raise wt.BridgeError('add interrupted')
+            return result
+
+        with mock.patch.object(wt, 'git', interrupt), self.assertRaisesRegex(wt.BridgeError, 'rollback incomplete'):
+            self.create()
+        mp, = (self.state / 'worktrees').glob('*.json')
+        rec = wt._read_manifest_file(mp)
+        self.assertEqual(rec['state'], 'creating')
+        wt.verify_registered_branch(self.repo, rec['worktree_path'], rec['branch_name'])
+
+    def test_create_rollback_holds_lease_and_preserves_failed_removal(self):
+        git = wt.git
+
+        def interrupt(repo, *cmd):
+            if cmd[:2] == ('worktree', 'remove'):
+                with self.assertRaisesRegex(wt.BridgeError, 'leased'), wt.hold_lease(cmd[-1], exclusive=True):
+                    self.fail('rollback lease missing')
+                raise wt.BridgeError('remove interrupted')
+            return git(repo, *cmd)
+
+        with self.windows_git(), mock.patch.object(wt, 'git', interrupt), \
+                mock.patch.object(wt, '_base_tree_raw_drifts', side_effect=wt.BridgeError('checkout failed')), \
+                self.assertRaisesRegex(wt.BridgeError, 'rollback incomplete') as failure:
+            self.create()
+        self.assertEqual(str(failure.exception.__cause__), 'remove interrupted')
+        mp, = (self.state / 'worktrees').glob('*.json')
+        rec = wt._read_manifest_file(mp)
+        self.assertEqual(rec['state'], 'removing')
+        wt.verify_registered_branch(self.repo, rec['worktree_path'], rec['branch_name'])
+        self.assertTrue(wt.cleanup(str(self.repo), rec['worktree_path'], rec['branch_name'])['cleaned'])
+
+    def test_create_rollback_unbinds_before_git_and_reports_original_error(self):
+        def fail(path, *args, **kwargs):
+            (path / '.gitignore').write_bytes(b'deps/\n')
+            (path / 'deps').mkdir()
+            raise wt.BridgeError('checkout failed')
+
+        with self.windows_git() as platform, mock.patch.object(wt, '_base_tree_raw_drifts', fail), \
+                mock.patch.object(pc.PinnedDir, 'unbind_directory_junction', autospec=True,
+                                  side_effect=lambda pin, name: (Path(pin.final_path) / name).rmdir()) as unbind:
+            platform.is_reparse_point.side_effect = lambda p: Path(p).name == 'deps'
+            platform.inspect_directory_junction.return_value = True
+            with self.assertRaisesRegex(wt.BridgeError, 'checkout failed'):
+                self.create()
+            unbind.assert_called_once()
+        mp, = (self.state / 'worktrees').glob('*.json')
+        rec = wt._read_manifest_file(mp)
+        self.assertEqual(rec['state'], 'create_failed')
+        self.assertFalse(Path(rec['worktree_path']).exists())
+        self.assertFalse(wt.git(self.repo, 'branch', '--list', '--', rec['branch_name']))
+
+    def test_create_rollback_preserves_unsafe_checkout_and_branch(self):
+        def fail(path, *args, **kwargs):
+            (path / 'unsafe').mkdir()
+            raise wt.BridgeError('checkout failed')
+
+        with self.windows_git() as platform, mock.patch.object(wt, '_base_tree_raw_drifts', fail), \
+                mock.patch.object(wt, 'git', wraps=wt.git) as git:
+            platform.is_reparse_point.side_effect = lambda p: Path(p).name == 'unsafe'
+            platform.inspect_directory_junction.return_value = False
+            with self.assertRaisesRegex(wt.BridgeError, 'rollback incomplete'):
+                self.create()
+            self.assertFalse(any(c.args[1:3] in (('worktree', 'remove'), ('branch', '-D')) for c in git.call_args_list))
+        mp, = (self.state / 'worktrees').glob('*.json')
+        rec = wt._read_manifest_file(mp)
+        self.assertEqual(rec['state'], 'creating')
+        wt.verify_registered_branch(self.repo, rec['worktree_path'], rec['branch_name'])
+
+    @unittest.skipUnless(pc.IS_WINDOWS, 'NTFS junction cleanup with Git for Windows')
+    def test_ntfs_cleanup_keeps_external_target(self):
+        (self.repo / '.gitignore').write_bytes(b'deps/\n')
+        wt.git(self.repo, 'add', '.gitignore')
+        advance_head(self.repo, self.base)
+        target = self.root / 'external'
+        (target / '.git').mkdir(parents=True)
+        (target / '.git' / 'marker').write_bytes(b'intact')
+        (target / 'outside').write_bytes(bytes(range(256)))
+        for merged in (False, True):
+            rec = self.create()
+            path = Path(rec['worktree_path'])
+            subprocess.run([os.environ['COMSPEC'], '/d', '/c', 'mklink', '/J', 'deps',
+                            os.path.relpath(target, path)], cwd=path, check=True, capture_output=True, timeout=10)
+            with self.subTest(merged=merged):
+                wt.cleanup(str(self.repo), str(path), rec['branch_name'], merged_only=merged)
+                self.assertFalse(path.exists())
+                self.assertEqual((target / '.git' / 'marker').read_bytes(), b'intact')
+                self.assertEqual((target / 'outside').read_bytes(), bytes(range(256)))
+
     def test_windows_cleanup_protects_base_and_prunes_ignored(self):
         self._stage_dependency(self.repo, 'node_modules/base.txt')
         advance_head(self.repo, self.base)
@@ -422,7 +681,10 @@ sys.exit(1)
             (path / 'other').mkdir()
             (path / '.gitignore').write_bytes(b'other/\n')
             platform.is_reparse_point.side_effect = lambda p: Path(p).name == 'other'
-            self.assertTrue(wt.cleanup(*args)['cleaned'])
+            with mock.patch.object(pc.PinnedDir, 'unbind_directory_junction',
+                                   side_effect=lambda name: (path / name).rmdir()) as unbind:
+                self.assertTrue(wt.cleanup(*args)['cleaned'])
+            unbind.assert_called_once_with('other')
             platform.inspect_directory_junction.assert_called_once()
 
     def _assert_strict_scans_refuse(self, rec, pattern):
@@ -859,7 +1121,7 @@ class PathTests(unittest.TestCase):
             run_git('config', 'user.email', 'test@example.invalid')
             (repo / 'README.md').write_text('hello\n', encoding='utf-8')
             run_git('add', '.')
-            run_git('-c', 'commit.gpgsign=false', 'commit', '-m', 'init')
+            advance_head(repo)
 
             other_repo = root / 'other-repo'
             other_repo.mkdir()

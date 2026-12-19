@@ -282,6 +282,71 @@ subprocess.Popen([sys.executable, '-c', 'import time; time.sleep(2)'])
         self.assertEqual(proc.wait.call_args_list, [mock.call(timeout=1), mock.call(timeout=5)])
         self.assertTrue(self.owner.is_file())
 
+    @staticmethod
+    def _busy(code):
+        error = OSError('busy')
+        error.winerror = code
+        return error
+
+    def test_windows_release_rechecks_owner_then_only_empty_lock(self):
+        owner = native.acquire(self.lock)
+        unlink, rmdir = self.owner.unlink, self.lock.rmdir
+        with mock.patch.object(os, 'name', 'nt'), mock.patch.object(native.time, 'sleep') as sleep, \
+                mock.patch.object(native, 'assert_owner', wraps=native.assert_owner) as verify, \
+                mock.patch.object(Path, 'unlink', side_effect=[self._busy(5), self._busy(32), mock.DEFAULT],
+                                  wraps=unlink), \
+                mock.patch.object(Path, 'rmdir', side_effect=[self._busy(145), self._busy(5), self._busy(32),
+                                                             mock.DEFAULT], wraps=rmdir):
+            native._release_lock(self.lock, *owner)
+        self.assertEqual(verify.call_count, 3)
+        self.assertEqual(sleep.call_count, 5)
+        self.assertFalse(self.lock.exists())
+
+    def test_windows_release_owner_gone_after_unlink(self):
+        for error in (FileNotFoundError(), self._busy(32)):
+            owner = native.acquire(self.lock)
+            unlink = self.owner.unlink
+
+            def gone():
+                unlink()
+                raise error
+
+            with self.subTest(error=error), mock.patch.object(os, 'name', 'nt'), \
+                    mock.patch.object(native.time, 'sleep'), mock.patch.object(Path, 'unlink', side_effect=gone), \
+                    mock.patch.object(native, 'assert_owner', wraps=native.assert_owner) as verify:
+                native._release_lock(self.lock, *owner)
+            verify.assert_called_once()
+            self.assertFalse(self.lock.exists())
+
+    def test_windows_release_never_reclaims_changed_directory(self):
+        for change in ('replace', 'populate', 'owner'):
+            lock = self.lock.with_suffix('.' + change)
+            owner = native.acquire(lock)
+
+            def mutate(_):
+                if change == 'replace':
+                    lock.rename(lock.with_suffix('.saved'))
+                    lock.mkdir()
+                else:
+                    (lock / change).write_bytes(b'foreign')
+
+            method = 'unlink' if change == 'owner' else 'rmdir'
+            with self.subTest(change=change), mock.patch.object(os, 'name', 'nt'), \
+                    mock.patch.object(native.time, 'sleep', side_effect=mutate), \
+                    mock.patch.object(Path, method, side_effect=self._busy(32)) as remove, \
+                    self.assertRaises(native.Blocked):
+                native._release_lock(lock, *owner)
+            remove.assert_called_once()
+            self.assertTrue(lock.is_dir())
+
+    def test_windows_release_unlink_does_not_retry_directory_errors(self):
+        owner = native.acquire(self.lock)
+        with mock.patch.object(os, 'name', 'nt'), mock.patch.object(native.time, 'sleep') as sleep, \
+                mock.patch.object(Path, 'unlink', side_effect=self._busy(145)), self.assertRaises(OSError):
+            native._release_lock(self.lock, *owner)
+        sleep.assert_not_called()
+        self.assertEqual(self.owner.read_bytes(), owner[1])
+
     def test_busy_lock_never_reclaimed(self):
         self.lock.mkdir(parents=True)
         self.wrap('raise SystemExit(99)', code=2)

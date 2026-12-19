@@ -642,7 +642,7 @@ def _local_mount_point(data):
     return '\0' not in target and bool(re.match(r'^\\\?\?\\[A-Za-z]:\\', target))
 
 
-def inspect_directory_junction(pin, name):
+def inspect_directory_junction(pin, name, *, for_removal=False):
     """Classify a worktree entry without opening its (possibly missing) target."""
     if not IS_WINDOWS:
         return False
@@ -651,23 +651,28 @@ def inspect_directory_junction(pin, name):
     pin._verify_parent()
     path = ntpath.join(pin.final_path, name)
     with _owned(_create_file(path, _ATTR, share=_SHARE_ALL, flags=_NOFOLLOW | _BACKUP)) as handle:
-        if _kernel.GetFileType(handle) != 1:
-            return False
-        final = _final_path(handle)
-        if not paths_equal(ntpath.dirname(final), pin.final_path) or not paths_equal(ntpath.basename(final), name):
-            return False
-        pin._verify_parent()
-        info, tag = _FileInfo(), _FileAttributeTagInfo()
-        required = _DIRECTORY | _REPARSE
-        _check(_kernel.GetFileInformationByHandle(handle, ct.byref(info)))
-        if info.attributes & required != required:
-            return False
-        _check(_kernel.GetFileInformationByHandleEx(handle, 9, ct.byref(tag), ct.sizeof(tag)))
-        if tag.attributes & required != required or tag.reparse_tag != _MOUNT_POINT:
-            return False
-        buf, returned = ct.create_string_buffer(16384), _DWORD()
-        _check(_kernel.DeviceIoControl(handle, 0x000900A8, None, 0, buf, len(buf), ct.byref(returned), None))
-        return returned.value <= len(buf) and _local_mount_point(buf.raw[:returned.value])
+        return _junction_handle_matches(pin, name, handle, for_removal)
+
+
+def _junction_handle_matches(pin, name, handle, for_removal):
+    if _kernel.GetFileType(handle) != 1:
+        return False
+    final = _final_path(handle)
+    if not paths_equal(ntpath.dirname(final), pin.final_path) or not paths_equal(ntpath.basename(final), name):
+        return False
+    pin._verify_parent()
+    info, tag = _FileInfo(), _FileAttributeTagInfo()
+    required = _DIRECTORY | _REPARSE
+    _check(_kernel.GetFileInformationByHandle(handle, ct.byref(info)))
+    if info.attributes & required != required or (for_removal and info.attributes & 1):
+        return False
+    _check(_kernel.GetFileInformationByHandleEx(handle, 9, ct.byref(tag), ct.sizeof(tag)))
+    if (tag.attributes & required != required or tag.reparse_tag != _MOUNT_POINT
+            or (for_removal and tag.attributes & 1)):
+        return False
+    buf, returned = ct.create_string_buffer(16384), _DWORD()
+    _check(_kernel.DeviceIoControl(handle, 0x000900A8, None, 0, buf, len(buf), ct.byref(returned), None))
+    return returned.value <= len(buf) and _local_mount_point(buf.raw[:returned.value])
 
 
 def _long_path(path):
@@ -680,7 +685,7 @@ def _long_path(path):
     return _windows_path(buf.value)
 
 
-def _win_directory_names(handle):
+def _win_directory_names(handle, max_entries=None):
     # FILE_ID_BOTH_DIR_INFO, FileNameLength at byte 60, FileName at byte 104.
     buf = ct.create_string_buffer(65536)
     names = []
@@ -700,6 +705,8 @@ def _win_directory_names(handle):
                 raise OSError('invalid directory record')
             name = buf[start:start + length].decode('utf-16-le', 'surrogatepass')
             if name not in ('.', '..'):
+                if max_entries is not None and len(names) >= max_entries:
+                    raise OSError('cleanup entry limit exceeded')
                 names.append(name)
             if not step:
                 break
@@ -777,9 +784,9 @@ class PinnedDir:
         flags = os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW | os.O_CLOEXEC
         return PinnedDir(fd=os.open(name, flags, dir_fd=self.fd))
 
-    def listdir(self) -> list[str]:
+    def listdir(self, *, max_entries=None) -> list[str]:
         self._ensure_open()
-        return _win_directory_names(self.handle) if IS_WINDOWS else os.listdir(self.fd)
+        return _win_directory_names(self.handle, max_entries) if IS_WINDOWS else os.listdir(self.fd)
 
     def lstat(self, name: str) -> os.stat_result:
         self._ensure_open()
@@ -820,29 +827,68 @@ class PinnedDir:
         finally:
             os.close(fd)
 
-    def remove_tree_entry(self, name: str) -> None:
-        self._remove(_component(name), 0)
+    def unbind_directory_junction(self, name: str) -> None:
+        """Delete only the verified NTFS junction itself, without opening its target."""
+        if not IS_WINDOWS:
+            raise OSError('junction removal requires Windows')
+        self._ensure_open()
+        name = _component(name)
+        self._verify_parent()
+        path = ntpath.join(self.final_path, name)
+        with _owned(_create_file(path, _ATTR | _DELETE, share=3, flags=_NOFOLLOW | _BACKUP)) as h:
+            if not _junction_handle_matches(self, name, h, for_removal=True):
+                raise PermissionError('expected a writable local directory junction')
+            self._verify_parent()
+            final = _final_path(h)
+            if not paths_equal(ntpath.dirname(final), self.final_path) or not paths_equal(ntpath.basename(final), name):
+                raise PermissionError('junction moved')
+            _check(_kernel.SetFileInformationByHandle(h, 4, ct.byref(_BOOL(1)), ct.sizeof(_BOOL)))
+        try:
+            self.lstat(name)
+        except FileNotFoundError:
+            self._verify_parent()
+            return
+        raise OSError('junction still present after unbind')
 
-    def _remove(self, name, depth):
+    def remove_tree_entry(self, name: str) -> None:
+        # One delay iterator for every descendant, including sharing violations on open.
+        self._remove(_component(name), 0, iter((0.05, 0.1, 0.2, 0.4, 0.75)))
+
+    def _remove(self, name, depth, delays):
         self._ensure_open()
         if depth > 32:
             raise OSError('cleanup depth exceeded')
         if IS_WINDOWS:
-            h, info, final = self._open_child(name, _ATTR | _DELETE, None, backup=True)
+            h = None
             try:
-                if info.attributes & _DIRECTORY:
-                    with self.open_subdir(name) as child:
-                        if child.identity != info.identity:
-                            raise PermissionError('directory replaced')
-                        child._empty(depth)
-                self._verify_parent()
-                if not paths_equal(final, _final_path(h)):
-                    raise PermissionError('entry moved')
-                delete = _BOOL(1)
-                _check(_kernel.SetFileInformationByHandle(h, 4, ct.byref(delete), ct.sizeof(delete)))
+                while True:
+                    try:
+                        if h is None:
+                            h, info, final = self._open_child(name, _ATTR | _DELETE, None, backup=True)
+                        else:
+                            self._verify_parent()
+                            if (_file_info(h).identity != info.identity or not paths_equal(final, _final_path(h))):
+                                raise PermissionError('entry replaced')
+                        if info.attributes & _DIRECTORY:
+                            with self.open_subdir(name) as child:
+                                if child.identity != info.identity:
+                                    raise PermissionError('directory replaced')
+                                child._empty(depth, delays)
+                        self._verify_parent()
+                        if not paths_equal(final, _final_path(h)):
+                            raise PermissionError('entry moved')
+                        _check(_kernel.SetFileInformationByHandle(h, 4, ct.byref(_BOOL(1)), ct.sizeof(_BOOL)))
+                        return
+                    except OSError as exc:
+                        if getattr(exc, 'winerror', None) not in (5, 32, 145):
+                            raise
+                        delay = next(delays, None)
+                        if delay is None:
+                            raise
+                        time.sleep(delay)
             finally:
-                close_handle(h)
-            return
+                if h is not None:
+                    close_handle(h)
         st = self.lstat(name)
         if stat.S_ISLNK(st.st_mode):
             raise PermissionError('symlink refused')
@@ -850,17 +896,17 @@ class PinnedDir:
             with self.open_subdir(name) as child:
                 if not os.path.samestat(st, os.fstat(child.fd)):
                     raise PermissionError('directory replaced')
-                child._empty(depth)
+                child._empty(depth, delays)
                 if not os.path.samestat(st, self.lstat(name)):
                     raise PermissionError('directory replaced')
                 os.rmdir(name, dir_fd=self.fd)
         else:
             os.unlink(name, dir_fd=self.fd)
 
-    def _empty(self, depth):
+    def _empty(self, depth, delays):
         for name in self.listdir():
             try:
-                self._remove(_component(name), depth + 1)
+                self._remove(_component(name), depth + 1, delays)
             except FileNotFoundError:
                 pass
 

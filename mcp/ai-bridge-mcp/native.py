@@ -21,6 +21,7 @@ import signal
 import stat
 import subprocess
 import sys
+import time
 
 
 OPERATIONS = ('MERGE_HEAD', 'rebase-merge', 'rebase-apply', 'CHERRY_PICK_HEAD',
@@ -178,17 +179,58 @@ def acquire(lock):
     return identity, data
 
 
-def assert_owner(lock, identity, data):
+def _check_lock_directory(lock, identity):
     for directory in (lock.parent.parent, lock.parent):
         if not inspect_path(directory):
             raise Blocked('lock parent missing')
     current = inspect_path(lock)
-    if not current or not os.path.samestat(current, identity) or list(lock.iterdir()) != [lock / 'owner']:
+    if not current or not os.path.samestat(current, identity):
+        raise Blocked('lock directory changed')
+
+
+def assert_owner(lock, identity, data):
+    _check_lock_directory(lock, identity)
+    if list(lock.iterdir()) != [lock / 'owner']:
         raise Blocked('lock directory changed')
     owner = lock / 'owner'
     info = inspect_path(owner, stat.S_ISREG)
     if not info or info.st_nlink != 1 or info.st_size != len(data) or owner.read_bytes() != data:
         raise Blocked('lock ownership changed')
+
+
+def _release_lock(lock, identity, data):
+    delays = (0.05, 0.1, 0.2, 0.4, 0.75)
+    owner = lock / 'owner'
+    attempted = False
+    for delay in (*delays, None):
+        try:
+            if attempted:
+                _check_lock_directory(lock, identity)
+                if inspect_path(owner, stat.S_ISREG) is None:
+                    break
+            assert_owner(lock, identity, data)
+            attempted = True
+            try:
+                owner.unlink()
+            except FileNotFoundError:
+                pass  # The verified owner is gone. Only an empty, unchanged lock may be removed.
+            break
+        except OSError as exc:
+            if os.name != 'nt' or delay is None or getattr(exc, 'winerror', None) not in (5, 32):
+                raise
+            time.sleep(delay)
+
+    for delay in (*delays, None):
+        try:
+            _check_lock_directory(lock, identity)
+            if any(lock.iterdir()):
+                raise Blocked('lock directory no longer empty')
+            lock.rmdir()
+            return
+        except OSError as exc:
+            if os.name != 'nt' or delay is None or getattr(exc, 'winerror', None) not in (5, 32, 145):
+                raise
+            time.sleep(delay)
 
 
 def windows_executable(root, program, directories):
@@ -369,9 +411,7 @@ def run_locked(repo, target, command):
             print(f'landing lock retained, verify inactivity: {lock}', file=sys.stderr)
         else:
             try:
-                assert_owner(lock, *owner)
-                (lock / 'owner').unlink()
-                lock.rmdir()
+                _release_lock(lock, *owner)
             except (Blocked, OSError) as exc:
                 if not code:
                     raise

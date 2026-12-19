@@ -21,6 +21,9 @@ SNAPSHOT_REF_PREFIX = 'refs/ai-bridge-snap/'
 SNAPSHOT_REF_RE = re.compile(r'^refs/ai-bridge-snap/[A-Za-z0-9._-]+/[1-9][0-9]{0,5}$')
 DIGEST_PATTERN = re.compile(r'sha256:[a-f0-9]{64}\Z')
 MAX_DIGEST_BYTES = 128 * 1024 * 1024
+MAX_CLEANUP_DEPTH = 32
+MAX_CLEANUP_ENTRIES = 250000
+MAX_CLEANUP_JUNCTIONS = 256
 MAX_REPORTED_FILES = 200
 MAX_IGNORED_REPORTED = 20
 DEFAULT_REWORK_CAP = 1
@@ -110,13 +113,24 @@ def git_config_args(repo=None):
     return args
 
 
+class _RemovalLockError(BridgeError):
+    """Git reported a filesystem failure during worktree deletion."""
+
+
 def git(repo, *args):
     result = subprocess.run([_git_binary(), *git_config_args(repo), '-C', str(repo)] + list(args),
                             text=True, encoding='utf-8' if pc.IS_WINDOWS else None,
                             stdin=subprocess.DEVNULL, stdout=subprocess.PIPE, stderr=subprocess.PIPE,
                             env=safe_git_env(), timeout=30)
     if result.returncode:
-        raise BridgeError('git ' + args[0] + ' failed (exit ' + str(result.returncode) + ')')
+        message = 'git ' + args[0] + ' failed (exit ' + str(result.returncode) + ')'
+        # LC_ALL=C. Keep stderr private and classify only removal diagnostics.
+        if (pc.IS_WINDOWS and args[:2] == ('worktree', 'remove') and re.search(
+                r"^(?:error|warning|fatal): (?:failed to delete|unable to (?:unlink|rmdir|remove)) .+: "
+                r"(?:Permission denied|Access is denied|Sharing violation|Directory not empty)\.?$",
+                result.stderr, re.MULTILINE | re.IGNORECASE)):
+            raise _RemovalLockError(message)
+        raise BridgeError(message)
     return result.stdout.rstrip('\n')
 
 
@@ -1016,7 +1030,7 @@ def _windows_entry(root, parts, limit, limit_error, *, gitlink=False):
         raise BridgeError('unsafe or inaccessible path during digest computation') from exc
 
 
-def _check_worktree_dirs(root, *, protected_paths=None, prune_ignored_dirs=False):
+def _check_worktree_dirs(root, *, protected_paths=None, prune_ignored_dirs=False, cleanup=False):
     """Skip verified ignored junctions on Windows. Only digests may skip ordinary ignored directories."""
     if not pc.IS_WINDOWS:
         for cur_root, dirs, files in os.walk(str(root), followlinks=False):
@@ -1035,8 +1049,17 @@ def _check_worktree_dirs(root, *, protected_paths=None, prune_ignored_dirs=False
             raise BridgeError('unable to verify ignored worktree directory')
         return check.returncode == 0
 
-    def walk(pin, prefix=''):
-        for name in pin.listdir():
+    remaining = MAX_CLEANUP_ENTRIES
+    junctions = []
+
+    def walk(pin, prefix='', depth=0):
+        nonlocal remaining
+        names = pin.listdir(max_entries=remaining) if cleanup else pin.listdir()
+        for name in names:
+            if cleanup:
+                remaining -= 1
+                if remaining < 0 or depth + 1 > MAX_CLEANUP_DEPTH:
+                    raise BridgeError('worktree cleanup inventory limit exceeded')
             path = Path(pin.final_path) / name
             reparse = pc.is_reparse_point(path)
             if name.lower() == '.git':
@@ -1044,6 +1067,8 @@ def _check_worktree_dirs(root, *, protected_paths=None, prune_ignored_dirs=False
                     raise BridgeError('nested .git directory/file is unsupported')
                 if reparse:
                     raise BridgeError('reparse .git directory/file is unsupported')
+                if cleanup and not stat.S_ISREG(pin.lstat(name).st_mode):
+                    raise BridgeError('expected linked worktree .git file')
                 continue
             if not reparse:
                 info = pin.lstat(name)
@@ -1055,19 +1080,25 @@ def _check_worktree_dirs(root, *, protected_paths=None, prune_ignored_dirs=False
             rel = prefix + name
             can_prune = protected_paths is not None and pc.normalize_path_key(rel) not in protected_paths
             if reparse:
-                if can_prune and pc.inspect_directory_junction(pin, name) and ignored(rel):
-                    continue
-                raise BridgeError('worktree contains unsupported symlink or junction')
-            if prune_ignored_dirs and can_prune and ignored(rel):
+                options = {'for_removal': True} if cleanup else {}
+                if not (can_prune and pc.inspect_directory_junction(pin, name, **options) and ignored(rel)):
+                    raise BridgeError('worktree contains unsupported symlink or junction')
+                if cleanup:
+                    if len(junctions) >= MAX_CLEANUP_JUNCTIONS:
+                        raise BridgeError('worktree cleanup junction limit exceeded')
+                    junctions.append(tuple(rel.split('/')))
+                continue
+            if not cleanup and prune_ignored_dirs and can_prune and ignored(rel):
                 if pc.is_reparse_point(path):
                     raise BridgeError('ignored directory changed to a symlink or junction')
                 continue
             with pin.open_subdir(name) as sub:
-                walk(sub, rel + '/')
+                walk(sub, rel + '/', depth + 1)
 
     try:
         with pc.open_pinned_dir(root) as pin:
             walk(pin)
+        return junctions
     except BridgeError:
         raise
     except (OSError, ValueError, RecursionError, subprocess.TimeoutExpired) as exc:
@@ -1902,7 +1933,7 @@ def verify_snapshot_history(repo_or_wt, record):
     return meta
 
 
-def _cleanup_snapshots(repo, record):
+def _validate_cleanup_snapshots(repo, record):
     """Preflight all refs before the first delete. An interrupted cleanup can leave refs absent."""
     oids = _snapshot_oids(record)
     refs = record.get('snapshot_refs', [])
@@ -1919,9 +1950,12 @@ def _cleanup_snapshots(repo, record):
         if git(repo, 'cat-file', '-t', oids[ref]) != 'commit':
             raise BridgeError('snapshot ref does not point directly to a commit')
         pending.append(ref)
+    return refs, oids, pending
+
+
+def _delete_cleanup_snapshots(repo, pending, oids):
     for ref in pending:
         remove_snapshot_ref(repo, ref, oids[ref])
-    return refs
 
 
 def remove_snapshot_ref(repo_root, ref, expected_oid=None):
@@ -2595,14 +2629,15 @@ def create(repo_path, base_ref='HEAD', branch_name=None, worktree_root=None, che
     # Reserve the name exclusively before publishing the first complete record.
     flags = os.O_WRONLY | os.O_CREAT | os.O_EXCL | getattr(os, 'O_NOFOLLOW', 0)
     os.close(os.open(mp, flags, 0o600))
-    worktree_added = False
+    add_started = worktree_added = False
     try:
         _atomic_replace_manifest(mp, record)
-        # Pre-create the lease lock alongside the manifest inside the failure guard so any failure marks create_failed.
+        # Pre-create the lease alongside the manifest before adding the checkout.
         with _open_lease(mp.with_suffix('.lease.lock')):
             pass
         # Always add with --no-checkout first so includeIf.onbranch / includeIf.gitdir rules
         # cannot execute filters before we inspect the new worktree's own config context.
+        add_started = True
         git(repo, 'worktree', 'add', '--no-checkout', '-b', name, str(path), base_sha)
         worktree_added = True
         if checkout:
@@ -2613,24 +2648,38 @@ def create(repo_path, base_ref='HEAD', branch_name=None, worktree_root=None, che
         record['state'] = 'active'
         _atomic_replace_manifest(mp, record)
     except Exception:
-        _unlink_checkout_sidecar(mp)
-        if worktree_added:
-            try:
-                git(repo, 'worktree', 'remove', '--force', str(path))
-            except Exception:
-                pass
-            try:
-                if git(repo, 'branch', '--list', '--', name):
-                    git(repo, 'branch', '-D', '--', name)
-            except Exception:
-                pass
-        record['state'] = 'create_failed'
         try:
-            _atomic_replace_manifest(mp, record)
-        except OSError:
-            pass
+            if add_started and not worktree_added:
+                # Git may fail after creating the checkout. Without a successful add
+                # we cannot claim it or its branch for destructive rollback.
+                if not _worktree_missing(path) or pc.normalize_path_key(path) in registered_worktrees(repo):
+                    raise BridgeError('incomplete worktree add')
+            with hold_lease(path, exclusive=True) if worktree_added else contextlib.nullcontext():
+                if worktree_added:
+                    _rollback_checkout(repo, path, name, mp, record)
+                _atomic_replace_manifest(mp, dict(record, state='create_failed', status='idle'))
+                _unlink_checkout_sidecar(mp)
+        except Exception as rollback:
+            raise BridgeError('worktree creation failed and rollback incomplete; '
+                              'reconcile ownership manifest before reuse') from rollback
         raise
     return record
+
+
+def _rollback_checkout(repo, path, name, mp, record):
+    # Leave the last durable state and sidecar intact if rollback cannot finish.
+    if _read_manifest_file(mp) != dict(record, state='creating'):
+        raise BridgeError('ownership manifest changed during creation')
+    verify_registered_branch(repo, path, name)
+    base_sha = record['base_sha']
+    if git(path, 'rev-parse', '--verify', 'HEAD') != base_sha or _nested_owned_worktree(path):
+        raise BridgeError('checkout changed during creation')
+    identity, junctions = _cleanup_inventory(path, record, False)
+    _atomic_replace_manifest(mp, dict(record, state='removing', status='removing',
+                                      cleanup_merged_only=False, cleanup_head=base_sha))
+    _unbind_junctions(path, identity, junctions)
+    _remove_worktree(repo, path, name, False, identity)
+    _delete_cleanup_branch(repo, name, False, base_sha)
 
 
 def stats(record, list_offset=None, list_limit=None):
@@ -2855,6 +2904,74 @@ def _branch_and_snapshots_absent(repo, name, record):
     return True
 
 
+def _cleanup_inventory(path, record, merged_only):
+    if not pc.IS_WINDOWS:
+        return None, []
+    base_sha = record.get('base_sha')
+    if not isinstance(base_sha, str) or not re.fullmatch('[0-9a-f]{40}', base_sha):
+        raise BridgeError('missing or invalid base_sha in ownership manifest')
+    identity = path.lstat()
+    index = _assert_clean_index_flags(path) if merged_only else None
+    protected = _protected_tracked_paths(path, index_raw=index, base_sha=base_sha)
+    junctions = _check_worktree_dirs(path, protected_paths=protected, cleanup=True)
+    _verify_cleanup_root(path, identity)
+    return identity, junctions
+
+
+def _verify_cleanup_root(path, identity):
+    _reject_symlink_components(path)
+    if not os.path.samestat(path.lstat(), identity):
+        raise BridgeError('worktree directory replaced during cleanup')
+
+
+def _unbind_junctions(path, identity, junctions):
+    if not junctions:
+        return
+    try:
+        _verify_cleanup_root(path, identity)
+        with pc.open_pinned_dir(path) as root:
+            _verify_cleanup_root(path, identity)
+            for parts in sorted(junctions, key=len, reverse=True):
+                with contextlib.ExitStack() as stack:
+                    parent = root
+                    for component in parts[:-1]:
+                        parent = stack.enter_context(parent.open_subdir(component))
+                    parent.unbind_directory_junction(parts[-1])
+    except OSError as exc:
+        raise BridgeError('unable to safely unbind worktree junction') from exc
+
+
+def _remove_worktree(repo, path, name, merged_only, identity):
+    args = ('worktree', 'remove', *([] if merged_only else ['--force']), str(path))
+    for delay in (0.05, 0.1, 0.2, 0.4, 0.75, None):
+        if pc.IS_WINDOWS:
+            _verify_cleanup_root(path, identity)
+            verify_registered_branch(repo, path, name)
+            # No reparse points are eligible at Git handoff, including on retries.
+            _check_worktree_dirs(path, cleanup=True)
+            _verify_cleanup_root(path, identity)
+        try:
+            git(repo, *args)
+        except (_RemovalLockError, OSError) as exc:
+            if (not pc.IS_WINDOWS or delay is None or
+                    (not isinstance(exc, _RemovalLockError) and getattr(exc, 'winerror', None) not in (5, 32, 145))
+                    or _worktree_missing(path)):
+                raise
+            time.sleep(delay)
+            continue
+        if not _worktree_missing(path) or pc.normalize_path_key(path) in registered_worktrees(repo):
+            raise BridgeError('worktree removal incomplete; branch retained')
+        return
+
+
+def _delete_cleanup_branch(repo, name, merged_only, expected_head):
+    # After a failed final manifest write the name may already have been reused.
+    if git(repo, 'branch', '--list', '--', name):
+        if git(repo, 'rev-parse', '--verify', 'refs/heads/' + name) != expected_head:
+            raise BridgeError('cleanup branch changed; manual reconciliation required')
+        git(repo, 'branch', '-d' if merged_only else '-D', '--', name)
+
+
 def cleanup(repo_path, worktree_path, branch_name, allow_active_job=False, exclude_job_id=None, merged_only=False):
     depth()
     if type(merged_only) is not bool:
@@ -2908,7 +3025,11 @@ def cleanup(repo_path, worktree_path, branch_name, allow_active_job=False, exclu
             raise BridgeError('worktree has active or unsettled job ' + active + '; cancel and settle first')
         if recovering:
             _restore_idle(record)
-            _write_manifest(mp, record)
+        if record['state'] == 'removing':
+            previous = record.get('cleanup_merged_only', merged_only)
+            if type(previous) is not bool:
+                raise BridgeError('invalid cleanup mode in ownership manifest')
+            merged_only = previous or merged_only
         nested_owned = _nested_owned_worktree(path)
         if nested_owned:
             raise BridgeError('worktree contains nested owned worktree ' + nested_owned + '; clean inner worktree first')
@@ -2927,29 +3048,31 @@ def cleanup(repo_path, worktree_path, branch_name, allow_active_job=False, exclu
         if entry and 'branch refs/heads/' + name not in entry.splitlines():
             raise BridgeError('worktree branch identity mismatch (detached HEAD or switched branch; '
                               'verify branch before manual removal)')
-        if path.exists() and not pc.paths_equal(git(path, 'rev-parse', '--show-toplevel'), path):
-            raise BridgeError('worktree identity mismatch')
-        if not entry and path.exists():
+        present = not _worktree_missing(path)
+        if not entry and present:
             raise BridgeError('unregistered worktree directory remains; manual reconciliation required')
-        if pc.IS_WINDOWS and path.exists():
-            base_sha = record.get('base_sha')
-            if not isinstance(base_sha, str) or not re.fullmatch('[0-9a-f]{40}', base_sha):
-                raise BridgeError('missing or invalid base_sha in ownership manifest')
-            index = _assert_clean_index_flags(path) if merged_only else None
-            protected = _protected_tracked_paths(path, index_raw=index, base_sha=base_sha)
-            _check_worktree_dirs(path, protected_paths=protected)
+        if entry and not present:
+            raise BridgeError('registered worktree directory missing; manual reconciliation required')
+        if entry and any(line == 'locked' or line.startswith('locked ') for line in entry.splitlines()):
+            raise BridgeError('registered worktree is locked')
+        identity, junctions = None, []
+        cleanup_head = None
+        if present or git(repo, 'branch', '--list', '--', name):
+            cleanup_head = git(repo, 'rev-parse', '--verify', 'refs/heads/' + name)
+            if record['state'] == 'removing' and record.get('cleanup_head', cleanup_head) != cleanup_head:
+                raise BridgeError('cleanup branch changed; manual reconciliation required')
+        if present:
+            verify_registered_branch(repo, path, name)
+            identity, junctions = _cleanup_inventory(path, record, merged_only)
         if merged_only:
-            if record.get('state') == 'active':
+            if record.get('state') == 'active' and not recovering:
                 owned_manifest(repo, str(path))
-            elif entry or path.exists():
-                # An interrupted removal is no longer idle, but its identity must still match.
-                verify_registered_branch(repo, str(path), name)
-            if entry or path.exists():
+            if present:
                 if not pc.IS_WINDOWS:
                     _assert_clean_index_flags(path)
-                if git(path, 'status', '--porcelain'):
+                if git(path, 'status', '--porcelain', '--untracked-files=all', '--ignore-submodules=none'):
                     raise BridgeError('merged_only cleanup requires a clean working tree')
-            if record.get('state') == 'active' or git(repo, 'branch', '--list', '--', name):
+            if cleanup_head is not None:
                 try:
                     current = git(repo, 'symbolic-ref', '-q', 'HEAD')
                 except BridgeError:
@@ -2960,18 +3083,21 @@ def cleanup(repo_path, worktree_path, branch_name, allow_active_job=False, exclu
                     git(repo, 'merge-base', '--is-ancestor', 'refs/heads/' + name, 'HEAD')
                 except BridgeError as exc:
                     raise BridgeError('candidate branch is not merged into repo HEAD') from exc
-        # Preflight manifest serialization BEFORE deleting any snapshot refs so near-limit manifests never drop refs mid-cleanup.
-        _encode_manifest(dict(record, state='removing', status='removing'))
-        removed_refs = _cleanup_snapshots(repo, record)
-        record['state'] = 'removing'
-        record['status'] = 'removing'
-        _write_manifest(mp, record)
+        removed_refs, oids, pending = _validate_cleanup_snapshots(repo, record)
+        removing = dict(record, state='removing', status='removing',
+                        cleanup_merged_only=merged_only, cleanup_head=cleanup_head)
+        _encode_manifest(removing)
+
+        # Phase 2. Every destructive step is recoverable from this durable intent.
+        _write_manifest(mp, removing)
+        _unbind_junctions(path, identity, junctions)
+        _delete_cleanup_snapshots(repo, pending, oids)
         if entry:
-            git(repo, 'worktree', 'remove', *([] if merged_only else ['--force']), str(path))
-        # A retry may follow a completed branch deletion but failed final manifest write.
-        if git(repo, 'branch', '--list', '--', name):
-            git(repo, 'branch', '-d' if merged_only else '-D', '--', name)
-        record['state'] = 'removed'
+            _remove_worktree(repo, path, name, merged_only, identity)
+        _delete_cleanup_branch(repo, name, merged_only, cleanup_head)
+        record.pop('cleanup_head', None)
+        record.pop('cleanup_merged_only', None)
+        record.update(state='removed', status='removed')
         _write_manifest(mp, record)
         _unlink_checkout_sidecar(mp)
         result = {'ok': True, 'cleaned': True, 'worktree_path': str(path), 'branch_name': name}
