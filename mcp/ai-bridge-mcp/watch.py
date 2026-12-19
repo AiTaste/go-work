@@ -8,6 +8,7 @@ import sys
 sys.dont_write_bytecode = True
 
 import argparse
+import ctypes as ct
 import datetime
 import json
 import math
@@ -16,6 +17,7 @@ import re
 import select
 import signal
 import time
+from contextlib import ExitStack, contextmanager
 from dataclasses import dataclass
 from typing import Optional
 
@@ -193,10 +195,12 @@ def heartbeat(row):
     return '  ' + ' '.join(tags) if tags else ''
 
 
-def scan_job_ids(limit=None):
+def scan_job_ids(limit=None, check_stop=None):
     """Return job IDs from the state directory, newest file first (None = every job on disk)."""
     candidates = []
     for path in jobs.directory().glob('*.json'):
+        if check_stop:
+            check_stop()
         if not jobs.JOB_ID.fullmatch(path.stem):
             continue
         try:
@@ -239,12 +243,14 @@ def _valid_row(row, job_id):
             and (row.get('mode') == 'ask' or tree_valid))
 
 
-def _snapshot_rows():
+def _snapshot_rows(check_stop=None):
     """Read existing regular receipts without storage helpers, locks, or reconciliation."""
     rows = []
     try:
         with pc.open_pinned_dir(runner.STATE / 'jobs') as directory:
             for name in directory.listdir():
+                if check_stop:
+                    check_stop()
                 if not name.endswith('.json') or not jobs.JOB_ID.fullmatch(name[:-5]):
                     continue
                 try:
@@ -260,16 +266,20 @@ def _snapshot_rows():
 
 
 def render(color=False, limit=DEFAULT_LIMIT, brief=False, once=False,
-           interactive=False, prompt_text=None, read_only=False):
-    """Render the newest `limit` jobs (None = full history from every job file on disk)."""
+           interactive=False, prompt_text=None, read_only=False, check_stop=None):
+    """Live loops supply a stop checkpoint. Standalone snapshots retain full reconciliation."""
     once = once or read_only
+    live = not once and (interactive or check_stop is not None)
     if read_only or not HAS_SUPERVISOR:
-        rows = _snapshot_rows()
+        rows = _snapshot_rows(check_stop)
     else:
-        recent_ids = jobs.load_recent_ids() if limit is not None and limit <= jobs.RECENT_INDEX_LIMIT else None
-        job_ids = recent_ids if recent_ids is not None else scan_job_ids(None)
+        job_ids = jobs.load_recent_ids() if limit is not None and limit <= jobs.RECENT_INDEX_LIMIT else None
+        if job_ids is None:
+            job_ids = scan_job_ids(None, check_stop) if check_stop else scan_job_ids(None)
         rows = []
         for job_id in job_ids:
+            if check_stop:
+                check_stop()
             try:
                 row = jobs.load(job_id)
                 if _valid_row(row, job_id):
@@ -293,10 +303,21 @@ def render(color=False, limit=DEFAULT_LIMIT, brief=False, once=False,
         lines.append(tint(safe(prompt_text), 'heading'))
     lines.append('')
     for row in recent:
+        if check_stop:
+            check_stop()
         job_id = row['job_id']
+        stale = False
         if not read_only and HAS_SUPERVISOR:
             try:
-                row = jobs.reconcile(job_id)
+                if live:
+                    with _defer_interrupt():
+                        row = jobs.try_reconcile(job_id)
+                else:
+                    row = jobs.reconcile(job_id)
+            except BlockingIOError:
+                if not live:
+                    continue
+                stale = True
             except (BridgeError, ValueError, OSError):
                 continue
         if not _valid_row(row, job_id):
@@ -305,6 +326,8 @@ def render(color=False, limit=DEFAULT_LIMIT, brief=False, once=False,
         engine = row.get('engine') if row.get('engine') in runner.ENGINES else 'unknown'
         read = row.get('mode') in ('ask', 'review')
         extra = heartbeat(row) if not brief or row['status'] == 'running' else ''
+        if stale:
+            extra += '  [stale]'
         extra = tint(extra, 'muted') if extra else ''
         if brief:
             lines.append(tint(timestamp(row.get('started_epoch'), row.get('started_at')), 'muted') + '  ' +
@@ -396,33 +419,76 @@ class _KeyboardInput:
         return keys
 
 
+_stop_requested = False
+_defer_stop = 0
+
+
 def _stop_dashboard(signum, frame):
-    raise KeyboardInterrupt
+    global _stop_requested
+    _stop_requested = True
+    # Returning normally lets Python retry a blocked write or wait (PEP 475).
+    if not _defer_stop:
+        raise KeyboardInterrupt
+
+
+def _check_stop():
+    if _stop_requested:
+        raise KeyboardInterrupt
+
+
+@contextmanager
+def _defer_interrupt():
+    """Finish a mode change or lock operation without masking an existing error."""
+    global _defer_stop
+    _defer_stop += 1
+    try:
+        yield
+    finally:
+        _defer_stop -= 1
+        if not _defer_stop and sys.exc_info()[0] is None:
+            _check_stop()
+
+
+def _print_frame(frame, clear, *, live=False):
+    if live and not pc.IS_WINDOWS and not clear and sys.stdout is sys.__stdout__:
+        # A buffered flush interrupted on a full pipe can block again at shutdown.
+        data = memoryview((frame + '\n').encode(sys.stdout.encoding, sys.stdout.errors))
+        while data:
+            data = data[os.write(sys.stdout.fileno(), data):]
+        return
+    if pc.IS_WINDOWS and getattr(sys.stdout, 'encoding', None):
+        # Redirected Windows output may lack dashboard glyphs.
+        frame = frame.encode(sys.stdout.encoding, errors='replace').decode(sys.stdout.encoding)
+    if clear:
+        print('\033[2J\033[H', end='')
+    print(frame, flush=True)
+
+
+def _draw(state, color, clear=True, check_stop=_check_stop):
+    frame = render(color=color, limit=state.effective_limit, brief=state.brief,
+                   once=False, interactive=True, prompt_text=state.prompt_text,
+                   check_stop=check_stop)
+    _check_stop()
+    _print_frame(frame, clear)
 
 
 def _interactive_loop(state, color):
     fd = sys.stdin.fileno()
     old = termios.tcgetattr(fd)
-    sigterm = getattr(signal, 'SIGTERM', None)
-    old_handler = signal.getsignal(sigterm) if sigterm is not None else None
     keyboard = _KeyboardInput()
-
-    def draw():
-        print('\033[2J\033[H', end='')
-        print(render(color=color, limit=state.effective_limit, brief=state.brief,
-                     once=False, interactive=True, prompt_text=state.prompt_text), flush=True)
-
     try:
-        if sigterm is not None:
-            signal.signal(sigterm, _stop_dashboard)
-        tty.setcbreak(fd)
-        draw()
+        with _defer_interrupt():
+            tty.setcbreak(fd)
+        _draw(state, color)
         next_refresh = time.monotonic() + 1.0
         while not state.quit_requested:
+            _check_stop()
             deadline = next_refresh
             if keyboard.deadline is not None:
                 deadline = min(deadline, keyboard.deadline)
-            ready, _, _ = select.select([fd], [], [], max(0.0, deadline - time.monotonic()))
+            timeout = min(0.1, max(0.0, deadline - time.monotonic()))
+            ready, _, _ = select.select([fd], [], [], timeout)
+            _check_stop()
             now = time.monotonic()
             keys = []
             if ready:
@@ -435,17 +501,145 @@ def _interactive_loop(state, color):
                 state.handle_key(key)
                 if state.quit_requested:
                     break
-                draw()
+                _draw(state, color)
                 next_refresh = time.monotonic() + 1.0
             if not state.quit_requested and time.monotonic() >= next_refresh:
-                draw()
+                _draw(state, color)
                 next_refresh = time.monotonic() + 1.0
     finally:
-        try:
+        with _defer_interrupt():
             termios.tcsetattr(fd, termios.TCSADRAIN, old)
-        finally:
-            if sigterm is not None:
-                signal.signal(sigterm, old_handler)
+
+
+_DWORD, _BOOL, _PTR, _WORD = ct.c_uint32, ct.c_int32, ct.c_void_p, ct.c_uint16
+# One UTF-16 code unit, including on test hosts with 32-bit wchar_t.
+_WCHAR = ct.c_wchar if ct.sizeof(ct.c_wchar) == 2 else ct.c_uint16
+
+
+class _KEY_EVENT_RECORD(ct.Structure):
+    _fields_ = [('bKeyDown', _BOOL), ('wRepeatCount', _WORD), ('wVirtualKeyCode', _WORD),
+                ('wVirtualScanCode', _WORD), ('uChar', _WCHAR), ('dwControlKeyState', _DWORD)]
+
+
+class _INPUT_RECORD(ct.Structure):
+    # KEY_EVENT_RECORD spans the entire 16-byte event union. Ignore other event types.
+    _fields_ = [('EventType', _WORD), ('KeyEvent', _KEY_EVENT_RECORD)]
+
+
+def _console_api():
+    read = (_BOOL, _PTR, ct.POINTER(_INPUT_RECORD), _DWORD, ct.POINTER(_DWORD))
+    return pc._bind('kernel32', {
+        'GetConsoleMode': (_BOOL, _PTR, ct.POINTER(_DWORD)),
+        'SetConsoleMode': (_BOOL, _PTR, _DWORD),
+        'PeekConsoleInputW': read,
+        'ReadConsoleInputW': read,
+    })
+
+
+def _console_handle(stream):
+    import msvcrt
+    fd = stream.fileno()
+    if not isinstance(fd, int) or fd < 0:
+        raise OSError('invalid console descriptor')
+    handle = msvcrt.get_osfhandle(fd)
+    if handle in (0, -1, -2, _PTR(-1).value):
+        raise OSError('invalid console handle')
+    return handle  # Borrowed from the stream.
+
+
+@_defer_interrupt()
+def _console_mode(api, handle, clear_bits, set_bits, restore):
+    old = _DWORD()
+    try:
+        if not api.GetConsoleMode(handle, ct.byref(old)):
+            return False
+        mode = (old.value & ~clear_bits) | set_bits
+        if mode == old.value:
+            return True
+        if not api.SetConsoleMode(handle, mode):
+            return False
+    except OSError:
+        return False
+    restore.callback(api.SetConsoleMode, handle, old.value)
+    return True
+
+
+def _windows_key(record):
+    key = record.KeyEvent
+    if record.EventType != 1 or not key.bKeyDown:
+        return None
+    vk = key.wVirtualKeyCode
+    ch = key.uChar if _WCHAR is ct.c_wchar else chr(key.uChar)
+    if ch == '\x03' or (key.dwControlKeyState & 0x000C and vk == 0x43):
+        return '\x03'
+    if ch in 'qQbBdD\t aAnN0123456789\b\x1b\r':
+        return ch
+    return {0x09: '\t', 0x08: '\b', 0x1B: '\x1b', 0x0D: '\r'}.get(vk)
+
+
+def _interactive_loop_windows(state, color):
+    """Return False if stream handles or native console input are unavailable."""
+    try:
+        source = _console_handle(sys.stdin)
+        target = _console_handle(sys.stdout)
+        api = _console_api()
+    except (AttributeError, ImportError, OSError, TypeError, ValueError, OverflowError):
+        return False
+
+    records = (_INPUT_RECORD * 32)()
+    count = _DWORD()
+    dirty = True
+
+    def poll():
+        nonlocal dirty, next_poll
+        _check_stop()
+        # Check for physical Ctrl+C even between receipts during a long --all redraw.
+        now = time.monotonic()
+        if now < next_poll:
+            return
+        next_poll = now + 0.05
+        if not api.PeekConsoleInputW(source, records, len(records), ct.byref(count)):
+            raise OSError('cannot peek console input')
+        if not count.value:
+            return
+        if not api.ReadConsoleInputW(source, records, count.value, ct.byref(count)):
+            raise OSError('cannot read console input')
+        for i in range(count.value):
+            ch = _windows_key(records[i])
+            if ch is not None:
+                state.handle_key(ch)
+                if state.quit_requested:
+                    return
+                dirty = True
+
+    def check_during_draw():
+        poll()
+        if state.quit_requested:
+            raise KeyboardInterrupt
+
+    restore = ExitStack()
+    try:
+        # Disable processed, line, echo and VT input. Output VT is optional.
+        if not _console_mode(api, source, 0x0007 | 0x0200, 0, restore):
+            return False
+        vt = _console_mode(api, target, 0, 0x0001 | 0x0004, restore)
+        next_refresh = 0.0
+        next_poll = time.monotonic() + 0.05
+        while not state.quit_requested:
+            _check_stop()
+            if dirty or time.monotonic() >= next_refresh:
+                dirty = False
+                _draw(state, color and vt, clear=vt, check_stop=check_during_draw)
+                next_refresh = time.monotonic() + 1.0
+            poll()
+            if not dirty and not state.quit_requested:
+                delay = min(next_poll, next_refresh) - time.monotonic()
+                if delay > 0:
+                    time.sleep(min(delay, 0.05))
+    finally:
+        with _defer_interrupt():
+            restore.close()
+    return True
 
 
 def main(argv=None):
@@ -469,24 +663,60 @@ def main(argv=None):
     color = args.color == 'always' or (args.color == 'auto' and sys.stdout.isatty() and
                                       'NO_COLOR' not in os.environ and os.environ.get('TERM') != 'dumb')
     try:
-        if (not args.once and termios is not None and tty is not None
-                and sys.stdin.isatty() and sys.stdout.isatty()):
-            _interactive_loop(DashboardState(brief=args.brief, limit=limit, all_jobs=args.all), color)
-            return
-        while True:
-            if not args.once and sys.stdout.isatty():
-                print('\033[2J\033[H', end='')
+        if args.once:
             snapshot_kw = {'read_only': True} if args.read_only else {}
-            frame = render(color=color, limit=limit, brief=args.brief, once=args.once, **snapshot_kw)
-            if pc.IS_WINDOWS and sys.stdout.encoding:
-                # Redirected Windows output can use a legacy code page without dashboard glyphs.
-                frame = frame.encode(sys.stdout.encoding, errors='replace').decode(sys.stdout.encoding)
-            print(frame, flush=True)
-            if args.once:
-                break
-            time.sleep(1)
+            _print_frame(render(color=color, limit=limit, brief=args.brief, once=True, **snapshot_kw),
+                         clear=False)
+            return
+        _run_live(DashboardState(brief=args.brief, limit=limit, all_jobs=args.all), color)
     except (KeyboardInterrupt, BrokenPipeError):
         pass
+
+
+def _reset_stop():
+    global _stop_requested
+    _stop_requested = False
+
+
+def _run_live(state, color):
+    restore = ExitStack()
+    try:
+        with _defer_interrupt():
+            for name in ('SIGINT', 'SIGTERM', 'SIGBREAK'):
+                sig = getattr(signal, name, None)
+                if sig is not None:
+                    previous = signal.getsignal(sig)
+                    if previous is None:  # A foreign handler cannot be restored by Python.
+                        continue
+                    signal.signal(sig, _stop_dashboard)
+                    restore.callback(signal.signal, sig, previous)
+        if sys.stdin is not None and sys.stdin.isatty() and sys.stdout.isatty():
+            if pc.IS_WINDOWS:
+                if _interactive_loop_windows(state, color):
+                    return
+            elif termios is not None and tty is not None:
+                _interactive_loop(state, color)
+                return
+        clear = not pc.IS_WINDOWS and sys.stdout.isatty()
+        while True:
+            _check_stop()
+            frame = render(color=color and not pc.IS_WINDOWS, limit=state.effective_limit,
+                           brief=state.brief, once=False, check_stop=_check_stop)
+            _check_stop()
+            _print_frame(frame, clear, live=True)
+            deadline = time.monotonic() + 1.0
+            while True:
+                _check_stop()
+                remaining = deadline - time.monotonic()
+                if remaining <= 0:
+                    break
+                time.sleep(min(0.1, remaining))
+    finally:
+        try:
+            with _defer_interrupt():
+                restore.close()
+        finally:
+            _reset_stop()
 
 
 if __name__ == '__main__':

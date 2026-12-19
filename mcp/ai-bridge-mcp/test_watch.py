@@ -94,9 +94,10 @@ class ReadOnlyTests(unittest.TestCase):
     def snapshot(self, state, **kwargs):
         with ExitStack() as stack:
             stack.enter_context(mock.patch.object(watch.runner, 'STATE', state))
-            for name in ('directory', 'load_recent_ids', 'load', 'reconcile', 'locked', 'atomic'):
+            for name in ('directory', 'load_recent_ids', 'load', 'reconcile', 'try_reconcile', 'locked', 'atomic'):
                 stack.enter_context(mock.patch.object(watch.jobs, name, create=True,
                     side_effect=AssertionError('read-only called ' + name)))
+            stack.enter_context(mock.patch.object(pc, 'open_lock_file', side_effect=AssertionError('lock')))
             stack.enter_context(mock.patch.object(Path, 'mkdir', side_effect=AssertionError('mkdir')))
             return watch.render(read_only=True, **kwargs)
 
@@ -397,10 +398,67 @@ class TTYOutput(io.StringIO):
         return True
 
 
-class TerminalTests(unittest.TestCase):
+class StopTests(unittest.TestCase):
+    def test_stop_raises_immediately_and_records_request(self):
+        self.addCleanup(watch._reset_stop)
+        with self.assertRaises(KeyboardInterrupt):
+            watch._stop_dashboard(watch.signal.SIGINT, None)
+        self.assertTrue(watch._stop_requested)
+
+    @unittest.skipUnless(os.name == 'posix', 'requires POSIX pipe signals')
+    def test_sigterm_interrupts_full_stdout_pipe(self):
+        script = """
+import os, watch
+
+os.set_blocking(1, False)
+try:
+    while True:
+        os.write(1, b'x' * 4096)
+except BlockingIOError:
+    os.set_blocking(1, True)
+
+def render(**kwargs):
+    os.write(2, b'R')
+    return 'frame'
+
+watch.render = render
+watch.main([])
+"""
+        with subprocess.Popen([sys.executable, '-B', '-c', script], cwd=Path(watch.__file__).parent,
+                              stdout=subprocess.PIPE, stderr=subprocess.PIPE) as child:
+            try:
+                # Wait for the first live frame, keeping stdout full through interpreter shutdown.
+                self.assertTrue(watch.select.select([child.stderr], [], [], 5)[0])
+                self.assertEqual(child.stderr.read(1), b'R')
+                with self.assertRaises(subprocess.TimeoutExpired):
+                    child.wait(timeout=0.1)
+                child.terminate()
+                self.assertEqual(child.wait(timeout=3), 0)
+            finally:
+                if child.poll() is None:
+                    child.kill()
+
+    def test_nested_deferral_delivers_stop_on_outer_exit(self):
+        self.addCleanup(watch._reset_stop)
+        completed = False
+        with self.assertRaises(KeyboardInterrupt):
+            with watch._defer_interrupt():
+                with watch._defer_interrupt():
+                    watch._stop_dashboard(watch.signal.SIGINT, None)
+                self.assertTrue(watch._stop_requested)
+                completed = True
+        self.assertTrue(completed)
+
+
+class LiveTests(unittest.TestCase):
+    windows = False
+
     def setUp(self):
         stack = ExitStack()
         self.addCleanup(stack.close)
+        stack.enter_context(mock.patch.object(pc, 'IS_WINDOWS', self.windows))
+        stack.enter_context(mock.patch.object(watch.signal, 'SIGBREAK', 21, create=True))
+        self.signals = (watch.signal.SIGINT, watch.signal.SIGTERM, watch.signal.SIGBREAK)
         self.stdin = mock.Mock()
         self.stdin.isatty.return_value = True
         self.stdin.fileno.return_value = 7
@@ -415,15 +473,22 @@ class TerminalTests(unittest.TestCase):
         self.render = stack.enter_context(mock.patch.object(watch, 'render', return_value='frame'))
         self.clock = stack.enter_context(mock.patch.object(watch.time, 'monotonic', return_value=0.0))
         self.sleep = stack.enter_context(mock.patch.object(watch.time, 'sleep', side_effect=KeyboardInterrupt))
-        self.getsignal = stack.enter_context(mock.patch.object(watch.signal, 'getsignal', return_value='old handler'))
+        self.getsignal = stack.enter_context(mock.patch.object(watch.signal, 'getsignal', side_effect=lambda sig: ('old', sig)))
         self.signal = stack.enter_context(mock.patch.object(watch.signal, 'signal'))
 
     def run_main(self, *args):
         watch.main(list(args) + ['--color', 'never'])
 
+    def assert_signals_restored(self):
+        installed = [mock.call(sig, watch._stop_dashboard) for sig in self.signals]
+        restored = [mock.call(sig, ('old', sig)) for sig in reversed(self.signals)]
+        self.assertEqual(self.signal.call_args_list, installed + restored)
+        self.assertFalse(watch._stop_requested)
+        self.signal.reset_mock()
+
     def assert_restored(self):
         self.termios.tcsetattr.assert_called_once_with(7, self.termios.TCSADRAIN, self.old)
-        self.assertEqual(self.signal.call_args, mock.call(watch.signal.SIGTERM, 'old handler'))
+        self.assert_signals_restored()
 
     def assert_no_terminal_input(self):
         self.termios.tcgetattr.assert_not_called()
@@ -431,7 +496,17 @@ class TerminalTests(unittest.TestCase):
         self.tty.setcbreak.assert_not_called()
         self.select.assert_not_called()
         self.read.assert_not_called()
-        self.signal.assert_not_called()
+
+
+class TerminalTests(LiveTests):
+    def test_partial_signal_setup_restores_installed_handler(self):
+        self.signal.side_effect = [None, KeyboardInterrupt, None]
+        self.run_main()
+        self.assertEqual(self.signal.call_args_list, [
+            mock.call(watch.signal.SIGINT, watch._stop_dashboard),
+            mock.call(watch.signal.SIGTERM, watch._stop_dashboard),
+            mock.call(watch.signal.SIGINT, ('old', watch.signal.SIGINT))])
+        self.assert_no_terminal_input()
 
     def test_cbreak_and_immediate_redraw_for_each_key(self):
         self.read.side_effect = [b'n30\r', b'd', b'q']
@@ -464,6 +539,20 @@ class TerminalTests(unittest.TestCase):
             self.run_main()
         self.assert_restored()
 
+    def test_signal_during_restore_preserves_render_error(self):
+        restored = []
+
+        def restore(fd, when, old):
+            watch._stop_dashboard(watch.signal.SIGTERM, None)
+            restored.append(old)
+
+        self.termios.tcsetattr.side_effect = restore
+        self.render.side_effect = RuntimeError('render failed')
+        with self.assertRaisesRegex(RuntimeError, 'render failed'):
+            self.run_main()
+        self.assertEqual(restored, [self.old])
+        self.assert_restored()
+
     def test_runtime_input_exception_restores_terminal(self):
         self.select.side_effect = OSError('select failed')
         with self.assertRaisesRegex(OSError, 'select failed'):
@@ -478,8 +567,9 @@ class TerminalTests(unittest.TestCase):
 
     def test_sigterm_handler_interrupts_and_restores(self):
         def terminate(*args):
-            handler = self.signal.call_args_list[0].args[1]
+            handler = dict(call.args for call in self.signal.call_args_list)[watch.signal.SIGTERM]
             handler(watch.signal.SIGTERM, None)
+            self.fail('select would retry after a normal handler return')
         self.select.side_effect = terminate
         self.run_main()
         self.assert_restored()
@@ -503,8 +593,9 @@ class TerminalTests(unittest.TestCase):
         self.clock.side_effect = lambda: now[0]
         def select_once(read, write, error, timeout):
             self.assertGreaterEqual(timeout, 0.0)
-            if now[0] == 0.0:
-                self.assertEqual(timeout, 1.0)
+            if now[0] < 1.0:
+                self.assertGreater(timeout, 0)
+                self.assertLessEqual(timeout, 0.1)
                 now[0] += timeout
                 return [], [], []
             return [7], [], []
@@ -537,18 +628,24 @@ class TerminalTests(unittest.TestCase):
     def test_non_tty_stdin_uses_sleep_fallback(self):
         self.stdin.isatty.return_value = False
         self.run_main()
-        self.sleep.assert_called_once_with(1)
+        self.assert_signals_restored()
+        self.assertLessEqual(self.sleep.call_args.args[0], 0.1)
+        self.render.assert_called_once()
         self.assert_no_terminal_input()
 
     def test_non_tty_stdout_uses_sleep_fallback(self):
         with mock.patch.object(sys, 'stdout', io.StringIO()):
             self.run_main()
         self.assert_no_terminal_input()
-        self.sleep.assert_called_once_with(1)
+        self.assert_signals_restored()
+        self.assertLessEqual(self.sleep.call_args.args[0], 0.1)
+        self.render.assert_called_once()
 
     def test_once_never_touches_terminal_even_on_tty(self):
         self.run_main('--once')
         self.assert_no_terminal_input()
+        self.getsignal.assert_not_called()
+        self.signal.assert_not_called()
         self.sleep.assert_not_called()
         self.assertNotIn('\033[2J', self.output.getvalue())
         self.render.assert_called_once_with(color=False, brief=True, limit=20, once=True)
@@ -557,7 +654,342 @@ class TerminalTests(unittest.TestCase):
         for missing in ('termios', 'tty'):
             with self.subTest(missing=missing), mock.patch.object(watch, missing, None):
                 self.run_main()
+                self.assert_signals_restored()
         self.assert_no_terminal_input()
+
+
+class WindowsTerminalTests(LiveTests):
+    windows = True
+    source, target = 0x100000007, 0x100000009
+
+    def setUp(self):
+        super().setUp()
+        stack = ExitStack()
+        self.addCleanup(stack.close)
+        self.output.fileno = lambda: 9
+        self.crt = mock.Mock()
+        self.crt.get_osfhandle.side_effect = {7: self.source, 9: self.target}.__getitem__
+        stack.enter_context(mock.patch.dict(sys.modules, msvcrt=self.crt))
+        self.api = mock.Mock()
+        stack.enter_context(mock.patch.object(watch.ct, 'WinDLL', return_value=self.api, create=True))
+        self.close = stack.enter_context(mock.patch.object(pc, 'close_handle'))
+        self.modes = {self.source: 0x02FF, self.target: 0x10}
+        self.api.GetConsoleMode.side_effect = self.get_mode
+        self.api.SetConsoleMode.return_value = True
+        self.api.PeekConsoleInputW.side_effect = self.peek
+        self.api.ReadConsoleInputW.side_effect = self.read_events
+        self.events = [[self.key('q')]]
+        self.now = 0.0
+        self.clock.side_effect = lambda: self.now
+        self.sleep.side_effect = self.advance
+
+    def tearDown(self):
+        self.api.CloseHandle.assert_not_called()
+        self.close.assert_not_called()
+        self.assertFalse(self.stdin.close.called)
+        self.assertFalse(self.output.closed)
+
+    def advance(self, delay):
+        self.assertGreater(delay, 0)
+        self.assertLessEqual(delay, 0.050001)
+        self.now += delay
+        self.assertLess(self.now, 2, 'loop did not stop')
+
+    def get_mode(self, handle, mode):
+        if handle not in self.modes:
+            return False
+        mode._obj.value = self.modes[handle]
+        return True
+
+    @staticmethod
+    def key(ch='\0', vk=0, ctrl=0, down=True, event=1):
+        unit = ch if watch._WCHAR is watch.ct.c_wchar else ord(ch)
+        return watch._INPUT_RECORD(event, watch._KEY_EVENT_RECORD(down, 1, vk, 0, unit, ctrl))
+
+    def peek(self, handle, records, capacity, count):
+        self.assertEqual(handle, self.source)
+        count._obj.value = len(self.events[0])
+        if not count._obj.value:
+            self.events.pop(0)
+        return True
+
+    def read_events(self, handle, records, capacity, count):
+        self.assertEqual(handle, self.source)
+        batch = self.events.pop(0)
+        self.assertGreaterEqual(capacity, len(batch))
+        for i, record in enumerate(batch):
+            records[i] = record
+        count._obj.value = len(batch)
+        return True
+
+    def assert_console_restored(self):
+        self.assertEqual(self.api.SetConsoleMode.call_args_list, [
+            mock.call(self.source, 0xF8), mock.call(self.target, 0x15),
+            mock.call(self.target, 0x10), mock.call(self.source, 0x02FF)])
+        self.api.SetConsoleMode.reset_mock()
+        self.assert_signals_restored()
+
+    def test_stream_handles_and_native_layout(self):
+        watch.main(['--color', 'always'])
+        self.assertEqual(self.crt.get_osfhandle.call_args_list, [mock.call(7), mock.call(9)])
+        self.assertEqual(watch.ct.sizeof(watch._INPUT_RECORD), 20)
+        self.assertEqual(watch._KEY_EVENT_RECORD.uChar.offset, 10)
+        for name in ('GetConsoleMode', 'SetConsoleMode', 'PeekConsoleInputW', 'ReadConsoleInputW'):
+            self.assertIs(getattr(self.api, name).argtypes[0], watch.ct.c_void_p)
+        self.assertTrue(self.render.call_args.kwargs['color'])
+        self.assertIn('\033[2J\033[H', self.output.getvalue())
+        self.assert_console_restored()
+        self.assert_no_terminal_input()
+
+    def test_once_and_read_only_never_activate(self):
+        for flag in ('--once', '--read-only'):
+            self.run_main(flag)
+        self.crt.get_osfhandle.assert_not_called()
+        self.api.GetConsoleMode.assert_not_called()
+        self.getsignal.assert_not_called()
+        self.signal.assert_not_called()
+        self.sleep.assert_not_called()
+
+    def test_redirected_streams_stop_after_one_slice_on_signal(self):
+        for stream in (self.stdin, self.output):
+            for sig in self.signals:
+                with self.subTest(stream=stream, sig=sig), mock.patch.object(stream, 'isatty', return_value=False):
+                    def stop(delay):
+                        self.assertGreater(delay, 0)
+                        self.assertLessEqual(delay, 0.1)
+                        self.assertEqual(self.sleep.call_count, 1)
+                        dict(call.args for call in self.signal.call_args_list)[sig](sig, None)
+                        self.fail('sleep would resume after a normal handler return')
+                    self.sleep.side_effect = stop
+                    self.run_main()
+                    self.render.assert_called_once()
+                    self.render.reset_mock()
+                    self.sleep.reset_mock()
+                    self.assert_signals_restored()
+        self.crt.get_osfhandle.assert_not_called()
+        self.assertNotIn('\033', self.output.getvalue())
+
+    def test_invalid_fd_and_unavailable_input_fall_back(self):
+        self.sleep.side_effect = KeyboardInterrupt
+        for failure in ('fd', 'handle', 'get', 'set'):
+            with self.subTest(failure=failure), ExitStack() as stack:
+                if failure == 'fd':
+                    stack.enter_context(mock.patch.object(self.stdin, 'fileno', side_effect=io.UnsupportedOperation))
+                elif failure == 'handle':
+                    stack.enter_context(mock.patch.object(self.crt, 'get_osfhandle', side_effect=OSError))
+                elif failure == 'get':
+                    stack.enter_context(mock.patch.dict(self.modes, {}, clear=True))
+                else:
+                    self.api.SetConsoleMode.return_value = False
+                watch.main(['--color', 'always'])
+                self.assertFalse(self.render.call_args.kwargs.get('interactive'))
+                self.assertFalse(self.render.call_args.kwargs['color'])
+                self.api.PeekConsoleInputW.assert_not_called()
+                self.assert_signals_restored()
+        self.api.SetConsoleMode.assert_called_once_with(self.source, 0xF8)
+        self.assertNotIn('\033', self.output.getvalue())
+
+    def test_non_vt_output_stays_interactive_and_restores_only_input(self):
+        for failure in ('set', 'get'):
+            with self.subTest(failure=failure):
+                self.events = [[self.key('q')]]
+                if failure == 'get':
+                    self.modes.pop(self.target)
+                self.api.SetConsoleMode.side_effect = lambda handle, mode: handle == self.source
+                self.render.side_effect = lambda **kw: watch.paint('frame', 'heading', kw['color'])
+                watch.main(['--color', 'always'])
+                self.assertTrue(self.render.call_args.kwargs['interactive'])
+                self.assertNotIn('\033', self.output.getvalue())
+                calls = [mock.call(self.source, 0xF8)]
+                if failure == 'set':
+                    calls.append(mock.call(self.target, 0x15))
+                self.assertEqual(self.api.SetConsoleMode.call_args_list, calls + [mock.call(self.source, 0x02FF)])
+                self.api.SetConsoleMode.reset_mock()
+                self.assert_signals_restored()
+
+    def test_unchanged_modes_never_set(self):
+        self.modes = {self.source: 0xF8, self.target: 0x15}
+        self.run_main()
+        self.api.SetConsoleMode.assert_not_called()
+        self.assert_signals_restored()
+
+    def test_restores_on_partial_setup_exception(self):
+        # Seed a nonzero input mode before the output probe fails.
+        def fail_output(handle, mode):
+            if handle == self.target:
+                raise KeyboardInterrupt
+            return self.get_mode(handle, mode)
+        self.api.GetConsoleMode.side_effect = fail_output
+        self.run_main()
+        self.render.assert_not_called()
+        self.assertEqual(self.api.SetConsoleMode.call_args_list,
+                         [mock.call(self.source, 0xF8), mock.call(self.source, 0x02FF)])
+        self.assert_signals_restored()
+
+    def test_restores_on_render_exception_interrupt_and_break(self):
+        for error in (KeyboardInterrupt, RuntimeError, BrokenPipeError):
+            with self.subTest(error=error):
+                self.render.side_effect = error
+                if error is RuntimeError:
+                    with self.assertRaises(RuntimeError):
+                        self.run_main()
+                else:
+                    self.run_main()
+                self.assert_console_restored()
+        self.render.side_effect = None
+        self.sleep.side_effect = lambda delay: watch._stop_dashboard(watch.signal.SIGBREAK, None)
+        self.run_main()
+        self.api.PeekConsoleInputW.assert_not_called()
+        self.assert_console_restored()
+
+    def test_key_events_and_ignored_records(self):
+        k = self.key
+        ignored = [k('q', down=False), k(vk=0x26), k(vk=0x70), k('\xe0', vk=0x28),
+                   k('q', event=2), k('q', event=4), k('q', event=16)]
+        self.events = [ignored, [k('D')], [k('b')], [k(vk=9)], [k(' ')], [k('A')],
+                       [k('n'), k('2'), k('9'), k(vk=8)], [k('7'), k(vk=13)],
+                       [k('N')], [k(vk=27)], [k('Q')]]
+        with mock.patch.object(watch._KeyboardInput, 'feed', side_effect=AssertionError):
+            self.run_main()
+        frames = [call.kwargs for call in self.render.call_args_list]
+        self.assertEqual([f['brief'] for f in frames[:5]], [True, False, True, False, True])
+        self.assertIsNone(frames[5]['limit'])
+        self.assertIn('Rows: 2_', frames[6]['prompt_text'])
+        self.assertEqual(frames[7]['limit'], 27)
+        self.assertIn('Rows: _', frames[8]['prompt_text'])
+        self.assertIsNone(frames[9]['prompt_text'])
+        self.assertEqual(len(frames), 10)
+        self.assert_console_restored()
+        for ch in 'qQbBdD\t aAnN0123456789\b\x1b\r':
+            self.assertEqual(watch._windows_key(k(ch)), ch)
+
+    def test_physical_ctrl_c_during_prompt_and_long_draw(self):
+        for event in (self.key('\x03'), self.key('C', 0x43, 4), self.key(vk=0x43, ctrl=8)):
+            with self.subTest(event=event):
+                self.events = [[self.key('n'), event]]
+                def draw(**kwargs):
+                    self.now += 0.06
+                    kwargs['check_stop']()
+                    self.fail('continued drawing after Ctrl+C')
+                self.render.side_effect = draw
+                self.run_main()
+                self.assert_console_restored()
+
+    def test_idle_refresh_and_no_read_without_peek(self):
+        self.events = [[] for _ in range(21)] + [[self.key('q')]]
+        self.run_main()
+        self.assertEqual(self.render.call_count, 2)
+        self.api.ReadConsoleInputW.assert_called_once()
+        self.assert_console_restored()
+
+
+@unittest.skipUnless(watch.HAS_SUPERVISOR, 'requires job reconciliation')
+class LiveReconcileTests(unittest.TestCase):
+    def setUp(self):
+        stack = ExitStack()
+        self.addCleanup(stack.close)
+        self.root = Path(stack.enter_context(tempfile.TemporaryDirectory(prefix='watch-live-')))
+        stack.enter_context(mock.patch.object(watch.jobs, 'directory', return_value=self.root))
+        stack.enter_context(mock.patch.object(watch, '_stop_requested', False))
+        self.output = stack.enter_context(mock.patch.object(sys, 'stdout', io.StringIO()))
+        self.sleep = stack.enter_context(mock.patch.object(watch.time, 'sleep', side_effect=KeyboardInterrupt))
+        self.recovery = stack.enter_context(mock.patch.object(watch.jobs, '_finish_reconcile_rollback',
+                                                              side_effect=AssertionError('lease recovery')))
+        self.jid = 'a' * 32
+        self.row = dict(job_id=self.jid, title='active fixture', status='running', phase='thinking',
+                        started_epoch=1700000000, branch_name='ai-bridge/test', worker_pid=123,
+                        worktree_path=str(self.root), reasoning_effort='high', changed_files_count=0,
+                        recent_events=[])
+        self.receipt = watch.jobs.job_path(self.jid)
+        self.receipt.write_text(json.dumps(self.row))
+
+    def test_busy_lock_keeps_receipt_and_retries(self):
+        original = self.receipt.read_bytes()
+        lock = pc.lock_file
+
+        def nonblocking(fd, **kwargs):
+            self.assertTrue(kwargs.get('nonblocking'), 'blocking lock would hang the dashboard')
+            lock(fd, **kwargs)
+
+        with watch.jobs.locked(self.jid), mock.patch.object(pc, 'lock_file', side_effect=nonblocking), \
+                mock.patch.object(pc, 'unlock_file') as unlock, \
+                mock.patch.object(watch.jobs, '_reconcile_locked', side_effect=AssertionError), \
+                mock.patch.object(os, 'close', wraps=os.close) as close:
+            for flag in ('--brief', '--detail'):
+                watch.main([flag, '--color', 'never'])
+            unlock.assert_not_called()
+            self.assertGreaterEqual(close.call_count, 2)
+        output = self.output.getvalue()
+        for text in ('RUNNING', 'active fixture', '[stale]'):
+            self.assertEqual(output.count(text), 2)
+        self.assertNotIn('FAILED', output)
+        self.assertEqual(self.receipt.read_bytes(), original)
+        with mock.patch.object(watch.jobs, 'worker_state', return_value='alive') as probe:
+            frame = watch.render(interactive=True)
+            probe.assert_called_once()
+            self.assertNotIn('[stale]', frame)
+            self.assertIn('RUNNING', frame)
+
+    def test_pending_recovery_never_takes_lease(self):
+        self.receipt.write_text(json.dumps(dict(self.row, status='failed', phase='failed',
+                                                manifest_release_pending=True)))
+        with mock.patch.object(watch.jobs, '_clear_signals'), \
+                mock.patch.object(pc, 'lock_file', wraps=pc.lock_file) as lock, \
+                mock.patch.object(pc, 'unlock_file', wraps=pc.unlock_file) as unlock:
+            watch.main([])
+            self.assertIn('FAILED', self.output.getvalue())
+            self.assertTrue(lock.call_args.kwargs['nonblocking'])
+            unlock.assert_called_once_with(lock.call_args.args[0])
+            self.recovery.assert_not_called()
+        self.assertTrue(json.loads(self.receipt.read_text())['manifest_release_pending'])
+
+    def test_interrupt_releases_acquired_lock(self):
+        with mock.patch.object(watch.jobs, '_reconcile_locked', side_effect=KeyboardInterrupt), \
+                mock.patch.object(pc, 'unlock_file', wraps=pc.unlock_file) as unlock:
+            watch.main([])
+            unlock.assert_called_once()
+            with self.assertRaises(OSError):
+                os.fstat(unlock.call_args.args[0])
+        self.sleep.assert_not_called()
+
+    def test_signal_during_unlock_finishes_before_render_stops(self):
+        unlock = pc.unlock_file
+        released = []
+
+        def interrupt(fd):
+            watch._stop_dashboard(watch.signal.SIGTERM, None)
+            unlock(fd)
+            released.append(fd)
+
+        with mock.patch.object(watch.jobs, '_reconcile_locked', return_value=self.row), \
+                mock.patch.object(pc, 'unlock_file', side_effect=interrupt), \
+                self.assertRaises(KeyboardInterrupt):
+            watch.render(interactive=True)
+        self.assertEqual(len(released), 1)
+        with self.assertRaises(OSError):
+            os.fstat(released[0])
+
+    def test_all_stops_between_jobs_in_both_passes(self):
+        ids = [self.jid, 'b' * 32, 'c' * 32]
+        for phase in ('load', 'try_reconcile'):
+            with self.subTest(phase=phase), \
+                    mock.patch.object(watch, 'scan_job_ids', return_value=ids), \
+                    mock.patch.object(watch.jobs, 'load', side_effect=lambda jid: dict(self.row, job_id=jid)), \
+                    mock.patch.object(watch.jobs, phase) as step:
+                def interrupt(jid):
+                    watch._stop_dashboard(watch.signal.SIGINT, None)
+                    return dict(self.row, job_id=jid)
+                step.side_effect = interrupt
+                watch.main(['--all'])
+                step.assert_called_once()
+                self.sleep.assert_not_called()
+                self.assertEqual(self.output.getvalue(), '')
+
+    def test_once_keeps_authoritative_reconciliation(self):
+        with mock.patch.object(watch.jobs, 'reconcile', return_value=self.row) as reconcile, \
+                mock.patch.object(watch.jobs, 'try_reconcile', side_effect=AssertionError):
+            watch.main(['--once'])
+            reconcile.assert_called_once_with(self.jid)
 
 
 class DisplayTests(unittest.TestCase):
@@ -713,12 +1145,23 @@ class DisplayTests(unittest.TestCase):
             self.assertIn('Refreshes every 1s · Ctrl+C to quit · ', watch.render())
 
     def test_windows_snapshot_refresh_without_supervisor_or_tty(self):
+        now = [0.0]
+
+        def sleep(delay):
+            self.assertGreater(delay, 0)
+            self.assertLessEqual(delay, 0.1)
+            if now[0] >= 1:
+                raise KeyboardInterrupt
+            now[0] += delay
+
         with mock.patch.object(watch, 'HAS_SUPERVISOR', False), \
-                mock.patch.object(watch, 'termios', None), \
+                mock.patch.object(pc, 'IS_WINDOWS', True), \
+                mock.patch.object(watch.time, 'monotonic', side_effect=lambda: now[0]), \
                 mock.patch.object(watch, '_snapshot_rows', return_value=[]) as snapshots, \
-                mock.patch.object(watch.time, 'sleep', side_effect=[None, KeyboardInterrupt]), \
+                mock.patch.object(watch.time, 'sleep', side_effect=sleep), \
                 mock.patch.object(sys, 'stdout', io.StringIO()) as output:
             watch.main(['--color', 'never'])
+            self.assertAlmostEqual(now[0], 1.0)
             self.assertEqual(snapshots.call_count, 2)
             self.assertEqual(output.getvalue().count('No jobs found'), 2)
 
