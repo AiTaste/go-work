@@ -49,6 +49,14 @@ Three slash commands cover the full lifecycle:
 - **`/go-work regress`** — Run your repository's scenario-level regression matrix (`auto:`, `live:`, `visual:`, `compat:`, `perf:`) without editing business code.
 - **`/go-work retro`** — Run an evidence-based engineering retrospective to harden scripts, checks, and `AGENTS.md`.
 
+**Auto Mode** requires an explicit request and lasts only for this session. First use saves detected defaults. Future sessions still require opt-in.
+
+- `/go-work auto` estimates a cumulative `call_cap` after planning, honors a cap you give this turn and makes reversible decisions as work proceeds. Kickoff and pivot notices never pause the run. At either call or landing limit it hands off without adding budget.
+- `/go-work regress auto` runs safe local suites and reports skipped checks and partial coverage.
+- `/go-work retro auto` applies and verifies safe, evidence-backed improvements. Normal closeout never runs a retro automatically.
+
+The final summary explains decisions and remaining human steps. Trust, sandbox, independent review and manual landing rules still apply. Pushes, deployments and milestone sign-off stay with you.
+
 ---
 
 ## Quick Start

@@ -15,6 +15,8 @@ Discover root (`git rev-parse --show-toplevel` / `svn info`) and actual target b
 | **Base drift** | `git -C <repo_root> log --oneline <base_sha>..<target_ref>` | `svn log -r <base_rev>:HEAD` |
 | **Host land & cleanup** | Commit per branch, merge into target, joint verify, authorized non-force `push`, merged cleanup per [host-local.md](./host-local.md) §1 | `svn update`, verify `svn status`/`svn diff`, joint verify, `svn commit`/merge, clean extra WCs/clones/snapshots |
 
+Auto Mode leaves all external VCS operations, including pushes and SVN publication, for human handoff.
+
 Use `git diff --no-ext-diff` to disable external diff drivers on Git 2.20 and later.
 
 ### Large-SVN Parallel Isolation (`svn_isolation`)
@@ -61,12 +63,15 @@ Never full-copy large repos; select by OS/FS:
   - **Rework cap guardrail (`resume_count`)**: allow one rework per track (a second only for unresolved security/data-loss P0, then escalate). `candidate_inspect` always exposes `resume_count` (`0` for fresh candidates), while settled `*_status` results report `resume_count >= 1` on resumed tasks.
     Pre-launch failures (including reconciled pre-launch supervisor crashes) roll back the manifest snapshot and `resume_count` (the authoritative cap source), though failed task receipts can retain their attempted snapshot/count metadata. Bundle all confirmed fixes into ONE rework dispatch regardless of title (`rework`, `simplify`, `fix-1line`).
   - `resume_count == 1` runs normally; `resume_count == 2` attaches `rework_cap_warning` (reserved for unresolved security/data-loss P0); `resume_count >= 3` fails closed BEFORE snapshot creation unless `allow_extra_rework=true` and strictly printable non-empty `extra_rework_reason` (1..500 chars; validated only, never persisted to metadata/logs) are supplied after escalation or human approval.
+  - **Auto Mode** — Never auto-pass `allow_extra_rework=true` to bypass the third-rework cap. Stop and hand off at escalation. Do not reset counts via fresh tracks or route changes.
   - **Leader triage & delta convergence**: rework unmet criteria or confirmed, practically triggerable P0 (security, data loss, crash, core contract) / P1 (defect, race, leak, boundary, missing critical test). Leader independently verifies Reviewer P0/P1 findings for practical triggerability before dispatching rework, downgrading synthetic nitpicks or style preferences to logged P2/Won't Fix with rationale (never rework P2 or nitpicks).
   - Delta re-review — Use `*_read(kind="review")` with `cwd=...`, `since_snapshot=<snapshot_ref>`, `expected_digest=<new candidate_digest>` (`since_snapshot` excludes `base`, `commit`, and `uncommitted`). Instruct delta reviewers strictly to verify prior P0/P1 closure and delta-induced regressions only (forbid re-auditing unchanged code for new nitpicks).
     Include fixes for unmet criteria in the same pass. Check the entire delta, including changed fixtures and new files. Leave unchanged areas out of re-review. Retain prior review evidence only for unchanged content on the same base.
   - Localized direct sign-off is subordinate to Step 4 risk classification: only when the rework delta is `<=30` lines, tests pass, and it touches **none** of the Step 4 high-risk categories (core protocols, concurrency/hot paths, security/auth/sandbox, persistence, accounting, cross-platform contracts, remote/process orchestration, or major architecture/business logic) may the Leader verify the delta diff and `candidate_inspect` digests and grant GO directly. High-risk rework requires 1 independent delta review (capped at 1; 2nd only after a security/data-loss P0 2nd rework; review outages follow [setup.md](./setup.md) §4).
   - **Review 2-Strike**: when a track still produces new P0/P1 findings after its allowed rework (outside an isolated unresolved security/data-loss P0), stop rework, re-examine the spec/design premise, and escalate instead of looping.
   - Snapshot refs under `refs/ai-bridge-snap/` reject symbolic refs, use zero-OID creation guards, and bind to `snapshot_oids`. For merged bridge cleanup follow [host-local.md](./host-local.md) §1.
+- **Auto Mode pivots** — The Leader resolves reversible product/API and Design Brief choices and logs them without pausing. After two consecutive identical peripheral blockers or rollbacks check physical limits, drop the workaround and switch to the best viable route within `call_cap`. Give a one-line non-blocking pivot notice. Never weaken security, tests or acceptance. On Review 2-Strike, exhausted premerge retries, failed bounded pivot or human-only dependency, preserve work and hand off. Host failure stops take precedence.
+
 - **Batched landing** — A shared Host run preserves individual review verdicts. For `mcp-full`, check [setup.md](./setup.md) §3 first and obtain one single-use `candidate_approve` per GO candidate at its reviewed digest per [host-local.md](./host-local.md) §3. Never approve a batch with one approval. Verify uses zero candidates and zero approvals.
 - **Detached review (`*_read(kind="review")`)**: read-only review without creating a worktree; default timeout `1200s` (max `1800s`). Keep reviews static read-only by default (avoid unrequested heavy test suites) and inspect existing contract tests before flagging intentional behavior as a bug. Uses the same wait/status/cancel tools.
 - Concurrent read-only reviews (including `since_snapshot`) may share the same idle candidate worktree. Write tasks and exclusive leases still block reviews.
@@ -120,7 +125,7 @@ python3 -c 'import hashlib,sys; print(hashlib.sha256(sys.argv[1].encode()).hexdi
 
 ### Mode B Native Auto-Gear (native_idle)
 
-Ordinary low-risk edits cover 1–2 files and ≤50 lines. Only strictly mechanical presentation, copy, i18n, CSS-token or docs sync may span up to 8 files and ≤50 net changed lines total. Require zero runtime logic, state, auth, security, sandbox, lease, concurrency, protocol, persistence, build/CI or script changes for this exception. Any logic or config touch or uncertainty rules it out. All guards still apply. AFK always uses the full pipeline.
+Ordinary low-risk edits cover 1–2 files and ≤50 lines. Only strictly mechanical presentation, copy, i18n, CSS-token or docs sync may span up to 8 files and ≤50 net changed lines total. Require zero runtime logic, state, auth, security, sandbox, lease, concurrency, protocol, persistence, build/CI or script changes for this exception. Any logic or config touch or uncertainty rules it out. All guards still apply. Auto Mode may use direct editing only with every guard including N2.
 
 Public Git checks detect counterexamples and residue but cannot observe zero-Git-footprint activity such as concurrent synchronous read-only reviews. `native_idle` returns `idle` only with BOTH a positive exclusive-use premise and all public checks passing (N1–N8). Return `busy` for known activity or residue and `unknown` for missing, conflicting or incomplete evidence, including unsupported commands. Fail closed to the full pipeline on `busy` or `unknown` before editing.
 
@@ -133,7 +138,8 @@ Run N1–N7 pre-lock and under lock. N8 governs both passes and the entire edit.
 #### N1–N2 · Confirm trust and exclusive use
 
 - **N1 Trust and scope** — Require a trusted native Git main checkout with local write permission. SVN and non-main checkouts stay on the full pipeline.
-- **N2 Exclusive use** — Require host-provided exclusive workspace allocation or explicit user confirmation this session that no other AI/bridge session concurrently uses this checkout or repo. Explain this condition in `"ask"` Option 1 so selecting it confirms exclusivity in-band. Before the pre-lock check, `"auto"` without an established premise falls back to `"ask"` or full pipeline in AFK. Plain write permission, `mode: "native"` or `mcp_bridge: "none"` alone NEVER proves exclusivity.
+- **N2 Exclusive use** — Outside Auto Mode require host-provided exclusive workspace allocation or explicit user confirmation this session that no other AI/bridge session concurrently uses this checkout or repo. Explain this condition in `"ask"` Option 1 so selecting it confirms exclusivity in-band. Before the pre-lock check, `"auto"` without an established premise falls back to `"ask"`. Plain write permission, `mode: "native"` or `mcp_bridge: "none"` alone NEVER proves exclusivity.
+  - Auto Mode requires host-provided exclusive workspace allocation before the pre-lock check. `/go-work auto` never implies exclusive use. Even explicit user confirmation alone is insufficient. Without allocation fail closed to Step 1 and the full isolated pipeline.
 
 #### N3–N7 · Check the checkout, local files and outstanding work
 

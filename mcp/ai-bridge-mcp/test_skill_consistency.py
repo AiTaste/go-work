@@ -277,6 +277,7 @@ class SkillConsistencyTests(unittest.TestCase):
         cls.host = cls.documents['references/host-local.md']
         cls.remote = cls.documents['references/host-remote.md']
         cls.regress = cls.documents['references/regress.md']
+        cls.retro = cls.documents['references/retro.md']
         cls.vcs = cls.documents['references/vcs-and-mode-b.md']
         cls.readmes = {
             name: (ROOT / name).read_text(encoding='utf-8')
@@ -381,12 +382,12 @@ class SkillConsistencyTests(unittest.TestCase):
         prose = FENCE_RE.sub('', text)
         targets = {match.end(): (path.parent / dest).resolve() if dest else path
                    for dest, _, match in _links(text)}
-        hosts = {'HL': self.host, 'HR': self.remote}
+        targets_by_name = {'HL': self.host, 'HR': self.remote, 'VCS': self.vcs, 'Handoff': self.handoff}
         for ref in re.finditer(r'§{1,2}(\d+)(?:\.(\d+))?(?:[–-](\d+)(?:\.(\d+))?)?', prose):
             prefix = prose[:ref.start()].rstrip()
-            alias = re.search(r'\b(HL|HR)$', prefix)
+            alias = re.search(r'\b(HL|HR|VCS|Handoff)$', prefix)
             if alias:
-                doc = hosts[alias[1]]
+                doc = targets_by_name[alias[1]]
             elif len(prefix) in targets:
                 target = targets[len(prefix)]
                 self.assertIn(target, self.markdown, f'Unknown section target {target}')
@@ -422,7 +423,7 @@ class SkillConsistencyTests(unittest.TestCase):
         sample = (self.remote + f'\nHL §1.2, HL §1.7, HR §1, {link} §1.2, {link} §§1–5, §1.2, §3.\n'
                   '### 4.8. Example\n§4.8\n```text\n§99 and HL §1.99\n```\n')
         self._assert_section_references(path, sample)
-        for bad in ('HL §1.99', '§99', '§1.99', f'{link} §1.99', 'HR §1–5',
+        for bad in ('VCS §99', 'Handoff §3', 'HL §1.99', '§99', '§1.99', f'{link} §1.99', 'HR §1–5',
                     'HL §4–1', f'{link} §1–6', '§4.9'):
             with self.subTest(reference=bad), self.assertRaises(AssertionError):
                 self._assert_section_references(path, sample + '\n' + bad)
@@ -712,13 +713,14 @@ for index, (branch, digest) in enumerate(json.loads(sys.argv[2]).items()):
                 link = f'[{name}.md](./references/{name}.md)'
                 rows = [line for line in index.splitlines() if link in line]
                 self.assertEqual(len(rows), 1)
-                self.assertClauses(rows[0], 'for ' + trigger)
+                alias = {'vcs-and-mode-b': 'VCS', 'handoff-and-tables': 'Handoff', 'host-local': 'HL'}.get(name)
+                self.assertClauses(rows[0], link + (f' ({alias})' if alias else '') + ' for ' + trigger)
                 if name == 'host-remote':
                     self.assertIn('Only for Tier-R', rows[0])
         self.assertClauses(_body(self.skill, 'Mode A', 3),
-                           'Require [setup.md](./references/setup.md) §3 tool, version and schema checks. Stop on gaps',
+                           'Require [setup.md](./references/setup.md) §3 tool, version and schema checks. Stop on contract gaps',
                            'Leader reviews read-only outside direct edits',
-                           'read [VCS](./references/vcs-and-mode-b.md) §2 before any bounded Leader probe',
+                           'read VCS §2 before any bounded Leader probe',
                            'Workers code', 'The Host handles heavy builds, remote work and large logs')
         diagnosis = next(item for item in re.split(r'(?m)^- ', _section(self.vcs, 2))
                          if item.startswith('**Diagnosis**'))
@@ -727,23 +729,23 @@ for index, (branch, digest) in enumerate(json.loads(sys.argv[2]).items()):
                            'read-only on a test host approved in Tier-R Hosts',
                            'Respect trust and mutex rules. No edits')
         self.assertClauses(_body(self.skill, 'Mode B and outages', 3),
-                           '[VCS](./references/vcs-and-mode-b.md) §§3–4',
+                           'VCS §§3–4',
                            'stop retries, preserve work and follow [setup.md](./references/setup.md) §4',
                            'No silent fallback')
         self.assertClauses(_body(self.skill, 'Step 3'),
-                           'Mandatory load — Read [vcs-and-mode-b.md](./references/vcs-and-mode-b.md) §2 '
-                           'before dispatching Workers or Reviewers (and [VCS](./references/vcs-and-mode-b.md) §§3–4 in Mode B)')
+                           'Mandatory load — Read VCS §2 '
+                           'before dispatching Workers or Reviewers (and VCS §§3–4 in Mode B)')
         self.assertClauses(_body(self.skill, 'Step 4').split('###')[0],
-                           'Mandatory load — Follow [vcs-and-mode-b.md](./references/vcs-and-mode-b.md) §2 '
+                           'Mandatory load — Follow VCS §2 '
                            'for Mode A scope/digest checks, full-surface diffs '
                            '(git diff --no-ext-diff <base> + untracked files) and review coverage')
         self.assertClauses(_body(self.skill, 'Rework and cleanup', 3),
-                           'Mandatory load — Read [vcs-and-mode-b.md](./references/vcs-and-mode-b.md) §2 '
+                           'Mandatory load — Read VCS §2 '
                            '(Micro-rework) for rework caps, Review 2-Strike, delta review scoping and '
                            '≤30-line Leader sign-off rules, and [host-local.md](./references/host-local.md) §1 '
                            'for merged cleanup')
         self.assertClauses(_body(self.skill, 'Step 4.5', 3),
-                           'Mandatory load — Read [host-local.md](./references/host-local.md) before dispatching '
+                           'Mandatory load — Read HL before dispatching '
                            'any Host-Integrator or writing Block 2. Also read [host-remote.md](./references/host-remote.md) for Tier-R',
                            '4.5a Landing', '4.5b Verify', 'without candidates, approvals or tracked changes')
         self.assertNotRegex(self.skill, r'<engine>_|_task_start|worktree_cleanup\.merged_only|lock_owner_token|'
@@ -775,7 +777,7 @@ for index, (branch, digest) in enumerate(json.loads(sys.argv[2]).items()):
                            'expected_digest set to candidate_digest', 'review_truncated',
                            'Docs >30 KB or >8 new files', 'Partial Independent Review')
         self.assertClauses(_body(skill, 'Step 4').split('###')[0],
-                           'Mandatory load — Follow [vcs-and-mode-b.md](./references/vcs-and-mode-b.md) §2 '
+                           'Mandatory load — Follow VCS §2 '
                            'for Mode A scope/digest checks, full-surface diffs '
                            '(git diff --no-ext-diff <base> + untracked files) and review coverage')
 
@@ -1484,7 +1486,7 @@ $json = ConvertTo-Json -InputObject @($results) -Depth 4 -Compress
             '(user-executed only)',
             'user\'s host_integrator: "manual" or choice of host_integrator: "mcp-full"',
             'unapproved git push / remote / production actions', 'untrusted repository gate',
-            'AFK mode (session-instruction-only)', 'local/ VCS-ignored & untracked anti-leak checks',
+            'Auto Mode (session-instruction-only)', 'local/ VCS-ignored & untracked anti-leak checks',
             'human final milestone sign-off',
         )
         for (number, item), rule in zip(items, expected):
@@ -1526,11 +1528,11 @@ $json = ConvertTo-Json -InputObject @($results) -Depth 4 -Compress
         self.assertClauses(_section(setup, 1), 'AI_BRIDGE_ALLOW_FULL_ACCESS=1',
                            '<engine>_land_full_access is actually loaded',
                            'candidate_approve for landing', 'Codex and Claude',
-                           'Pause in AFK, otherwise fall back to "auto" only with user confirmation')
+                           'Outside Auto Mode fall back to "auto" only with user confirmation')
         self.assertClauses(_section(host, 3), 'AI_BRIDGE_ALLOW_FULL_ACCESS=1',
                            'loaded <engine>_land_full_access tool',
                            'loaded candidate_approve for landing', 'Codex and Claude',
-                           'Pause in AFK, otherwise fall back to native auto only with user confirmation')
+                           'Outside Auto Mode report unavailable service and fall back to native auto only with user confirmation')
 
     def test_mcp_full_loaded_tool_fallback_and_rejected_mutations(self):
         docs = dict(setup=self.setup, host=self.host)
@@ -1538,10 +1540,10 @@ $json = ConvertTo-Json -InputObject @($results) -Depth 4 -Compress
         self._assert_rejected_edits(self._assert_mcp_full_loaded_tool_fallback, docs, [
             ('setup', ' **and** `<engine>_land_full_access` is actually loaded', ''),
             ('setup', ' (plus `candidate_approve` for landing; full access is exposed only for Codex and Claude)', ''),
-            ('setup', 'otherwise fall back to `"auto"`', 'otherwise fail'),
+            ('setup', 'Outside Auto Mode fall back to `"auto"`', 'otherwise fail'),
             ('host', ' and a loaded `<engine>_land_full_access` tool', ''),
             ('host', ' (plus loaded `candidate_approve` for landing; exposed only on Codex and Claude)', ''),
-            ('host', 'otherwise fall back to native `auto`', 'otherwise proceed anyway'),
+            ('host', 'Outside Auto Mode report unavailable service and fall back to native `auto`', 'otherwise proceed anyway'),
         ])
 
     def _assert_action_preflight(self, setup, host):
@@ -1733,7 +1735,7 @@ $json = ConvertTo-Json -InputObject @($results) -Depth 4 -Compress
         self.assertClauses(core, 'Enable only for Tier-R remote, multi-host, load or physical-device projects',
                            'Reuse legacy local/<phase>.md in place', 'non-secret connection commands',
                            'local/<topic>-<phase>-hosts.md', 'node redlines', 'user-approved test-host allowlist',
-                           'bounded Leader probes', 'AFK reversible resets', 'never self-granted',
+                           'bounded Leader probes', 'Auto Mode reversible resets', 'never self-granted',
                            'Never infer authorization from connection commands',
                            'never authorize mcp-full authorized_actions')
         self.assertClauses(_section(self.host, 2), 'Maintain the repo-wide Regression Matrix only for qualifying changes',
@@ -1750,6 +1752,302 @@ $json = ConvertTo-Json -InputObject @($results) -Depth 4 -Compress
                 with self.assertRaises(AssertionError):
                     check(**changed)
 
+    def _check_auto_rules(self, section, *rules):
+        """Pin each rule to its operative section and reject a weaker version in isolation."""
+        def check(document):
+            self.assertClauses(document, *(clause for clause, _, _ in rules))
+
+        check(section)
+        self._assert_rejected_edits(check, {'document': section}, [
+            ('document', old, new) for _, old, new in rules
+        ])
+
+    def test_auto_session_and_authority(self):
+        for name, doc in self.documents.items():
+            with self.subTest(document=name):
+                self.assertNotRegex(doc, r'(?i)\b(?:AFK|unattended)\b')
+        gates = _body(self.skill, 'Gates and precedence')
+        self._check_auto_rules(
+            gates,
+            ('Only explicit user instruction this session enables it '
+             '(/go-work auto, /go-work regress auto, /go-work retro auto or equivalent)',
+             'Only explicit user instruction this session', 'A saved preference'),
+            ('It expires with the session. Never persist activation', 'Never persist', 'Persist'),
+            ('7. Auto Mode (session-instruction-only);', 'session-instruction-only', 'repo-configurable'),
+            ('Without an actionable goal or unfinished handoff, stop safely',
+             'stop safely', 'invent a goal'),
+            ('No autonomous Host execution in untrusted repos', 'No autonomous', 'Permit autonomous'),
+            ('Defer external, irreversible and privileged actions', 'Defer external', 'Run external'),
+            ('no autonomous external code downloads, package installs, or host MCP registration',
+             'no autonomous external code downloads', 'allow autonomous downloads'),
+            ('human final milestone sign-off', 'human final', 'automatic final'))
+        config = _section(self.setup, 1)
+        self._check_auto_rules(
+            config,
+            ('No Auto Mode config key', 'No Auto Mode config key', 'Optional Auto Mode key'),
+            ('Never save activation in ~/.config/go-work/config.json or repo files',
+             'Never save activation', 'Save activation'),
+            ('No "auto" setting, history or handoff can activate it', 'No `"auto"` setting', 'Any setting'),
+            ('"manual": even in Auto Mode run Workers and reviews to GO, then emit Block 2 for manual landing. '
+             'Never switch Hosts', 'Never switch Hosts', 'Switch Hosts when busy'),
+            ('Auto Mode never autonomously runs native tests/builds, Step 4.5 or mcp-full there',
+             'never autonomously runs', 'may run'))
+        self._check_auto_rules(
+            _section(self.host, 1),
+            ('Hand off git push, remote-deploy, physical-device, credentialed remote operations, '
+             'external load, publication (including SVN commits), irreversible and privileged actions',
+             'Hand off `git push`', 'Run `git push`'),
+            ('No external mcp-full actions', 'No external', 'Permit external'),
+            ('Only separately approved reversible Tier-R test-host resets', 'Only separately approved', 'Any'))
+        self._check_auto_rules(
+            _section(self.handoff, 1),
+            ('Auto Mode reversible resets on listed hosts. They never authorize mcp-full authorized_actions',
+             'They never authorize', 'They authorize'))
+
+    def test_auto_budget_and_premise_check(self):
+        self._check_auto_rules(
+            _section(self.setup, 1),
+            ('Skip the startup selector. After Step 2 analysis and slicing estimate one cumulative '
+             'call_cap in 1..100 from complexity', 'in `1..100` from complexity', 'per wave from defaults'),
+            ('Honor an explicit cap this turn instead', 'Honor an explicit cap', 'Ignore an explicit cap'),
+            ('"auto" derives max(1, call_cap // 3)', 'derives `max(1, call_cap // 3)`', 'uses 5'),
+            ('from the chosen cumulative cap, including in Auto Mode', 'from the chosen cumulative cap',
+             'from the saved default'),
+            ('At call_cap or max_landing_cycles in Auto Mode stop new dispatches and settle outstanding jobs',
+             'or `max_landing_cycles` in Auto Mode', 'and both limits'),
+            ('Give Block 1 + Block 3 only with an active handoff ledger and work to continue',
+             'only with an active handoff ledger and work to continue', 'unconditionally'),
+            ('Give Block 1 only for clean completion or a ledger-free one-off read-only audit',
+             'Give Block 1 only', 'Give Block 1 + Block 3'),
+            ('Never self-top-up or reset on pivot or fallback', 'Never self-top-up', 'Allow self-top-up'))
+        self._check_auto_rules(
+            _body(self.skill, 'Step 2'),
+            ('Auto Mode resolves requirements, product/API and Design Brief choices without pausing. '
+             'Log the best reversible repo-idiomatic option', 'without pausing', 'after user confirmation'),
+            ('Auto Mode drops workarounds and switches to the best viable route within budget. Never weaken gates',
+             'Never weaken gates', 'Skip hard gates'),
+            ('Auto Mode skips selection. After slicing estimate call_cap (1..100) by complexity or honor this turn’s cap',
+             'skips selection', 'uses a selector'),
+            ('Auto Mode at either limit — stop dispatches, settle jobs, never self-top-up. See Step 5',
+             'never self-top-up', 'double the budget'))
+        self._check_auto_rules(
+            _section(self.handoff, 1),
+            ('After two consecutive identical peripheral blockers or rollbacks check physical limits '
+             'and drop the workaround for the best viable route or topology within call_cap',
+             'check physical limits', 'retry'),
+            ('Keep security, tests and acceptance gates intact', 'tests and acceptance gates', 'optional tests'),
+            ('Stop and hand off if no viable route remains, the bounded pivot fails or progress requires '
+             'a weaker gate or human-only action', 'the bounded pivot fails', 'a user intervenes'))
+        self._check_auto_rules(
+            _section(self.vcs, 2),
+            ('Auto Mode — Never auto-pass allow_extra_rework=true to bypass the third-rework cap',
+             'Never auto-pass', 'Automatically pass'),
+            ('On Review 2-Strike, exhausted premerge retries, failed bounded pivot or human-only dependency, '
+             'preserve work and hand off', 'preserve work and hand off', 'retry'))
+        self._check_auto_rules(
+            _section(self.host, 5),
+            ('At max_premerge_retries stop that batch and hand off without resetting retries',
+             'without resetting retries', 'and reset retries'),
+            ('switch once to the best viable alternative topology within call_cap',
+             'switch once', 'switch repeatedly'),
+            ('Never retry rolled_back or remote_failed', 'Never retry', 'Retry'))
+
+    def test_auto_outage_vs_contract_failure(self):
+        self._check_auto_rules(
+            _section(self.setup, 3),
+            ('A live version/schema mismatch, missing required capability or hidden, incomplete or malformed '
+             'schema stops work without fallback or field stripping', 'without fallback', 'with fallback'),
+            ('An unavailable configured Worker bridge or unavailable optional full-access service '
+             'with no contract failure follows §4 in Auto Mode. If uncertain, stop',
+             'with no contract failure', 'even on mismatch'))
+        self._check_auto_rules(
+            _section(self.setup, 4),
+            ('quota exhausted, sustained rate limit, auth expired, model unavailable, MCP disconnected/crashed',
+             'auth expired', 'contract gaps'),
+            ('Auto Mode — For outages and unavailable services only, use session-only fallback '
+             'without editing config.json. Never bypass §3', 'session-only fallback without editing', 'fallback by editing'),
+            ('Give a one-line non-blocking pivot notice naming the failure and switch',
+             'one-line non-blocking pivot notice', 'selector'),
+            ('Preserve trust, OS sandbox isolation, ownership, scope, authorization and review',
+             'OS sandbox isolation, ', ''),
+            ('Model unavailable → try cli-default (except OpenCode) or an available peer-tier engine',
+             'except OpenCode', 'including OpenCode'),
+            ('Worker bridge unavailable or down → use Mode B isolated worktrees for independently supported local work',
+             'Mode B isolated worktrees', 'direct edits'),
+            ('Never override "manual". Keep existing bridge candidates under bridge checks',
+             'Keep existing bridge candidates under bridge checks', 'Import pending work'),
+            ('Independent review outage → switch to another available fresh independent reviewer',
+             'another available fresh independent reviewer', 'a Worker'),
+            ('If no independent channel exists for high-risk work, stop, preserve completed candidates '
+             'and hand off safely. Never substitute Leader self-review or Host verify for required independent review',
+             'Never substitute Leader self-review', 'Use Leader self-review'),
+            ('including candidate_digest, allowed_paths and applicable resume_scope_ok. '
+             'Never transfer unchecked candidates to native landing', 'and applicable `resume_scope_ok`', ''))
+        self._check_auto_rules(
+            _section(self.host, 3),
+            ('Respect host_integrator: "manual" through GO and emit Block 2 for manual landing',
+             'through GO and emit Block 2', 'unless blocked'),
+            ('Require required_actions: [] and authorized_actions: [] for local-only mcp-full. Hand off external needs',
+             'authorized_actions: []', 'authorized_actions: [push]'),
+            ('Stop and report live version/schema or required capability gaps', 'Stop and report live', 'Ignore live'),
+            ('Only for unavailable mcp-full service and independently supported local-only landing, '
+             'switch to native auto for this session without config edits',
+             'independently supported local-only landing', 'all remote work'),
+            ('Require settled jobs, ownership, isolation, scope, digest, review, trust and authorization checks',
+             'digest, review, trust', 'trust'))
+
+    def test_auto_gear_session_guards(self):
+        self._check_auto_rules(
+            self._small_task_policy(self.setup),
+            ('Auto Mode uses the guarded choice of "auto" without prompting, respecting "full" '
+             'and explicit pipeline requests', 'respecting `"full"`', 'ignoring `"full"`'),
+            ('Manual Host selection in Auto Mode requires the full pipeline through GO.',
+             'requires the full pipeline through GO', 'permits direct edits'),
+            ('Require every guard on both passes. Missing proof sends work to Step 1',
+             'both passes', 'the first pass'),
+            ('Require a trusted repo, local write permissions and target-checkout ownership',
+             'a trusted repo', 'any repo'),
+            ('Require zero unmerged/pending candidates, zero running/unsettled Workers, reviews '
+             'or Host (landing/verify) jobs and no Host mutex pre-lock', 'and no Host mutex', 'even with a Host mutex'),
+            ('In Mode B Auto Mode requires host-provided exclusive workspace allocation (N2) before status checks',
+             'requires host-provided', 'assumes'),
+            ('Neither /go-work auto nor user confirmation substitutes for allocation. '
+             'Without it use the full isolated pipeline', 'Without it use the full isolated pipeline', 'Proceed anyway'))
+        n2 = _section(self.vcs, 3).split('**N2 Exclusive use**')[1].split('#### N3')[0]
+        self._check_auto_rules(
+            n2,
+            ('Auto Mode requires host-provided exclusive workspace allocation before the pre-lock check',
+             'Auto Mode requires host-provided', 'Auto Mode assumes'),
+            ('/go-work auto never implies exclusive use. Even explicit user confirmation alone is insufficient',
+             'never implies', 'implies'),
+            ('Without allocation fail closed to Step 1 and the full isolated pipeline',
+             'fail closed to Step 1', 'skip Step 1'))
+
+    def test_auto_cold_start_and_ledger_placement(self):
+        self._check_auto_rules(
+            _section(self.setup, 2).split('Outside Auto Mode')[0],
+            ('Auto Mode — When ~/.config/go-work/config.json is absent, skip Q1/Q2 and the SVN prompt. '
+             'Skip bridge discovery for SVN',
+             'skip Q1/Q2', 'ask Q1/Q2'),
+            ('A live version/schema mismatch stops setup per §3 without fallback or config writes',
+             'without fallback or config writes', 'after saving Mode B'),
+            ('If an installed or registered bridge disconnects or suffers a transient outage during cold-start '
+             'discovery, follow §4 for session-only Mode B without writing ~/.config/go-work/config.json',
+             'session-only Mode B without writing', 'permanent Mode B by writing'),
+            ('Never persist "native" / "none" on outage', 'Never persist', 'Persist'),
+            ('Give the one-line non-blocking pivot notice and log it in Autonomous Decisions',
+             'and log it in Autonomous Decisions', 'without logging it'),
+            ('Save defaults only for these cases. For Git with a loaded bridge verified per §3 '
+             'choose Mode A ("mcp" with that bridge)', 'verified per §3', 'by name'),
+            ('For Git with no bridge installed or registered, or for SVN, choose Mode B ("native", "none")',
+             'no bridge installed or registered', 'no responsive bridge'),
+            ('Use §1 flagship model presets for the detected tools, svn_isolation: "auto" and standard defaults',
+             'flagship model presets', 'guess models'),
+            ('Save ~/.config/go-work/config.json without an Auto Mode key and record the choices in Autonomous Decisions',
+             'without an Auto Mode key', 'and enable Auto Mode permanently'))
+        config, = [json.loads(body) for lang, body in FENCE_RE.findall(_section(self.setup, 1)) if lang == 'json']
+        for key in config:
+            self.assertNotRegex(key, r'(?i)auto|unattended|afk')
+        self._check_auto_rules(
+            _body(self.handoff, 'Regression Matrix placement', 3),
+            ('In Auto Mode for trusted, owned multi-round repos, create missing tracked AGENTS.md and, '
+             'if neither matrix exists, tracked docs/REGRESSION-MATRIX.md without prompting',
+             'trusted, owned multi-round repos', 'all repos'),
+            ('Route both through normal review and landing. Apply the dual-lock initialization below '
+             'to concurrent creation and recheck both placements at landing', 'dual-lock', 'single-lock'),
+            ('Log created ledgers in Autonomous Decisions', 'Log created ledgers', 'Do not log'),
+            ('Never create tracked ledgers in untrusted repos, external PRs, one-off audits, '
+             'the Auto-Gear fast lane or during verify', 'or during `verify`', 'except during verify'))
+
+    def test_auto_subcommands_and_documentation(self):
+        self._check_auto_rules(
+            _body(self.skill, 'Gates and precedence'),
+            ('Never auto-start retro at closeout', 'Never auto-start', 'Always start'))
+        self._check_auto_rules(
+            _section(self.regress, 3),
+            ('/go-work regress auto opts into L3. Run all safe local auto: suites without asking '
+             'after checking actual commands against trust and authorization gates',
+             'safe local', 'listed'),
+            ('Skip live:, visual:, compat: and live/load perf: checks lacking explicit user authorization',
+             'Skip `live:`', 'Run `live:`'),
+            ('Mark incomplete coverage partial and report skips, reasons and findings in Block 1',
+             'Mark incomplete coverage `partial`', 'Mark coverage complete'))
+        self._check_auto_rules(
+            _section(self.retro, 4),
+            ('In /go-work retro auto diagnose from primary evidence and automatically select and apply all '
+             'recommended safe in-repo deterministic checks, ledger and rule improvements without prompting',
+             'automatically select and apply all', 'suggest'),
+            ('Require anti-leak checks, locks, review and eligible fast landing', 'locks, review', 'locks'),
+            ('Never bundle unreviewed business edits or perform external actions',
+             'Never bundle', 'Bundle'),
+            ('Report applied changes and deferred items in Block 1', 'Report applied changes', 'Hide changes'),
+            ('Reset rounds_since_retro only after verified apply, never on partial or blocked application',
+             'only after verified apply', 'after diagnosis'))
+        for name in RELEASE_HEADINGS:
+            with self.subTest(document=name):
+                intro = self.readmes[name].split('## Quick Start')[0].split('## 快速上手')[0]
+                self.assertClauses(intro, '/go-work auto', '/go-work regress auto', '/go-work retro auto',
+                                   'Auto Mode', 'call_cap')
+
+    def test_auto_notifications_decisions_and_sign_off(self):
+        self._check_auto_rules(
+            _body(self.skill, 'Cumulative budget', 3),
+            ('Give a non-blocking 3–5 line kickoff (goal/plan, call_cap, max_landing_cycles, initial decisions). '
+             'Start Step 3 immediately', 'Start Step 3 immediately', 'Wait for confirmation'))
+        self._check_auto_rules(
+            _section(self.handoff, 1),
+            ('With an empty command and no actionable unfinished handoff, stop and report the missing goal',
+             'stop and report the missing goal', 'start a speculative task'),
+            ('If all criteria are passing or waived and the user introduces a new goal or ad-hoc task '
+             'in the same chat before sign-off, offer one line outside Auto Mode. In Auto Mode automatically '
+             'choose Option (2), keep the old milestone open and start a separate topic for the new work',
+             'choose Option (2)', 'choose Option (1)'))
+        self._check_auto_rules(
+            _section(self.handoff, 2).split('### Block 1')[0],
+            ('Autonomous Decisions — In Auto Mode keep the full structured log in the active local/ handoff',
+             'active `local/` handoff', 'tracked files'),
+            ('For each decision record decision point, chosen option, rejected alternative, rationale and reversibility',
+             'rejected alternative, ', ''),
+            ('In Auto Mode after Step 2 give a non-blocking 3–5 line kickoff with goal/plan, chosen call_cap '
+             'and max_landing_cycles, and key initial decisions. Start Step 3 immediately',
+             'after Step 2', 'before planning'),
+            ('Give one non-blocking line per major pivot including 2-Strike route changes and runtime outage fallbacks',
+             'one non-blocking line', 'a blocking selector'))
+        self._check_auto_rules(
+            _body(self.handoff, 'Block 1', 3),
+            ('In Auto Mode add a concise Autonomous Decisions summary '
+             '(typically ≤6 bullets, grouped by theme when needed)', '≤6 bullets', '20 bullets'),
+            ('Explain key choices, reasons and remaining human-only actions such as git push, '
+             'external operations and milestone sign-off', 'reasons and remaining human-only actions', 'status'),
+            ('No 40-character commit SHAs, job_id values, candidate_digest strings, raw metrics, '
+             'per-track receipts or wide four-column per-track tables', 'No 40-character', 'Include 40-character'),
+            ('After local landing and real verification mark evidenced criteria passing and present the '
+             'Milestone Sign-Off Proposal here when all qualify. Never auto-sign off or archive',
+             'Never auto-sign off', 'Auto-sign off'))
+
+    def test_auto_budget_closeout(self):
+        self._check_auto_rules(
+            _body(self.handoff, 'Block 3', 3),
+            ('At either Auto Mode budget limit (call_cap or max_landing_cycles), stop new dispatches '
+             'and settle outstanding jobs. Never self-top-up', 'settle outstanding jobs', 'leave jobs running'),
+            ('Apply the omissions below to all commands. Give Block 1 + Block 3 only with an active handoff '
+             'ledger when incomplete work, unmerged tracks or an unfinished Active Milestone remains',
+             'only with an active handoff ledger', 'even without a ledger'),
+            ('Never carry Auto Mode activation into the next session', 'Never carry', 'Carry'),
+            ('No handoff ledger is active. For a ledger-free one-off read-only audit give Block 1 only',
+             'audit give Block 1 only', 'audit give Block 1 + Block 3'),
+            ('Work completed cleanly on the final call with nothing left to continue. Give Block 1 only',
+             'continue. Give Block 1 only', 'continue. Give Block 1 + Block 3'))
+        for name, section in (('host', _section(self.host, 5)), ('regress', _section(self.regress, 3)),
+                              ('retro', _section(self.retro, 4))):
+            with self.subTest(document=name):
+                self._check_auto_rules(
+                    section,
+                    ('Apply Step 5 omission rules even at budget limits', 'even at budget limits', 'except at limits'))
+        for doc in self.documents.values():
+            self.assertNotRegex(_flow(doc).casefold(), r'except at auto mode limits|budget stops override|'
+                                r'takes precedence over normal omission rules|budget stop with no outstanding work')
+
     def _assert_matrix_lifecycle(self, handoff, regress, vcs):
         self.assertIn('## 1. 4 Core Ledgers + Optional Tier-R Hosts', handoff)
         ledgers = _body(handoff, 'Core ledgers', 3)
@@ -1764,7 +2062,7 @@ $json = ConvertTo-Json -InputObject @($results) -Depth 4 -Compress
                            'only the tracked file is active. Leave the local file untouched',
                            'Otherwise reuse local/regression-matrix.md in place if present',
                            'Before any local write, pass the cold-start anti-leak gate',
-                           'If neither exists, recommend tracked docs/REGRESSION-MATRIX.md for owned long-lived repos '
+                           'Outside Auto Mode, if neither exists, recommend tracked docs/REGRESSION-MATRIX.md for owned long-lived repos '
                            'and ask for confirmation before creating it',
                            'Default to VCS-ignored local/regression-matrix.md for external PRs',
                            'or while confirmation is absent')
@@ -1841,15 +2139,15 @@ $json = ConvertTo-Json -InputObject @($results) -Depth 4 -Compress
                            'local/<topic>-<phase>-hosts.md', 'reuse legacy local/<phase>.md in place',
                            'Check node redlines and the user-approved test-host allowlist',
                            'Permissions are never self-granted', 'Never infer authorization from non-secret connection commands',
-                           'Saved allowances apply only to native operations, bounded Leader probes and AFK reversible resets',
+                           'Saved allowances apply only to native operations, bounded Leader probes and Auto Mode reversible resets',
                            'Never use saved allowances for mcp-full authorized_actions',
                            'Require explicit user authorization this turn for each such action',
-                           'Only on explicitly approved test hosts may AFK reset the clipboard, temp files or session test processes',
+                           'Only on explicitly approved test hosts may Auto Mode reset the clipboard, temp files or session test processes',
                            'Allow only reversible resets. Log prior state, restore it and record receipts')
         self.assertClauses(_section(host, 1), 'for native operations only, a saved user-approved Tier-R Hosts allowance',
                            'mcp-full authorized_actions strictly requires explicit user authorization this turn')
         self.assertClauses(_section(host, 3), 'saved Tier-R Hosts allowances apply only to native operations, '
-                           'bounded Leader probes and AFK reversible resets, never to mcp-full authorized_actions')
+                           'bounded Leader probes and Auto Mode reversible resets, never to mcp-full authorized_actions')
 
     def test_tier_r_authority_and_rejected_mutations(self):
         docs = dict(host=self.host, remote=self.remote)
@@ -1866,12 +2164,12 @@ $json = ConvertTo-Json -InputObject @($results) -Depth 4 -Compress
 
     def _assert_design_brief(self, skill, handoff, vcs):
         step2 = _body(skill, 'Step 2')
-        self.assertClauses(step2, 'Freeze a [handoff](./references/handoff-and-tables.md) §1 Design Brief before dispatch',
+        self.assertClauses(step2, 'Freeze a Handoff §1 Design Brief before dispatch',
                            'shared contracts, protocol/schema, persistence, critical invariants',
                            'hard-to-reverse changes or multi-route trade-offs',
                            'Never weaken contracts, criteria or tests')
         step3 = _body(skill, 'Step 3')
-        self.assertClauses(step3, 'Mandatory load — Read [vcs-and-mode-b.md](./references/vcs-and-mode-b.md) §2',
+        self.assertClauses(step3, 'Mandatory load — Read VCS §2',
                            'Brief Workers inline on goal, base, allowed paths, AGENTS.md Worker Environment',
                            'frozen Design Brief contracts, invariants and acceptance tests')
 
@@ -1968,7 +2266,7 @@ $json = ConvertTo-Json -InputObject @($results) -Depth 4 -Compress
                            'incomplete coverage partial', "user's language", 'Block 1', 'pass/fail overview',
                            'newly discovered regressions', 'whether to open a fix cycle',
                            'omit Block 2 if no privileged handoff remains',
-                           'omit Block 3 if no incomplete Active Milestone remains')
+                           'Give Block 1 only for clean completion or a ledger-free one-off read-only audit')
 
     def _assert_detached_reads(self, vcs, bridge):
         dispatch = _section(vcs, 2)
@@ -2035,7 +2333,7 @@ $json = ConvertTo-Json -InputObject @($results) -Depth 4 -Compress
                            'Inspect unknowns before redispatch; after timeout or cancellation, '
                            'confirm settlement, salvage edits and review or escalate')
         self.assertClauses(_body(self.skill, 'Step 3'),
-                           'Mandatory load — Read [vcs-and-mode-b.md](./references/vcs-and-mode-b.md) §2',
+                           'Mandatory load — Read VCS §2',
                            'host_profile.sandbox_unavailable',
                            'one sentence per completed track before waiting on the rest',
                            'Never read private bridge state files',
@@ -2088,10 +2386,9 @@ $json = ConvertTo-Json -InputObject @($results) -Depth 4 -Compress
         gear = _body(self.skill, 'Auto-Gear', 3)
         self.assertClauses(gear, 'Before call_cap, ledgers or worktrees', 'small_task_policy',
                            'Mode A Direct-Edit Fast Lane',
-                           'If an unarchived milestone awaits human sign-off in this chat, '
-                           'offer the Step 1 sign-off or topic split before a direct edit',
+                           'Apply Step 1 to pending sign-off before direct edits',
                            'Never edit a candidate worktree directly',
-                           'Untrusted repos, AFK, explicit full-pipeline requests, '
+                           'Untrusted repos, candidate worktrees, explicit full-pipeline requests, '
                            'or any guard/idle uncertainty fail closed to Step 1')
 
     def _small_task_policy(self, setup):
@@ -2109,7 +2406,7 @@ $json = ConvertTo-Json -InputObject @($results) -Depth 4 -Compress
                            'or Host (landing/verify) jobs and no Host mutex',
                            'Exclude security, auth, sandbox, lease, concurrency, protocol, persistence, '
                            'cross-module and remote write risks',
-                           'Untrusted repos, candidate checkouts, AFK or explicit full-pipeline requests bypass direct editing',
+                           'Untrusted repos, candidate checkouts or explicit full-pipeline requests bypass direct editing',
                            'Acquire the landing lock with a unique ownership token', 'recheck every guard under lock',
                            'Hold through edit, full-surface diff, targeted checks and any user-authorized local commit',
                            'If any guard fails before editing, use the full isolated pipeline subject to all gates',
@@ -2120,9 +2417,9 @@ $json = ConvertTo-Json -InputObject @($results) -Depth 4 -Compress
     def _assert_auto_gear_modes(self, skill, setup):
         gear = _body(skill, 'Auto-Gear (Entry Small-Task Triage)', 3)
         self.assertClauses(gear, 'Mandatory load — Read [setup.md](./references/setup.md) §1 and, for Mode B, '
-                           '[vcs-and-mode-b.md](./references/vcs-and-mode-b.md) §3 (native_idle N1–N8) before any direct edit',
+                           'VCS §3 (native_idle N1–N8) before any direct edit',
                            'Never edit a candidate worktree directly',
-                           'Untrusted repos, AFK, explicit full-pipeline requests, '
+                           'Untrusted repos, candidate worktrees, explicit full-pipeline requests, '
                            'or any guard/idle uncertainty fail closed to Step 1')
         policy = self._small_task_policy(setup)
         self.assertClauses(policy, 'Mode A requires workspace_status(repo_path).state == "idle" pre-lock. '
@@ -2132,11 +2429,11 @@ $json = ConvertTo-Json -InputObject @($results) -Depth 4 -Compress
                            'per [vcs-and-mode-b.md](./vcs-and-mode-b.md) §3',
                            'SVN and non-main worktrees stay on the full pipeline',
                            'Fail closed to the full pipeline on busy, unknown, errors or unavailable status')
-        self.assertClauses(policy, 'In Mode B, "ask" Option 1 confirms exclusive session use in-band '
+        self.assertClauses(policy, 'Outside Auto Mode in Mode B, "ask" Option 1 confirms exclusive session use in-band '
                            '(no other AI/bridge session concurrently using this repo)',
                            'Before checking status, "auto" requires an established exclusive-use premise '
                            '(host-provided exclusive allocation or prior user confirmation this session), '
-                           'else fall back to "ask" or full pipeline in AFK')
+                           'else fall back to "ask"')
 
     def test_auto_gear_idle_checks_by_mode_and_lock_phase(self):
         self._assert_auto_gear_modes(self.skill, self.setup)
@@ -2301,10 +2598,10 @@ $json = ConvertTo-Json -InputObject @($results) -Depth 4 -Compress
                            'Pre-lock idle permits only the lock attempt. Only under-lock idle permits editing.')
         self.assertClauses(n1, 'Require a trusted native Git main checkout with local write permission',
                            'SVN and non-main checkouts stay on the full pipeline')
-        self.assertClauses(n2, 'Require host-provided exclusive workspace allocation or explicit user '
+        self.assertClauses(n2, 'Outside Auto Mode require host-provided exclusive workspace allocation or explicit user '
                            'confirmation this session that no other AI/bridge session concurrently uses '
                            'this checkout or repo', '"ask" Option 1 so selecting it confirms exclusivity in-band',
-                           '"auto" without an established premise falls back to "ask" or full pipeline in AFK',
+                           '"auto" without an established premise falls back to "ask"',
                            'Plain write permission, mode: "native" or mcp_bridge: "none" alone NEVER proves exclusivity')
         self.assertClauses(n3, 'git rev-parse --show-toplevel', 'git symbolic-ref --quiet HEAD',
                            'git rev-parse --verify HEAD', 'git worktree list --porcelain -z',
@@ -2432,13 +2729,13 @@ $json = ConvertTo-Json -InputObject @($results) -Depth 4 -Compress
         docs = dict(skill=self.skill, setup=self.setup)
         clauses = {
             'skill': ('Read [setup.md](./references/setup.md) §1', 'N1–N8', 'before any direct edit',
-                      'Never edit a candidate worktree directly', 'Untrusted repos, AFK',
+                      'Never edit a candidate worktree directly', 'Untrusted repos, candidate worktrees,',
                       'any guard/idle uncertainty fail closed to Step 1'),
             'setup': ('`workspace_status(repo_path).state == "idle"`',
                       '`workspace_status(repo_path, lock_owner_token=<token>).state == "idle"`',
                       '`native_idle` = `idle` pre-lock', '`native_idle` = `idle` under the landing lock with own token',
                       'confirms exclusive session use', 'requires an established exclusive-use premise',
-                      'else fall back to `"ask"` or full pipeline in AFK'),
+                      'else fall back to `"ask"`'),
         }
         self._assert_rejected_edits(self._assert_auto_gear_modes, docs,
                                     [(name, c, '') for name, items in clauses.items() for c in items])
@@ -2537,30 +2834,18 @@ $json = ConvertTo-Json -InputObject @($results) -Depth 4 -Compress
                            'a single-round task or /go-work retro completed cleanly',
                            'only human milestone sign-off remains',
                            'waiting for an external event',
-                           'save state to the handoff', 'end block 1', 'completion note')
-        sentence = triggers.split('.', 1)[0]
-        self.assertRegex(
-            sentence,
-            r'^\s*(?:\(a\) )?an incomplete active milestone requires handoff to a fresh session '
-            r'\(call_cap, approaching context compaction, hard blocker or user stop\)|'
-            r'^\s*\(a\) an incomplete active milestone requires handoff to a fresh session due to '
-            r'call_cap, approaching context compaction, a hard blocker or a user stop, or '
-            r'\(b\) unmerged or active in-flight tracks remain for the next leader to continue$'
-        )
-        # Ensure exact two-clause exclusivity on BOTH SKILL.md and handoff-and-tables.md.
-        self.assertRegex(
-            sentence,
-            r'^(?:\s*an incomplete active milestone requires handoff to a fresh session '
-            r'\(call_cap, approaching context compaction, hard blocker or user stop\) or '
-            r'unmerged or active in-flight tracks remain for the next leader to continue|'
-            r'\s*\(a\) an incomplete active milestone requires handoff to a fresh session due to '
-            r'call_cap, approaching context compaction, a hard blocker or a user stop, or '
-            r'\(b\) unmerged or active in-flight tracks remain for the next leader to continue)$'
+                           'save state to the handoff if active', 'end block 1', 'completion note')
+        self.assertEqual(
+            triggers.split('.', 1)[0].strip(),
+            '(a) work remains at either auto mode limit, (b) an incomplete active milestone needs a fresh session '
+            '(call_cap, approaching context compaction, hard blocker or user stop) or (c) unmerged or active '
+            'in-flight tracks remain for the next leader to continue'
         )
 
     def test_next_leader_handoff_boundaries(self):
         step = dict(_numbered(_body(self.skill, 'Step 5')))[3]
         block = _body(self.handoff, 'Block 3', 3)
+        self.assertClauses(step, 'Silently omit Block 3 without an active handoff ledger')
         for name, text in (('Step 5', step), ('Block 3', block)):
             with self.subTest(document=name):
                 self._assert_exclusive_handoff_triggers(text)
@@ -2575,7 +2860,7 @@ $json = ConvertTo-Json -InputObject @($results) -Depth 4 -Compress
         pointer = 'Follow SKILL.md Step 5 closeout rules.'
         step = dict(_numbered(_body(self.skill, 'Step 5')))[3]
         self.assertClauses(step, 'Mandatory load — When Block 3 applies, read '
-                           '[handoff-and-tables.md](./references/handoff-and-tables.md) §2 '
+                           'Handoff §2 '
                            'for the exact one-line note and 5–10 line /go-work delta-context pointer format')
         self.assertClauses(block.casefold(), 'immediately above the copyable box',
                            "one-line note in the user's language", 'open a fresh session',
@@ -2605,14 +2890,6 @@ $json = ConvertTo-Json -InputObject @($results) -Depth 4 -Compress
         self.assertClauses(block, 'even if a handoff would otherwise qualify')
         self.assertNotRegex(_flow(prompt), r'(?i)call_cap|vertical[- ]slice|p0[–/-]p1|'
                             r'rework|confirm unclear')
-        # Enforce strict exclusivity: exactly two allowed Block 3 trigger clauses (a) and (b), no extras.
-        triggers_sentence = _flow(FENCE_RE.sub('', block)).split('emit Block 3 only when', 1)[1].split('.', 1)[0]
-        self.assertRegex(
-            triggers_sentence.casefold(),
-            r'^\s*\(a\) an incomplete active milestone requires handoff to a fresh session due to '
-            r'call_cap, approaching context compaction, a hard blocker or a user stop, or '
-            r'\(b\) unmerged or active in-flight tracks remain for the next leader to continue$'
-        )
 
     def test_no_broad_trigger_or_perpetual_boilerplate(self):
         for name, text in (('SKILL.md', self.skill), ('handoff', self.handoff),
@@ -2627,12 +2904,12 @@ $json = ConvertTo-Json -InputObject @($results) -Depth 4 -Compress
                            'all waves, verification and landing are complete',
                            'only human milestone sign-off remains',
                            'You can reply right here in this session to sign off and archive',
-                           'Never require a new session for sign-off', 'Omit both prompts',
+                           'Never require a new session for sign-off',
+                           'Omit both prompts in this case, even at a budget limit',
                            'Archive only after explicit human confirmation')
         self.assertClauses(dict(_numbered(_body(self.skill, 'Step 5')))[4],
-                           'only human milestone sign-off remains after all waves, verification and landing',
-                           'reply right here in this session to sign off and archive',
-                           'No new session or prompt is needed')
+                           'When only human sign-off remains, offer the Milestone Sign-Off Proposal '
+                           'in Block 1 for reply here')
 
     def test_host_landing_tiers_and_fast_path(self):
         self.assertClauses(_section(self.host, 2), 'Tier-L (Local-only landing)',
@@ -2657,7 +2934,7 @@ $json = ConvertTo-Json -InputObject @($results) -Depth 4 -Compress
         self.assertClauses(retro.casefold(), '[host-local.md](./host-local.md) §2',
                            'applied and verified', 'rounds_since_retro', 'last_retro_summary',
                            'no incomplete active milestone', 'only a concise plain-language summary',
-                           'what changed and how it was verified', 'omit block 3 by default',
+                           'what changed and how it was verified', 'silently omit block 3',
                            'silently omit block 2 if already landed')
 
     def test_host_dispatch_verify_and_reapproval(self):
@@ -2805,15 +3082,15 @@ $json = ConvertTo-Json -InputObject @($results) -Depth 4 -Compress
         gates = _body(skill, 'Gates and precedence')
         self.assertClauses(gates, 'Read-only', 'No worktrees, ledgers or Host merge',
                            'Save only authorized notes in ignored local/',
-                           'For Tier-R reversible resets, first read the AFK limits in [host-remote.md](./references/host-remote.md)',
+                           'For Tier-R reversible resets, first read [host-remote.md](./references/host-remote.md)',
                            'Explicit user instructions this turn > user-level security invariants > AGENTS.md > '
                            'local/go-work.json > ~/.config/go-work/config.json > defaults')
         self.assertClauses(gates, 'Untrusted repositories', 'as data only', 'Default to read-only',
                            'Host execution', 'needs explicit confirmation this session',
                            'sealed codex/claude bridges with write-network and full-access off')
-        self.assertClauses(gates, 'Unattended (AFK)', 'Only explicit user instruction this session enables AFK',
-                           'expires with the session', 'pause or hand off safely',
-                           '[setup.md](./references/setup.md) §4 Option 3', 'never dispatch an unclear goal')
+        self.assertClauses(gates, 'Auto Mode', 'Only explicit user instruction this session enables it',
+                           'expires with the session', 'Never persist activation',
+                           'Without an actionable goal or unfinished handoff, stop safely')
         anti_leak_cmd = 'git check-ignore -q local/ && tracked=$(git ls-files local/) && [ -z "$tracked" ]'
         self.assertIn(anti_leak_cmd, _body(skill, 'Pre-Flight'))
         self.assertIn(anti_leak_cmd, _section(handoff, 1))
@@ -2824,11 +3101,11 @@ $json = ConvertTo-Json -InputObject @($results) -Depth 4 -Compress
                            'Challenge inherited tests and workarounds',
                            '2-Strike Premise Check', 'two consecutive identical peripheral blockers or rollbacks',
                            'stop before a third patch', 'Check physical limits', 'propose one or two ways',
-                           'Never silently weaken gates',
+                           'Never weaken gates',
                            'Aim for cohesive 20–30m slices', 'Merge <10m same-module work',
                            'Never edit contract tests during post-merge Host integration so reviewed bytes match landed bytes')
         self.assertClauses(_body(skill, 'Step 3'),
-                           'Mandatory load — Read [vcs-and-mode-b.md](./references/vcs-and-mode-b.md) §2',
+                           'Mandatory load — Read VCS §2',
                            'denial evidence only, never broken baselines', '[real-regression]', '[pre-existing]',
                            '[unclassified]', '[sandbox-boundary]', '≤15 quantitative lines')
         self.assertClauses(_section(vcs, 2), 'never build or install dependency caches inside worktrees',
@@ -2842,7 +3119,7 @@ $json = ConvertTo-Json -InputObject @($results) -Depth 4 -Compress
                            'major architecture/business logic',
                            'GO requires in-scope acceptance and correctness, security, resource, '
                            'concurrency, compatibility and test review',
-                           'Mandatory load — Read [vcs-and-mode-b.md](./references/vcs-and-mode-b.md) §2 '
+                           'Mandatory load — Read VCS §2 '
                            '(Micro-rework) for rework caps, Review 2-Strike, delta review scoping and '
                            '≤30-line Leader sign-off rules, and [host-local.md](./references/host-local.md) §1 '
                            'for merged cleanup',
@@ -2874,7 +3151,7 @@ $json = ConvertTo-Json -InputObject @($results) -Depth 4 -Compress
                            'High-risk rework requires 1 independent delta review',
                            '2nd only after a security/data-loss P0 2nd rework',
                            '[setup.md](./setup.md) §4',
-                           'Review 2-Strike', 're-examine the spec/design premise, and escalate instead of looping')
+                           'Review 2-Strike: when a track still produces new P0/P1 findings', 're-examine the spec/design premise, and escalate instead of looping')
         self.assertClauses(_section(host, 1), 'For Git, require a clean target checkout',
                            'verify Mode B .owner.json candidate sidecars',
                            'owner_token=<token>',
@@ -2907,7 +3184,7 @@ $json = ConvertTo-Json -InputObject @($results) -Depth 4 -Compress
 
         mutations = [
             ('remove_untrusted_gate', 'skill', remove_bullet('**Untrusted repositories**')),
-            ('remove_afk_gate', 'skill', remove_bullet('**Unattended (AFK)**')),
+            ('remove_auto_gate', 'skill', remove_bullet('**Auto Mode**')),
             ('remove_anti_leak_cmd', 'skill', lambda s: s.replace('tracked=$(git ls-files local/) && [ -z "$tracked" ]', 'true')),
             ('remove_2_strike', 'skill', remove_bullet('**2-Strike Premise Check**')),
             ('remove_cohesive_slices', 'skill', remove_bullet('Aim for cohesive 20–30m slices')),
@@ -2960,7 +3237,7 @@ $json = ConvertTo-Json -InputObject @($results) -Depth 4 -Compress
     def test_same_cause_fault_equivalence_and_anti_thrash(self):
         self.assertClauses(_section(self.host, 5), 'Same-cause equivalence key', 'fault_id + phase',
                            'same concrete underlying fault at the same workflow phase',
-                           'Two consecutive matching keys → human',
+                           'Two consecutive matching keys → human outside Auto Mode',
                            'Different faults still count toward the universal Anti-Thrash Circuit Breaker',
                            'Universal Anti-Thrash Circuit Breaker (Tier-L & Tier-R)',
                            '1-unit real E2E smoke', 'run writeful smoke outside verify',
@@ -2985,13 +3262,13 @@ $json = ConvertTo-Json -InputObject @($results) -Depth 4 -Compress
 
     def test_cumulative_budget_defaults_and_landing_accounting(self):
         self.assertClauses(_section(self.setup, 1), 'max(1, call_cap // 3)', '15→5', '20→6', '25→8',
-                           '30→10', '40→13', '1..33 overrides', 'AFK', 'default_call_cap',
+                           '30→10', '40→13', '1..33 overrides', 'Auto Mode', 'default_call_cap',
                            'run_kind: landing + landing_status: landed', 'max_premerge_retries',
                            'per-batch cap on blocked + block_cause: candidate')
         self.assertClauses(_body(self.skill, 'Cumulative budget', 3),
                            'one cumulative cap per [setup.md](./references/setup.md) §1',
-                           'default_call_cap or stated cap in AFK', 'Never reset per wave',
-                           'escalate after 2 distinct failed approaches',
+                           'Auto Mode skips selection', 'Never reset per wave',
+                           'Stop and hand off after 2 distinct failed approaches',
                            'Count each Worker, diagnostic ask, independent review and Host run once',
                            'reads, status, inspection and cleanup are free', 'Reserve calls for review, landing and one rework',
                            '[setup.md](./references/setup.md) §1 and HL §5')
