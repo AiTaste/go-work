@@ -256,6 +256,8 @@ Scope violations block GO and full-access approval/landing. The Leader can still
 
 Stats, task receipts, and inspection also return `ignored_new_entries` (sorted, deduplicated, collapsed ignored directories; capped at 20 by default when unpaginated, or paginated via `list_offset`/`list_limit` in `candidate_inspect` where explicit `list_offset` defaults to 200 entries) and `ignored_new_count` (the full entry count). These are visibility hints: ignored files are outside the content digest. POSIX forces executable-bit detection even with `core.fileMode=false`. On Windows, Git runs with `core.autocrlf=false` and digest comparisons use `core.fileMode=false` with executable bits from Git index modes (default `100644` for new files). This keeps digests stable across Git configuration changes while preserving raw line-ending edits and staged mode changes. Windows rejects reparse points even at the leaf. Content inspection rejects symlink parents, nested Git repositories, FIFOs and other special files; replacing a tracked file with a directory records the original as deleted and hashes each new child separately.
 
+On Windows, the bridge and native helper pass `-c core.longpaths=true` to Git to prevent path truncation during checkout and index operations. Third-party CLIs and Win32 APIs can still impose `MAX_PATH` limits.
+
 ### Merged Worktree Cleanup
 
 Follow the [local Host rules](../../skills/go-work/references/host-local.md#1-local-landing-discipline) for landing and verify.
@@ -365,6 +367,8 @@ When either setting is positive, the engine also receives `GIT_TERMINAL_PROMPT=0
 `minimal_env` forwards the selected engine's entries below (13 distinct engine variables across the table), plus `HOME`, sanitized absolute-only `PATH`, `LANG` (inherited or `en_US.UTF-8`), fixed `TERM=dumb`, and bridge recursion/job markers. It forwards these eight proxy names when present (Windows folds case, so each pair shares one value) — `HTTP_PROXY`, `HTTPS_PROXY`, `ALL_PROXY`, `NO_PROXY`, `http_proxy`, `https_proxy`, `all_proxy`, `no_proxy`. `NO_COLOR` controls dashboard color in the parent environment and is not forwarded to engine children. Unrelated secrets are stripped; full-access runs have the explicit extra forwarding described above.
 
 On Windows, `minimal_env` also forwards these Win32 runtime variables when present — `SYSTEMROOT`, `WINDIR`, `SYSTEMDRIVE`, `COMSPEC`, `PATHEXT`, `OS`, `PROCESSOR_ARCHITECTURE`, `NUMBER_OF_PROCESSORS`, `USERPROFILE`, `HOMEDRIVE`, `HOMEPATH`, `LOCALAPPDATA`, `APPDATA`, `PROGRAMDATA`, `PROGRAMFILES`, `PROGRAMFILES(X86)`, `COMMONPROGRAMFILES`, `TEMP`, `TMP`, `USERNAME` and `USERDOMAIN`.
+
+On Windows, the bridge sets `PYTHONIOENCODING=utf-8` for standard streams and `PYTHONUTF8=1` by default, which also makes UTF-8 the default file encoding for child Python processes. Set `PYTHONUTF8=0` in the bridge environment to opt out of UTF-8 mode while keeping `PYTHONIOENCODING=utf-8`. Explicit full-access overrides via `AI_BRIDGE_FULL_ACCESS_PASS_ENV` take precedence.
 
 | Engine | Allowed inherited engine variables |
 |---|---|

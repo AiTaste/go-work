@@ -463,6 +463,22 @@ sys.exit(1)
 
 
 class PathTests(unittest.TestCase):
+    def test_git_longpaths_only_on_windows(self):
+        for windows in (False, True):
+            with self.subTest(windows=windows), mock.patch.object(pc, 'IS_WINDOWS', windows), \
+                    mock.patch.object(wt, '_git_binary', return_value='git'), \
+                    mock.patch.object(wt, 'safe_git_env', return_value={}), \
+                    mock.patch.object(subprocess, 'run', return_value=mock.Mock(returncode=0, stdout='')) as run:
+                wt.git('repo', 'status')
+                self.assertEqual(run.call_count, 2)
+                for call in run.call_args_list:
+                    argv = call.args[0]
+                    self.assertEqual(argv[1:argv.index('-C')], list(wt._safe_git_config()))
+                    self.assertEqual(argv.count('core.longpaths=true'), int(windows))
+                    if windows:
+                        self.assertEqual(argv[argv.index('core.longpaths=true') - 1], '-c')
+                    self.assertNotIn('core.symlinks=false', argv)
+
     def test_git_subprocesses_isolate_stdin(self):
         tree = ast.parse(Path(wt.__file__).read_text(encoding='utf-8'))
         calls = [node for node in ast.walk(tree) if isinstance(node, ast.Call)
