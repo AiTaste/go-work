@@ -523,7 +523,7 @@ def _execute(argv, cwd, timeout, env, stdin='', cancel=None, progress=None, on_s
         return dict(ok=False, exit_code=None, timed_out=True, error='timed out before execution'), {'stdout': '', 'stderr': ''}
     start = time.monotonic()
     proc, job_handle = pc.spawn_isolated_popen(
-        argv, cwd=cwd, env=env, stdin=subprocess.PIPE, stdout=subprocess.PIPE,
+        argv, cwd=cwd, env=env, stdin=subprocess.PIPE if stdin else subprocess.DEVNULL, stdout=subprocess.PIPE,
         stderr=subprocess.PIPE, job_name=job_name, nice=nice, startup_timeout=min(timeout, 5))
     pipes_started = False
     try:
@@ -543,7 +543,8 @@ def _execute(argv, cwd, timeout, env, stdin='', cancel=None, progress=None, on_s
             pc.close_handle(job_handle)
             if not pipes_started:
                 for pipe in (proc.stdin, proc.stdout, proc.stderr):
-                    pipe.close()
+                    if pipe is not None:
+                        pipe.close()
 
 
 def _notify_spawn(callback, pid, identity):
@@ -589,13 +590,14 @@ def _communicate(proc, stop, start, timeout, stdin, cancel, progress):
         except (BrokenPipeError, OSError):
             pass
 
-    threads = [threading.Thread(target=drain, args=(proc.stdout, 'stdout'), daemon=True),
-               threading.Thread(target=drain, args=(proc.stderr, 'stderr'), daemon=True),
-               threading.Thread(target=feed, daemon=True)]
+    threads = [(threading.Thread(target=drain, args=(stream, name), daemon=True), stream)
+               for stream, name in ((proc.stdout, 'stdout'), (proc.stderr, 'stderr'))]
+    if proc.stdin is not None:
+        threads.append((threading.Thread(target=feed, daemon=True), proc.stdin))
     timed_out = cancelled = settled = False
     settle_error = None
     try:
-        for thread in threads:
+        for thread, _ in threads:
             thread.start()
         while proc.poll() is None:
             timed_out = time.monotonic() - start >= timeout
@@ -618,10 +620,10 @@ def _communicate(proc, stop, start, timeout, stdin, cancel, progress):
                 stop(proc)
             except BridgeError as exc:
                 settle_error = settle_error or str(exc)
-        for thread, stream in zip(threads, (proc.stdout, proc.stderr, proc.stdin)):
+        for thread, stream in threads:
             if thread.ident is not None:
                 thread.join(4)
-            else:
+            elif stream is not None:
                 stream.close()
     result = {'ok': (proc.returncode == 0 and not timed_out and not cancelled
                      and not overflow.is_set() and not settle_error),
@@ -653,6 +655,8 @@ def minimal_env(next_depth, engine=None, extra=None):
            'TERM': 'dumb', 'AI_BRIDGE_DEPTH': str(next_depth)}
     if pc.IS_WINDOWS:
         env.update(pc.windows_essential_env())
+        env['PYTHONIOENCODING'] = 'utf-8'
+        env['PYTHONUTF8'] = '0' if os.environ.get('PYTHONUTF8') == '0' else '1'
     else:
         for key in ('HTTP_PROXY', 'HTTPS_PROXY', 'ALL_PROXY', 'NO_PROXY',
                     'http_proxy', 'https_proxy', 'all_proxy', 'no_proxy'):

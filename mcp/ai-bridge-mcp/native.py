@@ -44,14 +44,16 @@ def git(root, *args):
                GIT_ATTR_NOSYSTEM='1', GIT_OPTIONAL_LOCKS='0')
     # Avoid Windows' implicit search of the invocation directory for git.exe.
     exe = 'git'
+    config = ['-c', 'core.fsmonitor=false', '-c', 'core.hooksPath=' + os.devnull,
+              '-c', 'core.untrackedCache=false']
     if os.name == 'nt':
+        config.extend(['-c', 'core.longpaths=true'])
         exe = next((p for p in (Path(d) / 'git.exe' for d in os.get_exec_path())
                     if p.is_absolute() and p.is_file()), None)
         if not exe:
             raise Blocked('git.exe unavailable on PATH')
     result = subprocess.run(
-        [exe, '-C', root, '-c', 'core.fsmonitor=false', '-c', 'core.hooksPath=' + os.devnull,
-         '-c', 'core.untrackedCache=false', *args],
+        [exe, '-C', root, *config, *args],
         env=env, stdin=subprocess.DEVNULL, capture_output=True, timeout=30)
     if result.returncode or result.stderr:
         raise Blocked(f'git {args[0]} failed or warned')

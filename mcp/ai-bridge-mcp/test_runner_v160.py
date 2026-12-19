@@ -605,6 +605,76 @@ class RunnerPlatformTests(unittest.TestCase):
             self.assertEqual(output, {'stdout': 'fixture\n', 'stderr': ''})
             self.assertEqual(len(pids), 1)
 
+    def test_empty_stdin_immediate_eof(self):
+        command = [sys.executable, '-I', '-c', 'import sys; print(sys.stdin.buffer.read(1) == b"")']
+        env = {key: os.environ[key] for key in ('SYSTEMROOT', 'WINDIR') if key in os.environ}
+        with tempfile.TemporaryDirectory() as tmp:
+            result, output = runner._execute(command, tmp, 10, env)
+        self.assertTrue(result['ok'], result)
+        self.assertEqual(output['stdout'].strip(), 'True')
+
+    def test_stdin_routing_and_feed(self):
+        for text in ('', '你好 🌍\n'):
+            stream = mock.MagicMock() if text else None
+            proc = mock.Mock(stdin=stream, stdout=io.BytesIO(b'ok'), stderr=io.BytesIO(), returncode=0)
+            proc.poll.return_value = 0
+            with self.subTest(text=text), mock.patch.object(pc, 'IS_WINDOWS', False), \
+                    mock.patch.object(pc, 'spawn_isolated_popen', return_value=(proc, None)) as spawn, \
+                    mock.patch.object(runner, 'stop_group'), \
+                    mock.patch.object(threading, 'Thread', wraps=threading.Thread) as thread:
+                result, output = runner._execute(['tool'], '.', 5, {}, stdin=text)
+                self.assertTrue(result['ok'], result)
+                self.assertEqual(output['stdout'], 'ok')
+                self.assertEqual(spawn.call_args.kwargs['stdin'], subprocess.PIPE if text else subprocess.DEVNULL)
+                self.assertEqual(thread.call_count, 3 if text else 2)
+                self.assertTrue(proc.stdout.closed and proc.stderr.closed)
+                if text:
+                    self.assertEqual(stream.method_calls, [mock.call.write(text.encode('utf-8')), mock.call.flush()])
+                    stream.__exit__.assert_called_once()
+
+    def test_partial_thread_start_failure_closes_remaining_streams(self):
+        for text in ('', 'input'):
+            stream = io.BytesIO() if text else None
+            proc = mock.Mock(stdin=stream, stdout=io.BytesIO(), stderr=io.BytesIO())
+            first = threading.Thread(target=proc.stdout.close)
+            first.join = mock.Mock(wraps=first.join)
+            second = mock.Mock(ident=None)
+            second.start.side_effect = RuntimeError('cannot start thread')
+            with self.subTest(text=text), mock.patch.object(pc, 'IS_WINDOWS', False), \
+                    mock.patch.object(pc, 'spawn_isolated_popen', return_value=(proc, None)), \
+                    mock.patch.object(runner, 'stop_group') as stop, \
+                    mock.patch.object(threading, 'Thread', side_effect=[first, second, mock.Mock(ident=None)]):
+                with self.assertRaisesRegex(RuntimeError, 'cannot start thread'):
+                    runner._execute(['tool'], '.', 5, {}, stdin=text)
+                first.join.assert_called_once_with(4)
+                second.join.assert_not_called()
+                stop.assert_called_once_with(proc)
+                self.assertTrue(proc.stdout.closed and proc.stderr.closed)
+                if stream is not None:
+                    self.assertTrue(stream.closed)
+
+    def test_windows_python_encoding_defaults_and_overrides(self):
+        with mock.patch.object(pc, 'IS_WINDOWS', True), mock.patch.object(runner, 'default_path', return_value=''), \
+                mock.patch.dict(os.environ, clear=True):
+            for value, expected in ((None, '1'), ('0', '0'), ('1', '1'), ('invalid', '1')):
+                with self.subTest(value=value):
+                    if value is not None:
+                        os.environ['PYTHONUTF8'] = value
+                    os.environ['PYTHONIOENCODING'] = 'ascii'
+                    child = runner.minimal_env(1)
+                    self.assertEqual(child['PYTHONIOENCODING'], 'utf-8')
+                    self.assertEqual(child['PYTHONUTF8'], expected)
+            os.environ.update(PYTHONUTF8='0', AI_BRIDGE_FULL_ACCESS_PASS_ENV='PYTHONIOENCODING,PYTHONUTF8')
+            extra = runner.full_access_env_extra()
+            self.assertEqual(extra, {'PYTHONIOENCODING': 'ascii', 'PYTHONUTF8': '0'})
+            child = runner.minimal_env(1, extra=extra)
+            self.assertEqual(child['PYTHONIOENCODING'], 'ascii')
+            self.assertEqual(child['PYTHONUTF8'], '0')
+            with mock.patch.object(pc, 'IS_WINDOWS', False):
+                child = runner.minimal_env(1)
+                self.assertNotIn('PYTHONIOENCODING', child)
+                self.assertNotIn('PYTHONUTF8', child)
+
     def test_windows_environment_paths_and_guards(self):
         essential = {name: 'fixture' for name in (
             'SYSTEMROOT', 'WINDIR', 'SYSTEMDRIVE', 'COMSPEC', 'PATHEXT', 'USERPROFILE', 'LOCALAPPDATA',
@@ -721,7 +791,7 @@ class RunnerPlatformTests(unittest.TestCase):
 
     def test_windows_cleanup_on_cancel_timeout_and_interruption(self):
         for reason in ('cancel', 'timeout', 'interrupt', 'unknown', 'before_pipes'):
-            proc = mock.Mock(pid=42, returncode=1, stdin=io.BytesIO(), stdout=io.BytesIO(), stderr=io.BytesIO())
+            proc = mock.Mock(pid=42, returncode=1, stdin=None, stdout=io.BytesIO(), stderr=io.BytesIO())
             proc.poll.return_value = None
             cancel = mock.Mock()
             if reason == 'timeout':
@@ -740,7 +810,7 @@ class RunnerPlatformTests(unittest.TestCase):
                         runner._execute(['tool'], '.', 5, {}, on_spawn=mock.Mock(side_effect=KeyboardInterrupt))
                     terminate.assert_called_once_with(17)
                     close.assert_called_once_with(17)
-                    self.assertTrue(all(pipe.closed for pipe in (proc.stdin, proc.stdout, proc.stderr)))
+                    self.assertTrue(proc.stdout.closed and proc.stderr.closed)
                     continue
                 if reason == 'interrupt':
                     proc.poll.side_effect = KeyboardInterrupt
@@ -758,6 +828,7 @@ class RunnerPlatformTests(unittest.TestCase):
                     else:
                         self.assertTrue(result['timed_out'])
                 self.assertEqual(pids, [42])
+                self.assertTrue(proc.stdout.closed and proc.stderr.closed)
                 settle.assert_called_once()
                 close.assert_called_once_with(17)
 

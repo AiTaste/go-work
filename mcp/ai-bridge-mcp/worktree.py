@@ -30,7 +30,7 @@ EXTRA_REWORK_REASON_LIMIT = 500
 
 def _safe_git_config():
     fail = 'false' if pc.IS_WINDOWS else '/usr/bin/false'
-    return (
+    config = (
         '-c', 'core.hooksPath=' + pc.DEVNULL_PATH,
         '-c', 'core.fsmonitor=false',
         '-c', 'core.sshCommand=' + fail,
@@ -43,6 +43,9 @@ def _safe_git_config():
         '-c', 'credential.helper=',
         '-c', 'protocol.allow=never',
     )
+    if pc.IS_WINDOWS:
+        config += ('-c', 'core.longpaths=true')
+    return config
 
 
 SAFE_GIT_CONFIG = _safe_git_config()
@@ -87,12 +90,12 @@ def _git_binary():
 
 def git_config_args(repo=None):
     """Return SAFE_GIT_CONFIG plus explicit CLI overrides neutralizing any repo/included filter/diff/merge executors."""
-    args = list(SAFE_GIT_CONFIG)
+    args = list(_safe_git_config())
     if repo is None:
         return args
     try:
         probe = subprocess.run(
-            [_git_binary(), *SAFE_GIT_CONFIG, '-C', str(repo), 'config', '--includes', '--name-only',
+            [_git_binary(), *args, '-C', str(repo), 'config', '--includes', '--name-only',
              '--get-regexp', UNSAFE_GIT_EXEC_KEYS],
             text=True, encoding='utf-8' if pc.IS_WINDOWS else None,
             stdin=subprocess.DEVNULL, stdout=subprocess.PIPE, stderr=subprocess.PIPE,

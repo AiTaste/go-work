@@ -27,6 +27,21 @@ class WindowsExecutableTests(unittest.TestCase):
         self.target.touch()
         self.allowed.touch()
 
+    def test_git_longpaths_only_on_windows(self):
+        (self.bin / 'git.exe').touch()
+        for name in ('nt', 'posix'):
+            platform = SimpleNamespace(name=name, devnull=os.devnull, environ={}, get_exec_path=lambda: [str(self.bin)])
+            with self.subTest(name=name), mock.patch.object(native, 'os', platform), \
+                    mock.patch.object(subprocess, 'run', return_value=mock.Mock(returncode=0, stderr=b'')) as run:
+                native.git(self.root, 'status')
+                argv = run.call_args.args[0]
+                self.assertEqual(argv.count('core.longpaths=true'), int(name == 'nt'))
+                if name == 'nt':
+                    index = argv.index('core.longpaths=true')
+                    self.assertEqual(argv[index - 1], '-c')
+                    self.assertLess(index, argv.index('status'))
+                self.assertNotIn('core.symlinks=false', argv)
+
     def test_explicit_relative_and_absolute(self):
         for program in ('./tool', './tool.exe', str(self.target)):
             with self.subTest(program=program):

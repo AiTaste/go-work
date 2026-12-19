@@ -1150,6 +1150,55 @@ class WindowsLogic(unittest.TestCase):
             self.assertEqual(launch(), (proc, self.HANDLE))
             resume.assert_called_once_with(proc.pid)
 
+    def test_dead_leader_job_termination_still_verifies_exit(self):
+        self.kernel.OpenProcess.return_value = 0
+        self.error.return_value = 87
+        for after, expected in ((('dead', []), 'dead'), (('alive', [456]), 'unknown')):
+            with self.subTest(after=after), \
+                    mock.patch.object(pc, 'query_job_object_pids', side_effect=[('alive', [456]), after]) as query, \
+                    mock.patch.object(pc, 'terminate_job_object') as terminate, \
+                    mock.patch.object(pc, '_wait_tree', side_effect=lambda probe, seconds: probe()) as wait:
+                result = pc.settle_process_tree(123, job_handle=self.HANDLE, grace_sec=7)
+                self.assertEqual(result, expected)
+                terminate.assert_called_once_with(self.HANDLE)
+                self.assertEqual(query.call_args_list, [mock.call(self.HANDLE)] * 2)
+                wait.assert_called_once_with(mock.ANY, 2)
+                self.kernel.GenerateConsoleCtrlEvent.assert_not_called()
+
+    def test_windows_job_grace_and_cooperative_drain(self):
+        identity = dict(pid=123, uid='S-1-1', pgid=123, started='win:1')
+        self.kernel.OpenProcess.return_value = 42
+        for leader, pause, members, durations in (
+                ('alive', None, [123, 456], [7, 2]),
+                ('dead', 'pause', [456], [9, 7, 2]),
+                ('dead', None, [], [7, 2])):
+            with self.subTest(leader=leader, pause=pause, members=members), \
+                    mock.patch.object(pc, '_win_process_identity', return_value=(leader, identity)), \
+                    mock.patch.object(pc, 'current_user_id', return_value=identity['uid']), \
+                    mock.patch.object(pc, 'query_job_object_pids', return_value=('alive', members)), \
+                    mock.patch.object(pc, 'send_ctrl_break') as notify, \
+                    mock.patch.object(pc, 'terminate_job_object') as terminate, \
+                    mock.patch.object(pc, '_pause') as request, \
+                    mock.patch.object(pc, '_wait_tree', side_effect=['alive'] * (len(durations) - 1) + ['dead']) as wait:
+                result = pc.settle_process_tree(123, job_handle=self.HANDLE, graceful_pause_file=pause,
+                                                drain_sec=9, grace_sec=7)
+                self.assertEqual(result, 'dead')
+                self.assertEqual(wait.call_args_list, [mock.call(mock.ANY, seconds) for seconds in durations])
+                self.assertEqual(request.call_args_list, [mock.call(pause)] if pause else [])
+                self.assertEqual(notify.call_args_list, [mock.call(123)] if leader == 'alive' else [])
+                terminate.assert_called_once_with(self.HANDLE)
+
+    def test_dead_leader_unknown_job_refuses_termination(self):
+        self.kernel.OpenProcess.return_value = 42
+        with mock.patch.object(pc, '_win_process_identity', return_value=('dead', None)), \
+                mock.patch.object(pc, 'query_job_object_pids', return_value=('unknown', [])), \
+                mock.patch.object(pc, 'terminate_job_object') as terminate, \
+                mock.patch.object(pc, '_wait_tree') as wait:
+            self.assertEqual(pc.settle_process_tree(123, job_handle=self.HANDLE), 'unknown')
+            terminate.assert_not_called()
+            wait.assert_not_called()
+            self.kernel.GenerateConsoleCtrlEvent.assert_not_called()
+
     def test_windows_settlement_fallback(self):
         identity = dict(pid=123, uid='S-1-1', pgid=123, started='win:1')
         self.kernel.OpenProcess.return_value = self.HANDLE

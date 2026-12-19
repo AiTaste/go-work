@@ -1272,12 +1272,11 @@ def _pause(path):
             os.close(fd)
 
 
-def _settle(probe, notify, terminate, pause, drain, grace):
-    state = probe()
+def _settle(state, probe, notify, terminate, pause, drain, grace):
     if state == 'alive' and pause is not None:
         _pause(pause)
         state = _wait_tree(probe, drain)
-    if state == 'alive':
+    if state == 'alive' and notify is not None:
         notify()
         state = _wait_tree(probe, grace)
     if state == 'alive':
@@ -1369,10 +1368,10 @@ def _settle_group(pid, pgid, expected, *timing, allow_orphan_group=False):
                     except ProcessLookupError:
                         pass
 
-    return _settle(probe, lambda: deliver(signal.SIGTERM), lambda: deliver(signal.SIGKILL), *timing)
+    return _settle(probe(), probe, lambda: deliver(signal.SIGTERM), lambda: deliver(signal.SIGKILL), *timing)
 
 
-def _settle_windows(pid, job, expected, *timing):
+def _settle_windows(pid, job, expected, pause, drain, grace):
     with ExitStack() as stack:
         h = stack.enter_context(_job_handle(job, 4 | 8)) if job is not None else None
         if job is not None and h is None:
@@ -1383,16 +1382,16 @@ def _settle_windows(pid, job, expected, *timing):
         elif _error() != 87:
             return 'unknown'
 
-        def probe():
+        def snapshot():
             state, info = _win_process_identity(process, pid) if process else ('dead', None)
             if state == 'alive' and (not identity_matches(expected, info) or info['uid'] != current_user_id()):
-                return 'unknown'
-            if h:
+                return 'unknown', False
+            if h is not None:
                 status, members = query_job_object_pids(h)
                 if state == 'alive' and pid not in members:
-                    return 'unknown'
-                return status
-            return state
+                    return 'unknown', False
+                return status, state == 'dead' and status == 'alive' and bool(members)
+            return state, False
 
         def notify():
             if process and _win_process_identity(process, pid)[0] == 'alive':
@@ -1404,7 +1403,10 @@ def _settle_windows(pid, job, expected, *timing):
             elif process:
                 _check(_kernel.TerminateProcess(process, 1))
 
-        return _settle(probe, notify, terminate, *timing)
+        # Only confirmed survivors of a dead leader can bypass Ctrl+Break and its grace period.
+        state, survivors = snapshot()
+        return _settle(state, lambda: snapshot()[0], None if survivors and pause is None else notify,
+                       terminate, pause, drain, grace)
 
 
 def settle_process_tree(pid, *, pgid=None, job_handle=None, job_name=None, expected_identity=None,
