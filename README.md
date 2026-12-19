@@ -87,13 +87,13 @@ Invoke `/go-work` in your AI coding session. On the first run, it asks **at most
 
 **Before upgrading**, stop dispatch and drain all jobs and child processes with the old version. Reconcile results and resolve pending candidates. If you cannot confirm that all work has settled, pause the upgrade. Then stop the old server, clients and helpers. Preserve the old installation, worktrees, snapshots, receipts and private state. Never share state across versions with different state formats.
 
-**Verify the release.** Once published, obtain the `v1.11.1` release commit SHA from an independent trusted source. Set `GO_WORK_SHA` (PowerShell `$env:GO_WORK_SHA`) to all 40 lowercase hex digits. Never derive it from the tag being checked. Run just one block for your platform, either a fresh install or the upgrade below. Fresh installs also register `ai-codex` and install `ai-bridge-watch` and `ai-bridge-wait`.
+**Verify the release.** These commands pin the `v1.11.1` release commit `3ed71d9030c61e8e0afa0cef296e24b48556bfbf`. Only the unpinned instructions in the tag require `GO_WORK_SHA` (PowerShell `$env:GO_WORK_SHA`) from an independent trusted source. Run just one block for your platform, either a fresh install or the upgrade below. Fresh installs also register `ai-codex` and install `ai-bridge-watch` and `ai-bridge-wait`.
 
 **Fresh install · macOS and Linux (Bash / zsh)** — Put `~/.local/bin` on `PATH` and restart your AI session once:
 
 ```bash
 ( set -euo pipefail
-  EXPECTED_SHA="${GO_WORK_SHA:?Set GO_WORK_SHA to the verified v1.11.1 release commit SHA}"
+  EXPECTED_SHA="3ed71d9030c61e8e0afa0cef296e24b48556bfbf"
   test "${#EXPECTED_SHA}" -eq 40
   test -z "${EXPECTED_SHA//[0123456789abcdef]/}"
   git clone --no-checkout --branch v1.11.1 --depth 1 https://github.com/AiTaste/go-work.git "$HOME/.local/share/go-work"
@@ -115,8 +115,8 @@ Add `"$env:LOCALAPPDATA\go-work\bin"` to your user `PATH` and restart your AI se
 ```powershell
 & {
     $ErrorActionPreference = 'Stop'
-    $expectedSha = [string]$env:GO_WORK_SHA
-    if ($expectedSha -cnotmatch '\A[0-9a-f]{40}\z') { throw 'Set GO_WORK_SHA to the verified v1.11.1 release commit SHA' }
+    $expectedSha = '3ed71d9030c61e8e0afa0cef296e24b48556bfbf'
+    if ($expectedSha -cnotmatch '\A[0-9a-f]{40}\z') { throw 'Invalid pinned v1.11.1 release commit SHA' }
     if (-not $env:LOCALAPPDATA) { throw 'LOCALAPPDATA is required' }
     $repo = "$env:LOCALAPPDATA\go-work"
     git clone -c core.autocrlf=false --no-checkout --branch v1.11.1 --depth 1 https://github.com/AiTaste/go-work.git "$env:LOCALAPPDATA\go-work"
@@ -150,7 +150,7 @@ Add `"$env:LOCALAPPDATA\go-work\bin"` to your user `PATH` and restart your AI se
 
 ```bash
 ( set -euo pipefail
-  EXPECTED_SHA="${GO_WORK_SHA:?Set GO_WORK_SHA to the verified v1.11.1 release commit SHA}"
+  EXPECTED_SHA="3ed71d9030c61e8e0afa0cef296e24b48556bfbf"
   test "${#EXPECTED_SHA}" -eq 40
   test -z "${EXPECTED_SHA//[0123456789abcdef]/}"
   dirty="$(git -C "$HOME/.local/share/go-work" status --short)"
@@ -170,8 +170,8 @@ Add `"$env:LOCALAPPDATA\go-work\bin"` to your user `PATH` and restart your AI se
 ```powershell
 & {
     $ErrorActionPreference = 'Stop'
-    $expectedSha = [string]$env:GO_WORK_SHA
-    if ($expectedSha -cnotmatch '\A[0-9a-f]{40}\z') { throw 'Set GO_WORK_SHA to the verified v1.11.1 release commit SHA' }
+    $expectedSha = '3ed71d9030c61e8e0afa0cef296e24b48556bfbf'
+    if ($expectedSha -cnotmatch '\A[0-9a-f]{40}\z') { throw 'Invalid pinned v1.11.1 release commit SHA' }
     if (-not $env:LOCALAPPDATA) { throw 'LOCALAPPDATA is required' }
     $repo = "$env:LOCALAPPDATA\go-work"
     if (-not (Test-Path -LiteralPath "$repo\.git" -PathType Container)) { throw 'Missing go-work checkout' }
