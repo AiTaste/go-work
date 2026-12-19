@@ -120,6 +120,26 @@ class NativeTests(unittest.TestCase):
         self.assertEqual((index.read_bytes(), index.stat().st_mtime_ns), baseline)
         self.assertFalse(self.local.exists())
 
+    def test_legacy_worktree_list_requires_one_unambiguous_record(self):
+        real_git = native.git
+        record = f'worktree {self.root}\nHEAD {self.head}\nbranch {self.ref}\n\n'.encode()
+
+        def legacy_git(root, *args):
+            if args == ('version',):
+                return b'git version 2.20.1\n'
+            if args[:2] == ('worktree', 'list'):
+                self.assertEqual(args, ('worktree', 'list', '--porcelain'))
+                return output
+            return real_git(root, *args)
+
+        with mock.patch.object(native, 'git', side_effect=legacy_git):
+            output = record
+            self.assertEqual(native.checkout(self.nested)[:3], (self.root, self.branch, self.head))
+            for output in (record + record, record[:-1], record.replace(b'\nHEAD', b'\nextra\nHEAD'),
+                           record.replace(b'\nHEAD', b'\r\nHEAD'), record.replace(b'\nHEAD', b'\0HEAD')):
+                with self.subTest(output=output), self.assertRaises(native.Blocked):
+                    native.checkout(self.nested)
+
     def test_held_for_command_literal_argv_and_release(self):
         script = """
 import sys

@@ -548,8 +548,10 @@ class BridgeTests(unittest.TestCase):
         for key in clean_env:
             if key not in ('AI_BRIDGE_DEPTH', 'AI_BRIDGE_STATE_DIR', 'GIT_CONFIG_NOSYSTEM', 'GIT_CONFIG_GLOBAL'):
                 os.environ.pop(key, None)
-        self.patches = [mock.patch.object(runner, 'STATE', self.root / 'state'),
-                        mock.patch.object(worktree, 'STATE', self.root / 'state')]
+        # The environment names the base. A fresh stdio server uses its versioned child.
+        state = pc.default_state_dir()
+        self.patches = [mock.patch.object(runner, 'STATE', state),
+                        mock.patch.object(worktree, 'STATE', state)]
         for patch in self.patches:
             patch.start()
 
@@ -1159,7 +1161,7 @@ class BridgeTests(unittest.TestCase):
             result = runner.codex_exec('hello', str(self.root), 10, model='example-codex', reasoning_effort='low')
         self.assertEqual(result['answer'], 'answer')
         self.assertEqual(result['reasoning_effort'], 'low')
-        self.assertEqual(list((self.root / 'state/runtime').iterdir()), [])
+        self.assertEqual(list((runner.STATE / 'runtime').iterdir()), [])
 
     def test_codex_socket_config_only_for_write_tasks(self):
         for write in (False, True):

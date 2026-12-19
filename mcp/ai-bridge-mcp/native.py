@@ -75,17 +75,32 @@ def inspect_path(path, kind=stat.S_ISDIR):
     return info
 
 
+def _worktree_records(root):
+    version = re.match(r'git version (\d+)\.(\d+)\b', line(root, 'version'))
+    if not version:
+        raise Blocked('unknown Git version')
+    args = ('worktree', 'list', '--porcelain')
+    if tuple(map(int, version.groups())) >= (2, 36):
+        return git(root, *args, '-z').decode('utf-8').split('\0')
+    # Older Git emits LF-delimited fields. checkout requires the entire
+    # single-record layout, including both trailing delimiters.
+    text = git(root, *args).decode('utf-8')
+    if '\r' in text or '\0' in text:
+        raise Blocked('ambiguous git worktree output')
+    return text.split('\n')
+
+
 def checkout(repo):
     if not repo:
         raise Blocked('empty repository path')
     root = Path(line(repo, 'rev-parse', '--show-toplevel')).resolve(strict=True)
     ref = line(root, 'symbolic-ref', '--quiet', 'HEAD')
     head = line(root, 'rev-parse', '--verify', 'HEAD')
-    records = git(root, 'worktree', 'list', '--porcelain', '-z').decode('utf-8').split('\0')
+    records = _worktree_records(root)
     if (not ref.startswith('refs/heads/') or not re.fullmatch('[0-9a-f]{40}|[0-9a-f]{64}', head)
             or not records[0].startswith('worktree ')
-            or Path(records[0][9:]).resolve(strict=True) != root
-            or records[1:] != ['HEAD ' + head, 'branch ' + ref, '', '']):
+            or records[1:] != ['HEAD ' + head, 'branch ' + ref, '', '']
+            or Path(records[0][9:]).resolve(strict=True) != root):
         raise Blocked('require a single registered main checkout with matching branch and HEAD')
     branch = ref[len('refs/heads/'):]
     if root.name.startswith('ai-bridge-') or not branch:
