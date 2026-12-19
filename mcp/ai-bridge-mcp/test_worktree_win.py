@@ -355,10 +355,13 @@ sys.exit(1)
             platform.query_job_object_pids.reset_mock()
             win.query_job_object_pids.return_value = platform.query_job_object_pids.return_value = 'dead', []
             win.process_identity.return_value = platform.process_identity.return_value = 'dead', None
-            result = server.execute('worktree_cleanup', dict(repo_path=str(self.repo), worktree_path=path,
-                                                           branch_name=before['branch_name']))
-            self.assertTrue(result['cleaned'])
+            args = dict(repo_path=str(self.repo), worktree_path=path, branch_name=before['branch_name'])
+            with self.assertRaisesRegex(wt.BridgeError, 'recovery pending'):
+                server.execute('worktree_cleanup', args)
             platform.query_job_object_pids.assert_called_once_with(name)
+            self.assertEqual(wt._read_manifest_file(wt.manifest_path(path)), interrupted)
+            self.assertEqual(jobs.reconcile(jid)['status'], 'failed')
+            self.assertTrue(server.execute('worktree_cleanup', args)['cleaned'])
 
     def test_windows_cleanup_requires_dead_job_and_settled_leader(self):
         rec = self.create()

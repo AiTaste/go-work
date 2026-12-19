@@ -2821,17 +2821,23 @@ def cleanup(repo_path, worktree_path, branch_name, allow_active_job=False, exclu
         stack.enter_context(hold_ancestor_leases(path, missing_target=missing))
         _reject_symlink_components(raw)
         record = read_owned()
-        if record.get('state') in ('unsettled', 'in_use'):
+        recovering = record.get('state') in ('unsettled', 'in_use')
+        if recovering:
             _assert_run_exited(record)
-            _restore_idle(record)
-            _write_manifest(mp, record)
         elif record.get('state') not in ('active', 'removing'):
             raise BridgeError('worktree not active; manual reconciliation required')
         if missing and jobs_mod._readonly_active_job_for_worktree(str(path), candidate_only=True, repo_path=repo):
             raise BridgeError('missing worktree has an active or unsettled job')
-        active = jobs_mod.active_job_for_worktree(str(path), exclude_job_id=None if missing else exclude_job_id)
+        # A Windows Job can be dead while its receipt still needs to release this manifest.
+        # Keep its identity intact until status has completed that recovery under the lease.
+        active = jobs_mod.active_job_for_worktree(
+            str(path), exclude_job_id=None if missing else exclude_job_id,
+            reject_pending_recovery=bool(record.get('unsettled_job_name')))
         if active:
             raise BridgeError('worktree has active or unsettled job ' + active + '; cancel and settle first')
+        if recovering:
+            _restore_idle(record)
+            _write_manifest(mp, record)
         nested_owned = _nested_owned_worktree(path)
         if nested_owned:
             raise BridgeError('worktree contains nested owned worktree ' + nested_owned + '; clean inner worktree first')

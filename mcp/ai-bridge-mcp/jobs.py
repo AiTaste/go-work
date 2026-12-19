@@ -615,7 +615,7 @@ def active_job_for_worktree(worktree_path, exclude_job_id=None, exclude_modes=()
             # Reconciliation can mark a dead worker terminal while its snapshot is still provisional.
             if (reject_pending_recovery and _pending_recovery(data) and isinstance(wt, str) and wt
                     and _paths_same_entry(target, Path(wt).resolve())):
-                raise runner.BridgeError('candidate recovery pending; check job status before approval or landing')
+                raise runner.BridgeError('candidate recovery pending; check job status before approval, landing or cleanup')
             candidates = data.get('candidates')
             owned_list = data.get('owned_worktrees') if isinstance(data.get('owned_worktrees'), list) else []
             paths = [data.get('owned_worktree')] + owned_list + [c.get('worktree_path') for c in

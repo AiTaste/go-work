@@ -3336,7 +3336,7 @@ server.Server('codex',server.Transport(sys.stdin.buffer,sys.stdout.buffer)).serv
         wt = record['worktree_path']
         self.addCleanup(worktree.cleanup, str(repo), wt, record['branch_name'])
         jid = 'e' * 32
-        worktree.begin_run(wt)
+        worktree.begin_run(wt, job_name=pc.job_object_name(jid))
         worktree.mark_unsettled(wt, pgid=82)
         jobs.atomic(jobs.job_path(jid), dict(job_id=jid, engine='codex', status='unsettled', phase='unsettled',
                     worker_pid=81, cli_pid=82, recent_events=[], changed_files_count=0,
@@ -3350,6 +3350,11 @@ server.Server('codex',server.Transport(sys.stdin.buffer,sys.stdout.buffer)).serv
             self.assertEqual(jobs.reconcile(jid)['status'], 'unsettled')
             self.assertEqual(worktree._read_manifest_file(worktree.manifest_path(wt))['state'], 'unsettled')
             win.query_job_object_pids.return_value = ('dead', [])
+            # Simulate confirmed Job exit on every host. The receipt still needs reconciliation.
+            with mock.patch.object(worktree, '_assert_run_exited'), self.assertRaisesRegex(runner.BridgeError, 'pending'):
+                worktree.cleanup(str(repo), wt, record['branch_name'])
+            self.assertTrue(Path(wt).is_dir())
+            self.assertEqual(worktree._read_manifest_file(worktree.manifest_path(wt))['state'], 'unsettled')
             self.assertEqual(jobs.reconcile(jid)['status'], 'failed')
         self.assertEqual(worktree.owned_manifest(record['repo_path'], wt)['state'], 'active')
 

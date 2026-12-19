@@ -59,7 +59,8 @@ class RangeTests(PushFixture):
     def setUp(self):
         super().setUp()
         self.git("init", "-q")
-        self.before = self.revision({"README.md": "release", "mcp/ai-bridge-mcp/README.md": "pin",
+        self.before = self.revision({"README.md": "release", "README.zh-CN.md": "release",
+                                     "mcp/ai-bridge-mcp/README.md": "pin",
                                      "mcp/ai-bridge-mcp/runner.py": "runtime",
                                      **dict.fromkeys(self.OTHER_PATHS, "base")})
 
@@ -91,7 +92,8 @@ class RangeTests(PushFixture):
         return result
 
     def test_pin_and_multiple_docs_commits(self):
-        pin = self.revision({"README.md": self.before, "mcp/ai-bridge-mcp/README.md": self.before},
+        pin = self.revision({"README.md": self.before, "README.zh-CN.md": self.before,
+                             "mcp/ai-bridge-mcp/README.md": self.before},
                             self.before)
         self.assertTrue(self.push(pin))
         self.assertTrue(self.push(self.revision({"README.md": "docs"}, pin)))

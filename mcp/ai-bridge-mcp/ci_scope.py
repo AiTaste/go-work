@@ -9,7 +9,7 @@ import subprocess
 
 
 DOCS = {
-    b"README.md", b"mcp/ai-bridge-mcp/README.md", b"AGENTS.md",
+    b"README.md", b"README.zh-CN.md", b"mcp/ai-bridge-mcp/README.md", b"AGENTS.md",
     b"skills/go-work/SKILL.md",
 }
 MATRIX = {

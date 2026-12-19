@@ -8,6 +8,8 @@ All notable changes to `go-work` (`skills/go-work/` and `mcp/ai-bridge-mcp/`) ar
 
 - Fixed the optional Mode B helper `native.py` on Git 2.20 through 2.35. It checks one complete worktree record and rejects ambiguous listings. Git 2.36 and later retain NUL-delimited output.
 - Fixed the stdio review test fixture so the test process and its server both read receipts under `state/v1.11`. The Mode A job format and state directory are unchanged.
+- Windows cleanup now keeps a worktree and its ownership record intact until job status completes pending recovery, even after the process exits.
+- CI reports failing test names and source lines. README-only release pins include the Chinese README in the existing docs checks after a verified full run.
 
 ## v1.11.0 — 2026-12-19
 
