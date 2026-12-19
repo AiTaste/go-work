@@ -92,7 +92,7 @@ Aligned with `ai-bridge-mcp` `runner.py`. Always present these exact defaults du
 
 ## 3. Missing or Outdated Mode A MCP Bridge (User-Executed Setup Only)
 
-**Supply-chain boundary**: `go-work` is a pure orchestration skill. Never download external repositories/code, modify host MCP registration files, create system symlinks, or execute newly downloaded bridge scripts on the user's behalf. Installing, upgrading, and registering the optional `ai-bridge-mcp` (`v1.11.0`) bridge and `ai-bridge-watch` / `ai-bridge-wait` CLI tools is strictly a **user-executed terminal step** documented in the `AiTaste/go-work` repository's `README.md` and `mcp/ai-bridge-mcp/README.md` (with immutable release commit SHA verification).
+**Supply-chain boundary**: `go-work` is a pure orchestration skill. Never download external repositories/code, modify host MCP registration files, create system symlinks, or execute newly downloaded bridge scripts on the user's behalf. Installing, upgrading, and registering the optional `ai-bridge-mcp` (`v1.11.1`) bridge and `ai-bridge-watch` / `ai-bridge-wait` CLI tools is strictly a **user-executed terminal step** documented in the `AiTaste/go-work` repository's `README.md` and `mcp/ai-bridge-mcp/README.md` (with immutable release commit SHA verification).
 
 The bridge README contains the full environment-variable reference, distinguishing operator toggles from internal per-job variables, and the Tier-2 fail-closed opt-in guards for OpenCode / DeepSeek (off by default).
 
@@ -120,9 +120,9 @@ For `mcp-full`, inspect the selected bridge’s live `tools/list` before approva
 ### Mismatch or missing tools
 
 1. **Stop and report** — Reject both a new client with an older server and an older client with a new server. List what is present and missing. No fallback without explicit human approval. AFK pauses and hands off without modifying config.
-2. **Drain before upgrade** — Stop new dispatches. Use the matching old components to drain and reconcile all jobs and settle locks and leases. Preserve worktrees, pending edits, receipts, snapshots and state separately. If activity or ownership is uncertain, stop and resolve it first. Never share state across versions or reuse old approvals.
+2. **Drain before upgrade** — Stop new dispatches. Use the matching old components to drain and reconcile all jobs and settle locks and leases. Preserve worktrees, pending edits, receipts, snapshots and state separately. If activity or ownership is uncertain, stop and resolve it first. Never share state across versions with different state formats or reuse old approvals. From v1.11.0 to v1.11.1, retain the same state base after draining.
 3. **Offer two choices via the interactive selector UI** outside AFK.
-   - **Option A — Pause for manual setup / upgrade**. Follow the README Quick Setup (macOS, Linux, or native Windows, Python >= 3.9, Git >= 2.30 recommended; Git >= 2.20 supported for core worktrees). Have the user pin `v1.11.0`, verify the release commit SHA, upgrade the Skill, all bridges and CLI helpers together, register the chosen bridge and restart all components including host AI sessions. Re-run `/go-work` and repeat the live checks.
+   - **Option A — Pause for manual setup / upgrade**. Follow the README Quick Setup (macOS, Linux, or native Windows, Python >= 3.9, Git >= 2.30 recommended; Git >= 2.20 supported for core worktrees). Have the user pin `v1.11.1`, verify the release commit SHA, upgrade the Skill, all bridges and CLI helpers together, register the chosen bridge and restart all components including host AI sessions. Re-run `/go-work` and repeat the live checks.
    - **Option B — Continue natively in Mode B (this session only)**. Require explicit human confirmation and independently supported work under native isolation and authorization rules. Keep `~/.config/go-work/config.json` unchanged. A required bridge capability gap remains blocked until verified.
 4. **No restart loops** — If tools remain missing after a confirmed restart, report the MCP load/configuration failure. Ask the user to check registration and the clean pinned checkout.
 

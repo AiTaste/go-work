@@ -47,7 +47,7 @@ Read the matching reference before acting on any trigger below.
 2. Run [VCS](./references/vcs-and-mode-b.md) §1 baseline. Detect root and branch (never assume `main`). SVN uses Mode B.
 3. Before `local/` writes, check `git check-ignore -q local/ && tracked=$(git ls-files local/) && [ -z "$tracked" ]` or SVN equivalent. Stop on failure.
 
-### Mode A — Git with ai-bridge-mcp v1.11.0
+### Mode A — Git with ai-bridge-mcp v1.11.1
 
 Require [setup.md](./references/setup.md) §3 tool, version and schema checks. Stop on gaps.
 The Leader reviews read-only outside direct edits (read [VCS](./references/vcs-and-mode-b.md) §2 before any bounded Leader probe). Workers code. The Host handles heavy builds, remote work and large logs.

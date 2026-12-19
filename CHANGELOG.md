@@ -4,7 +4,12 @@ All notable changes to `go-work` (`skills/go-work/` and `mcp/ai-bridge-mcp/`) ar
 
 ---
 
-## v1.11.0 — Unreleased
+## v1.11.1 — 2026-12-19
+
+- Fixed the optional Mode B helper `native.py` on Git 2.20 through 2.35. It checks one complete worktree record and rejects ambiguous listings. Git 2.36 and later retain NUL-delimited output.
+- Fixed the stdio review test fixture so the test process and its server both read receipts under `state/v1.11`. The Mode A job format and state directory are unchanged.
+
+## v1.11.0 — 2026-12-19
 
 ### Breaking bridge changes
 

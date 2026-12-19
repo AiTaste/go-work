@@ -44,11 +44,11 @@ FENCE_RE = re.compile(
     r'^[ \t]*```([\w-]*)[ \t]*\n(.*?)^[ \t]*```[ \t]*$',
     re.MULTILINE | re.DOTALL,
 )
-BASH_ENV_PIN = '${GO_WORK_SHA:?Set GO_WORK_SHA to the verified v1.11.0 release commit SHA}'
+BASH_ENV_PIN = '${GO_WORK_SHA:?Set GO_WORK_SHA to the verified v1.11.1 release commit SHA}'
 POWERSHELL_ENV_PIN = '[string]$env:GO_WORK_SHA'
 RELEASE_HEADINGS = {
-    'README.md': "What's New in `v1.11.0`",
-    'README.zh-CN.md': '`v1.11.0` 核心更新',
+    'README.md': "What's New in `v1.11.1`",
+    'README.zh-CN.md': '`v1.11.1` 核心更新',
 }
 
 
@@ -312,13 +312,13 @@ class SkillConsistencyTests(unittest.TestCase):
 
     def test_legacy_names_and_stale_pins_are_absent(self):
         changelog_headings = re.findall(r'^## (v\d+\.\d+\.\d+)', self.changelog, re.MULTILINE)
-        self.assertEqual(changelog_headings[:2], ['v1.11.0', 'v1.10.0'])
+        self.assertEqual(changelog_headings[:2], ['v1.11.1', 'v1.11.0'])
         for path, text in self.markdown.items():
             with self.subTest(document=path):
                 self.assertNotRegex(text, r'(?i)workflow-templates|ask-matt|mattpocock|host-integrator\.md')
                 if path == ROOT / 'CHANGELOG.md':
                     # Only historical releases may document retired tools and pins.
-                    text = _body(text, 'v1.11.0')
+                    text = _body(text, 'v1.11.1')
                 self.assertNotRegex(text, r'(?i)\bv1\.(?:9\.[01]|8\.0|7\.[012345]|5\.[01]|4\.2)\b')
 
                 self.assertNotRegex(text, r'(?i)\bv?1\.(?:6|10)\.0\b')
@@ -805,8 +805,10 @@ for index, (branch, digest) in enumerate(json.loads(sys.argv[2]).items()):
             self.assertIn(f'`{token}`', notes)
 
     def test_breaking_release_notes_and_upgrade_guidance(self):
+        patch = _body(self.changelog, 'v1.11.1')
+        self.assertClauses(patch, 'Git 2.20', 'native.py', 'stdio', 'state/v1.11')
         latest = _body(self.changelog, 'v1.11.0')
-        self.assertRegex(self.changelog, r'(?m)^## v1\.11\.0 — Unreleased$')
+        self.assertRegex(self.changelog, r'(?m)^## v1\.11\.1 — 2026-12-19$')
         self._assert_release_tools(latest)
         self.assertClauses(latest, 'Breaking', 'exactly four ordinary tools', 'no aliases',
                            'detached', '300/900', '1200/1800', '3600/7200', '65536', 'byte cap',
@@ -816,7 +818,7 @@ for index, (branch, digest) in enumerate(json.loads(sys.argv[2]).items()):
         for name, heading in RELEASE_HEADINGS.items():
             with self.subTest(document=name):
                 overview = self.readmes[name]
-                self.assertIn('release-v1.11.0-blue', overview)
+                self.assertIn('release-v1.11.1-blue', overview)
                 links = {(dest, fragment) for dest, fragment, _ in _links(overview)}
                 other = 'README.md' if name == 'README.zh-CN.md' else 'README.zh-CN.md'
                 self.assertIn((other, ''), links)
@@ -843,8 +845,8 @@ for index, (branch, digest) in enumerate(json.loads(sys.argv[2]).items()):
 
     def test_release_and_mode_a_capabilities(self):
         for text in (*self.readmes.values(), self.changelog, self.skill, self.setup):
-            self.assertRegex(text, r'\bv1\.11\.0\b')
-        self.assertClauses(self.bridge, 'serverInfo.version >= 1.11.0', 'Tool Parameters & v1.11.0 Micro-Rework')
+            self.assertRegex(text, r'\bv1\.11\.1\b')
+        self.assertClauses(self.bridge, 'serverInfo.version >= 1.11.0', 'Tool Parameters & v1.11.1 Micro-Rework')
         for overview_name in ('README.md', 'README.zh-CN.md'):
             self.assertIn('mcp/ai-bridge-mcp/README.md#exposed-tools-per-enabled-engine-e', self.readmes[overview_name])
             self.assertIn('CHANGELOG.md', self.readmes[overview_name])
@@ -927,7 +929,7 @@ for index, (branch, digest) in enumerate(json.loads(sys.argv[2]).items()):
                     self._assert_ordinary_schema(engine, action, tool)
         server_info = re.search(r"'serverInfo'\s*:\s*\{[^}]*\}", self.server_source)
         self.assertIsNotNone(server_info)
-        self.assertRegex(server_info[0], r"'version'\s*:\s*'1\.11\.0'")
+        self.assertRegex(server_info[0], r"'version'\s*:\s*'1\.11\.1'")
         self.assertIn("('worktree_cleanup', 'candidate_inspect', 'workspace_status')", self.server_source)
         # Verify TASK exposes allow_extra_rework and extra_rework_reason across engines.
         task_node = next(
@@ -1006,7 +1008,7 @@ for index, (branch, digest) in enumerate(json.loads(sys.argv[2]).items()):
     def test_install_upgrade_subshells_verify_pinned_sha_before_checkout(self):
         repo = '"$HOME/.local/share/go-work"'
         register = 'agy mcp add ai-codex -- python3 "$HOME/.local/share/go-work/mcp/ai-bridge-mcp/server.py" --mode codex'
-        check = f'''test "$(git -C {repo} rev-parse 'v1.11.0^{{commit}}')" = "$EXPECTED_SHA"'''
+        check = f'''test "$(git -C {repo} rev-parse 'v1.11.1^{{commit}}')" = "$EXPECTED_SHA"'''
         checkout = f'git -C {repo} checkout --detach "$EXPECTED_SHA"'
         pins = set()
         install_blocks = []
@@ -1044,7 +1046,7 @@ for index, (branch, digest) in enumerate(json.loads(sys.argv[2]).items()):
                             self.assertGreater(i, commands.index(checkout))
                         if line.startswith('git clone '):
                             actions.append('clone')
-                            self.assertRegex(line, r'--no-checkout\b.*--branch v1\.11\.0\b')
+                            self.assertRegex(line, r'--no-checkout\b.*--branch v1\.11\.1\b')
                             self.assertTrue(line.endswith(repo))
                             self.assertLess(i, commands.index(check))
                         if ' fetch ' in line:
@@ -1054,7 +1056,7 @@ for index, (branch, digest) in enumerate(json.loads(sys.argv[2]).items()):
                             self.assertIn('test -z "$dirty"', commands[:i])
                             self.assertLess(commands.index(f'dirty="$(git -C {repo} status --short)"'),
                                             commands.index('test -z "$dirty"'))
-                            self.assertTrue(line.endswith('origin tag v1.11.0'))
+                            self.assertTrue(line.endswith('origin tag v1.11.1'))
                             self.assertLess(i, commands.index(check))
                     self.assertEqual([c for c in commands if 'mcp add' in c],
                                      [register] if name in RELEASE_HEADINGS and not is_upgrade else [])
@@ -1110,7 +1112,7 @@ for index, (branch, digest) in enumerate(json.loads(sys.argv[2]).items()):
                                    assignments[0])
                 self.assertIsNotNone(pin, assignments[0])
                 if pin[2] is None:
-                    self.assertIn("throw 'Set GO_WORK_SHA to the verified v1.11.0 release commit SHA'", body)
+                    self.assertIn("throw 'Set GO_WORK_SHA to the verified v1.11.1 release commit SHA'", body)
                 ordered = [
                     assignments[0],
                     r"if ($expectedSha -cnotmatch '\A[0-9a-f]{40}\z') { throw ",
@@ -1119,13 +1121,13 @@ for index, (branch, digest) in enumerate(json.loads(sys.argv[2]).items()):
                 if upgrade:
                     ordered += ['$dirty = git -C $repo status --short',
                                 'if ($LASTEXITCODE -ne 0 -or $dirty) { throw ',
-                                'git -C $repo fetch --tags --depth 1 origin tag v1.11.0']
+                                'git -C $repo fetch --tags --depth 1 origin tag v1.11.1']
                 else:
-                    ordered.append('git clone -c core.autocrlf=false --no-checkout --branch v1.11.0 --depth 1 '
+                    ordered.append('git clone -c core.autocrlf=false --no-checkout --branch v1.11.1 --depth 1 '
                                    r'https://github.com/AiTaste/go-work.git "$env:LOCALAPPDATA\go-work"')
                 ordered += [
                     'if ($LASTEXITCODE -ne 0) { throw ',
-                    "$actualSha = git -C $repo rev-parse 'v1.11.0^{commit}'",
+                    "$actualSha = git -C $repo rev-parse 'v1.11.1^{commit}'",
                     'if ($LASTEXITCODE -ne 0 -or $actualSha -cne $expectedSha) { throw ',
                     'git -C $repo -c core.autocrlf=false checkout --detach $expectedSha',
                     'if ($LASTEXITCODE -ne 0) { throw ',
@@ -1380,7 +1382,7 @@ $json = ConvertTo-Json -InputObject @($results) -Depth 4 -Compress
             '  printf "git %s\\n" "$*" >> "$log"\n'
             '  case "$*" in\n'
             '    *"status --short"*) [ "${STUB_STATUS_RC:-0}" -eq 0 ] || return "$STUB_STATUS_RC"; printf "%s" "${STUB_STATUS_OUT:-}"; return 0 ;;\n'
-            '    *"rev-parse v1.11.0^{commit}"*) printf "%s\\n" "${STUB_REV_SHA:-}" ; return 0 ;;\n'
+            '    *"rev-parse v1.11.1^{commit}"*) printf "%s\\n" "${STUB_REV_SHA:-}" ; return 0 ;;\n'
             '    *) return 0 ;;\n'
             '  esac\n'
             '}\n'
@@ -1557,7 +1559,7 @@ $json = ConvertTo-Json -InputObject @($results) -Depth 4 -Compress
                            'No compatibility fallback', 'Require explicit human confirmation and independently supported work',
                            'A required bridge capability gap remains blocked until verified',
                            'drain and reconcile all jobs and settle locks and leases',
-                           'Never share state across versions or reuse old approvals')
+                           'Never share state across versions with different state formats or reuse old approvals')
         self.assertClauses(_section(host, 3), 'fall back to native auto only with user confirmation')
         for section in (_section(setup, 3), _section(host, 3)):
             self.assertClauses(
@@ -1592,7 +1594,7 @@ $json = ConvertTo-Json -InputObject @($results) -Depth 4 -Compress
             ('setup', 'Require explicit human confirmation and independently supported work', 'Switch automatically'),
             ('host', 'fall back to native `auto` only with user confirmation', 'switch to native automatically'),
             ('setup', 'an older client with a new server', 'an older client with an older server'),
-            ('setup', 'Never share state across versions or reuse old approvals', 'Reuse prior state and approvals'),
+            ('setup', 'Never share state across versions with different state formats or reuse old approvals', 'Reuse prior state and approvals'),
             ('setup', 'drain and reconcile all jobs and settle locks and leases', 'skip draining'),
         ])
 
