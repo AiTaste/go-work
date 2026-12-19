@@ -4,6 +4,13 @@ All notable changes to `go-work` (`skills/go-work/` and `mcp/ai-bridge-mcp/`) ar
 
 ---
 
+## v1.12.0 — 2026-12-19
+
+- **Session-only Auto Mode (`/go-work auto`, `/go-work regress auto`, `/go-work retro auto`)**: Replaced legacy `AFK` with explicit session-only Auto Mode. Activation is never persisted to `~/.config/go-work/config.json` or repository files and never carried into Block 3 handoffs.
+- **Dynamic budget, mid-session switching & non-blocking notices**: Skips startup budget selection, estimates one cumulative `call_cap` (`1..100`) after Step 2 slicing (or honors an explicit turn cap), derives automatic `max_landing_cycles`, emits non-blocking kickoff/switch/pivot notices, and stops cleanly at either limit without self-top-up. Invoking `/go-work auto` partway through an active interactive `/go-work` session switches seamlessly while preserving the active goal, handoff ledger, confirmed budget, spent counts, and in-flight worktrees/tracks.
+- **Autonomous decisions, cold-start onboarding & preserved guardrails**: Resolves reversible design/execution decisions and bounded 2-Strike pivots autonomously while recording a structured Autonomous Decisions log in the active `local/` handoff and summarizing key choices in Block 1. Cold-start onboarding saves detected defaults without an Auto Mode key while transient bridge outages use session-only Mode B fallback without writing `config.json`. All 9 user-level security invariants, untrusted-repo Host gates, Mode B N2 host-provided exclusive workspace allocation, `host_integrator: "manual"`, independent second review, and human final milestone sign-off remain intact.
+- **Bridge compatibility**: The four-tool `ai-bridge-mcp` interface and `state/v1.11` state directory are unchanged (`serverInfo.version` reports `1.12.0`). From `v1.11.0` or `v1.11.1` to `v1.12.0`, drain active jobs and retain the same state base.
+
 ## v1.11.1 — 2026-12-19
 
 - Fixed the optional Mode B helper `native.py` on Git 2.20 through 2.35. It checks one complete worktree record and rejects ambiguous listings. Git 2.36 and later retain NUL-delimited output.
