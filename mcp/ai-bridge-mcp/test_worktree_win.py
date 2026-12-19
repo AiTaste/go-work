@@ -293,10 +293,205 @@ sys.exit(1)
                     with self.assertRaises(wt.BridgeError):
                         wt.candidate_digest(repo, target=target, ref=base)
 
+    def _worktree_results(self, repo, base):
+        candidate = wt.candidate_digest(repo, ref=base)
+        self.assertEqual(candidate['content_digest'], wt.content_digest(repo, base))
+        manifest = wt._raw_worktree_manifest(repo, base_sha=base)
+        with wt._snapshot_tree_env(repo, read_only=True, base_sha=base) as (tree, _):
+            return candidate, manifest, tree, wt.changed_files(repo, base)
+
+    def _ignored_dependency(self, repo, pattern, rel, *, native=False, missing=False):
+        (repo / '.gitignore').write_bytes(pattern.encode() + b'\n')
+        link = repo / rel
+        link.parent.mkdir(parents=True, exist_ok=True)
+        (link.parent / 'source.txt').write_bytes(b'original\n')
+        wt.git(repo, 'add', '.')
+        base = advance_head(repo, wt.git(repo, 'rev-parse', 'HEAD'))
+        expected = self._worktree_results(repo, base)
+        self.assertEqual(wt.ignored_new_entries(repo), [])
+        if native:
+            target = repo.parent / (repo.name + '-target')
+            if not missing:
+                target.mkdir()
+            subprocess.run([os.environ['COMSPEC'], '/d', '/c', 'mklink', '/J', rel.replace('/', '\\'),
+                            os.path.relpath(target, repo)], cwd=repo, check=True, capture_output=True, timeout=10)
+            with pc.open_pinned_dir(link.parent) as pin:
+                self.assertTrue(pc.inspect_directory_junction(pin, link.name))
+        else:
+            link.mkdir()
+            target = link
+        if not missing:
+            (target / '.git').mkdir()
+            (target / 'outside.txt').write_bytes(b'outside\n')
+        self.assertEqual(self._worktree_results(repo, base), expected)
+        self.assertEqual(wt.ignored_new_entries(repo), [rel + '/'])
+
+    def test_windows_ignored_junction_invariants(self):
+        for i, (pattern, rel) in enumerate((('node_modules/', 'node_modules'),
+                                            ('/node_modules/', 'node_modules'),
+                                            ('node_modules/', 'frontend/node_modules'))):
+            repo = self.root / ('mock' + str(i))
+            repo.mkdir()
+            wt.git(repo, 'init')
+            wt.git(repo, 'config', 'user.name', 'Fixture')
+            wt.git(repo, 'config', 'user.email', 'fixture@localhost')
+            advance_head(repo)
+            with self.subTest(pattern=pattern, rel=rel), self.windows_git() as platform:
+                platform.is_reparse_point.side_effect = lambda path: Path(path).name == 'node_modules'
+                platform.inspect_directory_junction.return_value = True
+                self._ignored_dependency(repo, pattern, rel)
+                self.assertEqual(platform.inspect_directory_junction.call_count, 5)
+
+    @unittest.skipUnless(pc.IS_WINDOWS, 'NTFS junctions and Git for Windows')
+    def test_ntfs_ignored_junction_invariants(self):
+        cases = [('node_modules/', 'node_modules', False), ('/node_modules/', 'node_modules', False),
+                 ('node_modules/', 'frontend/node_modules', False), ('node_modules/', 'node_modules', True)]
+        for symlinks in ('true', 'false'):
+            for i, (pattern, rel, missing) in enumerate(cases):
+                with self.subTest(pattern=pattern, rel=rel, missing=missing, symlinks=symlinks):
+                    repo = self.root / ('native' + symlinks + str(i))
+                    repo.mkdir()
+                    wt.git(repo, 'init')
+                    wt.git(repo, 'config', 'user.name', 'Fixture')
+                    wt.git(repo, 'config', 'user.email', 'fixture@localhost')
+                    wt.git(repo, 'config', 'core.symlinks', symlinks)
+                    advance_head(repo)
+                    self._ignored_dependency(repo, pattern, rel, native=True, missing=missing)
+
+    def _stage_dependency(self, repo, rel):
+        oid = wt.git(repo, 'rev-parse', 'HEAD:base.txt')
+        wt.git(repo, 'update-index', '--add', '--cacheinfo', '100644,' + oid + ',' + rel)
+
+    def _assert_dependency_refused(self, repo, base):
+        def snapshot():
+            with wt._snapshot_tree_env(repo, base_sha=base):
+                self.fail('unsafe snapshot accepted')
+
+        for operation in (lambda: wt.candidate_digest(repo, ref=base), lambda: wt.content_digest(repo, base),
+                          lambda: wt.changed_files(repo, base), lambda: wt._raw_worktree_manifest(repo, base_sha=base),
+                          snapshot):
+            with self.assertRaisesRegex(wt.BridgeError, 'junction'):
+                operation()
+
+    def test_windows_protect_index_head_and_base(self):
+        repo = self.repo
+        (repo / '.gitignore').write_bytes(b'node_modules/\n')
+        (repo / 'node_modules').mkdir()
+        with self.windows_git() as platform:
+            platform.is_reparse_point.side_effect = lambda path: Path(path).name == 'node_modules'
+            platform.inspect_directory_junction.return_value = True
+            self._stage_dependency(repo, 'node_modules')
+            self._assert_dependency_refused(repo, self.base)  # exact leaf, index only
+            wt.git(repo, 'update-index', '--force-remove', 'node_modules')
+            self._stage_dependency(repo, 'node_modules/lib/a.txt')
+            head = advance_head(repo, self.base)
+            wt.git(repo, 'update-index', '--force-remove', 'node_modules/lib/a.txt')
+            self._assert_dependency_refused(repo, self.base)  # ancestor, HEAD only
+            advance_head(repo, head)
+            self._assert_dependency_refused(repo, head)  # ancestor, base only
+            platform.inspect_directory_junction.assert_not_called()
+
+    @unittest.skipUnless(pc.IS_WINDOWS, 'NTFS tracked deletion')
+    def test_ntfs_junction_replacing_tracked_deletion(self):
+        (self.repo / '.gitignore').write_bytes(b'node_modules/\n')
+        self._stage_dependency(self.repo, 'node_modules/base.txt')
+        head = advance_head(self.repo, self.base)
+        wt.git(self.repo, 'update-index', '--force-remove', 'node_modules/base.txt')
+        (self.root / 'target').mkdir()
+        subprocess.run([os.environ['COMSPEC'], '/d', '/c', 'mklink', '/J', 'node_modules', r'..\target'],
+                       cwd=self.repo, check=True, capture_output=True, timeout=10)
+        self._assert_dependency_refused(self.repo, self.base)
+        advance_head(self.repo, head)
+        self._assert_dependency_refused(self.repo, head)
+
+    def test_windows_cleanup_protects_base_and_prunes_ignored(self):
+        self._stage_dependency(self.repo, 'node_modules/base.txt')
+        advance_head(self.repo, self.base)
+        rec = self.create()
+        path = Path(rec['worktree_path'])
+        (path / '.gitignore').write_bytes(b'node_modules/\n')
+        wt.git(path, 'update-index', '--force-remove', 'node_modules/base.txt')
+        advance_head(path, rec['base_sha'])
+        args = str(self.repo), str(path), rec['branch_name']
+        with self.windows_git() as platform:
+            platform.is_reparse_point.side_effect = lambda p: Path(p).name == 'node_modules'
+            platform.inspect_directory_junction.return_value = True
+            with self.assertRaisesRegex(wt.BridgeError, 'junction'):
+                wt.cleanup(*args)
+            platform.inspect_directory_junction.assert_not_called()
+            (path / 'other').mkdir()
+            (path / '.gitignore').write_bytes(b'other/\n')
+            platform.is_reparse_point.side_effect = lambda p: Path(p).name == 'other'
+            self.assertTrue(wt.cleanup(*args)['cleaned'])
+            platform.inspect_directory_junction.assert_called_once()
+
+    def _assert_strict_scans_refuse(self, rec, pattern):
+        path = Path(rec['worktree_path'])
+        with self.subTest(operation='manifest'), self.assertRaisesRegex(wt.BridgeError, pattern):
+            wt._raw_worktree_manifest(path, base_sha=rec['base_sha'])
+        with self.subTest(operation='snapshot'), self.assertRaisesRegex(wt.BridgeError, pattern):
+            with wt._snapshot_tree_env(path, base_sha=rec['base_sha']):
+                self.fail('unsafe snapshot accepted')
+        with self.subTest(operation='cleanup'), self.assertRaisesRegex(wt.BridgeError, pattern):
+            wt.cleanup(str(self.repo), str(path), rec['branch_name'])
+
+    def test_windows_ignored_directory_with_nested_git(self):
+        rec = self.create()
+        path = Path(rec['worktree_path'])
+        (path / '.gitignore').write_bytes(b'ignored/\n')
+        (path / 'ignored' / 'nested' / '.git').mkdir(parents=True)
+        with self.windows_git():
+            wt._check_digest_paths(path)
+            self._assert_strict_scans_refuse(rec, r'nested \.git')
+
+    def test_windows_ignored_directory_with_nested_reparse(self):
+        rec = self.create()
+        path = Path(rec['worktree_path'])
+        (path / '.gitignore').write_bytes(b'node_modules/\n')
+        (path / 'node_modules' / 'linked-package').mkdir(parents=True)
+        with self.windows_git() as platform:
+            platform.is_reparse_point.side_effect = lambda p: Path(p).name == 'linked-package'
+            platform.inspect_directory_junction.return_value = False
+            wt._check_digest_paths(path)
+            platform.inspect_directory_junction.assert_not_called()
+            self._assert_strict_scans_refuse(rec, 'unsupported symlink or junction')
+
+    def test_windows_root_git_reparse_refused(self):
+        rec = self.create()
+        with self.windows_git() as platform:
+            platform.is_reparse_point.side_effect = lambda p: Path(p).name == '.git'
+            with self.assertRaisesRegex(wt.BridgeError, r'^reparse \.git'):
+                wt._check_digest_paths(Path(rec['worktree_path']))
+            self._assert_strict_scans_refuse(rec, r'^reparse \.git')
+            platform.inspect_directory_junction.assert_not_called()
+
+    def test_windows_digest_order_and_git_listing_reuse(self):
+        head = advance_head(self.repo, self.base)
+        with self.windows_git(), mock.patch.object(wt, '_git_bytes', wraps=wt._git_bytes) as read, \
+                mock.patch.object(wt, 'git', wraps=wt.git) as git, \
+                mock.patch.object(wt, '_check_digest_paths', wraps=wt._check_digest_paths) as check:
+            calls = mock.Mock()
+            calls.attach_mock(git, 'git')
+            calls.attach_mock(check, 'check')
+            wt.candidate_digest(self.repo, ref=self.base)
+            root = str(self.repo).replace('\\', '/')
+            self.assertEqual(calls.mock_calls[1:4], [
+                mock.call.git(root, 'rev-parse', '--verify', 'HEAD^{commit}'),
+                mock.call.git(root, 'rev-parse', '--verify', '--end-of-options', self.base + '^{commit}'),
+                mock.call.check(root, base_sha=self.base, head_sha=head)])
+            commands = [call.args[1] for call in read.call_args_list]
+            for args in (['ls-files', '-v', '-z'], ['ls-files', '--stage', '-z'],
+                         ['ls-tree', '-r', '-z', head], ['ls-tree', '-r', '-z', self.base]):
+                self.assertEqual(commands.count(args), 1)
+            read.reset_mock()
+            wt.candidate_digest(self.repo, target='uncommitted')
+            self.assertEqual(sum(c.args[1][0] == 'ls-tree' for c in read.call_args_list), 1)
+
     def test_windows_digest_rejects_reparse_before_descent(self):
         (self.repo / 'junction').mkdir()
         with self.windows_git() as platform:
             platform.is_reparse_point.side_effect = lambda p: Path(p).name == 'junction'
+            platform.inspect_directory_junction.return_value = True
             with self.assertRaisesRegex(wt.BridgeError, 'junction'):
                 wt.candidate_digest(str(self.repo), ref=self.base)
 
@@ -463,6 +658,84 @@ sys.exit(1)
 
 
 class PathTests(unittest.TestCase):
+    def test_windows_normalized_protection_and_nested_reparse(self):
+        root = Path('C:/Work')
+        pin = mock.MagicMock(final_path=str(root))
+        pin.__enter__.return_value = pin
+        pin.listdir.return_value = ['Frontend']
+        child = pin.open_subdir.return_value.__enter__.return_value
+        child.final_path = str(root / 'Frontend')
+        child.listdir.return_value = ['NODE_MODULES']
+        pin.lstat.return_value.st_mode = child.lstat.return_value.st_mode = stat.S_IFDIR
+        pin.lstat.return_value.st_file_attributes = 0x10
+        with mock.patch.object(pc, 'IS_WINDOWS', True), mock.patch.object(pc, 'open_pinned_dir', return_value=pin), \
+                mock.patch.object(pc, 'is_reparse_point', side_effect=lambda p: p.name == 'NODE_MODULES'), \
+                mock.patch.object(pc, 'inspect_directory_junction') as inspect, \
+                mock.patch.object(wt, '_git_binary', return_value='git'), mock.patch.object(wt, 'safe_git_env'), \
+                mock.patch.object(subprocess, 'run') as run:
+            protected = wt._protected_tracked_paths(
+                root, index_raw=b'H Src\\lib/name\t.txt\0', refs=(),
+                extra_tree_raws=(b'100644 blob oid\tfrontend/node_modules\0',))
+            self.assertEqual(protected, {'src', r'src\lib', 'src\\lib\\name\t.txt',
+                                         'frontend', r'frontend\node_modules'})
+            run.return_value.returncode = 0
+            with self.assertRaisesRegex(wt.BridgeError, 'junction'):
+                wt._check_worktree_dirs(root, protected_paths=protected)
+            run.assert_not_called()
+            inspect.assert_not_called()
+            inspect.return_value = False
+            run.return_value.returncode = 1
+            with self.assertRaisesRegex(wt.BridgeError, 'junction'):
+                wt._check_worktree_dirs(root, protected_paths=set())
+            inspect.assert_called_once_with(child, 'NODE_MODULES')
+            run.assert_not_called()
+            inspect.return_value = True
+            run.return_value.returncode = 0
+            wt._check_worktree_dirs(root, protected_paths=set())
+            self.assertEqual(run.call_args.args[0][-1], 'Frontend/NODE_MODULES')
+            child.open_subdir.assert_not_called()
+            child.listdir.return_value = ['.GiT']
+            with self.assertRaisesRegex(wt.BridgeError, 'nested'):
+                wt._check_worktree_dirs(root, protected_paths=set())
+
+    def test_windows_prune_requires_successful_ignore_and_supported_type(self):
+        root = Path('C:/Work')
+        pin = mock.MagicMock(final_path=str(root))
+        pin.__enter__.return_value = pin
+        pin.listdir.return_value = ['deps']
+        pin.lstat.return_value.st_mode = stat.S_IFDIR
+        pin.lstat.return_value.st_file_attributes = 0x10
+        with mock.patch.object(pc, 'IS_WINDOWS', True), mock.patch.object(pc, 'open_pinned_dir', return_value=pin), \
+                mock.patch.object(pc, 'is_reparse_point') as reparse, \
+                mock.patch.object(pc, 'inspect_directory_junction') as inspect, \
+                mock.patch.object(wt, '_git_binary', return_value='git'), mock.patch.object(wt, 'safe_git_env'), \
+                mock.patch.object(subprocess, 'run') as run:
+            inspect.return_value = True
+            for is_link in (True, False):
+                reparse.return_value = is_link
+                run.return_value.returncode = 128
+                with self.assertRaisesRegex(wt.BridgeError, 'verify ignored'):
+                    wt._check_worktree_dirs(root, protected_paths=set(), prune_ignored_dirs=True)
+                run.return_value.returncode = 0
+                wt._check_worktree_dirs(root, protected_paths=set(), prune_ignored_dirs=True)
+                self.assertEqual(run.call_args.args[0][-4:], ['check-ignore', '-q', '--', 'deps'])
+            reparse.return_value = True
+            inspect.return_value = False  # e.g. volume mount point or directory symlink
+            run.reset_mock()
+            with self.assertRaisesRegex(wt.BridgeError, 'junction'):
+                wt._check_worktree_dirs(root, protected_paths=set())
+            run.assert_not_called()
+            reparse.return_value = False
+            pin.lstat.return_value.st_file_attributes = 0x410
+            with self.assertRaisesRegex(wt.BridgeError, 'entry changed'):
+                wt._check_worktree_dirs(root, protected_paths=set())
+            run.assert_not_called()
+            pin.lstat.return_value.st_file_attributes = 0x10
+            reparse.side_effect = [False, True]
+            with self.assertRaisesRegex(wt.BridgeError, 'directory changed'):
+                wt._check_worktree_dirs(root, protected_paths=set(), prune_ignored_dirs=True)
+            pin.open_subdir.assert_not_called()
+
     def test_git_longpaths_only_on_windows(self):
         for windows in (False, True):
             with self.subTest(windows=windows), mock.patch.object(pc, 'IS_WINDOWS', windows), \

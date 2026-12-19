@@ -844,19 +844,76 @@ def _assert_clean_index_flags(root, timeout=15):
     return out
 
 
-def _check_digest_paths(root, timeout=15):
+def _index_paths(index_raw):
+    for entry in index_raw.split(b'\0'):
+        if entry:
+            if len(entry) < 3 or entry[1:2] != b' ':
+                raise BridgeError('invalid ls-files entry')
+            yield entry[2:]
+
+
+def _protected_tracked_paths(root, *, index_raw=None, refs=('HEAD',), base_sha=None, extra_tree_raws=()):
+    """Normalize only lookup keys. Digests and reports still use the original Git bytes."""
+    protected = set()
+
+    def add(raw):
+        path = os.fsdecode(raw)
+        if pc.IS_WINDOWS:
+            path = path.replace('\\', '/')
+        while path:
+            key = pc.normalize_path_key(path)
+            if key in protected:
+                break
+            protected.add(key)
+            path = path.rpartition('/')[0]
+
+    def add_tree(raw):
+        for entry in raw.split(b'\0'):
+            if entry:
+                rel = entry.partition(b'\t')[2]
+                if not rel:
+                    raise BridgeError('invalid ls-tree entry')
+                add(rel)
+
+    if index_raw is None:
+        index_raw = _git_bytes(root, ['ls-files', '-v', '-z'], timeout=15)
+    for rel in _index_paths(index_raw):
+        add(rel)
+    trees = dict.fromkeys(refs)
+    if base_sha is not None and base_sha not in trees:
+        if 'HEAD' not in trees or base_sha != git(root, 'rev-parse', '--verify', 'HEAD^{commit}'):
+            trees[base_sha] = None
+    for ref in trees:
+        add_tree(_git_bytes(root, ['ls-tree', '-r', '-z', ref], timeout=15))
+    for raw in extra_tree_raws:
+        add_tree(raw)
+    return protected
+
+
+class _TrackedState:
+    """Share one set of Git listings across directory checks, gitlinks and content reads."""
+    def __init__(self, root, base_sha, *, head_sha=None, timeout=15):
+        self.index = _assert_clean_index_flags(root, timeout=timeout)
+        self.staged = _git_bytes(root, ['ls-files', '--stage', '-z'], timeout=timeout)
+        if pc.IS_WINDOWS and base_sha != 'HEAD' and head_sha is None:
+            head_sha = git(root, 'rev-parse', '--verify', 'HEAD^{commit}')
+        self.base = _git_bytes(root, ['ls-tree', '-r', '-z', base_sha], timeout=timeout)
+        self.head = (self.base if base_sha in ('HEAD', head_sha)
+                     else _git_bytes(root, ['ls-tree', '-r', '-z', head_sha or 'HEAD'], timeout=timeout))
+
+    def protected_paths(self, root):
+        if not pc.IS_WINDOWS:
+            return None
+        trees = (self.head,) if self.head is self.base else (self.head, self.base)
+        return _protected_tracked_paths(root, index_raw=self.index, refs=(), extra_tree_raws=trees)
+
+
+def _check_digest_paths(root, timeout=15, *, base_sha='HEAD', head_sha=None):
     """Check Windows paths before Git diff can descend through a junction."""
-    index = _assert_clean_index_flags(root, timeout=timeout)
+    state = _TrackedState(root, base_sha, head_sha=head_sha, timeout=timeout)
     if pc.IS_WINDOWS:
-        # Even an ignored directory can have tracked descendants. Only ask
-        # Git about directories that are outside the index.
-        tracked_dirs = set()
-        for entry in index.split(b'\0'):
-            parent = os.fsdecode(entry[2:]).rpartition('/')[0]
-            while parent and parent not in tracked_dirs:
-                tracked_dirs.add(parent)
-                parent = parent.rpartition('/')[0]
-        _check_worktree_dirs(Path(root), tracked_dirs=tracked_dirs)
+        _check_worktree_dirs(Path(root), protected_paths=state.protected_paths(root), prune_ignored_dirs=True)
+    return state
 
 
 def _parse_tree_gitlinks(out):
@@ -873,14 +930,8 @@ def _parse_tree_gitlinks(out):
     return links
 
 
-def _tree_gitlinks(root, ref, timeout=15):
-    """Return {rel_bytes: sha_bytes} for all mode 160000 gitlinks in commit/tree ref."""
-    return _parse_tree_gitlinks(_git_bytes(root, ['ls-tree', '-r', '-z', ref], timeout=timeout))
-
-
-def _index_gitlinks(root, timeout=15):
+def _index_gitlinks(out):
     """Return {rel_bytes: sha_bytes} for all mode 160000 gitlinks in the index."""
-    out = _git_bytes(root, ['ls-files', '--stage', '-z'], timeout=timeout)
     links = {}
     for entry in out.split(b'\x00'):
         if not entry or not entry.startswith(b'160000 '):
@@ -896,10 +947,12 @@ def _index_gitlinks(root, timeout=15):
     return links
 
 
-def _windows_index_modes(root):
+def _windows_index_modes(root, staged=None):
     """Git owns the executable bit on Windows. New files default to 100644."""
     modes = {}
-    for entry in _git_bytes(root, ['ls-files', '--stage', '-z']).split(b'\0'):
+    if staged is None:
+        staged = _git_bytes(root, ['ls-files', '--stage', '-z'])
+    for entry in staged.split(b'\0'):
         if not entry:
             continue
         meta, rel = entry.split(b'\t', 1)
@@ -963,8 +1016,8 @@ def _windows_entry(root, parts, limit, limit_error, *, gitlink=False):
         raise BridgeError('unsafe or inaccessible path during digest computation') from exc
 
 
-def _check_worktree_dirs(root, *, tracked_dirs=None):
-    """Scan strictly for snapshots and cleanup. Digests may prune ignored directories."""
+def _check_worktree_dirs(root, *, protected_paths=None, prune_ignored_dirs=False):
+    """Skip verified ignored junctions on Windows. Only digests may skip ordinary ignored directories."""
     if not pc.IS_WINDOWS:
         for cur_root, dirs, files in os.walk(str(root), followlinks=False):
             if Path(cur_root) == root:
@@ -973,27 +1026,44 @@ def _check_worktree_dirs(root, *, tracked_dirs=None):
                 raise BridgeError('nested .git directory/file is unsupported')
         return
 
+    def ignored(rel):
+        check = subprocess.run([_git_binary(), *SAFE_GIT_CONFIG, '-C', str(root),
+                                'check-ignore', '-q', '--', rel],
+                               stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL,
+                               stderr=subprocess.DEVNULL, env=safe_git_env(), timeout=10)
+        if check.returncode not in (0, 1):
+            raise BridgeError('unable to verify ignored worktree directory')
+        return check.returncode == 0
+
     def walk(pin, prefix=''):
         for name in pin.listdir():
-            if pc.is_reparse_point(Path(pin.final_path) / name):
-                raise BridgeError('worktree must not contain symlinks or junctions')
+            path = Path(pin.final_path) / name
+            reparse = pc.is_reparse_point(path)
             if name.lower() == '.git':
-                if not prefix:
+                if prefix:
+                    raise BridgeError('nested .git directory/file is unsupported')
+                if reparse:
+                    raise BridgeError('reparse .git directory/file is unsupported')
+                continue
+            if not reparse:
+                info = pin.lstat(name)
+                attrs = getattr(info, 'st_file_attributes', 0) or 0
+                if stat.S_ISLNK(info.st_mode) or attrs & stat.FILE_ATTRIBUTE_REPARSE_POINT:
+                    raise BridgeError('worktree entry changed to a symlink or junction')
+                if not stat.S_ISDIR(info.st_mode):
                     continue
-                raise BridgeError('nested .git directory/file is unsupported')
-            if stat.S_ISDIR(pin.lstat(name).st_mode):
-                rel = prefix + name
-                if tracked_dirs is not None and rel not in tracked_dirs:
-                    check = subprocess.run([_git_binary(), *SAFE_GIT_CONFIG, '-C', str(root),
-                                            'check-ignore', '-q', '--', rel],
-                                           stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL,
-                                           stderr=subprocess.DEVNULL, env=safe_git_env(), timeout=10)
-                    if check.returncode == 0:
-                        continue
-                    if check.returncode != 1:
-                        raise BridgeError('unable to verify ignored worktree directory')
-                with pin.open_subdir(name) as sub:
-                    walk(sub, rel + '/')
+            rel = prefix + name
+            can_prune = protected_paths is not None and pc.normalize_path_key(rel) not in protected_paths
+            if reparse:
+                if can_prune and pc.inspect_directory_junction(pin, name) and ignored(rel):
+                    continue
+                raise BridgeError('worktree contains unsupported symlink or junction')
+            if prune_ignored_dirs and can_prune and ignored(rel):
+                if pc.is_reparse_point(path):
+                    raise BridgeError('ignored directory changed to a symlink or junction')
+                continue
+            with pin.open_subdir(name) as sub:
+                walk(sub, rel + '/')
 
     try:
         with pc.open_pinned_dir(root) as pin:
@@ -1004,16 +1074,15 @@ def _check_worktree_dirs(root, *, tracked_dirs=None):
         raise BridgeError('unsafe or inaccessible worktree directory') from exc
 
 
-def _assert_no_unsupported_gitlinks(root, base_sha, changed_names=None, timeout=15, head_sha=None):
+def _assert_no_unsupported_gitlinks(root, base_sha, state, changed_names=None, timeout=15):
     """Fail closed on any added, removed, SHA-changed, dirty, or populated mode 160000 gitlink."""
-    idx_links = _index_gitlinks(root, timeout=timeout)
-    base_raw = _git_bytes(root, ['ls-tree', '-r', '-z', base_sha], timeout=timeout)
-    base_links = _parse_tree_gitlinks(base_raw)
-    head_links = base_links if (head_sha is not None and head_sha == base_sha) else _tree_gitlinks(root, 'HEAD', timeout=timeout)
+    idx_links = _index_gitlinks(state.staged)
+    base_links = _parse_tree_gitlinks(state.base)
+    head_links = base_links if state.head is state.base else _parse_tree_gitlinks(state.head)
     if idx_links != base_links or head_links != base_links:
         raise BridgeError('added, removed, or modified gitlink/submodule entries (mode 160000) are unsupported for candidate digest')
     if not idx_links:
-        return base_raw
+        return
     if changed_names is None:
         changed = set()
         for cmd in (
@@ -1053,12 +1122,11 @@ def _assert_no_unsupported_gitlinks(root, base_sha, changed_names=None, timeout=
                 os.close(sub_fd)
         finally:
             os.close(dfd)
-    return base_raw
 
 
 def _changed_files_at_root(root, base_sha, timeout=15):
     """Return sorted repo-relative paths covering committed, staged, unstaged, deleted, and untracked changes."""
-    _check_digest_paths(root, timeout=timeout)
+    state = _check_digest_paths(root, base_sha=base_sha, timeout=timeout)
     raw_diff_names = set()
     names = set()
     diff_cmds = (
@@ -1072,8 +1140,9 @@ def _changed_files_at_root(root, base_sha, timeout=15):
             if entry:
                 raw_diff_names.add(entry)
                 names.add(entry)
-    base_raw = _assert_no_unsupported_gitlinks(root, base_sha, changed_names=raw_diff_names, timeout=timeout)
-    names.update(_base_tree_raw_drifts(root, base_sha, base_raw=base_raw))
+    _assert_no_unsupported_gitlinks(root, base_sha, state, changed_names=raw_diff_names, timeout=timeout)
+    modes = _windows_index_modes(root, state.staged) if pc.IS_WINDOWS else None
+    names.update(_base_tree_raw_drifts(root, base_sha, base_raw=state.base, index_modes=modes))
     out = _git_bytes(root, ['ls-files', '--others', '--exclude-standard', '-z'], timeout=timeout)
     for entry in out.split(b'\x00'):
         if entry:
@@ -1402,11 +1471,11 @@ def record_checkout_baseline(worktree_path, base_sha):
     _write_checkout_sidecar(mp, base_sha, captured)
 
 
-def _compute_content_digest(root, base_sha, *, prechecked=False, untracked=None, base_raw=None):
+def _compute_content_digest(root, base_sha, *, state=None, untracked=None):
     """Internal raw-byte content digest relative to base_sha, immune to Git text/stat normalization."""
-    if not prechecked:
-        _check_digest_paths(root)
-        base_raw = _assert_no_unsupported_gitlinks(root, base_sha)
+    if state is None:
+        state = _check_digest_paths(root, base_sha=base_sha)
+        _assert_no_unsupported_gitlinks(root, base_sha, state)
     h = hashlib.sha256(b'ai-bridge-content-v1\x00')
     _hash_record(h, b'base', base_sha.encode('ascii'))
     raw = _git_bytes(root, ['-c', _FILE_MODE, '-c', 'core.autocrlf=false', '-c', 'core.safecrlf=false',
@@ -1414,8 +1483,8 @@ def _compute_content_digest(root, base_sha, *, prechecked=False, untracked=None,
                             '--ignore-submodules=none', '--no-ext-diff', '--no-textconv',
                             '--no-renames', base_sha, '--'], timeout=15)
     diff_paths = {entry for entry in raw.split(b'\x00') if entry}
-    modes = _windows_index_modes(root) if pc.IS_WINDOWS else None
-    diff_paths.update(_base_tree_raw_drifts(root, base_sha, base_raw=base_raw, index_modes=modes))
+    modes = _windows_index_modes(root, state.staged) if pc.IS_WINDOWS else None
+    diff_paths.update(_base_tree_raw_drifts(root, base_sha, base_raw=state.base, index_modes=modes))
     if untracked is None:
         raw = _git_bytes(root, ['ls-files', '--others', '--exclude-standard', '-z'], timeout=15)
         new_paths = {entry for entry in raw.split(b'\x00') if entry}
@@ -1539,11 +1608,11 @@ def candidate_digest(cwd, target='base', ref=None):
         }
     if target not in ('base', 'uncommitted'):
         raise BridgeError('invalid candidate digest target')
-    _check_digest_paths(root)
     head_sha = git(root, 'rev-parse', '--verify', 'HEAD^{commit}')
     base_sha = head_sha if target == 'uncommitted' else git(
         root, 'rev-parse', '--verify', '--end-of-options', ref + '^{commit}')
-    base_raw = _assert_no_unsupported_gitlinks(root, base_sha, head_sha=head_sha)
+    state = _check_digest_paths(root, base_sha=base_sha, head_sha=head_sha)
+    _assert_no_unsupported_gitlinks(root, base_sha, state)
     _hash_record(h, b'mode', b'worktree')
     _hash_record(h, b'base', base_sha.encode('ascii'))
     _hash_record(h, b'head', head_sha.encode('ascii'))
@@ -1558,7 +1627,7 @@ def candidate_digest(cwd, target='base', ref=None):
     root_path = Path(root)
     for rel_bytes in untracked:
         _hash_untracked_entry(root_path, rel_bytes, h, budget)
-    raw_c = _compute_content_digest(root, base_sha, prechecked=True, untracked=untracked, base_raw=base_raw)
+    raw_c = _compute_content_digest(root, base_sha, state=state, untracked=untracked)
     _hash_record(h, b'raw-content', raw_c.encode('ascii'))
     c_digest = raw_c if content_digest is _ORIG_CONTENT_DIGEST else content_digest(root, base_sha)
     return {
@@ -1866,14 +1935,15 @@ MAX_RAW_MANIFEST_BYTES = 512 * 1024 * 1024
 MAX_RAW_MANIFEST_FILES = 50000
 
 
-def _raw_worktree_manifest(path):
+def _raw_worktree_manifest(path, *, base_sha=None):
     """Compute exact raw working-file fingerprints independent of Git CRLF/text/filter normalization."""
     root = Path(_git_root(path))
-    _assert_clean_index_flags(root)
-    _check_worktree_dirs(root)
-    _assert_no_unsupported_gitlinks(root, 'HEAD')
-    modes = _windows_index_modes(root) if pc.IS_WINDOWS else None
-    tracked = {p for p in _git_bytes(root, ['ls-files', '-z']).split(b'\x00') if p}
+    ref = base_sha if pc.IS_WINDOWS and base_sha else 'HEAD'
+    state = _TrackedState(root, ref)
+    _check_worktree_dirs(root, protected_paths=state.protected_paths(root))
+    _assert_no_unsupported_gitlinks(root, ref, state)
+    modes = _windows_index_modes(root, state.staged) if pc.IS_WINDOWS else None
+    tracked = set(_index_paths(state.index))
     untracked = {p for p in _git_bytes(root, ['ls-files', '--others', '--exclude-standard', '-z']).split(b'\x00') if p}
     all_paths = sorted(tracked | untracked)
     if len(all_paths) > MAX_RAW_MANIFEST_FILES:
@@ -2017,16 +2087,13 @@ def _repo_objects_dir(path):
 
 
 @contextlib.contextmanager
-def _snapshot_tree_env(path, *, read_only=False):
+def _snapshot_tree_env(path, *, read_only=False, base_sha=None):
     """Snapshot working tree with a disposable index (and disposable object DB when read_only=True)."""
     path = Path(_git_root(path))
-    _assert_clean_index_flags(path)
-    _check_worktree_dirs(path)
-    _assert_no_unsupported_gitlinks(path, 'HEAD')
-    if pc.IS_WINDOWS:
-        staged = _git_bytes(path, ['ls-files', '--stage', '-z'])
-    else:
-        tracked = _git_bytes(path, ['ls-files', '-z']).split(b'\x00')
+    ref = base_sha if pc.IS_WINDOWS and base_sha else 'HEAD'
+    state = _TrackedState(path, ref)
+    _check_worktree_dirs(path, protected_paths=state.protected_paths(path))
+    _assert_no_unsupported_gitlinks(path, ref, state)
     real_obj = _repo_objects_dir(path) if read_only else None
     with tempfile.TemporaryDirectory(prefix='ai-bridge-index-') as tmp:
         env = dict(safe_git_env(), GIT_INDEX_FILE=str(Path(tmp) / 'index'), GIT_LITERAL_PATHSPECS='1')
@@ -2050,7 +2117,7 @@ def _snapshot_tree_env(path, *, read_only=False):
             # Seed all tracked entries (including ignored additions) from Git's
             # modes without copying stat data or passing long path lists to CRT.
             index_git('read-tree', '--empty')
-            index_git('update-index', '-z', '--index-info', input_bytes=staged)
+            index_git('update-index', '-z', '--index-info', input_bytes=state.staged)
             index_git('-c', _FILE_MODE, '-c', 'core.safecrlf=false', 'add', '-A', '--', '.')
             yield index_git('write-tree'), env
             return
@@ -2058,6 +2125,7 @@ def _snapshot_tree_env(path, *, read_only=False):
         index_git('-c', _FILE_MODE, '-c', 'core.autocrlf=false', '-c', 'core.safecrlf=false', 'add', '-A', '--', '.')
         # Include staged additions that are ignored by the ordinary add -A above.
         # Bound argv size while preserving arbitrary filesystem path bytes.
+        tracked = list(_index_paths(state.index))
         for offset in range(0, len(tracked), 100):
             paths = [os.fsdecode(p) for p in tracked[offset:offset + 100]
                      if p and os.path.lexists(os.path.join(str(path), os.fsdecode(p)))]
@@ -2068,9 +2136,9 @@ def _snapshot_tree_env(path, *, read_only=False):
 
 
 @contextlib.contextmanager
-def _snapshot_tree(path):
+def _snapshot_tree(path, *, base_sha=None):
     """Snapshot working bytes with a disposable index; never modify HEAD or the real index."""
-    with _snapshot_tree_env(path, read_only=False) as (tree, _):
+    with _snapshot_tree_env(path, read_only=False, base_sha=base_sha) as (tree, _):
         yield tree
 
 
@@ -2118,7 +2186,7 @@ def capture_snapshot(repo_root, worktree_path, snap_key, seq, scope_id=None, *,
     if idx_proc.returncode:
         raise BridgeError('snapshot index commit failed')
     idx_oid = idx_proc.stdout.strip()
-    raw_bytes = _serialize_raw_manifest(_raw_worktree_manifest(worktree_path))
+    raw_bytes = _serialize_raw_manifest(_raw_worktree_manifest(worktree_path, base_sha=base_sha))
     blob_proc = subprocess.run([_git_binary(), *git_config_args(worktree_path), '-C', str(worktree_path),
                                 'hash-object', '-w', '--stdin'],
                                input=raw_bytes, env=env, stdout=subprocess.PIPE, stderr=subprocess.PIPE, timeout=30)
@@ -2151,7 +2219,7 @@ def capture_snapshot(repo_root, worktree_path, snap_key, seq, scope_id=None, *,
         f'raw-manifest: {raw_blob_oid}',
         f'nonce: {uuid.uuid4().hex}',
     ])
-    with _snapshot_tree(worktree_path) as tree:
+    with _snapshot_tree(worktree_path, base_sha=base_sha) as tree:
         proc = subprocess.run([_git_binary(), *git_config_args(worktree_path), '-C', str(worktree_path),
                                '-c', 'commit.gpgsign=false', 'commit-tree', tree, '-p', idx_oid,
                                '-p', raw_commit_oid, '-m', snap_msg],
@@ -2864,7 +2932,12 @@ def cleanup(repo_path, worktree_path, branch_name, allow_active_job=False, exclu
         if not entry and path.exists():
             raise BridgeError('unregistered worktree directory remains; manual reconciliation required')
         if pc.IS_WINDOWS and path.exists():
-            _check_worktree_dirs(path)
+            base_sha = record.get('base_sha')
+            if not isinstance(base_sha, str) or not re.fullmatch('[0-9a-f]{40}', base_sha):
+                raise BridgeError('missing or invalid base_sha in ownership manifest')
+            index = _assert_clean_index_flags(path) if merged_only else None
+            protected = _protected_tracked_paths(path, index_raw=index, base_sha=base_sha)
+            _check_worktree_dirs(path, protected_paths=protected)
         if merged_only:
             if record.get('state') == 'active':
                 owned_manifest(repo, str(path))
@@ -2872,7 +2945,8 @@ def cleanup(repo_path, worktree_path, branch_name, allow_active_job=False, exclu
                 # An interrupted removal is no longer idle, but its identity must still match.
                 verify_registered_branch(repo, str(path), name)
             if entry or path.exists():
-                _assert_clean_index_flags(path)
+                if not pc.IS_WINDOWS:
+                    _assert_clean_index_flags(path)
                 if git(path, 'status', '--porcelain'):
                     raise BridgeError('merged_only cleanup requires a clean working tree')
             if record.get('state') == 'active' or git(repo, 'branch', '--list', '--', name):

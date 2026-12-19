@@ -10,6 +10,7 @@ import re
 import shutil
 import signal
 import stat
+import struct
 import subprocess
 import sys
 import tempfile
@@ -109,6 +110,7 @@ _READ, _WRITE, _SHARE_ALL = 0x80000000, 0x40000000, 7
 _OPEN_EXISTING, _OPEN_ALWAYS, _CREATE_NEW = 3, 4, 1
 _NOFOLLOW, _BACKUP = 0x00200000, 0x02000000
 _DIRECTORY, _REPARSE, _ATTR = 0x10, 0x400, 0x80
+_MOUNT_POINT = 0xA0000003
 _READ_CONTROL, _DELETE = 0x20000, 0x10000
 
 
@@ -129,6 +131,10 @@ class _FileInfo(ct.Structure):
     @property
     def identity(self):
         return self.volume, (self.index_high << 32) | self.index_low
+
+
+class _FileAttributeTagInfo(ct.Structure):
+    _fields_ = [('attributes', _DWORD), ('reparse_tag', _DWORD)]
 
 
 class _BasicLimits(ct.Structure):
@@ -172,6 +178,7 @@ if IS_WINDOWS:
         'GetFileAttributesW': (_DWORD, _WSTR),
         'GetFileInformationByHandle': (_BOOL, _PTR, _PTR),
         'GetFileInformationByHandleEx': (_BOOL, _PTR, _DWORD, _PTR, _DWORD),
+        'DeviceIoControl': (_BOOL, _PTR, _DWORD, _PTR, _DWORD, _PTR, _DWORD, _PTR, _PTR),
         'SetFileInformationByHandle': (_BOOL, _PTR, _DWORD, _PTR, _DWORD),
         'GetFinalPathNameByHandleW': (_DWORD, _PTR, _PTR, _DWORD, _DWORD),
         'GetLongPathNameW': (_DWORD, _WSTR, _PTR, _DWORD),
@@ -617,6 +624,50 @@ def _final_path(handle):
     if _check(_kernel.GetFinalPathNameByHandleW(handle, buf, size, 0)) >= size:
         raise OSError('path changed during lookup')
     return buf.value
+
+
+def _local_mount_point(data):
+    # MountPointReparseBuffer offsets are in bytes relative to PathBuffer.
+    if len(data) < 16:
+        return False
+    tag, size, _, offset, length, print_offset, print_length = struct.unpack_from('<I6H', data)
+    if (tag != _MOUNT_POINT or 8 + size > len(data) or not length
+            or (offset | length | print_offset | print_length) & 1
+            or 16 + offset + length > 8 + size or 16 + print_offset + print_length > 8 + size):
+        return False
+    try:
+        target = data[16 + offset:16 + offset + length].decode('utf-16-le')
+    except UnicodeDecodeError:
+        return False
+    return '\0' not in target and bool(re.match(r'^\\\?\?\\[A-Za-z]:\\', target))
+
+
+def inspect_directory_junction(pin, name):
+    """Classify a worktree entry without opening its (possibly missing) target."""
+    if not IS_WINDOWS:
+        return False
+    pin._ensure_open()
+    name = _component(name)
+    pin._verify_parent()
+    path = ntpath.join(pin.final_path, name)
+    with _owned(_create_file(path, _ATTR, share=_SHARE_ALL, flags=_NOFOLLOW | _BACKUP)) as handle:
+        if _kernel.GetFileType(handle) != 1:
+            return False
+        final = _final_path(handle)
+        if not paths_equal(ntpath.dirname(final), pin.final_path) or not paths_equal(ntpath.basename(final), name):
+            return False
+        pin._verify_parent()
+        info, tag = _FileInfo(), _FileAttributeTagInfo()
+        required = _DIRECTORY | _REPARSE
+        _check(_kernel.GetFileInformationByHandle(handle, ct.byref(info)))
+        if info.attributes & required != required:
+            return False
+        _check(_kernel.GetFileInformationByHandleEx(handle, 9, ct.byref(tag), ct.sizeof(tag)))
+        if tag.attributes & required != required or tag.reparse_tag != _MOUNT_POINT:
+            return False
+        buf, returned = ct.create_string_buffer(16384), _DWORD()
+        _check(_kernel.DeviceIoControl(handle, 0x000900A8, None, 0, buf, len(buf), ct.byref(returned), None))
+        return returned.value <= len(buf) and _local_mount_point(buf.raw[:returned.value])
 
 
 def _long_path(path):

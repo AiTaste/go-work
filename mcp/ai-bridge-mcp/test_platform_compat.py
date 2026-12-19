@@ -6,6 +6,7 @@ import os
 from pathlib import Path
 import signal
 import stat
+import struct
 import subprocess
 import sys
 import tempfile
@@ -347,8 +348,11 @@ finally:
         with self.assertRaises(OSError):
             pc.ensure_private_dir(junction)
         with pc.open_pinned_dir(self.root) as pin:
+            self.assertTrue(pc.inspect_directory_junction(pin, 'junction'))
             with self.assertRaises(OSError):
                 pin.open_subdir('junction')
+            with self.assertRaises(OSError):
+                pin.read_regular_file('junction', max_bytes=1)
             with self.assertRaises(OSError):
                 pin.remove_tree_entry('junction')
         self.assertTrue(target.is_dir())
@@ -856,6 +860,103 @@ class WindowsLogic(unittest.TestCase):
             info._obj.index_low = 21
             return 1
         return populate
+
+    def _inspect(self, target=r'\??\C:\missing', *, tag=0xA0000003, attrs=0x410, tag_attrs=0x410,
+                 file_type=1, final=r'\\?\C:\root\link', payload=None, returned=None, ok=True):
+        self.kernel.reset_mock()
+        self.kernel.CreateFileW.return_value = self.HANDLE
+        self.kernel.GetFileType.return_value = file_type
+        self.kernel.GetFileInformationByHandle.side_effect = self._file_info(attrs)
+
+        def attribute_tag(handle, kind, buf, size):
+            self.assertEqual((handle, kind, size, ct.sizeof(buf._obj)), (self.HANDLE, 9, 8, 8))
+            buf._obj.attributes, buf._obj.reparse_tag = tag_attrs, tag
+            return 1
+
+        def reparse(handle, code, arg, count, buf, size, out, overlapped):
+            self.assertEqual((handle, code, arg, count, size, overlapped),
+                             (self.HANDLE, 0x900A8, None, 0, 16384, None))
+            self.assertEqual(ct.sizeof(out._obj), 4)
+            data = payload
+            if data is None:
+                raw = target.encode('utf-16-le')
+                data = struct.pack('<I6H', 0xA0000003, 12 + len(raw), 0, 2, len(raw), 0, 0) + b'\0\0' + raw + b'\0\0'
+            buf[:len(data)] = data
+            out._obj.value = len(data) if returned is None else returned
+            return ok
+
+        self.kernel.GetFileInformationByHandleEx.side_effect = attribute_tag
+        self.kernel.DeviceIoControl.side_effect = reparse
+        pin = pc.PinnedDir(handle=10, final_path=r'\\?\C:\root')
+        with pin, mock.patch.object(pin, '_verify_parent') as verify, \
+                mock.patch.object(pc, '_final_path', return_value=final):
+            try:
+                result = pc.inspect_directory_junction(pin, 'link')
+                if result:
+                    self.assertEqual(verify.call_count, 2)
+                return result
+            finally:
+                self.kernel.CreateFileW.assert_called_once_with(
+                    r'\\?\C:\root\link', 0x80, 7, None, 3, 0x02200000, None)
+                self.kernel.CloseHandle.assert_called_once_with(self.HANDLE)
+
+    def test_inspect_local_junction_without_target_lookup(self):
+        for target in (r'\??\C:\missing', r'\??\d:\deps\缓存', '\\??\\Z:\\'):
+            with self.subTest(target=target):
+                self.assertTrue(self._inspect(target))
+        for target in ('\\??\\Volume{1234}\\', r'\??\UNC\server\share', r'\\server\share',
+                       r'\\?\C:\deps', r'\Device\HarddiskVolume1', r'\??\C:deps', r'\??\1:\deps',
+                       r'C:\deps', r'..\deps', r'\??\C:\a' + '\0b'):
+            with self.subTest(target=target):
+                self.assertFalse(self._inspect(target))
+
+    def test_inspect_refuses_other_tags_types_and_moved_child(self):
+        for invalid in (dict(tag=0xA000000C), dict(tag=0x8000001B), dict(tag=123),
+                        dict(attrs=0x400), dict(attrs=0x10), dict(tag_attrs=0x400), dict(tag_attrs=0x10),
+                        dict(file_type=2), dict(final=r'\\?\C:\other\link'), dict(final=r'\\?\C:\root\moved')):
+            with self.subTest(invalid=invalid):
+                self.assertFalse(self._inspect(**invalid))
+                self.kernel.DeviceIoControl.assert_not_called()
+        with self.assertRaises(OSError):
+            self._inspect(ok=False)
+
+    def test_inspect_malformed_reparse_data(self):
+        raw = r'\??\C:\deps'.encode('utf-16-le')
+        size = 8 + len(raw)
+        for values in ((0xA000000C, size, 0, len(raw)), (0xA0000003, size + 2, 0, len(raw)),
+                       (0xA0000003, size - 2, 0, len(raw)), (0xA0000003, size, 0, 0),
+                       (0xA0000003, size, 1, 2), (0xA0000003, size, 0, 3),
+                       (0xA0000003, size, 65534, 2), (0xA0000003, size, 0, 65534)):
+            tag, length, start, count = values
+            data = struct.pack('<I6H', tag, length, 0, start, count, 0, 0) + raw
+            with self.subTest(values=values):
+                self.assertFalse(self._inspect(payload=data))
+        for count in (0, 15, 16385):
+            self.assertFalse(self._inspect(returned=count))
+        data = struct.pack('<I6H', 0xA0000003, size, 0, 0, len(raw), 0, 0) + raw[:-2] + b'\0\xd8'
+        self.assertFalse(self._inspect(payload=data))
+
+    def test_inspect_parent_replacement_and_generic_refusal(self):
+        self.kernel.CreateFileW.return_value = self.HANDLE
+        self.kernel.GetFileType.return_value = 1
+        self.kernel.GetFileInformationByHandle.side_effect = self._file_info(0x410)
+        with pc.PinnedDir(handle=10, final_path=r'\\?\C:\root') as pin, \
+                mock.patch.object(pin, '_verify_parent') as verify, \
+                mock.patch.object(pc, '_final_path', return_value=r'\\?\C:\root\link'):
+            with self.assertRaises(ValueError):
+                pc.inspect_directory_junction(pin, '../link')
+            verify.side_effect = [None, PermissionError('replaced')]
+            with self.assertRaises(PermissionError):
+                pc.inspect_directory_junction(pin, 'link')
+            self.kernel.CloseHandle.assert_called_once_with(self.HANDLE)
+            verify.side_effect = None
+            for action in (pin.open_subdir, pin.remove_tree_entry, lambda n: pin.read_regular_file(n, max_bytes=1)):
+                with self.assertRaises(PermissionError):
+                    action('link')
+            self.kernel.DeviceIoControl.assert_not_called()
+            self.kernel.SetFileInformationByHandle.assert_not_called()
+        with self.assertRaises(ValueError):
+            pc.inspect_directory_junction(pin, 'link')
 
     def test_junction(self):
         self.kernel.GetFileAttributesW.side_effect = [16, 16, 0x410, 0x410]
