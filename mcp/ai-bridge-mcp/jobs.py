@@ -211,10 +211,10 @@ def atomic(path, data):
 
 
 @contextlib.contextmanager
-def _exclusive_lock(path):
+def _exclusive_lock(path, *, nonblocking=False):
     fd = pc.open_lock_file(path)
     try:
-        pc.lock_file(fd)
+        pc.lock_file(fd, nonblocking=nonblocking)
         try:
             yield
         finally:
@@ -4142,6 +4142,12 @@ def _finish_reconcile_rollback(job_id, data):
                 return cur
     except Exception:
         return data
+
+
+def try_reconcile(job_id):
+    """Live dashboard only: propagate lock contention and leave lease recovery to status."""
+    with _exclusive_lock(job_path(job_id).with_suffix('.lock'), nonblocking=True):
+        return _reconcile_locked(job_id)
 
 
 def reconcile(job_id, engine=None, _locked=False, _rollback=True):
