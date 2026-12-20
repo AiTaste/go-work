@@ -363,7 +363,8 @@ def _check_state_acl(acl, user):
             continue
         sid = ace.value + 8
         if not (_security.EqualSid(sid, user) or _security.IsWellKnownSid(sid, 22) or
-                _security.IsWellKnownSid(sid, 26)):  # LocalSystem and BUILTIN/Administrators
+                _security.IsWellKnownSid(sid, 26) or _security.IsWellKnownSid(sid, 71)):
+            # LocalSystem, BUILTIN/Administrators, and OWNER RIGHTS (S-1-3-4; owner already verified)
             raise PermissionError('unsafe state base DACL')
 
 
