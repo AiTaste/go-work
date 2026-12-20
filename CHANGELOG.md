@@ -4,6 +4,16 @@ All notable changes to `go-work` (`skills/go-work/` and `mcp/ai-bridge-mcp/`) ar
 
 ---
 
+## v1.14.0 — 2026-12-20
+
+- **Rolling DAG scheduling** — Backfill free slots during long-tail work once dependencies have landed and paths are disjoint. A-01 requires Host commands to exclude sibling workspaces and mutable artifacts. When the base drifts, check ancestry and semantic conflicts before a three-way merge. Replacement worktrees get fresh review and retain the logical track's lineage, rework count and batch retries.
+- **Tiered rework verification** — L1a runs full slice checks for initial work, high-impact changes and uncertain scope. L1b runs focused regressions, affected unit tests and fast checks for bounded local fixes. Both retain review and joint Host verification.
+- **Sharded Host verification** — Stage 0 checks the environment under lock. Stage 1 merges and builds once. Stage 2 runs isolated shards with bounded parallelism. Stage 3 serializes timing-sensitive and shared-resource tests. Offline tests may use owned temporary fixtures, including local bare repositories and permitted ephemeral loopback endpoints. Respect verify-only restrictions, exclude real remotes and credentials, and close all fixtures.
+- **Unified event loop** — `ai-bridge-wait --mode any` multiplexes Workers, reviews, asks, landing and verify jobs. Reconcile each wake through the owning engine. While waiting, the Leader can pre-research stable contracts and draft downstream briefs for revalidation after settlement.
+- **Bridge concurrency and cleanup** — `ai-bridge-mcp` v1.14.0 supports concurrent landing with verified isolated nested worktrees. Fresh dispatch during landing requires an exact 40-character `base_ref` matching the pre-landing SHA. Durable `git_common_dir` serializes Host jobs across linked checkouts. Legacy records with unverifiable roots block dispatch. `worktree.cleanup()` holds `dispatch_locked()` during removal and protects candidates with pending recovery on every platform.
+- **Strong-Model Advisory & Weak-Model Warning** — The Leader and Final/Independent Reviewers use flagship reasoning models at `high` or `xhigh` effort. Interactive sessions offer a switch or explicit risk acceptance. Auto Mode records warnings and prefers a configured flagship reviewer. High-risk review stops for handoff if no qualified independent reviewer remains in Auto Mode.
+- **Bridge compatibility** — The v1.11.0 four-tool interface and `v1.11` state base are unchanged. For upgrades from v1.11.0–v1.13.0 to v1.14.0, drain and reconcile all jobs, retain the state base and restart matching components together.
+
 ## v1.13.0 — 2026-12-20
 
 - **Windows interactive `ai-bridge-watch` and signal handling** — Supported native consoles and ConPTY terminals now accept keyboard controls, including `q` and `Ctrl+C` to quit. The Win32 loop uses `PeekConsoleInputW` and `ReadConsoleInputW` with handles borrowed from the active streams. It leaves those handles open, restores changed console modes in `finally` even after partial setup, and falls back to plain output without VT. Interactive and non-TTY live loops share best-effort `SIGINT`, `SIGTERM` and `SIGBREAK` handling where available. Bounded best-effort reconciliation keeps the dashboard responsive when jobs are busy.

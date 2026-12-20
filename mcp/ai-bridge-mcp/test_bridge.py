@@ -204,7 +204,7 @@ class BridgeTests(unittest.TestCase):
         for version in ('2025-11-25', '2025-06-18'):
             s, sink = self.handshake(version=version)
             self.assertEqual(json.loads(sink.getvalue())['result']['protocolVersion'], version)
-            self.assertEqual(json.loads(sink.getvalue())['result']['serverInfo']['version'], '1.13.0')
+            self.assertEqual(json.loads(sink.getvalue())['result']['serverInfo']['version'], '1.14.0')
             self.assertTrue(s.ready)
 
 
@@ -287,10 +287,18 @@ class BridgeTests(unittest.TestCase):
             fresh = jobs.start('codex', independent, '')
             self.assertTrue(worktree.cleanup(str(other), fresh['worktree_path'], fresh['branch_name'])['cleaned'])
             legacy = jobs.load(second)
+            blocked = str(repo.resolve() / 'original.txt' / 'child')
+            jobs.update(second, repo_path=blocked)
+            with self.subTest(durable=True):
+                self.assertEqual(jobs.active_host_job_for_repo(other), (None, None))
             legacy.pop('git_common_dir')
-            jobs.atomic(jobs.job_path(second), legacy)
-            with self.assertRaisesRegex(runner.BridgeError, 'unable to verify repository identity.*' + second):
-                jobs.start('codex', independent, '')
+            nested = repo.resolve() / 'former-checkout'
+            nested.mkdir()  # Without its .git marker, Git would discover the enclosing repo.
+            for path in (linked, str(nested), blocked):
+                jobs.atomic(jobs.job_path(second), dict(legacy, repo_path=path))
+                with self.subTest(legacy=path), self.assertRaisesRegex(
+                        runner.BridgeError, 'unable to verify repository identity.*' + second):
+                    jobs.start('codex', independent, '')
 
     def test_worktree_full_lifecycle_main_unchanged(self):
         repo, git = self.repo()

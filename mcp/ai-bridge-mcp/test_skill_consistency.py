@@ -45,11 +45,11 @@ FENCE_RE = re.compile(
     r'^[ \t]*```([\w-]*)[ \t]*\n(.*?)^[ \t]*```[ \t]*$',
     re.MULTILINE | re.DOTALL,
 )
-BASH_ENV_PIN = '${GO_WORK_SHA:?Set GO_WORK_SHA to the verified v1.13.0 release commit SHA}'
+BASH_ENV_PIN = '${GO_WORK_SHA:?Set GO_WORK_SHA to the verified v1.14.0 release commit SHA}'
 POWERSHELL_ENV_PIN = '[string]$env:GO_WORK_SHA'
 RELEASE_HEADINGS = {
-    'README.md': "What's New in `v1.13.0`",
-    'README.zh-CN.md': '`v1.13.0` 核心更新',
+    'README.md': "What's New in `v1.14.0`",
+    'README.zh-CN.md': '`v1.14.0` 核心更新',
 }
 
 
@@ -337,6 +337,9 @@ class SkillConsistencyTests(unittest.TestCase):
 
 
     def test_flagship_models_match_engine_rows_and_readme(self):
+        self.assertClauses(self.setup, 'Strong-Model Requirement & Weak-Model Warning',
+                           'Do not flag `deepseek-flash-max` at `high` effort')
+        self.assertIn('warn on weak/low-effort Leader or review models', self.skill)
         self.assertEqual(set(self.models), {'codex', 'agy', 'claude', 'opencode', 'deepseek'})
         self.assertEqual(self.models['codex'], 'gpt-6.1-sol')
         bridge_readme = self.readmes['mcp/ai-bridge-mcp/README.md']
@@ -374,10 +377,20 @@ class SkillConsistencyTests(unittest.TestCase):
 
 
     def test_release_and_mode_a_capabilities(self):
+        for contract in ('LAND_CONTRACT', 'VERIFY_CONTRACT'):
+            self.assertClauses(self.server[contract], 'owned disposable temp-directory fixtures',
+                               'explicit user prohibitions')
+        self.assertClauses(self.server['LAND_CONTRACT'], 'local bare Git repos targeting only temp paths',
+                           'ephemeral loopback endpoints in a clean child environment',
+                           'No real repository remotes, network URLs or credentials', 'Close all fixtures and sockets')
+        self.assertClauses(self.server['VERIFY_CONTRACT'], 'outside the target repository',
+                           'Leave the repository, HEAD, index and tracked files unchanged',
+                           'isolate fixtures from remotes, network URLs and credentials')
         for text in (*self.readmes.values(), self.changelog, self.skill, self.setup):
-            self.assertRegex(text, r'\bv1\.13\.0\b')
-        self.assertClauses(self.bridge, 'serverInfo.version >= 1.11.0', 'Tool Parameters & v1.13.0 Micro-Rework')
-        for overview_name in ('README.md', 'README.zh-CN.md'):
+            self.assertRegex(text, r'\bv1\.14\.0\b')
+        self.assertClauses(self.bridge, 'serverInfo.version >= 1.11.0', 'Tool Parameters & v1.14.0 Micro-Rework')
+        for overview_name, heading in RELEASE_HEADINGS.items():
+            self.assertIn('## ' + heading, self.readmes[overview_name].splitlines())
             self.assertIn('mcp/ai-bridge-mcp/README.md#exposed-tools-per-enabled-engine-e', self.readmes[overview_name])
             self.assertIn('CHANGELOG.md', self.readmes[overview_name])
         for doc in (_section(self.setup, 3), _body(self.bridge, 'Exposed Tools', 3)):
@@ -459,7 +472,7 @@ class SkillConsistencyTests(unittest.TestCase):
                     self._assert_ordinary_schema(engine, action, tool)
         server_info = re.search(r"'serverInfo'\s*:\s*\{[^}]*\}", self.server_source)
         self.assertIsNotNone(server_info)
-        self.assertRegex(server_info[0], r"'version'\s*:\s*'1\.13\.0'")
+        self.assertRegex(server_info[0], r"'version'\s*:\s*'1\.14\.0'")
         self.assertIn("('worktree_cleanup', 'candidate_inspect', 'workspace_status')", self.server_source)
         # Verify TASK exposes allow_extra_rework and extra_rework_reason across engines.
         task_node = next(
@@ -515,7 +528,7 @@ class SkillConsistencyTests(unittest.TestCase):
     def test_install_upgrade_subshells_verify_pinned_sha_before_checkout(self):
         repo = '"$HOME/.local/share/go-work"'
         register = 'agy mcp add ai-codex -- python3 "$HOME/.local/share/go-work/mcp/ai-bridge-mcp/server.py" --mode codex'
-        check = f'''test "$(git -C {repo} rev-parse 'v1.13.0^{{commit}}')" = "$EXPECTED_SHA"'''
+        check = f'''test "$(git -C {repo} rev-parse 'v1.14.0^{{commit}}')" = "$EXPECTED_SHA"'''
         checkout = f'git -C {repo} checkout --detach "$EXPECTED_SHA"'
         pins = set()
         install_blocks = []
@@ -553,7 +566,7 @@ class SkillConsistencyTests(unittest.TestCase):
                             self.assertGreater(i, commands.index(checkout))
                         if line.startswith('git clone '):
                             actions.append('clone')
-                            self.assertRegex(line, r'--no-checkout\b.*--branch v1\.13\.0\b')
+                            self.assertRegex(line, r'--no-checkout\b.*--branch v1\.14\.0\b')
                             self.assertTrue(line.endswith(repo))
                             self.assertLess(i, commands.index(check))
                         if ' fetch ' in line:
@@ -563,7 +576,7 @@ class SkillConsistencyTests(unittest.TestCase):
                             self.assertIn('test -z "$dirty"', commands[:i])
                             self.assertLess(commands.index(f'dirty="$(git -C {repo} status --short)"'),
                                             commands.index('test -z "$dirty"'))
-                            self.assertTrue(line.endswith('origin tag v1.13.0'))
+                            self.assertTrue(line.endswith('origin tag v1.14.0'))
                             self.assertLess(i, commands.index(check))
                     self.assertEqual([c for c in commands if 'mcp add' in c],
                                      [register] if name in RELEASE_HEADINGS and not is_upgrade else [])
@@ -619,7 +632,7 @@ class SkillConsistencyTests(unittest.TestCase):
                                    assignments[0])
                 self.assertIsNotNone(pin, assignments[0])
                 if pin[2] is None:
-                    self.assertIn("throw 'Set GO_WORK_SHA to the verified v1.13.0 release commit SHA'", body)
+                    self.assertIn("throw 'Set GO_WORK_SHA to the verified v1.14.0 release commit SHA'", body)
                 ordered = [
                     assignments[0],
                     r"if ($expectedSha -cnotmatch '\A[0-9a-f]{40}\z') { throw ",
@@ -628,13 +641,13 @@ class SkillConsistencyTests(unittest.TestCase):
                 if upgrade:
                     ordered += ['$dirty = git -C $repo status --short',
                                 'if ($LASTEXITCODE -ne 0 -or $dirty) { throw ',
-                                'git -C $repo fetch --tags --depth 1 origin tag v1.13.0']
+                                'git -C $repo fetch --tags --depth 1 origin tag v1.14.0']
                 else:
-                    ordered.append('git clone -c core.autocrlf=false --no-checkout --branch v1.13.0 --depth 1 '
+                    ordered.append('git clone -c core.autocrlf=false --no-checkout --branch v1.14.0 --depth 1 '
                                    r'https://github.com/AiTaste/go-work.git "$env:LOCALAPPDATA\go-work"')
                 ordered += [
                     'if ($LASTEXITCODE -ne 0) { throw ',
-                    "$actualSha = git -C $repo rev-parse 'v1.13.0^{commit}'",
+                    "$actualSha = git -C $repo rev-parse 'v1.14.0^{commit}'",
                     'if ($LASTEXITCODE -ne 0 -or $actualSha -cne $expectedSha) { throw ',
                     'git -C $repo -c core.autocrlf=false checkout --detach $expectedSha',
                     'if ($LASTEXITCODE -ne 0) { throw ',
@@ -828,7 +841,7 @@ $json = ConvertTo-Json -InputObject @($results) -Depth 4 -Compress
             '  printf "git %s\\n" "$*" >> "$log"\n'
             '  case "$*" in\n'
             '    *"status --short"*) [ "${STUB_STATUS_RC:-0}" -eq 0 ] || return "$STUB_STATUS_RC"; printf "%s" "${STUB_STATUS_OUT:-}"; return 0 ;;\n'
-            '    *"rev-parse v1.13.0^{commit}"*) printf "%s\\n" "${STUB_REV_SHA:-}" ; return 0 ;;\n'
+            '    *"rev-parse v1.14.0^{commit}"*) printf "%s\\n" "${STUB_REV_SHA:-}" ; return 0 ;;\n'
             '    *) return 0 ;;\n'
             '  esac\n'
             '}\n'
