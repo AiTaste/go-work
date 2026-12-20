@@ -27,8 +27,15 @@ RECEIPT_FIELDS = ('landing_status', 'acceptance_verdict', 'block_cause', 'remote
                   'new_base_sha', 'merged_tracks', 'candidates_restored', 'shared_manifest_sync', 'checks',
                   'harness_fixes', 'key_metrics', 'artifact_paths', 'harness_source', 'docs_updated',
                   'blockers_or_anomalies')
-RECEIPT_CONTRACT = ('Finish with one final non-fenced receipt block of at most 20 lines (each `field: value`, '
-                    'no conflicting duplicate keys): ' + ', '.join(RECEIPT_FIELDS) + '.')
+RECEIPT_OPTIONAL_FIELDS = ('shared_manifest_sync', 'harness_fixes', 'key_metrics', 'artifact_paths',
+                           'harness_source', 'docs_updated')
+RECEIPT_CONTRACT = ('Finish with one receipt block (field: value, up to 80 lines and 16 KiB, no conflicting '
+                    'duplicate keys). Use landing_status landed/blocked/rolled_back/remote_failed, '
+                    'acceptance_verdict pass/partial/fail/n/a, block_cause candidate/harness/env/n/a, '
+                    'run_kind landing/verify, candidates_restored yes/no/n/a. Blocked requires block_cause '
+                    'candidate/harness/env. Verify allows only landed or blocked. Both verify and blocked require '
+                    'remote_side_effects: none. Never report pass for rolled_back or remote_failed. Fields: ' + ', '.join(RECEIPT_FIELDS)
+                    + '. Optional when inapplicable: ' + ', '.join(RECEIPT_OPTIONAL_FIELDS) + '.')
 ACTION_CONTRACT = ('Perform only external actions explicitly granted by the user this turn in authorized_actions '
                    'below. This prompt contract has no OS enforcement. Before expensive work, preflight all needed '
                    'actions, including any omitted from required_actions. If a grant is missing, stop and report '
@@ -107,7 +114,7 @@ TASK = dict(COMMON, repo_path=PATH_PROP, base_ref=prop('string', default='HEAD')
                                items=prop('string', minLength=1, maxLength=256),
                                description='Optional repo-relative file/directory prefixes allowed for edits'),
             allow_extra_rework=prop('boolean', default=False,
-                                    description='Explicit override required on 3rd+ resume_worktree (resume_count >= 2); requires extra_rework_reason'),
+                                    description='Override the configured rework cap with extra_rework_reason'),
             extra_rework_reason=prop('string', minLength=1, maxLength=worktree.EXTRA_REWORK_REASON_LIMIT,
                                      description='Short rationale required when allow_extra_rework=true (validated only, never written to metadata logs)'),
             title=prop('string', minLength=1, maxLength=200,
@@ -246,9 +253,37 @@ def _selected_tools(mode):
     return selected
 
 
+def max_rpc_inflight():
+    return runner._operator_count('AI_BRIDGE_MAX_RPC_INFLIGHT', 4, 64) or 16
+
+
+def _runtime_limits(properties):
+    if 'allowed_paths' in properties:
+        properties['allowed_paths']['maxItems'] = worktree.max_allowed_paths()
+    if 'candidate_worktrees' in properties:
+        for field in ('candidate_worktrees', 'expected_digests'):
+            properties[field]['maxItems'] = jobs.max_land_candidates()
+    if 'timeout_sec' not in properties:
+        return
+    rule = properties['timeout_sec']
+    minimum = jobs.min_timeout_sec()
+    if minimum is not None:
+        rule.pop('exclusiveMinimum', None)
+        rule['minimum'] = minimum
+    if 'kind' in properties:
+        ask, review = jobs.max_ask_timeout(), jobs.max_review_timeout()
+        rule.update(maximum=max(ask, review), description=(
+            f'ask defaults to {jobs.timeout_for({}, 300, ask)} seconds (max {ask}), '
+            f'review to {jobs.timeout_for({}, 1200, review)} (max {review}).'))
+    else:
+        maximum = jobs.max_task_timeout()
+        rule.update(maximum=maximum, default=jobs.timeout_for({}, 3600, maximum))
+
+
 def tools_for(mode):
     specs = json.loads(json.dumps(_selected_tools(mode)))
     for spec in specs:
+        _runtime_limits(spec['inputSchema']['properties'])
         if 'model' not in spec['inputSchema']['properties']:
             continue
         engine = spec['name'].split('_')[0]
@@ -265,7 +300,8 @@ def tools_for(mode):
 def validate(spec, values):
     if not isinstance(values, dict):
         raise runner.BridgeError('arguments must be an object')
-    schema = spec['inputSchema']
+    schema = json.loads(json.dumps(spec['inputSchema']))
+    _runtime_limits(schema['properties'])
     if set(values) - set(schema['properties']):
         raise runner.BridgeError('unknown argument')
     if any(k not in values for k in schema['required']):
@@ -312,19 +348,23 @@ def validate(spec, values):
                 if not 0 <= value <= 120:
                     raise runner.BridgeError(key + ' outside allowed range')
             else:
-                runner.timeout_value(value, rule['maximum'])
+                jobs.timeout_for(values, 3600, rule['maximum'])
     # Flat schemas cannot express kind-specific presence rules or a conditional timeout.
     if spec['name'].endswith('_read'):
+        targets = REVIEW_TARGETS.intersection(values)
+        if values.get('uncommitted') is False:
+            targets.discard('uncommitted')
         if values['kind'] == 'ask':
             if not values.get('prompt', '').strip():
                 raise runner.BridgeError('ask requires a nonblank prompt')
-            if REVIEW_TARGETS.intersection(values) or 'instructions' in values or 'expected_digest' in values:
+            if targets or 'instructions' in values or 'expected_digest' in values:
                 raise runner.BridgeError('ask forbids review arguments')
-            runner.timeout_value(values.get('timeout_sec', 300), 900)
+            jobs.timeout_for(values, 300, jobs.max_ask_timeout())
         else:
             if 'prompt' in values:
                 raise runner.BridgeError('review forbids prompt')
-            if len(REVIEW_TARGETS.intersection(values)) > 1:
+            jobs.timeout_for(values, 1200, jobs.max_review_timeout())
+            if len(targets) > 1:
                 raise runner.BridgeError('base, commit, uncommitted and since_snapshot are mutually exclusive')
 
 
@@ -438,6 +478,8 @@ class Server:
         self.initialized = False
         self.ready = False
         self.active = {}
+        self.control_active = set()
+        self.dispatch_active = set()
         self.lock = threading.RLock()
         self.threads = []
         self._pending_handshake = None
@@ -489,6 +531,8 @@ class Server:
         finally:
             with self.lock:
                 self.active.pop(rid, None)
+                self.control_active.discard(rid)
+                self.dispatch_active.discard(rid)
 
     def dispatch(self, m):
         if not isinstance(m, dict) or m.get('jsonrpc') != '2.0' or not isinstance(m.get('method'), str):
@@ -548,6 +592,7 @@ class Server:
         elif method == 'tools/call':
             name, args = params.get('name'), params.get('arguments', {})
             try:
+                limit = max_rpc_inflight()
                 available = [t['name'] for t in _selected_tools(self.mode)]
             except runner.BridgeError as exc:
                 self.error(rid, -32000, 'invalid bridge configuration: ' + str(exc))
@@ -556,15 +601,25 @@ class Server:
                 self.error(rid, -32602, 'tool unavailable in this mode or bridge version (v1.14.0)')
                 return
             with self.lock:
-                if len(self.active) >= 2 or rid in self.active:
+                control = name.endswith(('_status', '_cancel')) or name == 'candidate_inspect'
+                pool = self.control_active if control else self.dispatch_active
+                if len(pool) >= limit or rid in self.active:
                     self.error(rid, -32000, 'bridge busy or duplicate request id')
                     return
                 event = threading.Event()
                 self.active[rid] = event
+                pool.add(rid)
             self.threads = [t for t in self.threads if t.is_alive()]
             thread = threading.Thread(target=self.call, args=(rid, name, args, event))
             self.threads.append(thread)
-            thread.start()
+            try:
+                thread.start()
+            except RuntimeError:
+                with self.lock:
+                    self.active.pop(rid, None)
+                    pool.discard(rid)
+                self.threads.remove(thread)
+                self.error(rid, -32000, 'unable to start bridge request')
         else:
             self.error(rid, -32601, 'method not found')
 

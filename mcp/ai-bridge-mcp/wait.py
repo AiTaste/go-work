@@ -23,6 +23,14 @@ except ModuleNotFoundError as exc:
 
     class _ReceiptJobs:
         """Read-only subset for installations with a POSIX-only supervisor."""
+        @staticmethod
+        def max_task_timeout():
+            return runner._operator_count('AI_BRIDGE_MAX_TIMEOUT_SEC', 60, 86400) or 7200
+
+        @staticmethod
+        def min_timeout_sec():
+            return runner._operator_count('AI_BRIDGE_MIN_TIMEOUT_SEC', 1, 300)
+
         JOB_ID = re.compile(r'[a-f0-9]{32}\Z')
         TERMINAL = {'done', 'failed', 'timed_out', 'cancelled'}
         ACTIVE_OR_UNSETTLED = {'running', 'unsettled'}
@@ -92,8 +100,15 @@ def parse_args(argv=None):
     parser = ArgumentParser(prog='ai-bridge-wait', description=__doc__)
     parser.add_argument('--job-id', action='append', nargs='+', required=True)
     parser.add_argument('--mode', choices=('any', 'all'), default='any')
-    parser.add_argument('--timeout-sec', default=3600.0,
-                        type=lambda value: _number(value, 0, 7200, True))
+    try:
+        maximum = jobs.max_task_timeout()
+        minimum = jobs.min_timeout_sec()
+    except runner.BridgeError:
+        raise WaitError('invalid timeout configuration') from None
+    if minimum and minimum > maximum:
+        raise WaitError('invalid timeout configuration')
+    parser.add_argument('--timeout-sec', default=min(3600.0, maximum),
+                        type=lambda value: _number(value, minimum or 0, maximum, minimum is None))
     parser.add_argument('--poll-interval', default=0.25,
                         type=lambda value: _number(value, 0.05, 0.5))
     args = parser.parse_args(argv)

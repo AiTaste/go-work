@@ -50,6 +50,7 @@ class _Fixture(unittest.TestCase):
             patch = mock.patch.object(module, 'STATE', self.root / 'state')
             patch.start()
             self.addCleanup(patch.stop)
+        os.environ['AI_BRIDGE_CODEX_BIN'] = sys.executable
         self.jid = 'a' * 32
 
     def repo(self, name='repo'):
@@ -144,6 +145,30 @@ class WorkspaceStatusTests(_Fixture):
         self.assertEqual(self.status(repo)['state'], 'busy')
         lit_owned = server.execute('workspace_status', dict(repo_path=str(repo), lock_owner_token='tok-lit'))
         self.assertEqual((lit_owned['state'], lit_owned['landing_lock_owned']), ('idle', True))
+
+    def test_disjoint_terminal_results_do_not_mask_ambiguous_jobs(self):
+        repo, _, path, _ = self.external_candidate()
+        other, _ = self.repo('other')
+        with self.subTest(receipt='disjoint read'):
+            jobs.atomic(jobs.job_path(self.jid), dict(job_id=self.jid, mode='ask', cwd=str(other),
+                                                     status='done', launch_pending=True))
+            self.assertEqual(jobs.active_host_job_for_repo(repo), (None, None))
+        with self.subTest(receipt='conflicting common directory'):
+            self.receipt(status='done', launch_pending=True, repo_path=str(repo), git_common_dir=str(other / '.git'))
+            with self.assertRaisesRegex(runner.BridgeError, 'corrupt or contradictory job receipt'):
+                jobs.active_host_job_for_repo(repo)
+        self.receipt(status='done', repo_path=str(other), worktree_path=str(other))
+        for corrupt in (False, True):
+            if corrupt:
+                jobs.job_path(self.jid).with_suffix('.result.json').write_text('{')
+            with self.unchanged_state():
+                self.assertEqual(self.status(repo)['reasons'], ['owned_worktree'])
+                self.assertTrue(jobs.inspect_candidate(dict(repo_path=str(repo), worktree_path=path))['ok'])
+            self.assertIsNone(jobs.active_job_for_worktree(path))
+        jobs.atomic(jobs.job_path(self.jid), dict(jobs.load(self.jid), launch_pending=True))
+        self.assertEqual(self.status(repo)['state'], 'unknown')
+        with self.assertRaises(runner.BridgeError):
+            jobs.active_job_for_worktree(path)
 
     def test_corrupt_receipts_override_busy_including_symlink_fifo_and_oversize(self):
         repo, _ = self.repo()
@@ -336,7 +361,38 @@ class StageVerifyTests(_Fixture):
                 mock.patch.object(jobs, 'worker_state', return_value='alive'), \
                 mock.patch.object(jobs, 'cli_group_state', return_value='dead'), \
                 mock.patch.object(runner, 'run_engine', return_value=dict(ok=True, answer='landed')) as engine:
-            land = jobs.start_land('codex', approve(), '')
+            request = approve()
+            ap = jobs._approval_path(request['candidate_worktrees'][0])
+            tracked = repo / 'tracked.txt'
+            original = tracked.read_bytes()
+            tracked.write_bytes(b'dirty')
+            with self.assertRaisesRegex(runner.BridgeError, 'tracked changes'):
+                jobs.start_land('codex', request, '')
+            self.assertEqual(worktree.read_state_json(ap)['state'], 'available')
+            tracked.write_bytes(original)
+            with mock.patch.dict(os.environ, AI_BRIDGE_REQUIRED_PROCESS='fixture'), \
+                    mock.patch.object(pc, 'process_name_running', return_value=False):
+                with self.assertRaisesRegex(runner.BridgeError, 'required background process'):
+                    jobs.start_land('codex', request, '')
+                self.assertEqual(worktree.read_state_json(ap)['state'], 'available')
+            for reason in ('cancel', 'crash', 'missing process'):
+                jid = jobs.start_land('codex', request, '')['job_id']
+                self.assertEqual(worktree.read_state_json(ap)['reserved_by'], jid)
+                if reason == 'cancel':
+                    jobs.update(jid, cancel_requested=True)
+                    jobs.land_worker(jid, payloads[jid], threading.Event())
+                elif reason == 'missing process':
+                    with mock.patch.dict(os.environ, AI_BRIDGE_REQUIRED_PROCESS='fixture'), \
+                            mock.patch.object(pc, 'process_name_running', return_value=False):
+                        jobs.land_worker(jid, payloads[jid], threading.Event())
+                    self.assertIn('required background process', jobs.view(jobs.load(jid))['error'])
+                else:
+                    with mock.patch.object(jobs, 'worker_state', return_value='dead'), \
+                            mock.patch.object(jobs, 'worker_group_state', return_value='dead'):
+                        jobs.reconcile(jid)
+                self.assertEqual(worktree.read_state_json(ap)['state'], 'available')
+                engine.assert_not_called()
+            land = jobs.start_land('codex', request, '')
             jid = land['job_id']
             backfill = jobs.start('codex', dict(repo_path=str(repo), prompt='W3', base_ref=land['base_sha']), '')
             self.assertIn(repo, Path(backfill['worktree_path']).parents)
@@ -355,7 +411,14 @@ class StageVerifyTests(_Fixture):
                                 jobs.start('codex', dict(repo_path=str(repo), prompt='resume-during-verify',
                                                          resume_worktree=b['worktree_path'], expected_digest=b_dig), '')
             jobs.update(jid, mode='land', status='running')
-            jobs.land_worker(jid, payloads[jid], threading.Event())
+            def blocked(*args, **kwargs):
+                self.assertEqual(worktree.read_state_json(ap)['consumed_by'], jid)
+                kwargs['on_spawn'](12345)
+                return dict(ok=True, answer='landing_status: blocked')
+            engine.side_effect = blocked
+            with mock.patch.object(jobs, 'identity', return_value='fixture'):
+                jobs.land_worker(jid, payloads[jid], threading.Event())
+            self.assertEqual(worktree.read_state_json(ap)['state'], 'consumed')
             engine.assert_called_once()
             self.assertEqual(jobs.load(jid)['status'], 'done')
 
@@ -436,6 +499,77 @@ class StageVerifyTests(_Fixture):
             engine.assert_called_once()
             self.assertEqual(jobs.load(jid)['status'], 'failed')
             self.assertIn('target repository HEAD changed', jobs.view(jobs.load(jid))['error'])
+            self.assertEqual(worktree.read_state_json(ap)['state'], 'available')
+            jid = jobs.start_land('codex', request, '')['job_id']
+            jobs.update(jid, launch_pending=True)
+            with mock.patch.object(jobs, 'worker_state', return_value='dead'), \
+                    mock.patch.object(jobs, 'worker_group_state', return_value='dead'):
+                jobs.reconcile(jid)
+            self.assertNotEqual(worktree.read_state_json(ap)['state'], 'available')
+
+    def test_resume_drains_stale_landing_reservation(self):
+        repo, _ = self.repo()
+        request = self.landing_fixture(repo)()
+        path, digest = request['candidate_worktrees'][0], request['expected_digests'][0]
+        with mock.patch.object(jobs, '_launch_worker') as launch:
+            jid = jobs.start_land('codex', request, '')['job_id']
+            data = launch.call_args.args[1]
+            jobs.atomic(jobs.job_path(jid), dict(data, status='failed', approval_release_pending=True))
+            # A retained snapshot changes the generation without changing either digest.
+            worktree.prepare_resume(str(repo), path, digest)
+            args = dict(repo_path=str(repo), prompt='resume', resume_worktree=path, expected_digest=digest)
+            self.assertEqual(jobs.start('codex', args, '')['resume_count'], 2)
+            self.assertFalse(jobs.load(jid).get('approval_release_pending'))
+            self.assertEqual(worktree.read_state_json(jobs._approval_path(path))['state'], 'invalidated')
+
+    def test_host_receipt_and_tracked_limits(self):
+        values = dict(landing_status='landed', acceptance_verdict='pass', block_cause='n/a',
+                      remote_side_effects='none', run_kind='verify', new_base_sha='unchanged',
+                      merged_tracks='none', candidates_restored='n/a', checks='ok', blockers_or_anomalies='none')
+        block = '\n\n\n'.join(k + ': ' + v for k, v in values.items())
+        def parse(**changes):
+            return jobs.parse_host_receipt('\n'.join(k + ': ' + v for k, v in dict(values, **changes).items()))
+
+        for changes, invalid in (
+                (dict(run_kind='landing', landing_status='blocked', remote_side_effects='push'),
+                 ['block_cause', 'remote_side_effects']),
+                (dict(landing_status='rolled_back'), ['acceptance_verdict', 'landing_status']),
+                (dict(run_kind='landing', landing_status='remote_failed'), ['acceptance_verdict']),
+                (dict(remote_side_effects='push'), ['remote_side_effects'])):
+            parsed = parse(**changes)
+            self.assertFalse(parsed['receipt_valid'])
+            self.assertEqual(parsed['receipt_invalid_fields'], invalid)
+        self.assertTrue(parse(landing_status='blocked', block_cause='env', remote_side_effects=' NONE ')['receipt_valid'])
+        self.assertTrue(parse(run_kind='landing', acceptance_verdict='fail')['receipt_valid'])
+        raw = 'run_kind: landing\n' + 'x' * 50000 + '\n```text\n' + block + '\n```\nClosing note.'
+        row = self.run_verify(runner_result=dict(ok=True, answer=raw))
+        self.assertTrue(row['summary_truncated'] and row['receipt_valid'])
+        self.assertFalse(row.get('receipt_truncated'))
+        self.assertEqual(set(row['receipt']), set(server.RECEIPT_FIELDS))
+        self.assertEqual(row['receipt']['key_metrics'], 'n/a')
+        long_block = block.replace('checks: ok', 'checks: ' + 'x' * 9000)
+        compact = jobs.compact_result(dict(summary=long_block, receipt_valid=True))
+        self.assertTrue(compact['receipt_valid'] and compact['summary_truncated'])
+        self.assertEqual(len(compact['receipt']['checks']), 9000)
+        self.assertFalse(jobs.parse_host_receipt(long_block + 'x' * 9000)['receipt_valid'])
+        for text, key in ((block.replace('pass', 'nonsense'), 'acceptance_verdict'),
+                          (block.replace('verify', 'landing'), 'run_kind'),
+                          (block + '\nlanding_status: blocked', 'landing_status')):
+            parsed = jobs.parse_host_receipt(text, expected_run_kind='verify')
+            self.assertFalse(parsed['receipt_valid'])
+            self.assertIn(key, parsed['receipt_invalid_fields'])
+        with mock.patch.object(jobs, 'MAX_RESULT_BYTES', 1500):
+            compact = jobs.compact_result(dict(summary=raw, receipt_valid=True, diff_stat='d' * 5000))
+            self.assertTrue(compact['receipt_valid'])
+            self.assertEqual(compact['receipt'], row['receipt'])
+        repo = self.root / 'repo'
+        with mock.patch.dict(os.environ, AI_BRIDGE_MAX_SUBMODULE_DEPTH='5', AI_BRIDGE_MAX_DIGEST_BYTES='1048576'):
+            jobs._tracked_tree_snapshot(repo, depth=5)
+            with self.assertRaisesRegex(runner.BridgeError, 'AI_BRIDGE_MAX_SUBMODULE_DEPTH'):
+                jobs._tracked_tree_snapshot(repo, depth=6)
+            (repo / 'tracked.txt').write_bytes(b'x' * 1048576)
+            with self.assertRaisesRegex(runner.BridgeError, 'need at least .*AI_BRIDGE_MAX_DIGEST_BYTES'):
+                jobs.tracked_tree_snapshot(repo)
 
     def test_verify_working_tree_mutation_fails_closed(self):
         row = self.run_verify(lambda repo, git: (repo / 'tracked.txt').write_text('changed'))

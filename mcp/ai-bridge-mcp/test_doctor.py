@@ -109,6 +109,28 @@ class DoctorTests(unittest.TestCase):
         self.cli('--apply', 'a' * 64, '--user-authorized', code=1)
         self.assertEqual(before, {p: (p.stat().st_mtime_ns, p.stat().st_mode) for p in self.state.rglob('*')})
 
+    def test_repo_scoped_quarantine_and_recovery(self):
+        self.pair()
+        first = str(self.repo)
+        self.repo = self.base / 'other'
+        self.repo.mkdir()
+        self.git('init', '-q')
+        self.pair(OTHER)
+        before = self.snapshot()
+        args = ('--repo', first)
+        preview = self.cli(*args)
+        self.assertEqual(preview['job_ids'], [JID])
+        token = preview['token']
+        self.cli('--repo', str(self.repo), '--apply', token, '--user-authorized', code=1)
+        self.cli(*args, '--apply', token, '--user-authorized')
+        self.assertEqual(jobs.load_recent_ids(), [OTHER])
+        self.assertFalse(jobs.job_path(JID).exists())
+        self.cli('--repo', str(self.repo), '--recover', token, '--user-authorized', code=1)
+        self.cli(*args, '--recover', token, '--user-authorized')
+        self.assertEqual(self.snapshot(), before)
+        jobs.atomic(jobs.job_path(OTHER), dict(jobs.load(OTHER), status='unsettled'))
+        self.assertEqual(self.cli(*args, code=1)['error'], 'drain_jobs')
+
     def test_orphan_index_and_active_job_prevent_apply(self):
         self.pair()
         token = self.cli()['token']

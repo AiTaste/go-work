@@ -86,12 +86,33 @@ class ReadJobs(unittest.TestCase):
             self.ask()
         worktree.end_run(path)
         jobs.update(jid, status='done')
+        jobs.atomic(jobs.job_path(jid).with_suffix('.result.json'), dict(ok=True, terminal_status='done'))
         for mode in ('land', 'verify'):
             host = 'c' * 32
             self.capture(host, dict(job_id=host, mode=mode, repo_path=repo, worktree_path=repo,
                                     status='running', recent_events=[]), {}, 'codex')
             with self.subTest(mode=mode), self.assertRaisesRegex(runner.BridgeError, host):
                 self.ask()
+
+    def test_worker_environment_and_repository_index(self):
+        limits = dict(AI_BRIDGE_MAX_DIGEST_BYTES='1048576', AI_BRIDGE_MAX_ANSWER_BYTES='524288',
+                      AI_BRIDGE_MAX_DIAG_BYTES='1048576', AI_BRIDGE_MAX_ALLOWED_PATHS='128',
+                      AI_BRIDGE_REWORK_CAP='5', AI_BRIDGE_MAX_RPC_INFLIGHT='24',
+                      AI_BRIDGE_MAX_ASK_TIMEOUT_SEC='180')
+        os.environ.update(limits, AI_BRIDGE_RESOURCE_PROFILE='balanced')
+        self.launch.side_effect = self.real_launch
+        with mock.patch.object(jobs, 'running_count', return_value=3), \
+                mock.patch.object(jobs, 'identity', return_value='fixture'), \
+                mock.patch.object(os, 'cpu_count', return_value=16), \
+                mock.patch.object(subprocess, 'Popen', return_value=mock.Mock(pid=12345)) as popen:
+            jid = self.ask()['job_id']
+        env = popen.call_args.kwargs['env']
+        self.assertEqual({k: env[k] for k in limits}, limits)
+        self.assertEqual(env['AI_BRIDGE_BUILD_JOBS'], '4')
+        data = jobs.load(jid)
+        self.assertEqual(data['timeout_sec'], 180)
+        index = jobs.directory() / 'by-repo' / (data['repo_hash'] + '.json')
+        self.assertEqual(worktree.read_state_json(index), [jid])
 
     def test_non_git_lifecycle_private_progress_and_public_identity(self):
         start = self.ask(reasoning_effort='medium')

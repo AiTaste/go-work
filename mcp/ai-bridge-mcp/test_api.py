@@ -75,7 +75,7 @@ class ApiTests(unittest.TestCase):
 
 
     def test_read_rejects_cross_kind_fields_by_presence_and_conflicting_targets(self):
-        targets = dict(uncommitted=False, base='HEAD', commit='1234567', since_snapshot='refs/ai-bridge-snap/x/1')
+        targets = dict(uncommitted=True, base='HEAD', commit='1234567', since_snapshot='refs/ai-bridge-snap/x/1')
         ask = dict(kind='ask', prompt='q')
         review = dict(kind='review')
         bad = [{}, dict(prompt='legacy'), dict(kind='task'), dict(kind=None), dict(kind='ask'),
@@ -95,6 +95,51 @@ class ApiTests(unittest.TestCase):
                 with self.assertRaises(runner.BridgeError):
                     server.execute(engine + '_read', args)
         self.assert_no_dispatch()
+        server.execute('codex_read', dict(ask, cwd=self.cwd, uncommitted=False))
+        server.execute('codex_read', dict(review, cwd=self.cwd, base='HEAD', uncommitted=False))
+        self.entry['start_ask'].assert_called_once()
+        self.entry['start_review'].assert_called_once()
+
+    def test_runtime_limits_and_independent_rpc_pools(self):
+        with mock.patch.dict(os.environ, AI_BRIDGE_MAX_RPC_INFLIGHT='１６'):
+            with self.assertRaises(runner.BridgeError):
+                server.max_rpc_inflight()
+        with mock.patch.dict(os.environ, AI_BRIDGE_ALLOW_FULL_ACCESS='1', AI_BRIDGE_MAX_ALLOWED_PATHS='300',
+                             AI_BRIDGE_MAX_TIMEOUT_SEC='8000', AI_BRIDGE_MAX_LAND_CANDIDATES='48',
+                             AI_BRIDGE_MAX_READ_TIMEOUT_SEC='90', AI_BRIDGE_MAX_ASK_TIMEOUT_SEC='120',
+                             AI_BRIDGE_MIN_TIMEOUT_SEC='2'):
+            tools = {s['name']: s['inputSchema']['properties'] for s in server.tools_for('codex')}
+            self.assertEqual(tools['codex_write']['allowed_paths']['maxItems'], 300)
+            self.assertEqual(tools['codex_land_full_access']['expected_digests']['maxItems'], 48)
+            self.assertEqual(tools['codex_read']['timeout_sec']['maximum'], 120)
+            args = dict(repo_path=self.cwd, prompt='x', allowed_paths=['a'] * 300, timeout_sec=8000)
+            server.execute('codex_write', args)
+            for key, value in [('timeout_sec', 1), ('timeout_sec', 8001), ('allowed_paths', ['a'] * 301)]:
+                with self.assertRaises(runner.BridgeError):
+                    server.execute('codex_write', dict(args, **{key: value}))
+            with self.assertRaises(runner.BridgeError):
+                server.execute('codex_read', dict(kind='review', cwd=self.cwd, timeout_sec=100))
+            server.execute('codex_read', dict(kind='ask', cwd=self.cwd, prompt='q', timeout_sec=100))
+
+        bridge, sink = test_bridge.BridgeTests.handshake(self)
+        release = threading.Event()
+        def dispatch(rid, name):
+            bridge.dispatch(dict(jsonrpc='2.0', method='tools/call', id=rid, params=dict(name=name)))
+        with mock.patch.object(server, 'execute', side_effect=lambda *a: release.wait(15) and dict(ok=True)), \
+                mock.patch.object(runner, 'metadata'):
+            try:
+                for rid in range(16):
+                    dispatch(rid, 'codex_write')
+                dispatch(0, 'workspace_status')
+                self.assertIn(b'duplicate request id', sink.getvalue())
+                for rid in range(16, 32):
+                    dispatch(rid, ('codex_status', 'candidate_inspect', 'workspace_status', 'codex_cancel')[rid % 4])
+                self.assertEqual(len(bridge.active), 32)
+            finally:
+                release.set()
+                for thread in bridge.threads:
+                    thread.join()
+        self.assertFalse(bridge.active)
 
     def assert_no_dispatch(self):
         for entry in self.entry.values():
