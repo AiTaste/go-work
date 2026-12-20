@@ -43,7 +43,7 @@ LAND_CONTRACT = ('FULL-ACCESS HOST LANDING (NO SANDBOX, operator opt-in). ' + AC
                  'network URLs or credentials. Close all fixtures and sockets before completion. '
                  'Use native Git to verify the worktree path, branch, base ancestry and HEAD of each candidate '
                  'against the listing before merging. Do not recreate internal bridge digests. The bridge verifies them. '
-                 'Before merging or running heavy tests, run a <3s Step 0 environment pre-check (main tree status and '
+                 'Before merging or running heavy tests, run a fast Step 0 environment pre-check (main tree status and '
                  'git-ignored cache/build cleanliness such as __pycache__, target Python/venv and Git-hook interpreter '
                  'reachability, and any DB/PG gate temp-root permissions, path lengths and binaries); fail fast with '
                  'landing_status: blocked and block_cause: env if any check fails. '

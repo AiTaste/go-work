@@ -942,7 +942,7 @@ $json = ConvertTo-Json -InputObject @($results) -Depth 4 -Compress
 
 
     def _assert_landing_precheck(self, host, handoff, contract):
-        gate = '<3s Step 0 Fail-Fast Environment Pre-Check'
+        gate = 'Step 0 Fail-Fast Environment Pre-Check'
         discipline = _section(host, 1)
         item = discipline.partition('\n5. ')[2].partition('**Probe before gate')[0]
         self.assertTrue(_flow(item).startswith('Mandatory ' + gate))
@@ -971,7 +971,7 @@ $json = ConvertTo-Json -InputObject @($results) -Depth 4 -Compress
         self.assertTrue(merge)
         self.assertEqual(contract.count('Step 0 environment pre-check'), 1)
         self.assertTrue(before.endswith(
-            'Before merging or running heavy tests, run a <3s Step 0 environment pre-check (main tree status and '
+            'Before merging or running heavy tests, run a fast Step 0 environment pre-check (main tree status and '
             'git-ignored cache/build cleanliness such as __pycache__, target Python/venv and Git-hook interpreter '
             'reachability, and any DB/PG gate temp-root permissions, path lengths and binaries); fail fast with '
             'landing_status: blocked and block_cause: env if any check fails. '))
@@ -981,7 +981,7 @@ $json = ConvertTo-Json -InputObject @($results) -Depth 4 -Compress
         self._assert_landing_precheck(**docs)
         self.assertNotIn('Step 0', self.server['VERIFY_CONTRACT'])
         self._assert_rejected_edits(self._assert_landing_precheck, docs, [
-            ('host', 'Mandatory <3s Step 0', 'Optional Step 0'),
+            ('host', 'Mandatory Step 0', 'Optional Step 0'),
             ('host', 'pre-existing git-ignored caches', 'new tracked files'),
             ('host', 'only authorized stale outputs', 'all ignored files'),
             ('host', 'and active Git-hook interpreter', ''),
@@ -993,7 +993,7 @@ $json = ConvertTo-Json -InputObject @($results) -Depth 4 -Compress
             ('host', 'Open every landing dispatch', 'Optionally open a landing dispatch'),
             ('handoff', 'Open every Host landing checklist', 'End every Host landing checklist'),
             ('handoff', 'under lock before candidate merges', 'under lock after candidate merges'),
-            ('contract', '<3s Step 0', 'optional Step 0'),
+            ('contract', 'fast Step 0', 'optional Step 0'),
             ('contract', 'git-ignored cache/build cleanliness', 'tracked changes'),
             ('contract', 'block_cause: env if any check fails', 'retry on failure'),
             ('contract', 'Merge exactly the reviewed', 'Run heavy tests. Merge exactly the reviewed'),

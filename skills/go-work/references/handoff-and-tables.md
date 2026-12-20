@@ -164,7 +164,7 @@ Above the copyable prompt, give a **one-line note in the user's language** expla
 
 Inside the prompt, start with a mutex warning to avoid parallel cleanup or reset in the Leader window. Point to named handoff sections for the checklist. Apply [host-local.md](./host-local.md) §§3–4, including the ban on manual bridge digest reconstruction and empty `HOME` workarounds. Require the 16-field receipt. Keep chat short. Include the following in the handoff.
 
-- Open every Host landing checklist with the mandatory <3s Step 0 Fail-Fast Environment Pre-Check per [host-local.md](./host-local.md) §§1–2. Run it under lock before candidate merges or heavy verification. Abort on failure with the environment blocker receipt in HL §1.5.
+- Open every Host landing checklist with the mandatory Step 0 Fail-Fast Environment Pre-Check per [host-local.md](./host-local.md) §§1–2. Run it under lock before candidate merges or heavy verification. Abort on failure with the environment blocker receipt in HL §1.5.
 - Applicable [host-local.md](./host-local.md) §1 rules verbatim, including merged bridge cleanup. For Tier-R only add [host-remote.md](./host-remote.md) safeguards.
 - Workspace paths, branches, disjoint directories, reviewed digests, re-approval per [host-local.md](./host-local.md) §3, ignored outputs and target-branch drift commits.
 - Separate pre-merge checks per track from mandatory post-merge joint verification. Specify native commands including former `[sandbox-boundary]` suites, applicable [host-local.md](./host-local.md) §2 gates, manifest updates and review of all integration edits.

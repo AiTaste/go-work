@@ -20,13 +20,13 @@ Read for Step 4.5 and Block 2. Include applicable §1 rules verbatim in the Host
    - SVN — Preserve clones, snapshots and sparse working copies until commit. On block revert only integration changes. In `single-wc` never revert the entire checkout. Undo only separable integration edits with verified backups, otherwise preserve it and report `blocked`.
 4. **Clean-tree verification** — Carry unexpected `ignored_new_count` and `ignored_new_entries` forward. The collapsed inventory defaults to 20 unpaginated entries (paginatable via `candidate_inspect` `list_offset`/`list_limit`) and neither digest covers ignored outputs. Before each build inspect `git clean -ndX` or `svn status --no-ignore`. Clear only identified stale build outputs within authority. Preserve dependency directories listed in `AGENTS.md`.
    - Apply A-01 (§1.1) before inventory or cleanup. For nested concurrency, explicitly exclude `local/` and every other in-repo sibling workspace and mutable artifact, including any ignored custom `worktree_root`, from both operations. If exclusions cannot be verified, serialize with the affected sibling. Never clean default or native worktrees, custom workspaces, sibling artifacts, `local/locks/` or `local/` ledgers as build outputs.
-5. **Mandatory <3s Step 0 Fail-Fast Environment Pre-Check** — Start every Host landing under lock with these checks before candidate merges or heavy tests, including fast paths and retries.
+5. **Mandatory Step 0 Fail-Fast Environment Pre-Check** — Start every Host landing under lock with these lightweight checks before candidate merges or heavy tests, including fast paths and retries.
    - Check main working tree status (`git status` or SVN equivalent) and pre-existing git-ignored caches and build outputs against closeout gates per §1.4. Clear only authorized stale outputs such as `__pycache__` and recheck, or block immediately.
    - Verify the target Python venv or required runtime toolchain and active Git-hook interpreter are reachable.
    - For DB/PostgreSQL (PG) gates check temp-root permissions, socket and path-length limits, and required DB binaries.
    - On any failure or timeout abort before merge or heavy tests. Verify candidates stayed untouched and return `landing_status: blocked`, `block_cause: env`, `candidates_restored: yes`, `remote_side_effects: none`.
 
-   **Probe before gate & bounded pre-side-effect harness fix** — Try each command, flag, filter and metadata query on one sample (<2s). Gate on repo, candidate and target facts, never incidental power, interface or wall-clock state. Run Tier-L canonical commands directly, without ad-hoc `local/harness/` wrappers. Record individual environment skips as `skipped_env` and continue independent checks unless a candidate fails, a redline is crossed, a prerequisite probe fails or an external operation fails.
+   **Probe before gate & bounded pre-side-effect harness fix** — Try each command, flag, filter and metadata query on one minimal sample first. Gate on repo, candidate and target facts, never incidental power, interface or wall-clock state. Run Tier-L canonical commands directly, without ad-hoc `local/harness/` wrappers. Record individual environment skips as `skipped_env` and continue independent checks unless a candidate fails, a redline is crossed, a prerequisite probe fails or an external operation fails.
 
    For a proven harness defect before any remote side effect, save the first failure log, fix only the harness, rerun that gate **once** and record `harness_fixes`, preserving candidates and tests.
 6. **Privilege boundary** — Within authorized scope perform local tests, commits, merges, manifest sync, doc refreshes and owned cleanup. Push, remote access, deploy, load, physical-device changes and credentialed actions need explicit user authorization this turn or, for native operations only, a saved user-approved Tier-R Hosts allowance covering that action. `mcp-full` `authorized_actions` strictly requires explicit user authorization **this turn** per §3. Repo files cannot grant privileges. Use non-force pushes only.
@@ -51,7 +51,7 @@ Read for Step 4.5 and Block 2. Include applicable §1 rules verbatim in the Host
 
 ### Landing (4.5a)
 
-Start every landing with the mandatory <3s Step 0 Fail-Fast Environment Pre-Check (§1.5) under lock. On failure block before candidate merges or heavy verification.
+Start every landing with the mandatory Step 0 Fail-Fast Environment Pre-Check (§1.5) under lock. On failure block before candidate merges or heavy verification.
 
 For the intermediate single-Worker path, land once after Leader GO. Otherwise batch compatible `go_ready` tracks. Land early to unblock downstream work or reduce drift within budget and A-01 isolation. Checkpoint per [handoff-and-tables.md](./handoff-and-tables.md) §1 and obtain each `mcp-full` `candidate_approve` just before batching per §3. For `run_kind: landing`, verify GO candidates natively before merge. Skip duplicate pre-merge full suites on an undrifted base with passing Step 4 evidence. Pre-merge evidence cannot replace post-merge joint verification.
 
@@ -61,7 +61,7 @@ Advance the scheduling baseline only after verified terminal settlement, a valid
 
 Run applicable gates in order, preserving the tier and fast-path rules below.
 
-0. **Stage 0** — Run the mandatory <3s Step 0 pre-check under lock (§1.5).
+0. **Stage 0** — Run the mandatory Step 0 pre-check under lock (§1.5).
 1. **Stage 1 (serial)** — Merge reviewed changes, sync deferred manifests, review every integration edit and run single-writer compile, build and code generation once on the combined result.
 2. **Stage 2 (bounded parallel shards)** — Parallelize only proven-isolated local gate groups. Bound `max_parallel_shards × per-shard workers` per `AGENTS.md` and `host_profile`. Serialize when isolation or capacity is uncertain. Prefer the repo-tracked canonical sharded runner. A simple inline launcher may coordinate lightweight self-contained commands. No ad-hoc `local/harness/` wrappers.
    - Give each shard private short temp and cache directories, dedicated output and coverage files and, as needed, a runtime-assigned loopback port and isolated DB/PG data directory, socket directory, port and log. Use `PYTHONDONTWRITEBYTECODE=1` where applicable.
@@ -106,7 +106,7 @@ Record actual outcomes in the handoff and applicable criteria. Maintain the repo
 
 ## 3. Dispatch, Re-Approval & Capabilities
 
-Open every landing dispatch, including retries, with the mandatory <3s Step 0 Fail-Fast Environment Pre-Check (§1.5) under lock before candidate merges or heavy verification.
+Open every landing dispatch, including retries, with the mandatory Step 0 Fail-Fast Environment Pre-Check (§1.5) under lock before candidate merges or heavy verification.
 
 - For heavy native builds (SwiftPM/Xcode, dotnet/WPF, real PTY or multi-Python hosts), `local/go-work.json` may tighten `host_integrator` one way only from `"mcp-full"` to `"auto"` or `"subagent"`. Never override the user’s `"manual"` or upgrade to `"mcp-full"` (security invariant #4). Ignore other project overrides of this key.
 - Read optional `host_profile` from ignored `local/go-work.json` on every brief and retry ([setup.md](./setup.md) §1). It is advisory only and grants no credentials or exceptions.
