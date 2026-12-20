@@ -11,6 +11,7 @@ import json
 import os
 from pathlib import Path
 import select
+import shutil
 import signal
 import stat
 import subprocess
@@ -117,8 +118,8 @@ class WaitTests(unittest.TestCase):
         return {**essential, 'PATH': str(Path(sys.executable).parent) + os.pathsep + os.defpath,
                 'AI_BRIDGE_STATE_DIR': str(state or self.state.parent), 'LC_ALL': 'C'}
 
-    def child(self, *argv, state=None):
-        return subprocess.run([*([sys.executable] if pc.IS_WINDOWS else []), str(SCRIPT), *argv], cwd=str(self.root),
+    def child(self, *argv, cwd, state=None):
+        return subprocess.run([*([sys.executable] if pc.IS_WINDOWS else []), str(SCRIPT), *argv], cwd=cwd,
                               env=self.child_env(state), capture_output=True,
                               text=True, timeout=5)
 
@@ -144,36 +145,40 @@ class WaitTests(unittest.TestCase):
     @staticmethod
     def inventory(root):
         entries = {}
-        for parent, directories, files in os.walk(root, followlinks=False):
-            directories[:] = [name for name in directories
-                              if name not in ('.git', '.aws', '.agents', '.codex')]
-            for name in directories + files:
-                path = Path(parent) / name
-                info = path.lstat()
-                entries[str(path.relative_to(root))] = (
-                    info.st_mode, info.st_size, info.st_mtime_ns, info.st_ctime_ns)
+        for path in itertools.chain((root,), root.rglob('*')):
+            info = path.lstat()
+            entries[str(path.relative_to(root))] = (
+                info.st_mode, info.st_size, info.st_mtime_ns, info.st_ctime_ns)
         return entries
 
     def test_subprocess_direct_invocation_zero_mutation_and_executable_mode(self):
         self.receipt(status='done', prompt=SECRET)
         worktree = self.root / 'worktree'
         worktree.mkdir()
-        (worktree / 'sentinel').write_text('untouched', encoding='utf-8')
-        before_repo = self.inventory(REPO)
+        git = shutil.which('git')
+        self.assertIsNotNone(git)
+        env = dict(self.child_env(), GIT_CONFIG_NOSYSTEM='1', GIT_CONFIG_GLOBAL=os.devnull,
+                   GIT_ATTR_NOSYSTEM='1', GIT_OPTIONAL_LOCKS='0')
+        subprocess.run([git, 'init', '--quiet', '--template='], cwd=worktree, env=env,
+                       capture_output=True, check=True, timeout=10)
+        (worktree / 'tracked').write_bytes(b'tracked\n')
+        subprocess.run([git, 'add', '--', 'tracked'], cwd=worktree, env=env,
+                       capture_output=True, check=True, timeout=10)
+        (worktree / 'untracked').write_bytes(b'untracked\n')
+        # Includes the disposable index, private state and both directory roots.
         before_fixtures = self.inventory(self.root)
-        result = self.child('--job-id', JID)
+        result = self.child('--job-id', JID, cwd=worktree)
         self.assertEqual(result.returncode, 0, result.stderr)
         self.assertEqual(result.stderr, '')
         self.assertEqual(json.loads(result.stdout)['statuses'], {JID: 'done'})
-        self.assertEqual(self.inventory(REPO), before_repo)
         self.assertEqual(self.inventory(self.root), before_fixtures)
         if not pc.IS_WINDOWS:
             self.assertTrue(os.access(SCRIPT, os.X_OK))
             self.assertEqual(stat.S_IMODE(SCRIPT.stat().st_mode) & stat.S_IXUSR, stat.S_IXUSR)
         if (REPO / '.git').exists() and not pc.IS_WINDOWS:
             staged = subprocess.run(
-                ['git', 'ls-files', '--stage', '--', 'mcp/ai-bridge-mcp/wait.py'],
-                cwd=str(REPO), env=self.child_env(), capture_output=True,
+                [git, 'ls-files', '--stage', '--', 'mcp/ai-bridge-mcp/wait.py'],
+                cwd=str(REPO), env=env, capture_output=True,
                 text=True, timeout=5, check=True)
             entries = staged.stdout.splitlines()
             self.assertEqual(len(entries), 1, staged.stdout)

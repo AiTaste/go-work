@@ -28,6 +28,13 @@ OPERATIONS = ('MERGE_HEAD', 'rebase-merge', 'rebase-apply', 'CHERRY_PICK_HEAD',
               'REVERT_HEAD', 'sequencer', 'BISECT_START', 'index.lock')
 REFS = ('refs/heads/ai-bridge', 'refs/heads/ai-bridge-*', 'refs/heads/ai-bridge-*/**',
         'refs/ai-bridge-snap', 'refs/heads/go-work')
+WORKTREE_DIRS = ('worktrees.native', 'worktrees.noindex')
+CANDIDATE_BRANCHES = ('refs/heads/ai-bridge', 'refs/heads/go-work')
+CANDIDATE_PREFIXES = ('refs/heads/ai-bridge/', 'refs/heads/ai-bridge-', 'refs/heads/go-work/')
+# Match worktree.py's UNSAFE_GIT_EXEC_KEYS by presence, even for empty or false values.
+UNSAFE_GIT_EXEC_KEYS = re.compile(
+    rb'filter\..+\.(smudge|clean|process|required)|diff\..+\.(command|textconv)|merge\..+\.driver',
+    re.I | re.S)
 
 
 class Blocked(Exception):
@@ -56,7 +63,8 @@ def git(root, *args):
     result = subprocess.run(
         [exe, '-C', root, *config, *args],
         env=env, stdin=subprocess.DEVNULL, capture_output=True, timeout=30)
-    if result.returncode or result.stderr:
+    # Git can return success with incomplete output (e.g. a broken ref warning).
+    if result.returncode or any(row and not row.startswith(b'hint:') for row in result.stderr.splitlines()):
         raise Blocked(f'git {args[0]} failed or warned')
     return result.stdout
 
@@ -78,19 +86,66 @@ def inspect_path(path, kind=stat.S_ISDIR):
     return info
 
 
-def _worktree_records(root):
+def _worktree_records(root, hash_length):
     version = re.match(r'git version (\d+)\.(\d+)\b', line(root, 'version'))
     if not version:
         raise Blocked('unknown Git version')
     args = ('worktree', 'list', '--porcelain')
-    if tuple(map(int, version.groups())) >= (2, 36):
-        return git(root, *args, '-z').decode('utf-8').split('\0')
-    # Older Git emits LF-delimited fields. checkout requires the entire
-    # single-record layout, including both trailing delimiters.
+    nul = tuple(map(int, version.groups())) >= (2, 36)
+    if nul:
+        args += ('-z',)
     text = git(root, *args).decode('utf-8')
-    if '\r' in text or '\0' in text:
+    sep = '\0' if nul else '\n'
+    if not text.endswith(sep * 2) or (not nul and ('\r' in text or '\0' in text)):
         raise Blocked('ambiguous git worktree output')
-    return text.split('\n')
+    for block in text[:-2].split(sep * 2):
+        fields = block.split(sep)
+        # Only a main record can be bare, and we require a non-bare main.
+        if len(fields) < 3 or not fields[0].startswith('worktree '):
+            raise Blocked('incomplete or bare worktree record')
+        path = Path(fields[0][len('worktree '):])
+        if not path.is_absolute() or '..' in path.parts:
+            raise Blocked('invalid worktree path')
+        if not re.fullmatch(r'HEAD [0-9a-f]{%d}' % hash_length, fields[1]):
+            raise Blocked('invalid worktree HEAD')
+        if fields[2] == 'detached':
+            branch = None
+        elif fields[2].startswith('branch refs/heads/'):
+            branch = fields[2][len('branch '):]
+        else:
+            raise Blocked('invalid worktree branch')
+        attrs = fields[3:]
+        for key in ('locked', 'prunable'):
+            if attrs and re.fullmatch(key + r'( .+)?', attrs[0], re.S):
+                attrs.pop(0)
+        if attrs:
+            raise Blocked('invalid worktree attributes')
+        yield path, fields[1][len('HEAD '):], branch, len(fields) > 3
+
+
+def _check_worktrees(root, head, ref):
+    records = _worktree_records(root, len(head))
+    main, sha, branch, flagged = next(records)
+    if main.resolve(strict=True) != root or sha != head or branch != ref or flagged:
+        raise Blocked('require registered main checkout with matching branch and HEAD')
+    seen = {os.path.normcase(root)}
+    candidate_dirs = [Path(os.path.normcase(root / 'local' / name)) for name in WORKTREE_DIRS]
+    for path, _, branch, _ in records:
+        resolved = path.resolve()
+        key = os.path.normcase(resolved)
+        if key in seen:
+            raise Blocked('duplicate worktree path')
+        seen.add(key)
+        for location in (path, resolved):
+            normalized = Path(os.path.normcase(location))
+            if location.name.lower().startswith('ai-bridge-') or any(
+                    normalized.is_relative_to(directory) for directory in candidate_dirs):
+                raise Blocked('candidate sibling worktree')
+        if branch:
+            if branch == ref or branch in CANDIDATE_BRANCHES or branch.startswith(CANDIDATE_PREFIXES):
+                raise Blocked('candidate or target branch in sibling worktree')
+            if git(root, 'check-ref-format', branch):
+                raise Blocked('unexpected check-ref-format output')
 
 
 def checkout(repo):
@@ -99,17 +154,22 @@ def checkout(repo):
     root = Path(line(repo, 'rev-parse', '--show-toplevel')).resolve(strict=True)
     ref = line(root, 'symbolic-ref', '--quiet', 'HEAD')
     head = line(root, 'rev-parse', '--verify', 'HEAD')
-    records = _worktree_records(root)
-    if (not ref.startswith('refs/heads/') or not re.fullmatch('[0-9a-f]{40}|[0-9a-f]{64}', head)
-            or not records[0].startswith('worktree ')
-            or records[1:] != ['HEAD ' + head, 'branch ' + ref, '', '']
-            or Path(records[0][9:]).resolve(strict=True) != root):
-        raise Blocked('require a single registered main checkout with matching branch and HEAD')
+    if not ref.startswith('refs/heads/') or not re.fullmatch('[0-9a-f]{40}|[0-9a-f]{64}', head):
+        raise Blocked('invalid target branch or HEAD')
     branch = ref[len('refs/heads/'):]
-    if root.name.startswith('ai-bridge-') or not branch:
+    if root.name.lower().startswith('ai-bridge-') or not branch:
         raise Blocked('invalid target checkout')
+    _check_worktrees(root, head, ref)
     slug = hashlib.sha256(branch.encode('utf-8')).hexdigest()
     return root, branch, head, root / 'local' / 'locks' / f'landing-{slug}.lock'
+
+
+def _check_git_drivers(root):
+    keys = git(root, 'config', '--includes', '--name-only', '--list', '-z').split(b'\0')
+    if keys.pop() or not keys or not all(keys):
+        raise Blocked('incomplete Git config output')
+    if any(UNSAFE_GIT_EXEC_KEYS.fullmatch(key) for key in keys):
+        raise Blocked('unsupported Git driver configuration')
 
 
 def preflight(repo, target, owned=None):
@@ -137,10 +197,11 @@ def preflight(repo, target, owned=None):
         raise Blocked('hidden, unmerged or unsupported index entries')
     if git(root, 'ls-files', '-z', '--', 'local/'):
         raise Blocked('tracked local/ files')
-    git(root, 'check-ignore', '-q', 'local/')
+    if git(root, 'check-ignore', '-q', 'local/'):
+        raise Blocked('unexpected check-ignore output')
     local = root / 'local'
     if inspect_path(local):
-        for name in ('worktrees.native', 'worktrees.noindex'):
+        for name in WORKTREE_DIRS:
             directory = local / name
             if inspect_path(directory) and any(directory.iterdir()):
                 raise Blocked(f'{name} residue')
@@ -149,9 +210,7 @@ def preflight(repo, target, owned=None):
                 if entry.name.startswith('landing-') and entry != owned:
                     raise Blocked('landing lock present')
 
-    keys = git(root, 'config', '--includes', '--name-only', '--list', '-z')
-    if any(key.startswith(b'filter.') for key in keys.split(b'\0')):
-        raise Blocked('unsupported Git filters')
+    _check_git_drivers(root)
     if git(root, 'status', '--porcelain=v2', '-z', '--untracked-files=all', '--ignore-submodules=none'):
         raise Blocked('dirty index, working tree or untracked files')
     return root, branch, head, lock, hashlib.sha256(index).digest()
