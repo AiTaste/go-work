@@ -1379,6 +1379,11 @@ def start(engine, arguments, contract):
     with dispatch_locked(), contextlib.ExitStack() as leases:
         if running_count() >= max_concurrent_jobs():
             raise runner.BridgeError('max concurrent jobs reached; wait or cancel active jobs first')
+        repo = worktree.repository(arguments['repo_path'])
+        host_id, host_data = active_host_job_for_repo(repo, modes=('land', 'verify'))
+        if host_id is not None and host_data.get('mode') == 'verify':
+            raise runner.BridgeError('active verify job ' + host_id +
+                                     ' is running or unsettled; settle it before dispatching writes')
         if 'resume_worktree' in arguments:
             path = arguments['resume_worktree']
             if active_job_for_worktree(path):
@@ -1389,7 +1394,7 @@ def start(engine, arguments, contract):
             drain_worktree_resume_rollbacks(path)
             if preview:
                 # A resume without explicit paths inherits the original candidate scope.
-                prior = worktree.owned_manifest(worktree.repository(arguments['repo_path']), path, create=False)
+                prior = worktree.owned_manifest(repo, path, create=False)
                 prompt = _write_prompt(contract, arguments['prompt'], prior['worktree_path'],
                                        allowed or prior.get('allowed_paths'))
                 runner.preflight_engine(engine, prompt, write=True)
@@ -1398,8 +1403,6 @@ def start(engine, arguments, contract):
                                              allow_extra_rework=arguments.get('allow_extra_rework', False),
                                              extra_rework_reason=arguments.get('extra_rework_reason'))
         else:
-            repo = worktree.repository(arguments['repo_path'])
-            host_id, host_data = active_host_job_for_repo(repo, modes=('land',))
             if host_id is not None:
                 if host_data.get('status') != 'running':
                     raise runner.BridgeError('active landing job ' + host_id +
