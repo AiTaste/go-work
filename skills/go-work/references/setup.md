@@ -17,27 +17,24 @@ Persist per-machine defaults once; optional per-project overrides live in VCS-ig
   "default_call_cap": 15,
   "mcp_bridge": "none",
   "svn_isolation": "auto",
-  "host_integrator": "auto",
-  "max_landing_cycles": "auto",
-  "max_premerge_retries": 2
+  "host_integrator": "auto"
 }
 ```
 
 Optional machine-local `host_profile` in VCS-ignored `local/go-work.json` may record `git_version`, `canonical_test_cmd`, `offline_test_flags`, non-secret `env_var_names`, `python_bin`, `git_bin`, `tool_paths` and `sandbox_unavailable` (e.g. `["playwright", "swiftpm-cache"]`). Alongside `python_bin`, use `cache_and_temp_root` for a writable scratch directory and `readonly_dep_dirs` and `python_envs` for lists of read-only paths.
-Optional `host_profile.verify_max_parallel` can lower the Stage 2 parallelism limit per [host-local.md](./host-local.md) §2. Step 3 briefs and Step 4.5 dispatches read the profile directly, including retries. It is advisory only and NEVER relaxes user-level security invariants or grants credentials. It never mutates `minimal_env`.
+Optional `host_profile.verify_max_parallel` can lower the shard parallelism limit per [host-local.md](./host-local.md) §2. Step 3 briefs and Step 4.5 dispatches read the profile directly, including retries. It is advisory only and NEVER relaxes user-level security invariants or grants credentials. It never mutates `minimal_env`.
 
 For heavy native builds (SwiftPM/Xcode, dotnet/WPF, real PTY or multi-Python hosts), `local/go-work.json` may tighten `host_integrator` one way only from `"mcp-full"` to `"auto"` or `"subagent"`. Never override the user’s `"manual"` or upgrade to `"mcp-full"` (security invariant #4). Ignore other project overrides of this key.
 
 ### Numeric Bounds & Validation
 
-All four numeric keys (`worker_timeout_sec`, `default_call_cap`, `max_landing_cycles`, `max_premerge_retries`) MUST be JSON integers: reject booleans (`true`/`false`) and floats (e.g., `60.5`); only `max_landing_cycles` also allows `"auto"`. Validate after merging project overrides. Missing keys use defaults; invalid types or out-of-range values fall back to the default with a warning naming the key and fallback (never silently clamp):
+Validate numeric settings after merging config. Use JSON integers for numbers, excluding booleans and fractions. Legacy `"auto"` is accepted only for the cycle setting in this table. Warn on invalid defaults and identify the fallback. Stop on invalid explicit limits or conflicts with live bridge bounds.
 
 | Key | Allowed | Default |
 |---|---|---|
-| `worker_timeout_sec` | `60..7200` | `3600` |
+| `worker_timeout_sec` | Positive seconds within live limits (default maximum 7200) | `3600` |
 | `default_call_cap` | `1..100` | `15` |
-| `max_landing_cycles` | `"auto"` or `1..33` | `"auto"` = `max(1, call_cap // 3)` |
-| `max_premerge_retries` | `0..10` | `2` |
+| `max_landing_cycles` | Positive user-specified integer, absent or legacy `"auto"` | No limit |
 
 Upgrading `go-work` preserves existing `~/.config/go-work/config.json`: raise older saved `worker_timeout_sec` values (for example `1680` or `2700` → `3600`) manually to adopt the 60-minute default.
 
@@ -48,7 +45,7 @@ Upgrading `go-work` preserves existing `~/.config/go-work/config.json`: raise ol
   - **Mode B** is the first choice for zero-install use, SVN repositories, IDEs without a headless CLI and heavy native host toolchains.
 - `small_task_policy` controls entry triage. `"ask"` (default) offers (1) Direct lightweight edit or (2) Full go-work isolated pipeline, `"auto"` chooses the direct edit only when every Auto-Gear guard passes, and `"full"` always uses the full pipeline. Warn on invalid values and use `"ask"`. If any guard fails before editing, use the full isolated pipeline subject to all gates.
   - Auto Mode uses the guarded choice of `"auto"` without prompting, respecting `"full"` and explicit pipeline requests. Manual Host selection in Auto Mode requires the full pipeline through GO. Require every guard on both passes. Missing proof sends work to Step 1.
-  - Ordinary low-risk edits cover 1–2 files and ≤50 lines. Only strictly mechanical presentation, copy, i18n, CSS-token or docs sync may span up to 8 files and ≤50 net changed lines total. Require zero runtime logic, state, auth, security, sandbox, lease, concurrency, protocol, persistence, build/CI or script changes for this exception. Any logic or config touch or uncertainty rules it out. All guards still apply.
+  - Assess behavioral risk, reversibility, test coverage and the affected contract and security surface. Prefer direct edits only when impact is understood, low and easily reversed with reliable checks. File and line counts inform review effort only. A small security change still needs isolation and independent review.
   - Require a trusted repo, local write permissions and target-checkout ownership. Verify identity via `git worktree list`. NEVER inside a candidate worktree. Leader must NEVER edit candidate worktrees directly. Exclude security, auth, sandbox, lease, concurrency, protocol, persistence, cross-module and remote write risks. Untrusted repos, candidate checkouts or explicit full-pipeline requests bypass direct editing.
   - Require zero unmerged/pending candidates, zero running/unsettled Workers, reviews or Host (landing/verify) jobs and no Host mutex pre-lock. Acquire the landing lock with a unique ownership token per [host-local.md](./host-local.md) §1 and recheck every guard under lock. Hold through edit, full-surface diff, targeted checks and any user-authorized local commit. On post-edit drift or unexpected writes, stop, preserve and report.
   - Mode A requires `workspace_status(repo_path).state == "idle"` pre-lock. Recheck under the landing lock via `workspace_status(repo_path, lock_owner_token=<token>).state == "idle"`.
@@ -66,17 +63,17 @@ Upgrading `go-work` preserves existing `~/.config/go-work/config.json`: raise ol
   - On untrusted repos default to read-only. Require explicit session confirmation for Host execution. Auto Mode never autonomously runs native tests/builds, Step 4.5 or `mcp-full` there.
   - In Auto Mode finish permitted local landing and verification. Hand off external, irreversible and privileged steps per [host-local.md](./host-local.md) §1.
 - For an unavailable configured Worker bridge or runtime outage in Auto Mode follow §4 without config edits. A live contract gap always stops work per §3.
-- Outside Auto Mode ask again only for a new goal or top-up. In interactive multi-cycle milestones offer `15/20/25/30/40` calls. A typical 2-track wave with review and rework uses about 5–8 calls. Reserve Host calls separately. Preserve saved defaults.
-- `max_landing_cycles`: `"auto"` derives `max(1, call_cap // 3)` (`15→5`, `20→6`, `25→8`, `30→10`, `40→13`) from the chosen cumulative cap, including in Auto Mode; explicit integer `1..33` overrides. Increments only on `run_kind: landing` + `landing_status: landed`.
-- `max_premerge_retries` caps each batch's `blocked` + `block_cause: candidate` retries per [host-local.md](./host-local.md) §5. Carry each original batch ID and retry count through splits, combinations and replacements. Rebatching never resets a cap.
+- Outside Auto Mode ask again only for a new goal or top-up. In interactive multi-cycle milestones offer `15/20/25/30/40` calls. A typical 2-track wave with review and rework uses about 5–8 calls. Include Host calls in the cumulative budget. Preserve saved defaults.
+- Count successful integrations (`run_kind: landing` with `landing_status: landed`) for visibility. Enforce `max_landing_cycles` only at explicit user request. Never derive it from `call_cap`. Treat legacy `"auto"` as observational.
+- The Step 2 convergence rule replaces automatic retry counters, including legacy `max_premerge_retries`. Honor explicit user restrictions. External failures always stop immediately.
 - **No Auto Mode config key**. Only explicit user instruction in the current session enables Auto Mode. Never save activation in `~/.config/go-work/config.json` or repo files. No `"auto"` setting, history or handoff can activate it.
-- **Auto Mode budget** — Skip the startup selector. After Step 2 analysis and slicing estimate one cumulative `call_cap` in `1..100` from complexity, Workers, review, rework and Host costs including planned rolling landings. Honor an explicit cap this turn instead. Stop on invalid explicit limits. Derive automatic cycles from this cap. Before Step 3 give the non-blocking 3–5 line kickoff with goal/plan, both limits and key initial decisions, then proceed immediately.
-  - Before optional backfill reserve calls for remaining required Workers, mandatory independent reviews, rework and delta review, and planned landings. Reserve cycles for planned and in-flight landings against `max_landing_cycles` without charging a cycle until landed.
+- **Auto Mode budget** — Skip the startup selector. After Step 2 analysis and slicing estimate one cumulative `call_cap` in `1..100` from complexity, Workers, review, rework and Host costs including planned rolling landings. Honor an explicit cap this turn instead. Stop on invalid explicit limits. Briefly announce the plan, budget and initial decisions before dispatch.
+  - Before optional backfill reserve calls for remaining required Workers, mandatory independent reviews, rework and delta review, and planned landings. Account for in-flight landings against any explicit cycle limit.
 - **Mid-session Auto Mode switch** — Invoking `/go-work auto` (or explicitly requesting Auto Mode) partway through an active interactive `/go-work` session enables Auto Mode for all remaining decisions in this session only, without writing `~/.config/go-work/config.json` or repo files.
   - Preserve the active goal, handoff ledger, in-flight worktrees, jobs and tracks, spent `calls_used` and landing cycles, and any already-confirmed cumulative `call_cap` and `max_landing_cycles`. Never reset spent counts or discard or restart in-flight work.
-  - Estimate `call_cap` after Step 2 only if no cap was set yet. If the switch turn gives an explicit cap, validate `1..100` (stop on invalid limits) and adopt it as the cumulative cap without resetting spent counts, re-deriving automatic `max_landing_cycles` when set to `"auto"`. If spent calls or landing cycles already meet or exceed the active limit, stop new dispatches and settle outstanding jobs per Step 5.
+  - Estimate `call_cap` after Step 2 only if no cap was set yet. If the switch turn gives an explicit cap, validate `1..100` (stop on invalid limits) and adopt it as the cumulative cap without resetting spent counts. Stop new dispatches at any active limit and settle outstanding jobs per Step 5.
   - Resolve any pending non-gated reversible prompt autonomously; never treat mid-session switching as approval for untrusted Host execution, exclusive workspace allocation (N2), external/privileged actions, manual-Host bypass or milestone sign-off. When switching past Step 2, emit a one-line non-blocking switch notice (mode, limits, spend and inherited tracks) instead of repeating the Step 2 kickoff, and log the switch in Autonomous Decisions.
-- At `call_cap` or `max_landing_cycles` in Auto Mode stop new dispatches and settle outstanding jobs. Never self-top-up or reset on pivot or fallback. Follow Step 5. Give Block 1 + Block 3 only with an active handoff ledger and work to continue. Give Block 1 only for clean completion or a ledger-free one-off read-only audit.
+- At `call_cap` or an explicit `max_landing_cycles` in Auto Mode stop new dispatches and settle outstanding jobs. Never self-top-up or reset on pivot or fallback. Follow Step 5. Give Block 1 + Block 3 only with an active handoff ledger and work to continue. Give Block 1 only for clean completion or a ledger-free one-off read-only audit.
 
 ### Flagship Model Presets
 
@@ -94,18 +91,18 @@ Aligned with `ai-bridge-mcp` `runner.py`. Always present these exact defaults du
 
 The **Leader** and **Final / Independent Reviewers** MUST use flagship reasoning models at `high` or `xhigh` effort. They coordinate multi-track dependency graphs (DAGs), enforce contracts and digests, review concurrency and security, and check that the Host can roll back a failed landing.
 
-Check the effective model and effort at Pre-Flight for the Leader, during Onboarding Q2 and before every Step 4 or Pre-Release Independent Review, including retries and model changes. Match weak or economy tiers by case-insensitive tokens or segments, avoiding substring matches.
+Check the effective model and effort at Pre-Flight for the Leader, during Onboarding Q2 and before every Step 4 or Pre-Release Independent Review, including retries and model changes. Match weak or economy tiers by case-insensitive tokens or segments, avoiding substring matches. The examples below illustrate common warning signs. Evaluate unfamiliar names and wrappers by their actual capabilities and effort. Absence from this list does not prove suitability.
 
 - **Anthropic** — All `haiku` tiers (`claude-haiku-*`, `claude-3-5-haiku`, `claude-4-5-haiku`) and pre-3.5 legacy tiers (`claude-3-sonnet`, `claude-3-opus`).
 - **OpenAI / Codex** — `mini`, `nano` and `spark` tiers, including `codex-mini`, `o1-mini`, `o3-mini`, `o4-mini`, `gpt-4o-mini`, `gpt-4.1-mini`, `gpt-4.1-nano`, `gpt-5-mini` and `gpt-5-nano`. Also flag `gpt-3.5`.
 - **Gemini / Antigravity** — `flash-lite`, `lite`, standard `gemini-*-flash` and `*-low` presets such as `*-neon-low`, `*-carbon-low`, `*-helium-low` and `*-hydrogen-low`.
-- **Other tiers** — `small`, `tiny`, `micro`, `instant`, `fast`, `turbo`, `distill`, open models with `<=14B` parameters and non-reasoning `deepseek-chat`.
-- **Exceptions and effort** — Do not flag `deepseek-flash-max` at `high` effort or verified custom flagship wrappers as weak. Always warn for `reasoning_effort: "low"` or `effort: "low"` regardless of model. Discourage `medium` for high-risk final review.
+- **Other tiers** — `small`, `tiny`, `micro`, `instant`, `fast`, `turbo`, `distill`, low-capacity open models and non-reasoning `deepseek-chat`.
+- **Exceptions and effort** — Do not flag `deepseek-flash-max` at `high` effort or verified custom flagship wrappers as weak. Always warn for `reasoning_effort: "low"` or `effort: "low"` regardless of model. Discourage `medium` for medium/high-risk final review.
 
 **Warning required** — For a weak model or low effort, warn prominently in the user's language. Name the role, detected model and effort. Explain that the reviewer or Leader may miss P0/P1 races or security flaws, break invariants or issue a false GO. Recommend available flagship presets above at `high` or `xhigh`.
 
 - **Interactive** — Use the interactive selector UI to offer **Switch to a flagship model / high effort (Recommended)** or **Proceed at my own risk**. Ask once per role per session unless the model or effort changes. During onboarding include this choice in Q2.
-- **Auto Mode** — Give a non-blocking warning. For Independent or Final Review automatically prefer an available configured flagship at `high` or `xhigh`. Record the warning and selection in Autonomous Decisions and surface the risk in Block 1 Risks. Keep the high-risk review gate in §4.
+- **Auto Mode** — Give a non-blocking warning. For Independent or Final Review automatically prefer an available configured flagship at `high` or `xhigh`. Record the warning and selection in Autonomous Decisions and surface the risk in Block 1 Risks. Keep the medium/high-risk review gate in §4.
 
 ## 2. First-Run Onboarding (No Config File)
 
@@ -124,18 +121,20 @@ Outside Auto Mode follow these steps.
      - **Use my current AI tool directly** *(ready now, zero setup)* → `mode: "native"`, `mcp_bridge: "none"`.
      - **Use a bridge with my current AI tool or pair it with another** *(your current AI plans and reviews while the chosen tool codes in isolated worktrees. Follow the `AiTaste/go-work` README to install and register `ai-bridge-mcp` manually, then restart once.)* → `mode: "mcp"` + chosen bridge.
   2. **Preferred models**: 2–3 options from the Flagship Presets above for planning/review (`leader_model`) and coding (`worker_model`, `worker_reasoning: "high"`). Add one short note that Other/Write-in supports custom wrappers, sandbox network opt-in, another model, or `cli-default` (CLI's own default model; not supported on OpenCode).
-- Silently fill remaining defaults (`small_task_policy: "ask"`, `worker_timeout_sec: 3600`, `default_call_cap: 15`, `svn_isolation: "auto"`, `host_integrator: "auto"`, `max_landing_cycles: "auto"`, `max_premerge_retries: 2`). Ask SVN isolation only in an SVN repo.
+- Silently fill remaining defaults (`small_task_policy: "ask"`, `worker_timeout_sec: 3600`, `default_call_cap: 15`, `svn_isolation: "auto"`, `host_integrator: "auto"`). Ask SVN isolation only in an SVN repo.
 - Save `~/.config/go-work/config.json`. If a bridge was chosen and the required bridge tools are not loaded in this session, stop and follow §3 below (never download code or edit host MCP configuration automatically).
 
 ## 3. Missing or Outdated Mode A MCP Bridge (User-Executed Setup Only)
 
-**Supply-chain boundary**: `go-work` is a pure orchestration skill. Never download external repositories/code, modify host MCP registration files, create system symlinks, or execute newly downloaded bridge scripts on the user's behalf. Installing, upgrading, and registering the optional `ai-bridge-mcp` (`v1.14.0`) bridge and `ai-bridge-watch` / `ai-bridge-wait` CLI tools is strictly a **user-executed terminal step** documented in the `AiTaste/go-work` repository's `README.md` and `mcp/ai-bridge-mcp/README.md` (with immutable release commit SHA verification).
+**Supply-chain boundary**: `go-work` is a pure orchestration skill. Never download external repositories/code, modify host MCP registration files, create system symlinks, or execute newly downloaded bridge scripts on the user's behalf. Installing, upgrading, and registering the optional `ai-bridge-mcp` (`v1.15.0`) bridge and `ai-bridge-watch` / `ai-bridge-wait` CLI tools is strictly a **user-executed terminal step** documented in the `AiTaste/go-work` repository's `README.md` and `mcp/ai-bridge-mcp/README.md` (with immutable release commit SHA verification).
 
 The bridge README contains the full environment-variable reference, distinguishing operator toggles from internal per-job variables, and the Tier-2 fail-closed opt-in guards for OpenCode / DeepSeek (off by default).
 
 The operator may set `AI_BRIDGE_RESOURCE_PROFILE` to `off`, `balanced` or `low-impact` in the bridge environment. A resource profile grants no privileges and changes no call, rework, review or acceptance requirements.
 
-### Breaking Mode A contract
+### Mode A capabilities
+
+Require v1.15.0 for tolerant structured Host receipts separate from the 8,000-character summary, approval reservations, per-repo job isolation and `doctor.py --repo`. The bridge retains `v1.11` state. Check live limits for scale, timeout and quotas. Control and dispatch RPCs have separate pools (default 16 each), independent of the global detached-job cap. `AI_BRIDGE_REWORK_CAP` defaults to advisory warnings. See [host-local.md](./host-local.md) §§3–5 and [vcs-and-mode-b.md](./vcs-and-mode-b.md) §2. An absent optional wait CLI automatically selects the owning engine’s blocking status call.
 
 Concurrent landing with active nested worktrees, exact `base_ref` enforcement during landing and cleanup serialization against an active Host require bridge `>= 1.14.0`. If unavailable or unproven, serialize landing against all active nested Workers. Always pin verified bases and defer cleanup during Host runs. All live contract checks still apply.
 
@@ -161,16 +160,16 @@ For `mcp-full`, inspect the selected bridge’s live `tools/list` before approva
 ### Mismatch or missing tools
 
 1. **Stop and report** — Reject both a new client with an older server and an older client with a new server. List what is present and missing. A live version/schema mismatch, missing required capability or hidden, incomplete or malformed schema stops work without fallback or field stripping. Report and hand off. An unavailable configured Worker bridge or unavailable optional full-access service with no contract failure follows §4 in Auto Mode. If uncertain, stop.
-2. **Drain before upgrade** — Stop new dispatches. Use the matching old components to drain and reconcile all jobs and settle locks and leases. Preserve worktrees, pending edits, receipts, snapshots and state separately. If activity or ownership is uncertain, stop and resolve it first. Never share state across versions with different state formats or reuse old approvals. From v1.11.0, v1.11.1, v1.12.0 or v1.13.0 to v1.14.0, retain the same state base after draining.
+2. **Drain before upgrade** — Stop new dispatches. Use the matching old components to drain and reconcile all jobs and settle locks and leases. Preserve worktrees, pending edits, receipts, snapshots and state separately. If activity or ownership is uncertain, stop and resolve it first. Never share state across versions with different state formats or reuse old approvals. From v1.11.0–v1.14.0 to v1.15.0 retain the same state base after draining.
    Windows interactive watch and ignored-junction cleanup require `>= 1.13.0`. Nested-worktree concurrent landing, active-landing base pinning and Host cleanup serialization require `>= 1.14.0`.
 3. **Offer two choices via the interactive selector UI** outside Auto Mode. Option B applies only to unavailable service, never a live contract gap.
-   - **Option A — Pause for manual setup / upgrade**. Follow the README Quick Setup (macOS, Linux, or native Windows, Python >= 3.9, Git >= 2.30 recommended; Git >= 2.20 supported for core worktrees). Have the user pin `v1.14.0`, verify the release commit SHA, upgrade the Skill, all bridges and CLI helpers together, register the chosen bridge and restart all components including host AI sessions. Re-run `/go-work` and repeat the live checks.
+   - **Option A — Pause for manual setup / upgrade**. Follow the README Quick Setup (macOS, Linux, or native Windows, Python >= 3.9, Git >= 2.30 recommended; Git >= 2.20 supported for core worktrees). Have the user pin `v1.15.0`, verify the release commit SHA, upgrade the Skill, all bridges and CLI helpers together, register the chosen bridge and restart all components including host AI sessions. Re-run `/go-work` and repeat the live checks.
    - **Option B — Continue natively in Mode B (this session only)**. Require explicit human confirmation and independently supported work under native isolation and authorization rules. Keep `~/.config/go-work/config.json` unchanged. A required bridge capability gap remains blocked until verified.
 4. **No restart loops** — If tools remain missing after a confirmed restart, report the MCP load/configuration failure. Outside Auto Mode ask the user to check registration and the clean pinned checkout.
 
 ## 4. Runtime Failure & Session Fallback
 
-Outage fallback MUST NEVER silently downgrade the Leader or high-risk Independent/Final Review to a weak, economy or low-effort model. Recheck §1 before switching, including the actual model behind `cli-default`. If only weak or low-effort options remain for high-risk review, treat this as no qualified independent reviewer. Stop and hand off in Auto Mode. Outside Auto Mode, stop and hand off unless the user explicitly confirms the warned choice for this fallback. Independence and coverage remain mandatory.
+Outage fallback MUST NEVER silently downgrade the Leader or medium/high-risk Independent/Final Review to a weak, economy or low-effort model. Recheck §1 before switching, including the actual model behind `cli-default`. If only weak or low-effort options remain for medium/high-risk review, treat this as no qualified independent reviewer. Stop and hand off in Auto Mode. Outside Auto Mode, stop and hand off unless the user explicitly confirms the warned choice for this fallback. Independence and coverage remain mandatory.
 
 Trigger immediately when a Worker CLI, model, MCP bridge, or native subagent fails from infrastructure/account causes (**quota exhausted**, **sustained rate limit**, **auth expired**, **model unavailable**, **MCP disconnected/crashed**, **required process missing**):
 
@@ -179,7 +178,7 @@ Trigger immediately when a Worker CLI, model, MCP bridge, or native subagent fai
 3. **Auto Mode** — For outages and unavailable services only, use session-only fallback without editing `config.json`. Never bypass §3. Give a one-line non-blocking pivot notice naming the failure and switch, log it in Autonomous Decisions and continue within budget. Preserve trust, OS sandbox isolation, ownership, scope, authorization and review. If unsupported or unsettled, preserve completed candidates and hand off safely.
    - Model unavailable → try `cli-default` (except OpenCode) or an available peer-tier engine. For other outages use a healthy peer where appropriate.
    - Worker bridge unavailable or down → use Mode B isolated worktrees for independently supported local work. Unavailable `mcp-full` service → native `auto` for independently supported local-only landing per [host-local.md](./host-local.md) §3. Never override `"manual"`. Keep existing bridge candidates under bridge checks, including `candidate_digest`, `allowed_paths` and applicable `resume_scope_ok`. Never transfer unchecked candidates to native landing.
-   - Independent review outage → switch to another available fresh independent reviewer. If no independent channel exists for high-risk work, stop, preserve completed candidates and hand off safely. Never substitute Leader self-review or Host verify for required independent review. Low-risk work still needs Leader review and passing tests.
+   - Independent review outage → switch to another available fresh independent reviewer. If no independent channel exists for medium/high-risk work, stop, preserve completed candidates and hand off safely. Never substitute Leader self-review or Host verify for required independent review. Low-risk work still needs Leader review and passing tests.
 
 Outside Auto Mode ask via interactive selector UI.
 
