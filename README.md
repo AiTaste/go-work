@@ -91,9 +91,9 @@ Invoke `/go-work` in your AI coding session. On the first run, it asks **at most
 
 - **Prerequisites**: macOS, Linux (POSIX), or native Windows (no WSL2); Python >= 3.9 (zero third-party packages); authenticated CLI(s) for the engine(s) you enable; Git >= 2.30 recommended; Git >= 2.20 supported for core worktrees. On Windows, use Git for Windows and the `py -3` launcher.
 
-**From v1.11.0, v1.11.1, v1.12.0, or v1.13.0**, keep the same state base. A fresh base is only needed when crossing a state format boundary.
+**Before upgrading**, stop dispatch and drain all jobs and child processes with the old version. Reconcile results and resolve pending candidates. If you cannot confirm that all work has settled, pause the upgrade. Then stop the old server, clients and helpers. Preserve the old installation, worktrees, snapshots, receipts and private state. Never share state across versions with different state formats.
 
-**From v1.11.0–v1.14.0 to v1.15.0**, retain the `v1.11` state directory. Use a fresh base only across state format changes.
+**From v1.11.0–v1.14.0 to v1.15.0**, retain the `v1.11` state directory after draining. Use a fresh base only across state format changes.
 
 **Verify the release.** Set `GO_WORK_SHA` (PowerShell `$env:GO_WORK_SHA`) to the independently verified `v1.15.0` release commit SHA. Run just one block for your platform, either a fresh install or the upgrade below. Fresh installs also register `ai-codex` and install `ai-bridge-watch` and `ai-bridge-wait`.
 
@@ -272,7 +272,7 @@ Each enabled engine exposes just four ordinary tools. Use `<engine>_read` for qu
 <details>
 <summary>Mode A schema checklist</summary>
 
-Require `serverInfo.version >= 1.11.0` when available. Always check `tools/list` for the four ordinary tools and three shared tools `workspace_status`, `candidate_inspect` and `worktree_cleanup`. Reject mismatches in both directions and stop before dispatch. No aliases, field stripping or silent fallback.
+The four-tool schema floor is `serverInfo.version >= 1.11.0` when available; relying on v1.15.0 operational behavior (approval reservations, tolerant structured Host receipts, separate RPC pools and per-repo isolation) requires positive `serverInfo.version >= 1.15.0` (when version metadata is older or hidden, treat approvals as pre-launch consumed and require strict 16-field receipts). Always check `tools/list` for the four ordinary tools and three shared tools `workspace_status`, `candidate_inspect` and `worktree_cleanup`. Reject mismatches in both directions and stop before dispatch. No aliases, field stripping or silent fallback.
 
 - `<engine>_read` requires `kind` and `cwd`. The server validates fields by presence. Beyond common options, `ask` takes only a nonblank `prompt`. A `review` rejects `prompt` and accepts optional `instructions`, `expected_digest` and at most one of `uncommitted`, `base`, `commit` or `since_snapshot`.
 - `<engine>_write` requires `prompt` and `repo_path`. Options include `base_ref`, `branch_name`, `worktree_root`, `keep_worktree`, `allowed_paths`, `resume_worktree`, `expected_digest`, `allow_extra_rework` and `extra_rework_reason`. Both read and write accept `model`, `effort` (`reasoning_effort` for Codex), `title` and `timeout_sec`.

@@ -1180,6 +1180,10 @@ def _run_read_engine(mode, context, contract, cancel, progress, on_spawn, exclud
                                        **kw)
             if mode == 'review':
                 result['review'] = result.pop('answer', '')
+                if 'answer_full_chars' in result:
+                    result['review_full_chars'] = result.pop('answer_full_chars')
+                if 'answer_truncated' in result:
+                    result['review_truncated'] = result.pop('answer_truncated')
     except BaseException:
         if active_tracker is not None and not active_tracker.rec.get('cli_pid'):
             active_tracker.rec['launch_pending'] = False
@@ -3389,8 +3393,29 @@ class Progress:
                     self.report(*labels[item['type']], command=command)
 
 
+def _live_changed_count(record, timeout=2):
+    """Fast, non-hashing changed-file count for live progress display only."""
+    raw = worktree._git_bytes(
+        record['worktree_path'],
+        ['-c', worktree._FILE_MODE, 'status', '--porcelain=v1', '-z',
+         '--untracked-files=normal', '--ignore-submodules=none'],
+        timeout=timeout)
+    count = 0
+    entries = raw.split(b'\0')
+    idx = 0
+    while idx < len(entries):
+        item = entries[idx]
+        idx += 1
+        if not item:
+            continue
+        count += 1
+        if len(item) >= 2 and (item[0:1] in (b'R', b'C') or item[1:2] in (b'R', b'C')):
+            idx += 1
+    return count
+
+
 def changed_count(record):
-    return len(worktree.changed_files(record['worktree_path'], record['base_sha'], timeout=1))
+    return _live_changed_count(record, timeout=2)
 
 
 _RECEIPT_ENUMS = {
@@ -4045,12 +4070,11 @@ def worker(job_id, payload, stop):
         monitor_stop.set()
         if thread.ident:
             thread.join(5)
-        # Per-command Git timeouts cannot bound a whole scan on a stalled filesystem.
-        # Leave the worktree for reconciliation rather than racing a lingering reader.
-        if thread.is_alive():
-            result.update(ok=False, unsettled=True, cleaned=False, error='worktree monitor did not stop')
-            _finish(job_id, result, 'unsettled', stop)
-            return
+        monitor_lingering = thread.is_alive()
+        if monitor_lingering:
+            # Advisory progress display must never invalidate a completed write job;
+            # update() already ignores writes once status enters TERMINAL.
+            result['stats_warning'] = 'progress monitor still exiting; final stats computed'
         if began:
             try:
                 if terminal != 'unsettled' and cli_group_state(load(job_id)) != 'dead':
@@ -4088,14 +4112,19 @@ def worker(job_id, payload, stop):
             result.update(ok=False, unsettled=True, cleaned=False,
                           cleanup_error='subprocess group unsettled; owned worktree retained')
         elif not record.get('resumed') and not payload['keep_worktree']:
-            try:
-                worktree.cleanup(record['repo_path'], record['worktree_path'], record['branch_name'],
-                                 allow_active_job=True, exclude_job_id=job_id)
-                result['cleaned'] = True
-            except Exception:
-                result.update(cleaned=False, cleanup_error='cleanup failed; owned worktree retained')
-                if terminal == 'done':
-                    terminal = 'failed'
+            if thread.is_alive():
+                thread.join(2)
+            if thread.is_alive():
+                result.update(cleaned=False, cleanup_error='progress monitor still active; owned worktree retained')
+            else:
+                try:
+                    worktree.cleanup(record['repo_path'], record['worktree_path'], record['branch_name'],
+                                     allow_active_job=True, exclude_job_id=job_id)
+                    result['cleaned'] = True
+                except Exception:
+                    result.update(cleaned=False, cleanup_error='cleanup failed; owned worktree retained')
+                    if terminal == 'done':
+                        terminal = 'failed'
         if 'log_path' not in result:
             log_path = _job_metadata('background-task', {
                 'job_id': job_id, 'status': terminal, 'engine': data['engine']})
@@ -4636,6 +4665,8 @@ def view(data):
     else:
         result['command_category'] = None
     result.update({key: data[key] for key in GRACEFUL_FIELDS + VERIFY_FIELDS if key in data})
+    if data.get('approval_release_pending') is True:
+        result['approval_release_pending'] = True
     if mode in READ_MODES:
         result['cwd'] = data['cwd']
     if mode in ('land', 'verify'):
@@ -4696,7 +4727,8 @@ def status(job_id, wait_sec=0, engine=None, request_cancel=None):
                 break
         time.sleep(min(.2, max(0, deadline - time.monotonic())))
     if _pending_recovery(data):
-        _finish_reconcile_rollback(job_id, data)
+        data = _finish_reconcile_rollback(job_id, data)
+        res = view(data)
     return res
 
 

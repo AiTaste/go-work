@@ -364,6 +364,59 @@ class ResumeScopeTests(Fixture):
             self.assertTrue(jobs.status(row['job_id'])['ok'])
             self.assertEqual(jobs.inspect_candidate(dict(repo_path=str(repo), worktree_path=str(path)))['resume_count'], 3)
 
+    def test_lingering_progress_monitor_does_not_fail_completed_write(self):
+        repo, _, rec, path = self.candidate()
+        args = dict(repo_path=str(repo), resume_worktree=str(path), prompt='rework')
+        scan_started = threading.Event()
+        release_scan = threading.Event()
+        real_wait = threading.Event.wait
+        real_join = threading.Thread.join
+
+        def slow_count(_record):
+            scan_started.set()
+            release_scan.wait(timeout=10)
+            return 1
+
+        def run(*a, **kw):
+            kw['on_spawn'](999999)
+            (path / 'original.txt').write_text('changed-during-monitor')
+            self.assertTrue(scan_started.wait(timeout=5), 'monitor scan never started')
+            return dict(ok=True, answer='done')
+
+        def fast_monitor_wait(self_ev, timeout=None):
+            if timeout == 1:
+                return real_wait(self_ev, 0.01)
+            return real_wait(self_ev, timeout)
+
+        def fast_monitor_join(self_thread, timeout=None):
+            if timeout == 5:
+                return real_join(self_thread, 0.05)
+            return real_join(self_thread, timeout)
+
+        monotonic_calls = [0.0]
+
+        def fast_monotonic():
+            monotonic_calls[0] += 10.0
+            return monotonic_calls[0]
+
+        try:
+            with mock.patch.object(runner, 'run_engine', side_effect=run), \
+                    mock.patch.object(jobs, 'identity', return_value='fixture'), \
+                    mock.patch.object(jobs, 'cli_group_state', return_value='dead'), \
+                    mock.patch.object(jobs, 'changed_count', side_effect=slow_count), \
+                    mock.patch.object(jobs.time, 'monotonic', side_effect=fast_monotonic), \
+                    mock.patch.object(threading.Event, 'wait', fast_monitor_wait), \
+                    mock.patch.object(threading.Thread, 'join', fast_monitor_join):
+                row = test_bridge.run_job('codex_write', dict(args, expected_digest=self.digest(rec)))
+        finally:
+            release_scan.set()
+        self.assertEqual(row['status'], 'done')
+        self.assertTrue(row['ok'])
+        self.assertEqual(row['changed_files_count'], 1)
+        self.assertIn('candidate_digest', row)
+        self.assertIn('stats_warning', row)
+        self.assertTrue(jobs.status(row['job_id'])['ok'])
+
     def test_allowed_paths_cannot_widen_and_staged_only_out_of_scope_detected(self):
         repo, _, rec, path = self.candidate(['a.py', 'b.py'])
         scope = jobs._resume_scope

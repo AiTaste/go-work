@@ -272,7 +272,7 @@ flowchart LR
 <details>
 <summary>Mode A 接口核对清单</summary>
 
-若能读取版本号，须确认 `serverInfo.version >= 1.11.0`。无论能否读取版本号，都要通过 `tools/list` 核对四个常规工具和三个共享工具 `workspace_status`、`candidate_inspect`、`worktree_cleanup`。新客户端配旧服务或旧客户端配新服务都必须在派发前停止。禁止使用别名、删减字段或静默回退。
+四工具接口下限为 `serverInfo.version >= 1.11.0`；依赖 `v1.15.0` 运行时语义（审批预留状态机、独立结构化宿主回执、分离 RPC 并发池与按仓隔离）须明确校验 `serverInfo.version >= 1.15.0`（若版本更旧或宿主隐藏版本号，则按旧版启动前消费审批与严格 16 字段文本回执处理）。无论能否读取版本号，都要通过 `tools/list` 核对四个常规工具和三个共享工具 `workspace_status`、`candidate_inspect`、`worktree_cleanup`。新客户端配旧服务或旧客户端配新服务都必须在派发前停止。禁止使用别名、删减字段或静默回退。
 
 - `<engine>_read` 必填 `kind` 和 `cwd`。服务按字段是否出现校验。`ask` 只接受非空 `prompt` 和通用选项。`review` 禁用 `prompt`，可传 `instructions`、`expected_digest`，并从 `uncommitted`、`base`、`commit`、`since_snapshot` 中至多选一项。
 - `<engine>_write` 必填 `prompt` 和 `repo_path`。可选 `base_ref`、`branch_name`、`worktree_root`、`keep_worktree`、`allowed_paths`、`resume_worktree`、`expected_digest`、`allow_extra_rework`、`extra_rework_reason`。读写通用选项为 `model`、`effort`（Codex 用 `reasoning_effort`）、`title`、`timeout_sec`。
