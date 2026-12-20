@@ -4,7 +4,7 @@
 
 English · [简体中文](README.zh-CN.md)
 
-[![Release](https://img.shields.io/badge/release-v1.13.0-blue)](CHANGELOG.md)
+[![Release](https://img.shields.io/badge/release-v1.14.0-blue)](CHANGELOG.md)
 [![License: MIT](https://img.shields.io/badge/license-MIT-green)](LICENSE)
 [![Platforms](https://img.shields.io/badge/platforms-macOS%20%7C%20Linux%20%7C%20Windows-lightgrey)](mcp/ai-bridge-mcp/README.md)
 [![Python](https://img.shields.io/badge/MCP%20bridge-Python%203.9%2B%20%7C%20zero--deps-informational)](mcp/ai-bridge-mcp/README.md)
@@ -95,17 +95,17 @@ Invoke `/go-work` in your AI coding session. On the first run, it asks **at most
 
 **Before upgrading**, stop dispatch and drain all jobs and child processes with the old version. Reconcile results and resolve pending candidates. If you cannot confirm that all work has settled, pause the upgrade. Then stop the old server, clients and helpers. Preserve the old installation, worktrees, snapshots, receipts and private state. Never share state across versions with different state formats.
 
-**Verify the release.** These commands pin the `v1.13.0` release commit `64f051561088662c0ac7993f4cc322934ca13a26`. Only the unpinned instructions in the tag require `GO_WORK_SHA` (PowerShell `$env:GO_WORK_SHA`) from an independent trusted source. Run just one block for your platform, either a fresh install or the upgrade below. Fresh installs also register `ai-codex` and install `ai-bridge-watch` and `ai-bridge-wait`.
+**Verify the release.** Once published, obtain the `v1.14.0` release commit SHA from an independent trusted source. Set `GO_WORK_SHA` (PowerShell `$env:GO_WORK_SHA`) to all 40 lowercase hex digits. Never derive it from the tag being checked. Run just one block for your platform, either a fresh install or the upgrade below. Fresh installs also register `ai-codex` and install `ai-bridge-watch` and `ai-bridge-wait`.
 
 **Fresh install · macOS and Linux (Bash / zsh)** — Put `~/.local/bin` on `PATH` and restart your AI session once:
 
 ```bash
 ( set -euo pipefail
-  EXPECTED_SHA="64f051561088662c0ac7993f4cc322934ca13a26"
+  EXPECTED_SHA="${GO_WORK_SHA:?Set GO_WORK_SHA to the verified v1.14.0 release commit SHA}"
   test "${#EXPECTED_SHA}" -eq 40
   test -z "${EXPECTED_SHA//[0123456789abcdef]/}"
-  git clone --no-checkout --branch v1.13.0 --depth 1 https://github.com/AiTaste/go-work.git "$HOME/.local/share/go-work"
-  test "$(git -C "$HOME/.local/share/go-work" rev-parse 'v1.13.0^{commit}')" = "$EXPECTED_SHA"
+  git clone --no-checkout --branch v1.14.0 --depth 1 https://github.com/AiTaste/go-work.git "$HOME/.local/share/go-work"
+  test "$(git -C "$HOME/.local/share/go-work" rev-parse 'v1.14.0^{commit}')" = "$EXPECTED_SHA"
   git -C "$HOME/.local/share/go-work" checkout --detach "$EXPECTED_SHA"
   agy mcp add ai-codex -- python3 "$HOME/.local/share/go-work/mcp/ai-bridge-mcp/server.py" --mode codex
   mkdir -p "$HOME/.local/bin"
@@ -123,13 +123,13 @@ Add `"$env:LOCALAPPDATA\go-work\bin"` to your user `PATH` and restart your AI se
 ```powershell
 & {
     $ErrorActionPreference = 'Stop'
-    $expectedSha = '64f051561088662c0ac7993f4cc322934ca13a26'
-    if ($expectedSha -cnotmatch '\A[0-9a-f]{40}\z') { throw 'Invalid pinned v1.13.0 release commit SHA' }
+    $expectedSha = [string]$env:GO_WORK_SHA
+    if ($expectedSha -cnotmatch '\A[0-9a-f]{40}\z') { throw 'Set GO_WORK_SHA to the verified v1.14.0 release commit SHA' }
     if (-not $env:LOCALAPPDATA) { throw 'LOCALAPPDATA is required' }
     $repo = "$env:LOCALAPPDATA\go-work"
-    git clone -c core.autocrlf=false --no-checkout --branch v1.13.0 --depth 1 https://github.com/AiTaste/go-work.git "$env:LOCALAPPDATA\go-work"
+    git clone -c core.autocrlf=false --no-checkout --branch v1.14.0 --depth 1 https://github.com/AiTaste/go-work.git "$env:LOCALAPPDATA\go-work"
     if ($LASTEXITCODE -ne 0) { throw 'Clone failed' }
-    $actualSha = git -C $repo rev-parse 'v1.13.0^{commit}'
+    $actualSha = git -C $repo rev-parse 'v1.14.0^{commit}'
     if ($LASTEXITCODE -ne 0 -or $actualSha -cne $expectedSha) { throw 'Release SHA mismatch' }
     git -C $repo -c core.autocrlf=false checkout --detach $expectedSha
     if ($LASTEXITCODE -ne 0) { throw 'Checkout failed' }
@@ -158,13 +158,13 @@ Add `"$env:LOCALAPPDATA\go-work\bin"` to your user `PATH` and restart your AI se
 
 ```bash
 ( set -euo pipefail
-  EXPECTED_SHA="64f051561088662c0ac7993f4cc322934ca13a26"
+  EXPECTED_SHA="${GO_WORK_SHA:?Set GO_WORK_SHA to the verified v1.14.0 release commit SHA}"
   test "${#EXPECTED_SHA}" -eq 40
   test -z "${EXPECTED_SHA//[0123456789abcdef]/}"
   dirty="$(git -C "$HOME/.local/share/go-work" status --short)"
   test -z "$dirty"
-  git -C "$HOME/.local/share/go-work" fetch --tags --depth 1 origin tag v1.13.0
-  test "$(git -C "$HOME/.local/share/go-work" rev-parse 'v1.13.0^{commit}')" = "$EXPECTED_SHA"
+  git -C "$HOME/.local/share/go-work" fetch --tags --depth 1 origin tag v1.14.0
+  test "$(git -C "$HOME/.local/share/go-work" rev-parse 'v1.14.0^{commit}')" = "$EXPECTED_SHA"
   git -C "$HOME/.local/share/go-work" checkout --detach "$EXPECTED_SHA"
   mkdir -p "$HOME/.local/bin"
   chmod +x "$HOME/.local/share/go-work/mcp/ai-bridge-mcp/watch.py" "$HOME/.local/share/go-work/mcp/ai-bridge-mcp/wait.py"
@@ -178,16 +178,16 @@ Add `"$env:LOCALAPPDATA\go-work\bin"` to your user `PATH` and restart your AI se
 ```powershell
 & {
     $ErrorActionPreference = 'Stop'
-    $expectedSha = '64f051561088662c0ac7993f4cc322934ca13a26'
-    if ($expectedSha -cnotmatch '\A[0-9a-f]{40}\z') { throw 'Invalid pinned v1.13.0 release commit SHA' }
+    $expectedSha = [string]$env:GO_WORK_SHA
+    if ($expectedSha -cnotmatch '\A[0-9a-f]{40}\z') { throw 'Set GO_WORK_SHA to the verified v1.14.0 release commit SHA' }
     if (-not $env:LOCALAPPDATA) { throw 'LOCALAPPDATA is required' }
     $repo = "$env:LOCALAPPDATA\go-work"
     if (-not (Test-Path -LiteralPath "$repo\.git" -PathType Container)) { throw 'Missing go-work checkout' }
     $dirty = git -C $repo status --short
     if ($LASTEXITCODE -ne 0 -or $dirty) { throw 'A clean checkout is required' }
-    git -C $repo fetch --tags --depth 1 origin tag v1.13.0
+    git -C $repo fetch --tags --depth 1 origin tag v1.14.0
     if ($LASTEXITCODE -ne 0) { throw 'Fetch failed' }
-    $actualSha = git -C $repo rev-parse 'v1.13.0^{commit}'
+    $actualSha = git -C $repo rev-parse 'v1.14.0^{commit}'
     if ($LASTEXITCODE -ne 0 -or $actualSha -cne $expectedSha) { throw 'Release SHA mismatch' }
     git -C $repo -c core.autocrlf=false checkout --detach $expectedSha
     if ($LASTEXITCODE -ne 0) { throw 'Checkout failed' }
@@ -253,13 +253,12 @@ Works with **Claude Code**, **Codex**, **Antigravity (`agy`)**, **Cursor**, **Wi
 
 ---
 
-## What's New in `v1.13.0`
+## What's New in `v1.14.0`
 
-- **Interactive Windows dashboard** — On supported native Windows consoles and ConPTY terminals, use `ai-bridge-watch` keyboard controls and quit with `Ctrl+C` or `q`. Redirected output still shows one snapshot per second.
-- **Shared dependencies on Windows** — Worktrees can use ignored local-drive NTFS directory junctions for shared folders such as `node_modules`. Two-phase `worktree_cleanup` validates the tree first, then removes the junction without touching its target.
-- **Windows runtime** — Python children default to UTF-8, Git uses `core.longpaths=true`, and the bridge can settle a Job Object faster when processes survive a dead leader. Only Windows hosts load [host-windows.md](skills/go-work/references/host-windows.md).
-- **Reviews across waves** — The Review Severity Rubric ties severity to the approved contract and evidence. The cross-wave 2-Strike rule calls for revisiting the premise after two matching rounds, or immediately for a confirmed raw-input end-to-end regression.
-- **Landing and rollback** — The mandatory `<3s` Step 0 Fail-Fast Environment Pre-Check catches environment blockers before merges or heavy tests. After a rollback, staging or committing unchanged pre-existing edits preserves `resume_scope_ok` under narrowed rework rules. Out-of-scope edits still block approval.
+- **Rolling dispatch** — When a slot opens, start a ready track whose dependencies have landed. One `ai-bridge-wait --mode any` loop tracks all jobs so reviews and backfill can proceed while a longer task finishes.
+- **Concurrent landing** — Workers can keep running in isolated nested worktrees if Host commands exclude their files and artifacts. New Workers must pin the exact pre-landing commit. Linked checkouts share the same Host and cleanup guards.
+- **Rework and verification** — Localized fixes run focused regressions (L1b). Initial slices and high-impact changes run the full slice checks (L1a). The Host builds once, runs isolated test groups in parallel and runs timing-sensitive tests serially.
+- **Model selection** — Use flagship reasoning models at `high` or `xhigh` for the Leader and independent reviewers. [Setup](skills/go-work/references/setup.md#strong-model-requirement--weak-model-warning) explains the warnings for weak models and low effort.
 
 The four bridge tools and the `v1.11` state directory are unchanged.
 

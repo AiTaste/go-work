@@ -90,6 +90,23 @@ Aligned with `ai-bridge-mcp` `runner.py`. Always present these exact defaults du
 | **OpenCode (`opencode`)** | `ai-opencode` | `anthropic/claude-opus-5-5` | `high` |
 | **DeepSeek Harness (`dsh`)** | `ai-deepseek` | `deepseek-flash-max` | `high` |
 
+### Strong-Model Requirement & Weak-Model Warning
+
+The **Leader** and **Final / Independent Reviewers** MUST use flagship reasoning models at `high` or `xhigh` effort. They coordinate multi-track dependency graphs (DAGs), enforce contracts and digests, review concurrency and security, and check that the Host can roll back a failed landing.
+
+Check the effective model and effort at Pre-Flight for the Leader, during Onboarding Q2 and before every Step 4 or Pre-Release Independent Review, including retries and model changes. Match weak or economy tiers by case-insensitive tokens or segments, avoiding substring matches.
+
+- **Anthropic** — All `haiku` tiers (`claude-haiku-*`, `claude-3-5-haiku`, `claude-4-5-haiku`) and pre-3.5 legacy tiers (`claude-3-sonnet`, `claude-3-opus`).
+- **OpenAI / Codex** — `mini`, `nano` and `spark` tiers, including `codex-mini`, `o1-mini`, `o3-mini`, `o4-mini`, `gpt-4o-mini`, `gpt-4.1-mini`, `gpt-4.1-nano`, `gpt-5-mini` and `gpt-5-nano`. Also flag `gpt-3.5`.
+- **Gemini / Antigravity** — `flash-lite`, `lite`, standard `gemini-*-flash` and `*-low` presets such as `*-neon-low`, `*-carbon-low`, `*-helium-low` and `*-hydrogen-low`.
+- **Other tiers** — `small`, `tiny`, `micro`, `instant`, `fast`, `turbo`, `distill`, open models with `<=14B` parameters and non-reasoning `deepseek-chat`.
+- **Exceptions and effort** — Do not flag `deepseek-flash-max` at `high` effort or verified custom flagship wrappers as weak. Always warn for `reasoning_effort: "low"` or `effort: "low"` regardless of model. Discourage `medium` for high-risk final review.
+
+**Warning required** — For a weak model or low effort, warn prominently in the user's language. Name the role, detected model and effort. Explain that the reviewer or Leader may miss P0/P1 races or security flaws, break invariants or issue a false GO. Recommend available flagship presets above at `high` or `xhigh`.
+
+- **Interactive** — Use the interactive selector UI to offer **Switch to a flagship model / high effort (Recommended)** or **Proceed at my own risk**. Ask once per role per session unless the model or effort changes. During onboarding include this choice in Q2.
+- **Auto Mode** — Give a non-blocking warning. For Independent or Final Review automatically prefer an available configured flagship at `high` or `xhigh`. Record the warning and selection in Autonomous Decisions and surface the risk in Block 1 Risks. Keep the high-risk review gate in §4.
+
 ## 2. First-Run Onboarding (No Config File)
 
 **Auto Mode** — When `~/.config/go-work/config.json` is absent, skip Q1/Q2 and the SVN prompt. Skip bridge discovery for SVN. Respect read-only requests and filesystem permissions.
@@ -112,7 +129,7 @@ Outside Auto Mode follow these steps.
 
 ## 3. Missing or Outdated Mode A MCP Bridge (User-Executed Setup Only)
 
-**Supply-chain boundary**: `go-work` is a pure orchestration skill. Never download external repositories/code, modify host MCP registration files, create system symlinks, or execute newly downloaded bridge scripts on the user's behalf. Installing, upgrading, and registering the optional `ai-bridge-mcp` (`v1.13.0`) bridge and `ai-bridge-watch` / `ai-bridge-wait` CLI tools is strictly a **user-executed terminal step** documented in the `AiTaste/go-work` repository's `README.md` and `mcp/ai-bridge-mcp/README.md` (with immutable release commit SHA verification).
+**Supply-chain boundary**: `go-work` is a pure orchestration skill. Never download external repositories/code, modify host MCP registration files, create system symlinks, or execute newly downloaded bridge scripts on the user's behalf. Installing, upgrading, and registering the optional `ai-bridge-mcp` (`v1.14.0`) bridge and `ai-bridge-watch` / `ai-bridge-wait` CLI tools is strictly a **user-executed terminal step** documented in the `AiTaste/go-work` repository's `README.md` and `mcp/ai-bridge-mcp/README.md` (with immutable release commit SHA verification).
 
 The bridge README contains the full environment-variable reference, distinguishing operator toggles from internal per-job variables, and the Tier-2 fail-closed opt-in guards for OpenCode / DeepSeek (off by default).
 
@@ -144,13 +161,16 @@ For `mcp-full`, inspect the selected bridge’s live `tools/list` before approva
 ### Mismatch or missing tools
 
 1. **Stop and report** — Reject both a new client with an older server and an older client with a new server. List what is present and missing. A live version/schema mismatch, missing required capability or hidden, incomplete or malformed schema stops work without fallback or field stripping. Report and hand off. An unavailable configured Worker bridge or unavailable optional full-access service with no contract failure follows §4 in Auto Mode. If uncertain, stop.
-2. **Drain before upgrade** — Stop new dispatches. Use the matching old components to drain and reconcile all jobs and settle locks and leases. Preserve worktrees, pending edits, receipts, snapshots and state separately. If activity or ownership is uncertain, stop and resolve it first. Never share state across versions with different state formats or reuse old approvals. From v1.11.0, v1.11.1 or v1.12.0 to v1.13.0, retain the same state base after draining. Windows interactive watch and ignored-junction cleanup require `>= 1.13.0`.
+2. **Drain before upgrade** — Stop new dispatches. Use the matching old components to drain and reconcile all jobs and settle locks and leases. Preserve worktrees, pending edits, receipts, snapshots and state separately. If activity or ownership is uncertain, stop and resolve it first. Never share state across versions with different state formats or reuse old approvals. From v1.11.0, v1.11.1, v1.12.0 or v1.13.0 to v1.14.0, retain the same state base after draining.
+   Windows interactive watch and ignored-junction cleanup require `>= 1.13.0`. Nested-worktree concurrent landing, active-landing base pinning and Host cleanup serialization require `>= 1.14.0`.
 3. **Offer two choices via the interactive selector UI** outside Auto Mode. Option B applies only to unavailable service, never a live contract gap.
-   - **Option A — Pause for manual setup / upgrade**. Follow the README Quick Setup (macOS, Linux, or native Windows, Python >= 3.9, Git >= 2.30 recommended; Git >= 2.20 supported for core worktrees). Have the user pin `v1.13.0`, verify the release commit SHA, upgrade the Skill, all bridges and CLI helpers together, register the chosen bridge and restart all components including host AI sessions. Re-run `/go-work` and repeat the live checks.
+   - **Option A — Pause for manual setup / upgrade**. Follow the README Quick Setup (macOS, Linux, or native Windows, Python >= 3.9, Git >= 2.30 recommended; Git >= 2.20 supported for core worktrees). Have the user pin `v1.14.0`, verify the release commit SHA, upgrade the Skill, all bridges and CLI helpers together, register the chosen bridge and restart all components including host AI sessions. Re-run `/go-work` and repeat the live checks.
    - **Option B — Continue natively in Mode B (this session only)**. Require explicit human confirmation and independently supported work under native isolation and authorization rules. Keep `~/.config/go-work/config.json` unchanged. A required bridge capability gap remains blocked until verified.
 4. **No restart loops** — If tools remain missing after a confirmed restart, report the MCP load/configuration failure. Outside Auto Mode ask the user to check registration and the clean pinned checkout.
 
 ## 4. Runtime Failure & Session Fallback
+
+Outage fallback MUST NEVER silently downgrade the Leader or high-risk Independent/Final Review to a weak, economy or low-effort model. Recheck §1 before switching, including the actual model behind `cli-default`. If only weak or low-effort options remain for high-risk review, treat this as no qualified independent reviewer. Stop and hand off in Auto Mode. Outside Auto Mode, stop and hand off unless the user explicitly confirms the warned choice for this fallback. Independence and coverage remain mandatory.
 
 Trigger immediately when a Worker CLI, model, MCP bridge, or native subagent fails from infrastructure/account causes (**quota exhausted**, **sustained rate limit**, **auth expired**, **model unavailable**, **MCP disconnected/crashed**, **required process missing**):
 

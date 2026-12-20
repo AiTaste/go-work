@@ -605,18 +605,19 @@ def _git_common_dir(repo):
 
 
 def _same_git_common_repo(repo_a, host_repo, host_common_dir=None, host_job_id=None):
-    if _paths_same_entry(repo_a, host_repo):
-        return True
     common_a = _git_common_dir(repo_a)
     # A linked host checkout may disappear while its receipt is still unsettled.
     if isinstance(host_common_dir, str) and pc.is_abs_path(host_common_dir):
         return _paths_same_entry(common_a, host_common_dir)
     try:
-        common_host = _git_common_dir(host_repo)
+        if _paths_same_entry(repo_a, host_repo):
+            return True
+        if not _is_git_repo_root(host_repo):
+            raise runner.BridgeError('host checkout is not a Git repository root')
+        return _paths_same_entry(common_a, _git_common_dir(host_repo))
     except (runner.BridgeError, OSError, subprocess.SubprocessError, ValueError, RuntimeError) as exc:
         raise runner.BridgeError('unable to verify repository identity for active or unsettled host job '
                                  + str(host_job_id or 'unknown') + '; reconcile or cancel it first') from exc
-    return _paths_same_entry(common_a, common_host)
 
 
 def active_host_job_for_repo(repo_path, exclude_job_id=None, *, modes=('land', 'verify')):

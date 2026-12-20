@@ -4,7 +4,7 @@
 
 [English](README.md) · 简体中文
 
-[![Release](https://img.shields.io/badge/release-v1.13.0-blue)](CHANGELOG.md)
+[![Release](https://img.shields.io/badge/release-v1.14.0-blue)](CHANGELOG.md)
 [![License: MIT](https://img.shields.io/badge/license-MIT-green)](LICENSE)
 [![Platforms](https://img.shields.io/badge/platforms-macOS%20%7C%20Linux%20%7C%20Windows-lightgrey)](mcp/ai-bridge-mcp/README.md)
 [![Python](https://img.shields.io/badge/MCP%20bridge-Python%203.9%2B%20%7C%20zero--deps-informational)](mcp/ai-bridge-mcp/README.md)
@@ -95,17 +95,17 @@ flowchart LR
 
 从 v1.11.0、v1.11.1 或 v1.12.0 升级时保留原有状态目录。仅跨状态格式升级时才需使用新目录。
 
-**校验发布提交**　下方命令已锁定 `v1.13.0` 发布提交 `64f051561088662c0ac7993f4cc322934ca13a26`。仅使用标签内未锁定的命令时，才需从独立可信来源核验并设置 `GO_WORK_SHA`（PowerShell 用 `$env:GO_WORK_SHA`）。按平台选择全新安装或下方的升级脚本，只运行其中一个。全新安装还会注册 `ai-codex` 并安装 `ai-bridge-watch` 和 `ai-bridge-wait`。
+**校验发布提交**　发布后，从独立可信来源取得 `v1.14.0` 的 40 位小写十六进制提交 SHA，设置 `GO_WORK_SHA`（PowerShell 用 `$env:GO_WORK_SHA`）。不要从待校验的标签推算该值。按平台选择全新安装或下方的升级脚本，只运行其中一个。全新安装还会注册 `ai-codex` 并安装 `ai-bridge-watch` 和 `ai-bridge-wait`。
 
 **全新安装 · macOS / Linux（Bash / zsh）** —— 将 `~/.local/bin` 加入 `PATH`，安装后重启一次 AI 会话：
 
 ```bash
 ( set -euo pipefail
-  EXPECTED_SHA="64f051561088662c0ac7993f4cc322934ca13a26"
+  EXPECTED_SHA="${GO_WORK_SHA:?Set GO_WORK_SHA to the verified v1.14.0 release commit SHA}"
   test "${#EXPECTED_SHA}" -eq 40
   test -z "${EXPECTED_SHA//[0123456789abcdef]/}"
-  git clone --no-checkout --branch v1.13.0 --depth 1 https://github.com/AiTaste/go-work.git "$HOME/.local/share/go-work"
-  test "$(git -C "$HOME/.local/share/go-work" rev-parse 'v1.13.0^{commit}')" = "$EXPECTED_SHA"
+  git clone --no-checkout --branch v1.14.0 --depth 1 https://github.com/AiTaste/go-work.git "$HOME/.local/share/go-work"
+  test "$(git -C "$HOME/.local/share/go-work" rev-parse 'v1.14.0^{commit}')" = "$EXPECTED_SHA"
   git -C "$HOME/.local/share/go-work" checkout --detach "$EXPECTED_SHA"
   agy mcp add ai-codex -- python3 "$HOME/.local/share/go-work/mcp/ai-bridge-mcp/server.py" --mode codex
   mkdir -p "$HOME/.local/bin"
@@ -123,13 +123,13 @@ flowchart LR
 ```powershell
 & {
     $ErrorActionPreference = 'Stop'
-    $expectedSha = '64f051561088662c0ac7993f4cc322934ca13a26'
-    if ($expectedSha -cnotmatch '\A[0-9a-f]{40}\z') { throw 'Invalid pinned v1.13.0 release commit SHA' }
+    $expectedSha = [string]$env:GO_WORK_SHA
+    if ($expectedSha -cnotmatch '\A[0-9a-f]{40}\z') { throw 'Set GO_WORK_SHA to the verified v1.14.0 release commit SHA' }
     if (-not $env:LOCALAPPDATA) { throw 'LOCALAPPDATA is required' }
     $repo = "$env:LOCALAPPDATA\go-work"
-    git clone -c core.autocrlf=false --no-checkout --branch v1.13.0 --depth 1 https://github.com/AiTaste/go-work.git "$env:LOCALAPPDATA\go-work"
+    git clone -c core.autocrlf=false --no-checkout --branch v1.14.0 --depth 1 https://github.com/AiTaste/go-work.git "$env:LOCALAPPDATA\go-work"
     if ($LASTEXITCODE -ne 0) { throw 'Clone failed' }
-    $actualSha = git -C $repo rev-parse 'v1.13.0^{commit}'
+    $actualSha = git -C $repo rev-parse 'v1.14.0^{commit}'
     if ($LASTEXITCODE -ne 0 -or $actualSha -cne $expectedSha) { throw 'Release SHA mismatch' }
     git -C $repo -c core.autocrlf=false checkout --detach $expectedSha
     if ($LASTEXITCODE -ne 0) { throw 'Checkout failed' }
@@ -158,13 +158,13 @@ flowchart LR
 
 ```bash
 ( set -euo pipefail
-  EXPECTED_SHA="64f051561088662c0ac7993f4cc322934ca13a26"
+  EXPECTED_SHA="${GO_WORK_SHA:?Set GO_WORK_SHA to the verified v1.14.0 release commit SHA}"
   test "${#EXPECTED_SHA}" -eq 40
   test -z "${EXPECTED_SHA//[0123456789abcdef]/}"
   dirty="$(git -C "$HOME/.local/share/go-work" status --short)"
   test -z "$dirty"
-  git -C "$HOME/.local/share/go-work" fetch --tags --depth 1 origin tag v1.13.0
-  test "$(git -C "$HOME/.local/share/go-work" rev-parse 'v1.13.0^{commit}')" = "$EXPECTED_SHA"
+  git -C "$HOME/.local/share/go-work" fetch --tags --depth 1 origin tag v1.14.0
+  test "$(git -C "$HOME/.local/share/go-work" rev-parse 'v1.14.0^{commit}')" = "$EXPECTED_SHA"
   git -C "$HOME/.local/share/go-work" checkout --detach "$EXPECTED_SHA"
   mkdir -p "$HOME/.local/bin"
   chmod +x "$HOME/.local/share/go-work/mcp/ai-bridge-mcp/watch.py" "$HOME/.local/share/go-work/mcp/ai-bridge-mcp/wait.py"
@@ -178,16 +178,16 @@ flowchart LR
 ```powershell
 & {
     $ErrorActionPreference = 'Stop'
-    $expectedSha = '64f051561088662c0ac7993f4cc322934ca13a26'
-    if ($expectedSha -cnotmatch '\A[0-9a-f]{40}\z') { throw 'Invalid pinned v1.13.0 release commit SHA' }
+    $expectedSha = [string]$env:GO_WORK_SHA
+    if ($expectedSha -cnotmatch '\A[0-9a-f]{40}\z') { throw 'Set GO_WORK_SHA to the verified v1.14.0 release commit SHA' }
     if (-not $env:LOCALAPPDATA) { throw 'LOCALAPPDATA is required' }
     $repo = "$env:LOCALAPPDATA\go-work"
     if (-not (Test-Path -LiteralPath "$repo\.git" -PathType Container)) { throw 'Missing go-work checkout' }
     $dirty = git -C $repo status --short
     if ($LASTEXITCODE -ne 0 -or $dirty) { throw 'A clean checkout is required' }
-    git -C $repo fetch --tags --depth 1 origin tag v1.13.0
+    git -C $repo fetch --tags --depth 1 origin tag v1.14.0
     if ($LASTEXITCODE -ne 0) { throw 'Fetch failed' }
-    $actualSha = git -C $repo rev-parse 'v1.13.0^{commit}'
+    $actualSha = git -C $repo rev-parse 'v1.14.0^{commit}'
     if ($LASTEXITCODE -ne 0 -or $actualSha -cne $expectedSha) { throw 'Release SHA mismatch' }
     git -C $repo -c core.autocrlf=false checkout --detach $expectedSha
     if ($LASTEXITCODE -ne 0) { throw 'Checkout failed' }
@@ -253,13 +253,12 @@ flowchart LR
 
 ---
 
-## `v1.13.0` 核心更新
+## `v1.14.0` 核心更新
 
-- **Windows 交互看板**　在受支持的 Windows 原生控制台和 ConPTY 终端中，可用键盘操作 `ai-bridge-watch`，按 `Ctrl+C` 或 `q` 退出。重定向输出时仍每秒显示一次快照。
-- **Windows 共享依赖**　工作树可通过 Git 忽略的本地盘 NTFS 目录联接共享 `node_modules` 等目录。`worktree_cleanup` 分两阶段清理，先核验工作树，再解除联接，保留目标目录及其内容。
-- **Windows 运行环境**　Python 子进程默认使用 UTF-8，Git 启用 `core.longpaths=true`。进程组首进程退出后，桥接可更快清理 Job Object 中残留的进程。仅 Windows 主机加载 [host-windows.md](skills/go-work/references/host-windows.md)。
-- **跨轮评审**　评审严重性分级（Review Severity Rubric）以已确认的契约和证据为准。跨轮 2-Strike 规则要求连续两轮遇到同一问题时重新审视前提。若确认原始输入触发端到端回归，首轮就要复核前提。
-- **落地与回滚**　合并或运行重型测试前，必须先执行 `<3s` 的 Step 0 环境预检，发现阻塞立即停止。即使返工范围已收窄，落地回滚后，仅将已有改动原样暂存或提交仍能保持 `resume_scope_ok=true`。实际越界的改动仍会阻止审批。
+- **滚动调度**　有空位时，立即启动依赖已落地的独立任务。通过 `ai-bridge-wait --mode any` 统一等待所有任务，耗时较长的任务仍在运行时，就能开始评审并补充新任务。
+- **并发落地**　宿主命令能排除嵌套工作树及其产物时，工作单元可在其中继续运行。落地期间，新任务必须锁定落地前的完整提交 SHA。共享 Git 元数据的工作树之间也会互斥执行宿主操作和清理。
+- **返工与验证**　局部修复只跑针对性回归（L1b），首次实现和影响较大的改动跑完整的分片检查（L1a）。宿主统一构建一次，并行运行相互隔离的测试组，串行运行对时序敏感的测试。
+- **模型选择**　主控和独立评审应使用旗舰推理模型，推理强度设为 `high` 或 `xhigh`。[配置指南](skills/go-work/references/setup.md#strong-model-requirement--weak-model-warning)说明了使用弱模型或低推理强度时的警告和处理方式。
 
 桥接四接口和 `v1.11` 状态目录保持不变。
 
