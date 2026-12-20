@@ -1,13 +1,10 @@
 """Track B regression tests using synthetic CLI output and private temporary state."""
-import io
 import json
 import os
 from pathlib import Path
-import subprocess
 import sys
 import tempfile
 import textwrap
-import threading
 import unittest
 from unittest import mock
 
@@ -22,7 +19,7 @@ except ModuleNotFoundError as exc:
     # Exercise the real ask path and contracts before the detached supervisor is portable.
     from types import SimpleNamespace
     worktree = SimpleNamespace(STATE=runner.STATE, EXTRA_REWORK_REASON_LIMIT=500)
-    supervisor = SimpleNamespace(LAND_ACTIONS=(), LAND_MAX_CANDIDATES=16, LAND_MAX_TIMEOUT=7200)
+    supervisor = SimpleNamespace(LAND_ACTIONS=(), LAND_MAX_CANDIDATES=32, LAND_MAX_TIMEOUT=7200)
     with mock.patch.dict(sys.modules, jobs=supervisor, worktree=worktree):
         import server
 
@@ -37,6 +34,129 @@ class RunnerPlatformTests(unittest.TestCase):
         self.assertTrue(result['ok'], result)
         self.assertEqual(output['stdout'].strip(), 'True')
 
+
+    def test_streaming_diagnostics_and_independent_final_files(self):
+        cap = 256 * 1024
+        env = {k: os.environ[k] for k in ('SYSTEMROOT', 'WINDIR', 'TEMP', 'TMP') if k in os.environ}
+        env.update(AI_BRIDGE_MAX_DIAG_BYTES=str(cap), AI_BRIDGE_MAX_ANSWER_BYTES=str(cap))
+        script = textwrap.dedent(r"""
+            import sys
+            from pathlib import Path
+            sys.stdin.buffer.read()
+            data = b'HEAD PRIVATE\n' + '\u4e2d'.encode() * 200000 + b'\nTAIL'
+            sys.stdout.buffer.write(data)
+            sys.stderr.buffer.write(data)
+            Path(sys.argv[1]).write_bytes(data if sys.argv[2] == 'review' else b'final answer')
+        """)
+        execute = runner._execute
+        streams = {}
+
+        def fixture(argv, *args, **kwargs):
+            self.assertNotIn('--json', argv)
+            path = argv[argv.index('-o') + 1]
+            mode = 'review' if 'review' in argv else 'answer'
+            result, output = execute([sys.executable, '-I', '-c', script, path, mode], *args, **kwargs)
+            streams.update(output)
+            return result, output
+
+        with tempfile.TemporaryDirectory() as tmp, mock.patch.dict(os.environ, env, clear=True), \
+                mock.patch.object(runner, 'STATE', Path(tmp).resolve() / 'state'), \
+                mock.patch.object(runner, 'resolve_binary', return_value='fixture'), \
+                mock.patch.object(runner, '_execute', side_effect=fixture):
+            result = runner.codex_exec('question', tmp, 15)
+            self.assertTrue(result['ok'], result)
+            self.assertEqual(result['answer'], 'final answer')
+            log = Path(result['log_path']).read_text(encoding='utf-8')
+            self.assertNotIn('PRIVATE', log)
+            stats = json.loads(log)
+            for name, text in streams.items():
+                self.assertTrue(stats[name + '_truncated'])
+                self.assertEqual(stats[name + '_bytes'], 600018)
+                self.assertTrue(text.startswith('HEAD') and text.endswith('TAIL'))
+                self.assertIn('[truncated]', text)
+                self.assertNotIn('\ufffd', text)
+                self.assertLessEqual(len(text.encode()), cap)
+            review = runner.codex_review_exec(tmp, 15, 'uncommitted')
+            self.assertTrue(review['ok'] and review['review_truncated'])
+            self.assertEqual(review['review_full_chars'], 200018)
+            self.assertTrue(review['review'].endswith('TAIL'))
+            self.assertLessEqual(len(review['review'].encode()), cap)
+            original = script
+            script = original.replace('sys.stdout.buffer.write(data)',
+                                      r"""sys.stdout.buffer.write(data + b'\n{"type":"turn.failed"}\n' + data)""")
+            for failed in (runner.codex_exec('question', tmp, 15, progress=None),
+                           runner.codex_review_exec(tmp, 15, 'uncommitted')):
+                with self.subTest(field='review' if 'review' in failed else 'answer'):
+                    self.assertEqual((failed['exit_code'], failed['stdout_truncated'], failed['ok']), (0, True, False))
+                    self.assertFalse(failed.get('review') or failed.get('answer'))
+            self.assertNotIn('turn.failed', streams['stdout'])
+            script = original.replace('sys.stderr.buffer.write(data)',
+                                      r"sys.stderr.buffer.write(data + b'\nsandbox: danger-full-access\n' + data)")
+            refused = runner.codex_exec('question', tmp, 15)
+            self.assertEqual((refused['error_kind'], refused['answer']), ('sandbox-mismatch', ''))
+
+    def test_streaming_json_answers_and_middle_failures(self):
+        with mock.patch.dict(os.environ, AI_BRIDGE_MAX_DIAG_BYTES='262144', AI_BRIDGE_MAX_ANSWER_BYTES='524288'):
+            for engine, final in (
+                    ('opencode', {'type': 'text', 'part': {'text': 'end'}}),
+                    ('agy', {'event': 'result', 'result': {'response': 'end'}}),
+                    ('claude', {'result': 'end'}), ('deepseek', {'answer': 'end'})):
+                with self.subTest(engine=engine):
+                    stream = runner._EngineStream(engine)
+                    if engine == 'opencode':
+                        stream(b'{"type":"text","text":"start"}\r\n')
+                    noise = json.dumps({'type': 'reasoning', 'text': 'x' * 300000 + '\n'}).encode() + b'\r\n'
+                    data = json.dumps(dict(final, trace='y' * 300000),
+                                      indent=2 if engine == 'claude' else None).encode()
+                    if engine != 'deepseek':
+                        data = noise + data
+                    for i in range(0, len(data), 4093):
+                        stream(data[i:i + 4093])
+                    answer = stream.finish({'stdout_truncated': True}, {'stdout': ''})
+                    self.assertEqual(answer, 'startend' if engine == 'opencode' else 'end')
+            stream = runner._EngineStream('opencode')
+            stream(noise + b'{"type":"error"}\n' + noise + b'{"type":"result","result":"lost"}')
+            self.assertEqual(stream.finish({}, {'stdout': ''}), '')
+            self.assertTrue(stream.error)
+            stream = runner._EngineStream('agy')
+            stream(b'{"event":"text","text":"partial"}\n')
+            with self.assertRaises(ValueError):
+                stream.finish({}, {'stdout': ''})
+            stream = runner._EngineStream('deepseek')
+            prose = 'Example output\n{"error":"invalid credentials"}\n' + 'x' * 300000
+            stream(prose.encode())
+            self.assertEqual(stream.finish({'stdout_truncated': True}, {'stdout': ''}), prose)
+            stream = runner._EngineStream('deepseek')
+            stream(('\u00a0' + json.dumps({'error': 'x' * 300000}) + '\u00a0').encode())
+            with self.assertRaises(ValueError):
+                stream.finish({'stdout_truncated': True}, {'stdout': ''})
+
+    def test_deepseek_whole_document_or_prose(self):
+        example = '{"error":"invalid credentials"}'
+        with mock.patch.dict(os.environ, clear=True), \
+                mock.patch.object(runner, 'preflight_engine', return_value='fixture'), \
+                mock.patch.object(runner, 'run_cli') as cli:
+            for prose in ('Example\n~~~json\n' + example + '\n~~~', 'Example\n' + example, example):
+                with self.subTest(length=len(prose)):
+                    cli.return_value = ({'ok': True}, {'stdout': prose + '\n', 'stderr': ''})
+                    result = runner.deepseek_exec('question', '.', 15)
+                    self.assertEqual(result['ok'], prose != example)
+                    self.assertEqual(result['answer'], prose if prose != example else '')
+
+    def test_extended_contract_echo_preserves_real_diagnostics(self):
+        contract = server.CONTRACT + 'wrapped non-loopback ' * 440 + 'timeout start listeners.'
+        prompt = contract + '\nInspect the fixture'
+        wrapped = contract.replace('non-loopback', 'non-\nloopback')
+        cleaned = runner._strip_contract_spans(wrapped + ' invalid credentials', contracts=(contract,),
+                                               preserve_newlines=True)
+        self.assertEqual(cleaned, '\n' * wrapped.count('\n') + ' invalid credentials')
+        payload = json.dumps({'message': contract, 'error': 'invalid credentials start listeners.'})
+        self.assertEqual(json.loads(runner._strip_contract_spans(payload, contracts=(contract,))),
+                         {'message': '', 'error': 'invalid credentials start listeners.'})
+        observer = runner._SandboxObserver(lambda data: None, prompt_seqs=runner._prompt_token_sequences(prompt))
+        observer((payload + '\n').encode())
+        for output, obs in (({'stderr': payload}, None), ({}, observer)):
+            self.assertEqual(runner._failure_kind('codex', {}, output, prompt, observer=obs), 'auth')
 
     def test_windows_python_encoding_defaults_and_overrides(self):
         with mock.patch.object(pc, 'IS_WINDOWS', True), mock.patch.object(runner, 'default_path', return_value=''), \

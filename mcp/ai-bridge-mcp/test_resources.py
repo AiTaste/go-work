@@ -1,12 +1,8 @@
-"""Static resource policy and detached worker handoff with synthetic settings."""
+"""Dynamic resource policy and detached worker handoff with synthetic settings."""
 import os
-from pathlib import Path
-import sys
-import tempfile
 import unittest
 from unittest import mock
 
-import jobs
 import platform_compat as pc
 import runner
 
@@ -21,21 +17,44 @@ class ResourceProfileTests(unittest.TestCase):
 
 
     def test_cpu_budget_rounding_and_bounds(self):
-        for cpus, slots, balanced, low in (
-                (None, None, 1, 1), (1, '32', 1, 1), (12, None, 1, 1), (47, None, 5, 2),
-                (48, ' 08 ', 6, 3), (24, '4', 6, 3), (512, '1', 8, 4)):
+        for cpus, slots, active, balanced, low in (
+                (None, None, None, 1, 1), (1, '32', None, 1, 1), (12, None, None, 6, 1),
+                (47, ' 08 ', None, 16, 5), (24, '4', 8, 6, 3), (512, '1', None, 16, 8),
+                (24, None, 1, 16, 8), (24, None, 2, 12, 6), (24, None, 4, 6, 3), (24, None, 8, 3, 1)):
             settings = {} if slots is None else {'AI_BRIDGE_MAX_CONCURRENT_JOBS': slots}
-            with self.subTest(cpus=cpus, slots=slots), mock.patch.dict(os.environ, settings), \
+            with self.subTest(cpus=cpus, slots=slots, active=active), mock.patch.dict(os.environ, settings), \
                     mock.patch.object(os, 'cpu_count', return_value=cpus):
                 os.environ['AI_BRIDGE_RESOURCE_PROFILE'] = 'balanced'
-                self.assertEqual(runner.resource_controls(), (5, balanced))
+                self.assertEqual(runner.resource_controls(active_jobs=active), (5, balanced))
                 os.environ['AI_BRIDGE_RESOURCE_PROFILE'] = 'low-impact'
-                self.assertEqual(runner.resource_controls(), (10, low))
-
+                self.assertEqual(runner.resource_controls(active_jobs=active), (10, low))
+        self.assertEqual(runner.resource_controls(), (None, None))
+        self.assertEqual((runner.max_diag_bytes(), runner.max_answer_bytes()), (runner.MAX_OUTPUT,) * 2)
+        os.environ.update(AI_BRIDGE_RESOURCE_PROFILE='balanced', AI_BRIDGE_MAX_DIAG_BYTES='262144',
+                          AI_BRIDGE_MAX_ANSWER_BYTES='67108864')
+        with mock.patch.object(os, 'cpu_count', return_value=12), \
+                mock.patch.object(runner, 'resolve_binary', return_value='fixture'), \
+                mock.patch.object(runner, 'metadata', return_value=''), \
+                mock.patch.object(runner, '_execute', return_value=({'ok': True}, {'stdout': '', 'stderr': ''})) as run:
+            worker = runner.minimal_env(0, active_jobs=4)
+            self.assertEqual(worker['AI_BRIDGE_BUILD_JOBS'], '3')
+            self.assertEqual(worker['AI_BRIDGE_MAX_ANSWER_BYTES'], '67108864')
+            runner.run_cli('claude', [], os.getcwd(), 5, active_jobs=4)
+            child = run.call_args.args[3]
+            self.assertEqual(child['GOMAXPROCS'], '3')
+            self.assertNotIn('AI_BRIDGE_MAX_DIAG_BYTES', child)
+        os.environ.update(AI_BRIDGE_NICE='0', AI_BRIDGE_BUILD_JOBS='1024')
+        self.assertEqual(runner.resource_controls(5), (0, 1024))
+        for bad in (True, 0, -1, 1.5, 'PRIVATE'):
+            with self.assertRaisesRegex(runner.BridgeError, 'active_jobs'):
+                runner.resource_controls(bad)
 
     def test_invalid_settings_stop_before_resolution_and_do_not_echo(self):
         os.environ.update(AI_BRIDGE_RESOURCE_PROFILE='balanced', AI_BRIDGE_NICE='1', AI_BRIDGE_BUILD_JOBS='2')
+        invalid_limits = ('', '262143', '67108865', ' 262144', '+262144', '２６２１４４', '9' * 5000, 'PRIVATE')
         for key, values in (
+                ('AI_BRIDGE_MAX_DIAG_BYTES', invalid_limits),
+                ('AI_BRIDGE_MAX_ANSWER_BYTES', invalid_limits),
                 ('AI_BRIDGE_RESOURCE_PROFILE', ('', 'OFF', 'balanced ', 'low_impact', 'PRIVATE')),
                 ('AI_BRIDGE_MAX_CONCURRENT_JOBS', ('', '0', '33', '+1', '１', '9' * 5000, 'PRIVATE')),
                 ('AI_BRIDGE_NICE', ('20', '-1', 'PRIVATE')),
