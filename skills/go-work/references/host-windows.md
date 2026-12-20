@@ -40,6 +40,8 @@ Release the lock in `finally` only after verifying the exact owner token for thi
 
 For external CLIs, GUIs and servers, pass `stdin=DEVNULL` and prefer log-file redirection over `capture_output=True` or `PIPE`. Descendants can keep inherited pipes open after the parent exits. Bound waits and close handles. Prefer graceful shutdown. Restrict `taskkill /T /F` to positively identified, authorized Host-owned test fixtures only. Verify the recorded PID, start time and tree ownership before use. Never bypass bridge Job Objects or scan arbitrary user processes.
 
+For Stage 2 launch each shard with closed input (`stdin=DEVNULL`) and redirect stdout and stderr to dedicated logs. Register teardown first, drain and stop owned services gracefully, then verify exit via recorded handles without scanning unrelated processes.
+
 ## 3. Worktrees, NTFS Junctions, Long Paths & Line Endings
 
 At Pre-Flight check effective `core.longpaths` and prefer a short external `AI_BRIDGE_WORKTREE_ROOT` on a local drive. Other tools can have shorter limits than Git. At cold start define line endings in `.gitattributes` and use repo-local `core.autocrlf=false` where authorized and consistent with repo policy. Avoid incidental renormalization.
@@ -51,6 +53,8 @@ Mode A (>= v1.13.0) supports verified, ignored NTFS directory junctions to local
 Use argv arrays for native tools. For `PYTEST_ADDOPTS`, JSON or regex consumers, use forward slashes where accepted and quote or escape for that parser. Never apply blanket slash conversion or blindly strip `\\?\`.
 
 Use the advisory `host_profile.cache_and_temp_root` on a writable drive for per-run scratch space and redirected caches. Set process-local `TEMP` and `TMP` to a short owned directory and check expanded DB/PG paths at Step 0. Keep `readonly_dep_dirs` and `python_envs` read-only, even across drives. Never rebuild, install into or clean them.
+
+Give each Stage 2 shard distinct short `TEMP`/`TMP` and PG17 data and socket directories. Validate expanded path and socket lengths before launch, including generated file names.
 
 ## 5. Windows Native Diagnostics
 

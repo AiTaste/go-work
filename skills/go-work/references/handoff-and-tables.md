@@ -5,7 +5,12 @@
 ### Core ledgers for every multi-round repo
 
 1. **`AGENTS.md`** is fixed and VCS-tracked. Keep durable repo rules, canonical build/test commands, safety redlines and `Worker Environment` here.
-2. **Cross-session handoff** is VCS-ignored. Use `local/master-handoff-YYYYMMDD.md` for a single topic or `local/handoff-<topic>-YYYYMMDD.md` per topic. Keep the baseline and audit trail here. Checkpoint each dispatch with `job_id`, branch, workspace, `base_sha`, `allowed_paths` and dependencies. Append the summary, review verdicts, `candidate_digest` and `content_digest` on settlement.
+2. **Cross-session handoff** is VCS-ignored. Use `local/master-handoff-YYYYMMDD.md` for a single topic or `local/handoff-<topic>-YYYYMMDD.md` per topic. Record the verified baseline and each track's `logical_track_id`, `depends_on`, `allowed_paths` and state (`queued|running|in_review|rework|go_ready|landing|landed|blocked`).
+   - Checkpoint each dispatch with `job_id`, branch, workspace and `base_sha`. Append the summary, review verdicts, `candidate_digest` and `content_digest` on settlement. Link replacements to the prior worktree and increment `candidate_generation`. Preserve `logical_track_id`, prior landing batch ID and retries across generations and rebatching.
+   - The manifest's `resume_count` governs the bridge cap for one worktree generation only. Replacements start at `resume_count=0`. The handoff's cumulative logical-track rework count governs workflow limits and escalation. Never reset it on replacement or rebatching.
+   - Durably checkpoint all planned tracks before landing. During landing only the Host writes integration receipts, `criteria.json` and the Regression Matrix. Buffer Design Brief drafts in memory until settlement, then revalidate and record before use.
+   - Before landing or backfill, check every active or proposed sibling's actual workspace and mutable artifacts against the `Worker Environment` exclusions below per [vcs-and-mode-b.md](./vcs-and-mode-b.md) §2 A-01. Serialize landing with any sibling whose in-repo paths lack proven exclusions.
+   - During landing the Leader may dispatch and write dispatch rows only with A-01 isolation and documented Host exclusions for `local/`. Both handoff writers must use `<canonical-file-slug>.lock` per VCS §3 even within one session. Without these safeguards defer new dispatches and row updates until settlement, including with external worktrees.
    - Record `round_metrics`, `rounds_since_retro`, `last_retro_summary`, `last_regress_ref` and `rounds_since_regress` along with the active matrix path, any Tier-R Hosts path, the current milestone and next priorities.
 3. **`local/<phase>-criteria.json`** is VCS-ignored and required for multi-round milestones. Freeze immutable acceptance criteria at kickoff, bind evidence to each result and require human final sign-off.
 4. **Regression Matrix** is active by default for multi-round repos. One-off read-only audits and the Direct-Edit Fast Lane create zero ledgers.
@@ -64,6 +69,10 @@ Record once in `AGENTS.md` so Workers and Host-Integrators inherit it: repo-loca
 
 For large repos, document L1 slice-targeted fast checks, L2 cross-module smoke (≤5 min) and opt-in L3 full `/go-work regress`. At cold start record the canonical L2 command and any repo-mandated cheap runtime guards in `AGENTS.md`. When enabled, routine L2 runs every 2–3 landing cycles during Step 4.5a. Risk triggers in [host-local.md](./host-local.md) §2 override that cadence. Run ordinary fast suites once post-merge.
 
+For A-01 prefer every active sibling workspace and its mutable artifacts outside the repo via a validated external `AI_BRIDGE_WORKTREE_ROOT`. Document explicit exclusions in `AGENTS.md` for all Host build, test, lint, packaging, inventory and cleanup commands. Cover `local/` and every actual in-repo sibling path, including default `local/worktrees.*`, native worktrees and any explicit ignored `worktree_root`. Never clean sibling workspaces or artifacts as build outputs. Serialize landing with any unexcluded sibling.
+
+Document canonical sharded verification commands, `max_parallel_shards`, per-shard worker caps and sensitive suites reserved for serial Stage 3 where applicable.
+
 ### Review Severity Rubric
 
 Optionally add a `Review Severity Rubric` to `AGENTS.md`. Anchor severity in the approved contract. For each finding Reviewers must cite file/location, supported input/environment, violated invariant/criterion, observable consequence and evidence.
@@ -107,6 +116,7 @@ Required for any milestone spanning **>1 round** (optional for 1-round tasks), a
 - **Statuses**: `pending`, `passing`, `blocked`, `waived`.
 - **Reversible**: `blocked → pending | passing` when unblocked; **`passing → pending | blocked`** immediately on regression or stale evidence.
 - **Evidence-bound `passing`** — Bind exact `ref`, `env` (sandbox/host/device), `command`, `result`, and ISO-8601 UTC `verified_at`. Identify the input, processing chain, effective config, shipped artifact and target where relevant in the existing evidence or linked report. Omit secrets. Older `ref` or superseded deploy = stale (`passing → pending`). Drift in any of those dependencies invalidates affected evidence even at the same ref. Rerun affected checks before restoring `passing`.
+- Recheck freshness on every rolling target advance (`M1 → M2`). Disjoint paths cannot keep an older ref's `passing` evidence fresh.
 - **Waivers**: record human-approved waivers as `waived` with reason—never `passing`. Never delete or weaken `criterion` text without user approval.
 - **Rotation & termination**: when all items are fresh `passing` or `waived`, submit a **Milestone Sign-Off Proposal**. Only after **human sign-off**: archive criteria and any active Tier-R Hosts pointer in the handoff, then either open the next authorized milestone or record `No active milestone — awaiting new goal` and stop without inventing a next phase.
 

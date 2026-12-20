@@ -37,6 +37,10 @@ ACTION_CONTRACT = ('Perform only external actions explicitly granted by the user
                    'independent. Clients using required_actions must declare and obtain both for authenticated '
                    'remote reads. ')
 LAND_CONTRACT = ('FULL-ACCESS HOST LANDING (NO SANDBOX, operator opt-in). ' + ACTION_CONTRACT +
+                 'Local-only tests (authorized_actions: []) may use owned disposable temp-directory fixtures '
+                 '(including local bare Git repos targeting only temp paths) and ephemeral loopback endpoints '
+                 'in a clean child environment, subject to explicit user prohibitions. No real repository remotes, '
+                 'network URLs or credentials. Close all fixtures and sockets before completion. '
                  'Use native Git to verify the worktree path, branch, base ancestry and HEAD of each candidate '
                  'against the listing before merging. Do not recreate internal bridge digests. The bridge verifies them. '
                  'Before merging or running heavy tests, run a <3s Step 0 environment pre-check (main tree status and '
@@ -73,6 +77,10 @@ VERIFY_CONTRACT = ('FULL-ACCESS HOST VERIFY-ONLY (NO SANDBOX, operator opt-in). 
                    'including assume-unchanged and skip-worktree flags. Remote writes (git push, remote deploy, '
                    'quota/grant mutation, or service restart) are strictly forbidden. Only read-only or diagnostic '
                    'external actions are eligible. ' + ACTION_CONTRACT +
+                   'Read-only or diagnostic tests may use owned disposable temp-directory fixtures only, outside '
+                   'the target repository. Leave the repository, HEAD, index and tracked files unchanged. '
+                   'Honor explicit user prohibitions, isolate fixtures from remotes, network URLs and credentials, '
+                   'and close them before completion. '
                    'Never print or read credentials. Do not invoke other AI tools, spawn agents, or use MCP bridges. '
                    'Honor AI_BRIDGE_PAUSE_FILE by stopping at a safe boundary; publish structured stages to '
                    'AI_BRIDGE_PROGRESS_FILE. Report run_kind: verify and docs_updated: local/ only; '
