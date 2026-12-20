@@ -2410,7 +2410,7 @@ def _resume_scope(path, record, list_offset=0, list_limit=None, include_latest_d
         if not include_latest_delta:
             return {}
         latest = refs[-1]
-        _, latest_changed = worktree._delta_files_bytes(path, latest, expected_oid=oids[latest], pre_head=heads[latest])
+        _, latest_changed, _ = worktree._live_delta_bytes(path, latest, expected_oid=oids[latest], pre_head=heads[latest])
         encoded_delta = [worktree.encode_path_json(p) for p in latest_changed]
         delta_page = encoded_delta[list_offset:list_offset + lim]
         out = dict(delta_files=delta_page, delta_files_count=len(encoded_delta))
@@ -2423,12 +2423,12 @@ def _resume_scope(path, record, list_offset=0, list_limit=None, include_latest_d
         scope = scopes[ref]
         is_last = (idx == len(refs) - 1)
         if is_last:
-            _, seg_changed = worktree._delta_files_bytes(path, ref, expected_oid=oids[ref], pre_head=heads[ref])
-            latest_changed = seg_changed
+            _, latest_changed, seg_changed = worktree._live_delta_bytes(
+                path, ref, expected_oid=oids[ref], pre_head=heads[ref], check_scope=scope is not None)
         else:
             next_ref = refs[idx + 1]
             seg_changed = worktree.delta_between_snapshots_bytes(
-                path, oids[ref], heads[ref], oids[next_ref], heads[next_ref])
+                path, oids[ref], heads[ref], oids[next_ref], heads[next_ref], scope_only=scope is not None)
         # Step A: resolve only those existing violations restored back to their origin snapshot by the end of this segment.
         restored_this_segment = set()
         if unresolved:
@@ -2438,12 +2438,12 @@ def _resume_scope(path, record, list_offset=0, list_limit=None, include_latest_d
             for origin_idx, paths_for_origin in by_origin.items():
                 origin_ref = refs[origin_idx]
                 if is_last:
-                    _, diff_origin = worktree._delta_files_bytes(
-                        path, origin_ref, expected_oid=oids[origin_ref], pre_head=heads[origin_ref])
+                    _, _, diff_origin = worktree._live_delta_bytes(
+                        path, origin_ref, expected_oid=oids[origin_ref], pre_head=heads[origin_ref], check_scope=True)
                 else:
                     next_ref = refs[idx + 1]
                     diff_origin = worktree.delta_between_snapshots_bytes(
-                        path, oids[origin_ref], heads[origin_ref], oids[next_ref], heads[next_ref])
+                        path, oids[origin_ref], heads[origin_ref], oids[next_ref], heads[next_ref], scope_only=True)
                 still_changed = set(diff_origin)
                 for p_bytes in paths_for_origin:
                     if p_bytes not in still_changed:
