@@ -1,6 +1,6 @@
 # ai-bridge-mcp
 
-**v1.12.0 retains the v1.11.0 four-tool interface and `v1.11` state format.** Read the [upgrade procedure](#register-as-an-mcp-server) before replacing an existing installation.
+**v1.13.0 retains the v1.11.0 four-tool interface and `v1.11` state format.** Read the [upgrade procedure](#register-as-an-mcp-server) before replacing an existing installation.
 
 This zero-dependency stdio JSON-RPC 2.0 MCP server connects **5 mainstream CLI coding agents** to isolated Git worktrees. It supports detached workers, process-tree cleanup, cross-model review and a live terminal dashboard. It runs on macOS, Linux (POSIX), and native Windows (no WSL2) using only the Python 3.9+ standard library, including `ctypes` for Win32 calls.
 
@@ -34,9 +34,9 @@ OpenCode read-only permissions enforce `external_directory: 'deny'` fail closed;
 
 ### Register as an MCP Server
 
-Step 1 — The commands below pin the `v1.12.0` release commit `6955bee63360a1298af4268ae6ba89eb1356b564`. Only the unpinned instructions in the tag require `GO_WORK_SHA` in Bash or `$env:GO_WORK_SHA` in PowerShell from an independent trusted source. Choose the fresh install or upgrade block for [POSIX](#macos-and-linux-posix) or [Windows](#windows-powershell-install-upgrade-shims--registration). A missing value or tag mismatch stops the block before checkout.
+Step 1 — Obtain the verified `v1.13.0` release commit SHA from an independent trusted source. Set `GO_WORK_SHA` in Bash or `$env:GO_WORK_SHA` in PowerShell to the full 40 lowercase hex digits. Never derive the expected SHA from the tag being checked. Choose the fresh install or upgrade block for [POSIX](#macos-and-linux-posix) or [Windows](#windows-powershell-install-upgrade-shims--registration). A missing value or tag mismatch stops the block before checkout.
 
-**From v1.11.0 or v1.11.1 to v1.12.0**, drain jobs and restart all components together. Keep the same state base. The fresh-base requirement below applies to migrations from before v1.11.
+**From v1.11.0, v1.11.1, or v1.12.0 to v1.13.0**, drain jobs and restart all components together. Keep the same state base. Windows interactive watch and ignored-junction cleanup require `>= 1.13.0`. The fresh-base requirement below applies to migrations from before v1.11.
 
 **Upgrade prerequisite for v1.11.0 (breaking).** Stop new dispatch and drain all tasks, questions, reviews, landings and verification jobs with the running version. Confirm terminal settlement, including child processes. Resolve or safely land outstanding candidates under that version. If anything remains active, unsettled or unknown, stop the upgrade. Preserve unresolved candidates, branches, snapshot refs, receipts and private history. Never force cleanup to pass an upgrade check.
 
@@ -52,11 +52,11 @@ Run the fresh install in `bash` or interactive `zsh`.
 
 ```bash
 ( set -euo pipefail
-  EXPECTED_SHA="6955bee63360a1298af4268ae6ba89eb1356b564"
+  EXPECTED_SHA="${GO_WORK_SHA:?Set GO_WORK_SHA to the verified v1.13.0 release commit SHA}"
   test "${#EXPECTED_SHA}" -eq 40
   test -z "${EXPECTED_SHA//[0123456789abcdef]/}"
-  git clone --no-checkout --branch v1.12.0 --depth 1 https://github.com/AiTaste/go-work.git "$HOME/.local/share/go-work"
-  test "$(git -C "$HOME/.local/share/go-work" rev-parse 'v1.12.0^{commit}')" = "$EXPECTED_SHA"
+  git clone --no-checkout --branch v1.13.0 --depth 1 https://github.com/AiTaste/go-work.git "$HOME/.local/share/go-work"
+  test "$(git -C "$HOME/.local/share/go-work" rev-parse 'v1.13.0^{commit}')" = "$EXPECTED_SHA"
   git -C "$HOME/.local/share/go-work" checkout --detach "$EXPECTED_SHA"
   mkdir -p "$HOME/.local/bin"
   chmod +x "$HOME/.local/share/go-work/mcp/ai-bridge-mcp/watch.py" "$HOME/.local/share/go-work/mcp/ai-bridge-mcp/wait.py"
@@ -65,17 +65,17 @@ Run the fresh install in `bash` or interactive `zsh`.
 )
 ```
 
-To upgrade an existing clean checkout to `v1.12.0`, run the following block instead.
+To upgrade an existing clean checkout to `v1.13.0`, run the following block instead.
 
 ```bash
 ( set -euo pipefail
-  EXPECTED_SHA="6955bee63360a1298af4268ae6ba89eb1356b564"
+  EXPECTED_SHA="${GO_WORK_SHA:?Set GO_WORK_SHA to the verified v1.13.0 release commit SHA}"
   test "${#EXPECTED_SHA}" -eq 40
   test -z "${EXPECTED_SHA//[0123456789abcdef]/}"
   dirty="$(git -C "$HOME/.local/share/go-work" status --short)"
   test -z "$dirty"
-  git -C "$HOME/.local/share/go-work" fetch --tags --depth 1 origin tag v1.12.0
-  test "$(git -C "$HOME/.local/share/go-work" rev-parse 'v1.12.0^{commit}')" = "$EXPECTED_SHA"
+  git -C "$HOME/.local/share/go-work" fetch --tags --depth 1 origin tag v1.13.0
+  test "$(git -C "$HOME/.local/share/go-work" rev-parse 'v1.13.0^{commit}')" = "$EXPECTED_SHA"
   git -C "$HOME/.local/share/go-work" checkout --detach "$EXPECTED_SHA"
   mkdir -p "$HOME/.local/bin"
   chmod +x "$HOME/.local/share/go-work/mcp/ai-bridge-mcp/watch.py" "$HOME/.local/share/go-work/mcp/ai-bridge-mcp/wait.py"
@@ -141,13 +141,13 @@ python3 "$HOME/.local/share/go-work/mcp/ai-bridge-mcp/server.py" --mode all
 ```powershell
 & {
     $ErrorActionPreference = 'Stop'
-    $expectedSha = '6955bee63360a1298af4268ae6ba89eb1356b564'
-    if ($expectedSha -cnotmatch '\A[0-9a-f]{40}\z') { throw 'Invalid pinned v1.12.0 release commit SHA' }
+    $expectedSha = [string]$env:GO_WORK_SHA
+    if ($expectedSha -cnotmatch '\A[0-9a-f]{40}\z') { throw 'Set GO_WORK_SHA to the verified v1.13.0 release commit SHA' }
     if (-not $env:LOCALAPPDATA) { throw 'LOCALAPPDATA is required' }
     $repo = "$env:LOCALAPPDATA\go-work"
-    git clone -c core.autocrlf=false --no-checkout --branch v1.12.0 --depth 1 https://github.com/AiTaste/go-work.git "$env:LOCALAPPDATA\go-work"
+    git clone -c core.autocrlf=false --no-checkout --branch v1.13.0 --depth 1 https://github.com/AiTaste/go-work.git "$env:LOCALAPPDATA\go-work"
     if ($LASTEXITCODE -ne 0) { throw 'Clone failed' }
-    $actualSha = git -C $repo rev-parse 'v1.12.0^{commit}'
+    $actualSha = git -C $repo rev-parse 'v1.13.0^{commit}'
     if ($LASTEXITCODE -ne 0 -or $actualSha -cne $expectedSha) { throw 'Release SHA mismatch' }
     git -C $repo -c core.autocrlf=false checkout --detach $expectedSha
     if ($LASTEXITCODE -ne 0) { throw 'Checkout failed' }
@@ -170,16 +170,16 @@ python3 "$HOME/.local/share/go-work/mcp/ai-bridge-mcp/server.py" --mode all
 ```powershell
 & {
     $ErrorActionPreference = 'Stop'
-    $expectedSha = '6955bee63360a1298af4268ae6ba89eb1356b564'
-    if ($expectedSha -cnotmatch '\A[0-9a-f]{40}\z') { throw 'Invalid pinned v1.12.0 release commit SHA' }
+    $expectedSha = [string]$env:GO_WORK_SHA
+    if ($expectedSha -cnotmatch '\A[0-9a-f]{40}\z') { throw 'Set GO_WORK_SHA to the verified v1.13.0 release commit SHA' }
     if (-not $env:LOCALAPPDATA) { throw 'LOCALAPPDATA is required' }
     $repo = "$env:LOCALAPPDATA\go-work"
     if (-not (Test-Path -LiteralPath "$repo\.git" -PathType Container)) { throw 'Missing go-work checkout' }
     $dirty = git -C $repo status --short
     if ($LASTEXITCODE -ne 0 -or $dirty) { throw 'A clean checkout is required' }
-    git -C $repo fetch --tags --depth 1 origin tag v1.12.0
+    git -C $repo fetch --tags --depth 1 origin tag v1.13.0
     if ($LASTEXITCODE -ne 0) { throw 'Fetch failed' }
-    $actualSha = git -C $repo rev-parse 'v1.12.0^{commit}'
+    $actualSha = git -C $repo rev-parse 'v1.13.0^{commit}'
     if ($LASTEXITCODE -ne 0 -or $actualSha -cne $expectedSha) { throw 'Release SHA mismatch' }
     git -C $repo -c core.autocrlf=false checkout --detach $expectedSha
     if ($LASTEXITCODE -ne 0) { throw 'Checkout failed' }
@@ -254,7 +254,9 @@ Scope violations block GO and full-access approval/landing. The Leader can still
 
 `candidate_digest` identifies an exact snapshot, including HEAD, index state, and bound raw-content bytes. For `base` and `uncommitted` scopes, `content_digest` detects working-tree raw byte/mode drifts relative to the resolved base SHA directly (bypassing `core.autocrlf`, `.gitattributes` text normalization, and Git stat cache; raw tracked-file verification is bounded at 512 MiB / 50,000 tracked files separately from the 128 MiB changed/new content digest budget) and hashes final changed files: paths, deletion markers, raw file bytes and executable bit, and, on POSIX, symlink targets (never their referents). With the same base, `content_digest` stays identical when unchanged raw bytes move from uncommitted to staged to committed; use `base` inspection after a commit to preserve that base. Commit-only review keeps its existing digest fields. Stats and review verify both digests before/after and invalidate on mutation; review reports `content_digest_before` / `content_digest_after` for content changes.
 
-Stats, task receipts, and inspection also return `ignored_new_entries` (sorted, deduplicated, collapsed ignored directories; capped at 20 by default when unpaginated, or paginated via `list_offset`/`list_limit` in `candidate_inspect` where explicit `list_offset` defaults to 200 entries) and `ignored_new_count` (the full entry count). These are visibility hints: ignored files are outside the content digest. POSIX forces executable-bit detection even with `core.fileMode=false`. On Windows, Git runs with `core.autocrlf=false` and digest comparisons use `core.fileMode=false` with executable bits from Git index modes (default `100644` for new files). This keeps digests stable across Git configuration changes while preserving raw line-ending edits and staged mode changes. Windows rejects reparse points even at the leaf. Content inspection rejects symlink parents, nested Git repositories, FIFOs and other special files; replacing a tracked file with a directory records the original as deleted and hashes each new child separately.
+Stats, task receipts, and inspection also return `ignored_new_entries` (sorted, deduplicated, collapsed ignored directories; capped at 20 by default when unpaginated, or paginated via `list_offset`/`list_limit` in `candidate_inspect` where explicit `list_offset` defaults to 200 entries) and `ignored_new_count` (the full entry count). These are visibility hints: ignored files are outside the content digest. POSIX forces executable-bit detection even with `core.fileMode=false`. On Windows, Git runs with `core.autocrlf=false` and digest comparisons use `core.fileMode=false` with executable bits from Git index modes (default `100644` for new files). This keeps digests stable across Git configuration changes while preserving raw line-ending edits and staged mode changes. Content inspection rejects symlink parents, nested Git repositories, FIFOs and other special files; replacing a tracked file with a directory records the original as deleted and hashes each new child separately.
+
+Windows worktree scans permit ignored local-drive NTFS directory junctions such as a shared `node_modules` only after verifying `IO_REPARSE_TAG_MOUNT_POINT` and a `\??\<Drive>:\...` target. Scans skip the target and reject symlinks, volume mount points, UNC targets, tracked or unignored junctions and nested `.git` entries. Two-phase `worktree_cleanup` validates the tree and records removal intent before unbinding junctions by handle. It refuses to unbind read-only junctions and leaves shared targets untouched.
 
 On Windows, the bridge and native helper pass `-c core.longpaths=true` to Git to prevent path truncation during checkout and index operations. Third-party CLIs and Win32 APIs can still impose `MAX_PATH` limits.
 
@@ -278,7 +280,7 @@ For an orphaned `state='active'` manifest, check ownership and all five disappea
 
 If any proof is missing or uncertain, preserve the record for investigation. With all five proofs, explicit `worktree_cleanup` with `merged_only=false` reconciles the vanished candidate's manifest to `removed` and removes its `.checkout` sidecar. With `merged_only=true`, cleanup fails closed when the branch is absent because merged ancestry cannot be verified. Never edit private bridge state by hand.
 
-### Tool Parameters & v1.12.0 Micro-Rework
+### Tool Parameters & v1.13.0 Micro-Rework
 
 All tools reject unknown arguments. Input directories `repo_path`, `cwd`, `worktree_path`, and `resume_worktree` must already exist and be absolute (except `worktree_cleanup` when reconciling an orphaned vanished `state='active'` manifest). `worktree_root` must be absolute but is created privately (`0700` on POSIX) if absent, subject to the existing ownership/placement checks. POSIX paths use lossless JSON-safe serialization (`non-utf8:hex:...` for non-UTF-8 paths); `allowed_paths` scope matching uses strict raw bytes, never lossy replacement decoding. Detached receipts never slice inside an individual path entry; when bounded by producer item caps (200 paths / 20 ignored) or the aggregate serialized-byte budget, whole entries are omitted with explicit `<field>_truncated: true` indicators while preserving exact `*_count` totals (including `allowed_paths_count` / `resume_allowed_paths_count` when scope lists exceed byte limits), and `candidate_inspect(..., since_snapshot=..., list_offset=..., list_limit=...)` provides complete lossless pagination over every current candidate inventory (plus `delta_files` from an owned `since_snapshot` to the current worktree state; it does not reconstruct earlier historical receipts after subsequent resumes). Engine calls accept `model` and `reasoning_effort` (Codex) or `effort` (other engines), using the configured engine defaults above; effort values are `low`/`medium`/`high`/`xhigh`. Timeout values below are positive seconds.
 
@@ -303,7 +305,7 @@ All tools reject unknown arguments. Input directories `repo_path`, `cwd`, `workt
 
 **P0/P1 micro-rework.** A Leader may review small, non-high-risk repairs by a single isolated Worker. Keep independent review for high-risk work. Resume only an unmerged candidate for the same objective and within the original scope. A started resume resets approval even if the digest stays identical. Re-review the result and obtain a fresh approval before full-access landing.
 
-Pass `resume_worktree` and `expected_digest` together to `<e>_write`. Resume requires an owned, idle candidate on its registered branch, an exact current digest, and no active/unsettled job; it takes an exclusive lease. Omit `base_ref`, `branch_name`, and `worktree_root`; `keep_worktree` must remain true. Omitted `allowed_paths` inherits the manifest; explicit scope cannot widen an existing restriction. A narrower `allowed_paths` enforces `resume_allowed_paths` only on incremental `delta_files` (working tree, index, and committed HEAD since pre-resume HEAD), reporting `delta_out_of_scope_files` / `delta_out_of_scope_count` and `resume_scope_ok`. Check `resume_scope_ok` for the incremental rework boundary. Unresolved narrowed-scope violations persist across subsequent resumes (narrowed or unrestricted) until offending bytes are restored; a passing full-scope check or a follow-up resume alone cannot clear a narrowed-scope violation. The immutable candidate-level `allowed_paths` remains authoritative for full `base_sha..worktree` inspection/approval, so valid initial-round edits outside the narrowed rework slice remain in scope. Resume preserves HEAD and the real index, capturing pre-resume working bytes via a disposable index into `refs/ai-bridge-snap/<key>/<sequence>` alongside `snapshot_oids` and `snapshot_heads`. Snapshot creation rejects symbolic refs (including dangling ones), uses `update-ref --no-deref` and a zero-OID expected-old guard to refuse overwrites; removal also checks symbolic refs and uses `--no-deref` with expected-OID verification.
+Pass `resume_worktree` and `expected_digest` together to `<e>_write`. Resume requires an owned, idle candidate on its registered branch, an exact current digest, and no active/unsettled job; it takes an exclusive lease. Omit `base_ref`, `branch_name`, and `worktree_root`; `keep_worktree` must remain true. Omitted `allowed_paths` inherits the manifest; explicit scope cannot widen an existing restriction. A narrower `allowed_paths` enforces `resume_allowed_paths` only on incremental `delta_files` (working tree, index, and committed HEAD since pre-resume HEAD), reporting `delta_out_of_scope_files` / `delta_out_of_scope_count` and `resume_scope_ok`. Check `resume_scope_ok` for the incremental rework boundary. Under narrowed `resume_allowed_paths`, promoting unchanged pre-existing edits to the index or `HEAD` stays in scope even after a full-access landing rolls back, while out-of-scope edits (including reverted commits) and non-ancestor `HEAD` rewrites still block approval. Unresolved narrowed-scope violations persist across subsequent resumes (narrowed or unrestricted) until offending bytes are restored; a passing full-scope check or a follow-up resume alone cannot clear a narrowed-scope violation. The immutable candidate-level `allowed_paths` remains authoritative for full `base_sha..worktree` inspection/approval, so valid initial-round edits outside the narrowed rework slice remain in scope. Resume preserves HEAD and the real index, capturing pre-resume working bytes via a disposable index into `refs/ai-bridge-snap/<key>/<sequence>` alongside `snapshot_oids` and `snapshot_heads`. Snapshot creation rejects symbolic refs (including dangling ones), uses `update-ref --no-deref` and a zero-OID expected-old guard to refuse overwrites; removal also checks symbolic refs and uses `--no-deref` with expected-OID verification.
 
 Save returned `resumed`, `prior_digest`, `prior_content_digest`, `snapshot_ref`, `snapshot_sha` and `resume_count` (`candidate_inspect` always returns `resume_count`, defaulting to `0` on fresh candidates, while fresh task receipts omit `resume_count` and resumed task receipts return `resume_count >= 1`). Rework cap guardrail: `resume_count == 1` proceeds normally; `resume_count == 2` attaches `rework_cap_warning` (reserved for unresolved security/data-loss P0); `resume_count >= 3` fails closed before creating any snapshot ref unless `allow_extra_rework=true` and a strictly printable non-empty `extra_rework_reason` (1..500 chars; validated only, never persisted to manifests, receipts, or metadata logs) are supplied, in which case `extra_rework_override: true` and `rework_cap_warning` are returned. Final task results add sorted `delta_files` (first 200) and full `delta_files_count`. Review only the correction via `<e>_read(kind="review", cwd=..., since_snapshot=<snapshot_ref>, expected_digest=<new candidate_digest>)`. `since_snapshot` cannot be combined with `base`, `commit`, or even `uncommitted=false`; snapshot format/type/SHA are revalidated before review. Owned incremental reviews bind the candidate digest to its original task base, while reviewing the snapshot delta. Mutations invalidate the review receipt. For snapshot removal follow [merged worktree cleanup](#merged-worktree-cleanup). An unused resume snapshot is rolled back atomically under `hold_ancestor_leases` → `locked(job_id)` when no CLI launched and groups are settled (including after reconciled pre-launch supervisor crashes), restoring the manifest's authoritative `resume_count` (failed task receipts can still retain their attempted snapshot/count metadata). Each snapshot commit embeds a unique per-attempt nonce so delayed stale reconciliation can never match or delete a newer retry's snapshot.
 
@@ -471,13 +473,15 @@ Output is compact single-line JSON: `ok`, `timed_out`, `mode`, `completed_job_id
 
 `wait.py` is strictly read-only: it neither initializes state nor reconciles receipts, creates locks, or sends signals. On POSIX it pins the jobs directory inode by walking components with `O_NOFOLLOW` and `dir_fd` (resolving only the OS top-level alias, e.g. `/tmp` on macOS), then opens bounded regular receipts relative to that pinned directory with `O_RDONLY | O_NOFOLLOW | O_NONBLOCK | O_CLOEXEC` (1MiB maximum). On Windows, the reader pins the jobs directory and verifies its identity before and after opening each receipt. It checks that the opened handle refers to a regular file and that its final parent path matches the pinned directory before reading up to 1 MiB. Both platforms reject symlinks in the path and at the receipt itself. All descriptors close on completion/interruption.
 
-`ai-bridge-watch --read-only` is strictly zero-write: no directory creation and no `jobs.reconcile()`; it prints one snapshot of existing receipts and exits, even without `--once`. The default dashboard reconciles job state.
+`ai-bridge-watch --read-only` is strictly zero-write: no directory creation and no `jobs.reconcile()`; it prints one snapshot of existing receipts and exits, even without `--once`.
 
 `watch.py` flags: `--read-only` (zero-write observation), `-b/--brief` (default, latest 20 jobs), `-d/--detail` (latest 6 jobs), `-n/--limit N` (positive job count), `-a/--all` (all history; overrides limit), `--once` (snapshot), and `--color auto|always|never` (default auto; auto honors `NO_COLOR`, TTY, and `TERM=dumb`). Brief/detail flags are mutually exclusive. Counts are jobs, not physical terminal lines.
 
-Live `top`-style controls: `b` brief, `d` detail, `Tab`/`Space` toggle, `a` toggle all history, `n<digits><Enter>` set count, `Backspace` edit count, `Esc` cancel count entry, `q` quit (`Ctrl+C` also quits during entry). Mode changes reset the count to 20/6 and exit all-history mode. These keyboard controls are POSIX-only. Interactive operation requires both stdin/stdout TTYs and `termios`/`tty`; it uses cbreak + `select`, refreshing every second, and restores terminal settings in `finally` on exit, errors, SIGINT, or SIGTERM. Native Windows and non-TTY or unsupported terminals use one-second snapshots without keyboard handling; `--once` prints once.
+Live `top`-style controls: `b` brief, `d` detail, `Tab`/`Space` toggle, `a` toggle all history, `n<digits><Enter>` set count, `Backspace` edit count, `Esc` cancel count entry, `q` quit (`Ctrl+C` also quits during entry). Mode changes reset the count to 20/6 and exit all-history mode.
 
-Watch shows `[ASK]`, `[REVIEW]`, `[TASK]`, `[VERIFY]` and `[FULL-ACCESS]` (landing), along with engine, title, status and elapsed time. Detail mode adds model and effort. Heartbeat indicators show `[<stage> <progress>%]`, `[cmd:<category>]`, and `[pausing]`. The default dashboard reconciles job state through the supported lifecycle code; `--read-only` disables reconciliation.
+Interactive controls require TTY input and output. POSIX uses `termios`/`tty`, cbreak and `select`, restoring terminal settings in `finally`. Supported native Windows consoles and ConPTY terminals use Win32 console input events for reliable keyboard controls and `Ctrl+C`/`q` exit. The dashboard restores changed console modes even after partial setup and uses plain output when VT is unavailable. Redirected or unsupported transports show non-interactive one-second snapshots. Live modes handle `SIGINT`, `SIGTERM` and `SIGBREAK` on a best-effort basis where available. `--once` prints a single snapshot.
+
+Watch shows `[ASK]`, `[REVIEW]`, `[TASK]`, `[VERIFY]` and `[FULL-ACCESS]` (landing), along with engine, title, status and elapsed time. Detail mode adds model and effort. Heartbeat indicators show `[<stage> <progress>%]`, `[cmd:<category>]`, and `[pausing]`. The live dashboard uses bounded best-effort reconciliation and can show stale data for busy jobs. `--once` performs full reconciliation unless `--read-only` disables it.
 
 ## Optional Full-Access Host Landing (Dangerous, Off by Default)
 
@@ -487,7 +491,7 @@ For long unattended runs, a Leader can delegate post-review landing (native test
 
 ### Check required actions before dispatch
 
-For each v1.12.0 `mcp-full` run, inspect the loaded tool schema for both arrays and the action names you need. If the bridge lacks a required capability, stop the affected operation. Do not strip fields to make a request fit an older bridge.
+For each v1.13.0 `mcp-full` run, inspect the loaded tool schema for both arrays and the action names you need. If the bridge lacks a required capability, stop the affected operation. Do not strip fields to make a request fit an older bridge.
 
 - `required_actions` lists the job's needs. Use `[]` for local-only checks. Although optional on the wire, always pass this array in the workflow. Omission does not declare local-only work. Require `required_actions` to be a subset of `authorized_actions` before dispatch. Duplicate requirements are invalid.
 - `authorized_actions` lists only external actions explicitly authorized by the user this turn. Declaring a need cannot grant permission. The bridge deduplicates repeated grants. Each list accepts at most six entries before deduplication.

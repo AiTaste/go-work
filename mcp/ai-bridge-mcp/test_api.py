@@ -212,7 +212,7 @@ class ApiTests(unittest.TestCase):
         self.assertEqual([r['id'] for r in replies], list(range(len(names))))
         for reply in replies:
             self.assertEqual(reply['error']['code'], -32602)
-            self.assertIn('1.12.0', reply['error']['message'])
+            self.assertIn('1.13.0', reply['error']['message'])
         self.assert_no_dispatch()
 
     def test_wire_rejects_invalid_read_even_without_tools_list(self):
