@@ -3,10 +3,11 @@
 import json
 import os
 from pathlib import Path
+import re
 import subprocess
 import tempfile
 import unittest
-from unittest.mock import Mock, patch
+from unittest.mock import Mock
 
 import ci_scope
 
@@ -15,6 +16,7 @@ REPO = "example/project"
 BEFORE = "a" * 40
 AFTER = "b" * 40
 SUCCESS = {"status": "completed", "conclusion": "success"}
+WORKFLOW = (Path(__file__).resolve().parents[2] / ".github/workflows/ci.yml").read_text(encoding="utf-8")
 
 
 def proof(before=BEFORE):
@@ -23,15 +25,10 @@ def proof(before=BEFORE):
                head_sha=before, path=".github/workflows/ci.yml", repository=repository,
                head_repository=repository.copy())
     jobs = [dict(SUCCESS, name="scope", run_id=123, head_sha=before)]
-    for os_name, python in (("ubuntu-latest", "3.11"), ("macos-15-intel", "3.11"),
-                            ("windows-latest", "3.11"), ("ubuntu-24.04", "3.9"),
-                            ("windows-latest", "3.9")):
-        steps = [dict(SUCCESS, name=name) for name in (
-            "Compile sources without writing bytecode",
-            "Discover all suites with a clean environment",
-            "Check with synthetic heartbeat and pause paths",
-        )]
-        jobs.append(dict(SUCCESS, name=f"test ({os_name}, {python})",
+    names = re.findall(r"- name: (.+)\n +id: (?:compile|discovery|synthetic)\n", WORKFLOW)
+    for row in re.findall(r"(?m)^ +- (\{.+\})$", WORKFLOW):
+        steps = [dict(SUCCESS, name=name) for name in names]
+        jobs.append(dict(SUCCESS, name="test ({os}, {python})".format(**json.loads(row)),
                          run_id=123, head_sha=before, steps=steps))
     return {"total_count": 1, "workflow_runs": [run]}, {"total_count": len(jobs), "jobs": jobs}
 
@@ -53,16 +50,13 @@ class PushFixture(unittest.TestCase):
 
 
 class RangeTests(PushFixture):
-    OTHER_PATHS = (".github/workflows/ci.yml", "mcp/ai-bridge-mcp/test_bridge.py",
-                   "mcp/ai-bridge-mcp/ci_scope.py", "unknown.md")
-
     def setUp(self):
         super().setUp()
         self.git("init", "-q")
         self.before = self.revision({"README.md": "release", "README.zh-CN.md": "release",
                                      "mcp/ai-bridge-mcp/README.md": "pin",
                                      "mcp/ai-bridge-mcp/runner.py": "runtime",
-                                     **dict.fromkeys(self.OTHER_PATHS, "base")})
+                                     ".github/workflows/ci.yml": WORKFLOW})
 
     def git(self, *args):
         keys = ("PATH", "SYSTEMROOT", "TEMP", "TMP", "TMPDIR")
@@ -82,12 +76,16 @@ class RangeTests(PushFixture):
         self.git("update-ref", "HEAD", sha)
         return sha
 
-    def push(self, after):
-        self.event.update(before=self.before, after=after)
+    def push(self, after, before=None, baseline=None):
+        self.event.update(before=before or self.before, after=after)
         self.env["GITHUB_SHA"] = after
-        request = Mock(side_effect=proof(self.before))
+        sha = baseline or self.event["before"]
+        request = Mock(side_effect=proof(sha))
         result = self.decide(request)
-        if not result:
+        if result:
+            self.assertIn(f"head_sha={sha}&", request.call_args_list[0].args[2])
+            self.assertEqual(request.call_args.args[2], "runs/123/attempts/2/jobs?per_page=100")
+        else:
             request.assert_not_called()
         return result
 
@@ -97,6 +95,78 @@ class RangeTests(PushFixture):
                             self.before)
         self.assertTrue(self.push(pin))
         self.assertTrue(self.push(self.revision({"README.md": "docs"}, pin)))
+
+    def test_consecutive_pushes_stop_at_code_or_merge(self):
+        code = self.revision({"mcp/ai-bridge-mcp/runner.py": "v2"}, self.before)
+        first = self.revision({"CHANGELOG.md": "v2"}, code)
+        second = self.revision({"CHANGELOG.md": "v2 notes"}, first)
+        self.assertTrue(self.push(second, first, code))
+
+        side = self.revision({"README.md": "branch"}, code)
+        merge = self.revision({"README.md": "merged"}, second, side)
+        first = self.revision({"README.md": "one"}, merge)
+        self.assertFalse(self.push(first, second))
+        self.assertTrue(self.push(first, merge))
+        self.assertTrue(self.push(self.revision({"README.md": "two"}, first), first, merge))
+
+    def test_missing_token_shallow_history_and_total_window(self):
+        first = self.revision({"README.md": "one"}, self.before)
+        token = self.env.pop("GH_TOKEN")
+        self.assertFalse(self.push(first))
+        self.env["GH_TOKEN"] = token
+        # Alternate two real docs trees without rewriting the index for every commit.
+        trees = [self.git("rev-parse", f"{sha}^{{tree}}") for sha in (self.before, first)]
+        head = first
+        for i in range(2, 66):
+            parent = head
+            head = self.git("commit-tree", trees[i % 2], "-p", parent, "-m", "docs")
+            if i >= 64:
+                self.git("update-ref", "HEAD", head)
+                self.assertEqual(self.push(head, parent, self.before), i == 64)
+        (self.root / ".git/shallow").write_bytes(parent.encode("ascii") + b"\n")
+        self.assertEqual(self.git("rev-parse", "--is-shallow-repository"), "true")
+        self.assertFalse(self.push(head, parent))
+
+    def test_requires_complete_matrix_and_full_steps_on_one_attempt(self):
+        head = self.revision({"README.md": "docs"}, self.before)
+        self.assertTrue(self.push(head))
+        for missing in ("job", "success", "compile", "discovery", "synthetic", "attempt", "run"):
+            with self.subTest(missing=missing):
+                runs, result = proof(self.before)
+                job = result["jobs"][-1]
+                if missing == "job":
+                    result["jobs"].pop()
+                    result["total_count"] -= 1
+                elif missing == "success":
+                    job["conclusion"] = "cancelled"
+                elif missing == "attempt":
+                    job["run_attempt"] = 1
+                elif missing == "run":
+                    runs["workflow_runs"][0]["conclusion"] = "failure"
+                else:
+                    index = ("compile", "discovery", "synthetic").index(missing)
+                    job["steps"][index]["conclusion"] = "skipped"
+                self.assertFalse(self.decide(Mock(side_effect=(runs, result))))
+
+    def test_workflow_rotation_and_unsupported_matrix(self):
+        extra = '          - {"os": "macos-next", "python": "3.15"}\n'
+        workflow = WORKFLOW.replace("        include:\n", "        include:\n" + extra)
+        old_name = proof()[1]["jobs"][1]["steps"][1]["name"]
+        workflow = workflow.replace(old_name, "Run the clean suite")
+        code = self.revision({".github/workflows/ci.yml": workflow}, self.before)
+        head = self.revision({"README.md": "docs"}, code)
+        self.event.update(before=code, after=head)
+        self.env["GITHUB_SHA"] = head
+        runs, result = proof(code)
+        for job in result["jobs"][1:]:
+            job["steps"][1]["name"] = "Run the clean suite"
+        self.assertFalse(self.decide(Mock(side_effect=(runs, result))))
+        result["jobs"].append(dict(result["jobs"][1], name="test (macos-next, 3.15)"))
+        result["total_count"] += 1
+        self.assertTrue(self.decide(Mock(side_effect=(runs, result))))
+        invalid = workflow.replace(extra, "          - os: macos-next\n")
+        code = self.revision({".github/workflows/ci.yml": invalid}, head)
+        self.assertFalse(self.push(self.revision({"README.md": "new"}, code), code))
 
     def test_reverted_runtime_change_with_docs_only_net_diff(self):
         changed = self.revision({"mcp/ai-bridge-mcp/runner.py": "changed"}, self.before)

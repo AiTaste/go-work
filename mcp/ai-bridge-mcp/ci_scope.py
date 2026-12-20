@@ -10,18 +10,11 @@ import subprocess
 
 DOCS = {
     b"README.md", b"README.zh-CN.md", b"mcp/ai-bridge-mcp/README.md", b"AGENTS.md",
-    b"skills/go-work/SKILL.md",
+    b"skills/go-work/SKILL.md", b"CHANGELOG.md",
 }
-MATRIX = {
-    "test (ubuntu-latest, 3.11)", "test (macos-15-intel, 3.11)",
-    "test (windows-latest, 3.11)", "test (ubuntu-24.04, 3.9)",
-    "test (windows-latest, 3.9)",
-}
-FULL_STEPS = {
-    "Compile sources without writing bytecode",
-    "Discover all suites with a clean environment",
-    "Check with synthetic heartbeat and pause paths",
-}
+MAX_COMMITS = 64
+WORKFLOW = ".github/workflows/ci.yml"
+FULL_STEP_IDS = {"compile", "discovery", "synthetic"}
 
 
 def git(root, *args):
@@ -33,51 +26,114 @@ def git(root, *args):
     )
 
 
-def docs_range(root, before, after):
-    """Require an unbroken, nonempty linear push. Never use just the net diff."""
+def docs_commit(root, commit):
+    changes = git(root, "diff-tree", "--no-commit-id", "--raw", "--no-abbrev", "-r", "-z",
+                  "--no-renames", "--ignore-submodules=none", commit)
+    if not changes:
+        return False
+    records = changes.split(b"\0")
+    if records.pop() or len(records) % 2:
+        raise ValueError("Incomplete diff")
+    for meta, path in zip(records[::2], records[1::2]):
+        if not re.fullmatch(rb":(?:100644 100644 [0-9a-f]{40} [0-9a-f]{40} M"
+                            rb"|000000 100644 0{40} [0-9a-f]{40} A)", meta):
+            return False
+        if path not in DOCS and not re.fullmatch(rb"skills/go-work/references/[a-z0-9-]+\.md", path):
+            return False
+    return True
+
+
+def baseline_sha(root, before, after):
+    """Prove every pushed commit, then cross prior docs pushes in the same window."""
     if not all(re.fullmatch("[0-9a-f]{40}", sha) and sha != "0" * 40
                for sha in (before, after)) or before == after:
-        return False
+        return None
     if git(root, "rev-parse", "--is-shallow-repository").strip() != b"false":
-        return False
+        return None
     if git(root, "rev-parse", "HEAD").strip() != after.encode():
-        return False
+        return None
 
-    # A merge, unrelated history or a truncated walk cannot prove the whole range.
-    commits = git(root, "rev-list", "--parents", "--max-count=64", f"{before}..{after}")
+    # Include the candidate at distance MAX_COMMITS. Never cross a merge.
+    commits = git(root, "rev-list", "--first-parent", "--parents",
+                  f"--max-count={MAX_COMMITS + 1}", after)
     expected = after
+    reached_before = False
     for line in commits.decode("ascii").splitlines():
-        fields = line.split()
-        if len(fields) != 2 or fields[0] != expected:
-            return False
-        commit, expected = fields
-        changes = git(root, "diff-tree", "--no-commit-id", "--raw", "--no-abbrev", "-r", "-z",
-                      "--no-renames", "--ignore-submodules=none", commit)
-        # Only modifications to ordinary documentation files. Refuse mode changes,
-        # renames, empty commits and malformed records (including truncated paths).
-        records = changes.split(b"\0")
-        if not changes or records.pop() or len(records) % 2:
-            return False
-        for meta, path in zip(records[::2], records[1::2]):
-            if not re.fullmatch(rb":100644 100644 [0-9a-f]{40} [0-9a-f]{40} M", meta):
-                return False
-            if path not in DOCS and not re.fullmatch(rb"skills/go-work/references/[a-z0-9-]+\.md", path):
-                return False
-    return expected == before
+        if not re.fullmatch(r"[0-9a-f]{40}(?: [0-9a-f]{40})*", line):
+            return None
+        commit, *parents = line.split()
+        if commit != expected:
+            return None
+        if commit == before:
+            reached_before = True
+        if len(parents) != 1 or not docs_commit(root, commit):
+            return commit if reached_before else None
+        expected = parents[0]
+    return None
+
+
+def workflow_block(lines, header):
+    """Require one block at the expected indentation, ignoring blank and comment lines."""
+    start, = [i for i, line in enumerate(lines) if line == header]
+    indent = " " * (len(header) - len(header.lstrip()) + 1)
+    block = []
+    for line in lines[start + 1:]:
+        if not line.startswith(indent):
+            break
+        block.append(line)
+    return block
+
+
+def workflow_contract(root, sha):
+    """Read only the supported include-only matrix and named steps from the proven tree."""
+    workflow = git(root, "show", f"{sha}:{WORKFLOW}").decode("utf-8")
+    lines = [line.rstrip() for line in workflow.splitlines()
+             if line.strip() and not line.lstrip().startswith("#")]
+    test = workflow_block(workflow_block(lines, "jobs:"), "  test:")
+    matrix = workflow_block(workflow_block(test, "    strategy:"), "      matrix:")
+    if not matrix or matrix[0] != "        include:":
+        raise ValueError("Unsupported matrix")
+    jobs = set()
+    for line in matrix[1:]:
+        if not line.startswith("          - "):
+            raise ValueError("Unsupported matrix entry")
+        entry = json.loads(line.removeprefix("          - "))
+        if (not isinstance(entry, dict) or entry.keys() != {"os", "python"}
+                or not all(re.fullmatch(r"[\w.-]+", value) for value in entry.values())):
+            raise ValueError("Invalid matrix entry")
+        name = f"test ({entry['os']}, {entry['python']})"
+        if name in jobs:
+            raise ValueError("Duplicate matrix entry")
+        jobs.add(name)
+
+    # Actions reports step names, not IDs. Bind each stable ID to its unique display name.
+    lines = workflow_block(test, "    steps:")
+    steps = set()
+    for step_id in FULL_STEP_IDS:
+        index, = [i for i, line in enumerate(lines) if line == f"        id: {step_id}"]
+        if not index:
+            raise ValueError("Missing step name")
+        label = lines[index - 1]
+        if not label.startswith("      - name: ") or lines.count(label) != 1:
+            raise ValueError("Ambiguous step")
+        steps.add(label.split(": ", 1)[1])
+    if not jobs or len(steps) != len(FULL_STEP_IDS):
+        raise ValueError("Incomplete workflow")
+    return jobs, steps
 
 
 def succeeded(item):
     return item["status"] == "completed" and item["conclusion"] == "success"
 
 
-def full_baseline(get, repo, before):
+def full_baseline(get, repo, sha, matrix, full_steps):
     """Check one exact main push and its own attempt, never aggregate retries."""
-    runs = get(f"workflows/ci.yml/runs?event=push&branch=main&head_sha={before}&per_page=1")
+    runs = get(f"workflows/ci.yml/runs?event=push&branch=main&head_sha={sha}&per_page=1")
     if runs["total_count"] != 1 or len(runs["workflow_runs"]) != 1:
         return False
     run = runs["workflow_runs"][0]
     if not (succeeded(run) and run["event"] == "push" and run["head_branch"] == "main"
-            and run["head_sha"] == before and run["path"] == ".github/workflows/ci.yml"
+            and run["head_sha"] == sha and run["path"] == WORKFLOW
             and run["repository"]["full_name"] == run["head_repository"]["full_name"] == repo):
         return False
     run_id, attempt = run["id"], run["run_attempt"]
@@ -86,11 +142,11 @@ def full_baseline(get, repo, before):
 
     result = get(f"runs/{run_id}/attempts/{attempt}/jobs?per_page=100")
     jobs = result["jobs"]
-    if result["total_count"] != len(jobs) or len(jobs) not in (len(MATRIX), len(MATRIX) + 1):
+    if result["total_count"] != len(jobs) or len(jobs) not in (len(matrix), len(matrix) + 1):
         return False
-    remaining = MATRIX.copy()
+    remaining = matrix.copy()
     for job in jobs:
-        if not (succeeded(job) and job["run_id"] == run_id and job["head_sha"] == before
+        if not (succeeded(job) and job["run_id"] == run_id and job["head_sha"] == sha
                 and job.get("run_attempt", attempt) == attempt):
             return False
         if job["name"] == "scope":
@@ -99,8 +155,8 @@ def full_baseline(get, repo, before):
             return False
         remaining.remove(job["name"])
         # A green docs run has skipped discovery and synthetic steps.
-        checks = [step for step in job["steps"] if step["name"] in FULL_STEPS]
-        if (len(checks) != len(FULL_STEPS) or {step["name"] for step in checks} != FULL_STEPS
+        checks = [step for step in job["steps"] if step["name"] in full_steps]
+        if (len(checks) != len(full_steps) or {step["name"] for step in checks} != full_steps
                 or not all(map(succeeded, checks))):
             return False
     return not remaining
@@ -133,10 +189,14 @@ def docs_only(env, root, request=actions_get):
                 or event["repository"]["full_name"] != repo
                 or any(event[key] is not False for key in ("forced", "created", "deleted"))):
             return False
-        before = event["before"]
-        if not docs_range(root, before, after) or not env.get("GH_TOKEN"):
+        if not env.get("GH_TOKEN"):
             return False
-        return full_baseline(lambda path: request(repo, env["GH_TOKEN"], path), repo, before)
+        sha = baseline_sha(root, event["before"], after)
+        if not sha:
+            return False
+        matrix, steps = workflow_contract(root, sha)
+        return full_baseline(lambda path: request(repo, env["GH_TOKEN"], path), repo, sha,
+                             matrix, steps)
     except (KeyError, TypeError, ValueError, OSError, http.client.HTTPException,
             subprocess.SubprocessError) as exc:
         # Never log response bodies, paths from the diff, or authentication data.
