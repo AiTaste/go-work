@@ -41,14 +41,14 @@ jobs:
     strategy:
       fail-fast: false
       # Use macos-15-intel while GitHub's hosted macOS arm64 (macos-latest) queue is capacity-constrained.
+      # Keep one JSON object per entry so ci_scope.py can verify the matrix with the stdlib.
       matrix:
-        os: [ubuntu-latest, macos-15-intel, windows-latest]
-        python: ["3.11"]
         include:
-          - os: ubuntu-24.04
-            python: "3.9"
-          - os: windows-latest
-            python: "3.9"
+          - {"os": "ubuntu-latest", "python": "3.11"}
+          - {"os": "macos-15-intel", "python": "3.11"}
+          - {"os": "windows-latest", "python": "3.11"}
+          - {"os": "ubuntu-24.04", "python": "3.9"}
+          - {"os": "windows-latest", "python": "3.9"}
     env:
       PYTHONDONTWRITEBYTECODE: "1"
       DOCS_ONLY: ${{ needs.scope.result == 'success' && needs.scope.outputs.docs_only == 'true' }}
@@ -68,6 +68,7 @@ jobs:
         with:
           python-version: ${{ matrix.python }}
       - name: Compile sources without writing bytecode
+        id: compile
         shell: python
         run: |
           from pathlib import Path
@@ -79,6 +80,7 @@ jobs:
         working-directory: mcp/ai-bridge-mcp
         run: python -m unittest -v test_skill_consistency
       - name: Discover all suites with a clean environment
+        id: discovery
         if: env.DOCS_ONLY != 'true'
         timeout-minutes: 60
         run: |
@@ -97,7 +99,7 @@ jobs:
           if log.is_file():
               # Only emit test identifiers and source locations, never assertion payloads.
               text = log.read_text(encoding="utf-8", errors="replace")
-              for block in re.split(r"(?m)^={70}$", text):
+              for block in re.split(r"(?m)^={20,}\r?$", text):
                   match = re.match(r"\n(FAIL|ERROR): (test_\w+) \((test_\w+)\.([\w.]+)\)", block)
                   if match:
                       kind, method, module, cls = match.groups()
@@ -105,6 +107,7 @@ jobs:
                       file, line = frames[-1] if frames else (module + ".py", "1")
                       print(f"::error file=mcp/ai-bridge-mcp/{file},line={line}::{kind} {module}.{cls} {method}")
       - name: Check with synthetic heartbeat and pause paths
+        id: synthetic
         if: env.DOCS_ONLY != 'true'
         timeout-minutes: 60
         env:
