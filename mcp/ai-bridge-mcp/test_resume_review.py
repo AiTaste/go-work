@@ -335,8 +335,50 @@ class ResumeScopeTests(Fixture):
         with self.assertRaisesRegex(runner.BridgeError, 'cannot widen'):
             self.resumed(rec, allowed_paths=['c.py'])
 
+    def test_soft_cap_resume_with_unavailable_display_count(self):
+        repo, _, rec, path = self.candidate()
+        args = dict(repo_path=str(repo), resume_worktree=str(path), prompt='rework')
+        def run(*a, **kw):
+            kw['on_spawn'](999999)
+            (path / 'original.txt').write_text('changed')
+            return dict(ok=True, answer='done')
+        update = jobs.update
+        def refresh(jid, **fields):
+            if 'changed_files_count' in fields:
+                raise OSError('display unavailable')
+            return update(jid, **fields)
+        with mock.patch.dict(os.environ, AI_BRIDGE_REWORK_CAP='0'), \
+                mock.patch.object(runner, 'run_engine', side_effect=run), \
+                mock.patch.object(jobs, 'identity', return_value='fixture'), \
+                mock.patch.object(jobs, 'cli_group_state', return_value='dead'), \
+                mock.patch.object(jobs, 'changed_count', side_effect=TimeoutError) as count, \
+                mock.patch.object(jobs, 'update', side_effect=refresh):
+            self.resumed(rec)
+            self.resumed(rec)
+            row = test_bridge.run_job('codex_write', dict(args, expected_digest=self.digest(rec)))
+            count.assert_not_called()
+        self.assertEqual(row['status'], 'done')
+        self.assertIn('stats_warning', row)
+        self.assertEqual(row['changed_files_count'], 1)
+        with mock.patch.dict(os.environ, AI_BRIDGE_REWORK_CAP='5'):
+            self.assertTrue(jobs.status(row['job_id'])['ok'])
+            self.assertEqual(jobs.inspect_candidate(dict(repo_path=str(repo), worktree_path=str(path)))['resume_count'], 3)
+
     def test_allowed_paths_cannot_widen_and_staged_only_out_of_scope_detected(self):
         repo, _, rec, path = self.candidate(['a.py', 'b.py'])
+        scope = jobs._resume_scope
+
+        def mutate(*args, **kwargs):
+            result = scope(*args, **kwargs)
+            with (path / 'a.py').open('a') as stream:
+                stream.write('external edit\n')
+            return result
+
+        with mock.patch.object(jobs, '_resume_scope', side_effect=mutate):
+            for check in (lambda: jobs.inspect_candidate(dict(repo_path=str(repo), worktree_path=str(path))),
+                          lambda: jobs._candidate_snapshot(str(path), worktree.owned_manifest(str(repo), str(path)))):
+                with self.subTest(check=check), self.assertRaisesRegex(runner.BridgeError, 'mutated'):
+                    check()
         with self.assertRaises(runner.BridgeError):
             self.resumed(rec, allowed_paths=['a.py', 'other.py'])
         (path / 'a.py').write_text('v1\n')

@@ -47,7 +47,7 @@ RECENT_INDEX_LIMIT = 64
 LAND_ACTIONS = ('push', 'remote-deploy', 'load-test', 'physical-device', 'credentialed', 'remote-read')
 VERIFY_FORBIDDEN_ACTIONS = ('push', 'remote-deploy')
 LAND_MAX_TIMEOUT = 7200
-LAND_MAX_CANDIDATES = 16
+LAND_MAX_CANDIDATES = 32
 APPROVAL_TTL = 24 * 3600
 APPROVAL_NOTE_LIMIT = 1000
 STAGE_RE = re.compile(r'^[a-z0-9_:-]{1,40}$')
@@ -64,11 +64,41 @@ COMMAND_CATEGORIES = {
 VERIFY_FIELDS = ('verify_mutation_detected', 'head_mutated', 'tracked_tree_mutated',
                  'pre_verify_head', 'post_verify_head')
 GRACEFUL_FIELDS = ('graceful_cancel', 'graceful_drained')
-HOST_RECEIPT_FIELDS = ('receipt_valid', 'receipt_missing_fields', 'receipt_fields_present',
+HOST_RECEIPT_FIELDS = ('receipt', 'receipt_invalid_fields', 'receipt_valid', 'receipt_missing_fields', 'receipt_fields_present',
                        'summary_truncated', 'receipt_truncated')
 LOCK_OWNER_TOKEN_RE = re.compile(r'^[A-Za-z0-9._:@/+-]{1,256}\Z')
 _SYNC_REVIEW_LOCK = threading.Lock()
 _ACTIVE_SYNC_REVIEWS = set()
+
+
+def max_land_candidates():
+    return worktree._env_limit('AI_BRIDGE_MAX_LAND_CANDIDATES', LAND_MAX_CANDIDATES, 1, 128)
+
+
+def max_task_timeout():
+    return worktree._env_limit('AI_BRIDGE_MAX_TIMEOUT_SEC', LAND_MAX_TIMEOUT, 60, 86400)
+
+
+def max_review_timeout():
+    return worktree._env_limit('AI_BRIDGE_MAX_READ_TIMEOUT_SEC', 1800, 60, 7200)
+
+
+def max_ask_timeout():
+    return worktree._env_limit('AI_BRIDGE_MAX_ASK_TIMEOUT_SEC', 900, 30, 3600)
+
+
+def min_timeout_sec():
+    return worktree._env_limit('AI_BRIDGE_MIN_TIMEOUT_SEC', None, 1, 300)
+
+
+def timeout_for(args, default, maximum):
+    minimum = min_timeout_sec()
+    if minimum and minimum > maximum:
+        raise runner.BridgeError('AI_BRIDGE_MIN_TIMEOUT_SEC exceeds configured maximum')
+    value = runner.timeout_value(args.get('timeout_sec', min(default, maximum)), maximum)
+    if minimum and value < minimum:
+        raise runner.BridgeError('timeout_sec outside allowed range')
+    return value
 
 
 def max_concurrent_jobs():
@@ -232,12 +262,8 @@ def load(job_id, engine=None):
     if path.is_symlink():
         raise runner.BridgeError('invalid job receipt')
     try:
-        if pc.IS_WINDOWS:
-            data = worktree.read_state_json(path)
-        else:
-            with path.open() as stream:
-                data = json.load(stream)
-    except (OSError, ValueError):
+        data = worktree.read_state_json(path)
+    except (OSError, ValueError, RecursionError):
         raise runner.BridgeError('unknown or unreadable job_id')
     if (not isinstance(data, dict) or not isinstance(data.get('status'), str)
             or data['status'] not in TERMINAL | ACTIVE_OR_UNSETTLED):
@@ -345,6 +371,26 @@ def load_recent_ids():
     if not isinstance(raw, list):
         return None
     return [jid for jid in raw if isinstance(jid, str) and JOB_ID.fullmatch(jid)][:RECENT_INDEX_LIMIT]
+
+
+def _repo_hash(path):
+    return hashlib.sha256(pc.normalize_path_key(path).encode('utf-8')).hexdigest()
+
+
+def _record_repo_job(job_id, repo_hash):
+    # Advisory only. Flat receipts remain authoritative for all ownership checks.
+    try:
+        root = runner.private_dir(directory() / 'by-repo')
+        path = root / (repo_hash + '.json')
+        try:
+            existing = worktree.read_state_json(path)
+        except FileNotFoundError:
+            existing = []
+        if isinstance(existing, list):
+            ids = [j for j in existing if isinstance(j, str) and JOB_ID.fullmatch(j) and j != job_id]
+            atomic(path, [job_id] + ids[:RECENT_INDEX_LIMIT - 1])
+    except _STATE_ERRORS:
+        pass
 
 
 def record_recent(job_id):
@@ -581,7 +627,7 @@ def _reconcile_for_dispatch(job_id):
 
 
 def drain_worktree_resume_rollbacks(worktree_path):
-    """Drain pending pre-launch resume rollbacks strictly for the target worktree."""
+    """Drain pre-launch recovery for the target, including land jobs rooted at the host."""
     target = Path(worktree_path).resolve()
     jobs_dir = runner.STATE / 'jobs'
     if not jobs_dir.is_dir():
@@ -594,9 +640,12 @@ def drain_worktree_resume_rollbacks(worktree_path):
                 data = load(path.stem)
         except Exception:
             continue
-        wt = data.get('worktree_path')
-        if (_pending_recovery(data) and isinstance(wt, str) and wt
-                and pc.paths_equal(Path(wt).resolve(), target)):
+        if not _pending_recovery(data):
+            continue
+        paths = [data.get('worktree_path')]
+        if data.get('approval_release_pending') and isinstance(data.get('candidates'), list):
+            paths.extend(c.get('worktree_path') for c in data['candidates'] if isinstance(c, dict))
+        if any(isinstance(p, str) and p and pc.paths_equal(Path(p).resolve(), target) for p in paths):
             _finish_reconcile_rollback(path.stem, data)
 
 
@@ -605,13 +654,18 @@ def _git_common_dir(repo):
 
 
 def _same_git_common_repo(repo_a, host_repo, host_common_dir=None, host_job_id=None):
+    try:
+        if isinstance(host_repo, str) and pc.is_abs_path(host_repo) and _paths_same_entry(repo_a, host_repo):
+            return True
+    except (runner.BridgeError, OSError, ValueError, RuntimeError) as exc:
+        if not (isinstance(host_common_dir, str) and pc.is_abs_path(host_common_dir)):
+            raise runner.BridgeError('unable to verify repository identity for active or unsettled host job '
+                                     + str(host_job_id or 'unknown') + '; reconcile or cancel it first') from exc
     common_a = _git_common_dir(repo_a)
     # A linked host checkout may disappear while its receipt is still unsettled.
     if isinstance(host_common_dir, str) and pc.is_abs_path(host_common_dir):
         return _paths_same_entry(common_a, host_common_dir)
     try:
-        if _paths_same_entry(repo_a, host_repo):
-            return True
         if not _is_git_repo_root(host_repo):
             raise runner.BridgeError('host checkout is not a Git repository root')
         return _paths_same_entry(common_a, _git_common_dir(host_repo))
@@ -627,12 +681,30 @@ def active_host_job_for_repo(repo_path, exclude_job_id=None, *, modes=('land', '
         if not JOB_ID.fullmatch(path.stem) or path.stem == exclude_job_id:
             continue
         data = _reconcile_for_dispatch(path.stem)
-        if data['status'] in ACTIVE_OR_UNSETTLED and data.get('mode') in modes:
-            host_repo = data.get('repo_path')
-            if not isinstance(host_repo, str) or not pc.is_abs_path(host_repo):
-                raise runner.BridgeError('invalid repository path in active host job ' + path.stem)
-            if _same_git_common_repo(repo_path, host_repo, data.get('git_common_dir'), path.stem):
-                matches.append((path.stem, data))
+        valid = _job_meta_valid(data)
+        if valid and (data['status'] not in ACTIVE_OR_UNSETTLED or data.get('mode') not in modes):
+            continue
+        host_repo = data.get('repo_path')
+        if not valid and data.get('mode') in READ_MODES and host_repo is None:
+            error = runner.BridgeError('corrupt or contradictory job receipt (' + path.stem + ')')
+            if data.get('status') not in TERMINAL:
+                raise error
+            try:
+                cwd = Path(runner.cwd_path(data.get('cwd')))
+                if not _paths_overlap(repo_path, cwd):
+                    if not any(worktree._has_git_dir_marker(p) for p in (cwd, *cwd.parents)):
+                        continue
+                    if not _paths_same_entry(_git_common_dir(repo_path), _git_common_dir(cwd)):
+                        continue
+            except (*_STATE_ERRORS, RuntimeError) as exc:
+                raise error from exc
+            raise error
+        if not isinstance(host_repo, str) or not pc.is_abs_path(host_repo):
+            raise runner.BridgeError('invalid repository path in active host job ' + path.stem)
+        if _same_git_common_repo(repo_path, host_repo, data.get('git_common_dir'), path.stem):
+            if not valid:
+                raise runner.BridgeError('corrupt or contradictory job receipt (' + path.stem + ')')
+            matches.append((path.stem, data))
     if len(matches) > 1:
         raise runner.BridgeError('multiple active or unsettled host jobs target this repository ('
                                  + ', '.join(jid for jid, _ in matches) + '); settle them before continuing')
@@ -712,6 +784,24 @@ def active_job_for_worktree(worktree_path, exclude_job_id=None, exclude_modes=()
             if not JOB_ID.fullmatch(path.stem) or path.stem == exclude_job_id:
                 continue
             data = _reconcile_for_dispatch(path.stem)
+            if not _job_meta_valid(data) or (data['status'] in TERMINAL and data.get('unsettled')):
+                raise runner.BridgeError('corrupt or unreadable job receipt (' + path.stem + ')')
+            if data['status'] in TERMINAL and not _pending_recovery(data):
+                try:
+                    paths = _workspace_job_targets(data)
+                    if not any(_paths_overlap(target, p) for p in paths):
+                        continue
+                    try:
+                        result = worktree.read_state_json(path.with_suffix('.result.json'))
+                    except FileNotFoundError:
+                        if data['status'] == 'done':
+                            raise
+                    else:
+                        if not _receipt_pair_valid(data, result):
+                            raise ValueError
+                except _STATE_ERRORS as exc:
+                    raise runner.BridgeError('corrupt or unreadable job receipt (' + path.stem + ')') from exc
+                continue
             if exclude_modes and data.get('mode') in exclude_modes:
                 continue
             wt = data.get('worktree_path')
@@ -775,8 +865,8 @@ def running_count():
     return count
 
 
-def worker_env(engine=None, job_id=None):
-    env = runner.minimal_env(0, engine=engine)
+def worker_env(engine=None, job_id=None, active_jobs=None):
+    env = runner.minimal_env(0, engine=engine, active_jobs=active_jobs)
     if pc.IS_WINDOWS:
         env.update(pc.windows_essential_env())
     if job_id and JOB_ID.fullmatch(job_id):
@@ -788,6 +878,14 @@ def worker_env(engine=None, job_id=None):
                 'AI_BRIDGE_ALLOW_UNSANDBOXED_WRITE', 'AI_BRIDGE_ALLOW_OPENCODE_APP_POLICY',
                 'AI_BRIDGE_OPENCODE_OMIT_STANDALONE',
                 'AI_BRIDGE_DEEPSEEK_READONLY_PROFILE', 'AI_BRIDGE_DEEPSEEK_WRITE_PROFILE',
+                'AI_BRIDGE_MAX_DIGEST_BYTES', 'AI_BRIDGE_MAX_RAW_MANIFEST_BYTES',
+                'AI_BRIDGE_MAX_RAW_MANIFEST_FILES', 'AI_BRIDGE_MAX_CHECKOUT_SIDECAR_BYTES',
+                'AI_BRIDGE_MAX_CLEANUP_DEPTH', 'AI_BRIDGE_MAX_CLEANUP_ENTRIES',
+                'AI_BRIDGE_MAX_CLEANUP_JUNCTIONS', 'AI_BRIDGE_MAX_SUBMODULE_DEPTH',
+                'AI_BRIDGE_MAX_ALLOWED_PATHS', 'AI_BRIDGE_REWORK_CAP', 'AI_BRIDGE_MAX_DIAG_BYTES',
+                'AI_BRIDGE_MAX_ANSWER_BYTES', 'AI_BRIDGE_MAX_LAND_CANDIDATES', 'AI_BRIDGE_MAX_TIMEOUT_SEC',
+                'AI_BRIDGE_MAX_READ_TIMEOUT_SEC', 'AI_BRIDGE_MAX_ASK_TIMEOUT_SEC',
+                'AI_BRIDGE_MIN_TIMEOUT_SEC', 'AI_BRIDGE_MAX_RPC_INFLIGHT',
                 'AI_BRIDGE_MAX_CONCURRENT_JOBS', 'AI_BRIDGE_NICE', 'AI_BRIDGE_BUILD_JOBS'):
         if key in os.environ:
             env[key] = os.environ[key]
@@ -942,17 +1040,15 @@ def _snapshot_review_candidate(cwd, ref, exclude_job_id=None):
     return record
 
 
-def prepare_review(engine, args, exclude_job_id=None, *, max_timeout=1800):
+def prepare_review(engine, args, exclude_job_id=None, *, max_timeout=None):
     """Resolve scope and bind immutable candidate identity before dispatch or CLI launch."""
     cwd = runner.cwd_path(args['cwd'])
-    if 'since_snapshot' in args and any(key in args for key in ('base', 'commit', 'uncommitted')):
-        raise runner.BridgeError('since_snapshot is mutually exclusive with base, commit and uncommitted')
     targets = [key for key in ('base', 'commit', 'uncommitted', 'since_snapshot') if args.get(key)]
     if len(targets) > 1:
         raise runner.BridgeError('base, commit, uncommitted and since_snapshot are mutually exclusive')
     model, effort = runner.selection(engine, args.get('model'),
                                     args.get('reasoning_effort' if engine == 'codex' else 'effort'))
-    timeout = runner.timeout_value(args.get('timeout_sec', 1200), max_timeout)
+    timeout = timeout_for(args, 1200, max_review_timeout() if max_timeout is None else max_timeout)
     target = targets[0] if targets else 'uncommitted'
     value = None
     extra = {}
@@ -1184,18 +1280,19 @@ def _start_read(mode, engine, args, contract):
         model, effort = runner.selection(engine, args.get('model'),
                                         args.get('reasoning_effort' if engine == 'codex' else 'effort'))
         context = dict(engine=engine, cwd=cwd, prompt=args['prompt'], model=model, effort=effort,
-                       timeout_sec=runner.timeout_value(args.get('timeout_sec', 300), 900))
+                       timeout_sec=timeout_for(args, 300, max_ask_timeout()))
         runner.preflight_engine(engine, _read_prompt(context, contract))
     job_id = uuid.uuid4().hex
     now = time.time()
     with dispatch_locked(), contextlib.ExitStack() as leases:
-        if running_count() >= max_concurrent_jobs():
+        active_now = running_count()
+        if active_now >= max_concurrent_jobs():
             raise runner.BridgeError('max concurrent jobs reached; wait or cancel active jobs first')
         owned = _read_leases(leases, cwd, mode)
         if mode == 'review':
             context = prepare_review(engine, dict(args, cwd=cwd))
             runner.preflight_engine(engine, _read_prompt(context, contract))
-        data = dict(job_id=job_id, engine=engine, mode=mode, cwd=cwd, phase='preparing', status='running',
+        data = dict(job_id=job_id, active_jobs=active_now + 1, engine=engine, mode=mode, cwd=cwd, phase='preparing', status='running',
                     model=context['model'], reasoning_effort=context['effort'], timeout_sec=context['timeout_sec'],
                     started_at=datetime.datetime.now(datetime.timezone.utc).isoformat(), started_epoch=now,
                     updated_at=now, recent_events=[], title=task_title(args.get('title'), engine, job_id, mode))
@@ -1204,6 +1301,7 @@ def _start_read(mode, engine, args, contract):
         data['owned_worktrees'] = [str(w) for w in owned]
         if owned:
             data['owned_worktree'] = str(owned[-1])
+        data['repo_hash'] = _repo_hash(cwd)
         _launch_worker(job_id, data, dict(mode=mode, context=context, contract=contract), engine)
     return _started(data, 'cwd', 'worktree_path', 'branch_name', 'changed_files_count')
 
@@ -1359,7 +1457,7 @@ def start(engine, arguments, contract):
     runner.resource_controls()
     model, effort = runner.selection(engine, arguments.get('model'),
         arguments.get('reasoning_effort' if engine == 'codex' else 'effort'))
-    timeout = runner.timeout_value(arguments.get('timeout_sec', 3600), 7200)
+    timeout = timeout_for(arguments, 3600, max_task_timeout())
     # Enforce opt-in / profile guards BEFORE creating worktrees or spawning background workers.
     runner.preflight_engine(engine, contract + '\n' + arguments['prompt'], write=True)
     worktree.validate_resume_args(arguments)
@@ -1377,7 +1475,8 @@ def start(engine, arguments, contract):
         runner.preflight_engine(engine, _write_prompt(contract, arguments['prompt'], path, allowed), write=True)
     job_id = uuid.uuid4().hex
     with dispatch_locked(), contextlib.ExitStack() as leases:
-        if running_count() >= max_concurrent_jobs():
+        active_now = running_count()
+        if active_now >= max_concurrent_jobs():
             raise runner.BridgeError('max concurrent jobs reached; wait or cancel active jobs first')
         repo = worktree.repository(arguments['repo_path'])
         host_id, host_data = active_host_job_for_repo(repo, modes=('land', 'verify'))
@@ -1388,10 +1487,10 @@ def start(engine, arguments, contract):
             path = arguments['resume_worktree']
             if active_job_for_worktree(path):
                 raise runner.BridgeError('worktree has active or unsettled job')
-            leases.enter_context(worktree.hold_ancestor_leases(path))
-            if active_job_for_worktree(path):
-                raise runner.BridgeError('worktree has active or unsettled job')
             drain_worktree_resume_rollbacks(path)
+            leases.enter_context(worktree.hold_ancestor_leases(path))
+            if active_job_for_worktree(path, reject_pending_recovery=True):
+                raise runner.BridgeError('worktree has active or unsettled job or pending recovery')
             if preview:
                 # A resume without explicit paths inherits the original candidate scope.
                 prior = worktree.owned_manifest(repo, path, create=False)
@@ -1416,7 +1515,7 @@ def start(engine, arguments, contract):
                                      checkout=False, allowed_paths=arguments.get('allowed_paths'))
         try:
             now = time.time()
-            data = dict(job_id=job_id, engine=engine, mode='task', status='running', phase='preparing',
+            data = dict(job_id=job_id, active_jobs=active_now + 1, engine=engine, mode='task', status='running', phase='preparing',
                         model=model, reasoning_effort=effort, started_at=datetime.datetime.now(
                             datetime.timezone.utc).isoformat(), started_epoch=now, updated_at=now,
                         recent_events=[], changed_files_count=0, timeout_sec=timeout,
@@ -1433,6 +1532,7 @@ def start(engine, arguments, contract):
                            keep_worktree=arguments.get('keep_worktree', True))
             runner.preflight_engine(engine, payload['prompt'], write=True)
             data.update({key: record[key] for key in RESUME_FIELDS + RESUME_OPTIONAL_FIELDS if key in record})
+            data['repo_hash'] = _repo_hash(repo)
             _launch_worker(job_id, data, payload, engine)
         except Exception:
             if record.get('resumed'):
@@ -1460,7 +1560,7 @@ def _launch_worker(job_id, data, payload, engine):
             atomic(job_path(job_id), data)
             options = (dict(creationflags=subprocess.CREATE_NEW_PROCESS_GROUP | subprocess.CREATE_NO_WINDOW)
                        if pc.IS_WINDOWS else dict(start_new_session=True))
-            env = worker_env(engine, job_id=job_id)
+            env = worker_env(engine, job_id=job_id, active_jobs=data.get('active_jobs'))
             if pc.IS_WINDOWS:
                 stdin = _payload_fd(payload)
                 handoff.callback(stdin.close)
@@ -1485,6 +1585,8 @@ def _launch_worker(job_id, data, payload, engine):
                 raise
             atomic(job_path(job_id), data)
         record_recent(job_id)
+        if data.get('repo_hash'):
+            _record_repo_job(job_id, data['repo_hash'])
         threading.Thread(target=proc.wait, daemon=True).start()
     except Exception:
         _settle_launch_failure(job_id, proc, worker_ident=data.get('worker_identity', ''))
@@ -1530,7 +1632,7 @@ def _blocking_item(kind, value):
     return (kind + ':' + (value or 'unknown'))[:256]
 
 
-def _workspace_records(state_fd, directory, errors):
+def _workspace_records(state_fd, directory, errors, *, skip=None):
     """Never use directory(), job_path() or manifest_path() here. They create private state."""
     try:
         try:
@@ -1540,7 +1642,7 @@ def _workspace_records(state_fd, directory, errors):
         with fd:
             _check_state_dir(fd)
             for name in sorted(fd.listdir()):
-                if not name.endswith('.json'):
+                if not name.endswith('.json') or (skip is not None and name in skip):
                     continue
                 try:
                     data = worktree.read_state_json(name, dir_fd=fd)
@@ -1846,7 +1948,7 @@ def _workspace_sync_reviews(state_fd, targets, errors, active_paths=None):
 
 _BOOL_RECEIPT_MARKERS = ('launch_pending', 'settled_from_unsettled', 'reconciled_crash',
                          'timed_out', 'unsettled', 'ok', 'extra_rework_override',
-                         'resume_rollback_pending', 'manifest_release_pending')
+                         'resume_rollback_pending', 'manifest_release_pending', 'approval_release_pending')
 
 
 def _rework_fields_valid(obj):
@@ -1863,14 +1965,7 @@ def _rework_fields_valid(obj):
         rc = obj['resume_count']
         if type(rc) is not int or rc < 1:
             return False
-        if rc > worktree.HARD_REWORK_CAP and obj.get('extra_rework_override') is not True:
-            return False
-        if rc <= worktree.HARD_REWORK_CAP and obj.get('extra_rework_override') is True:
-            return False
-        if rc >= worktree.HARD_REWORK_CAP and 'rework_cap_warning' not in obj:
-            return False
-        if rc < worktree.HARD_REWORK_CAP and 'rework_cap_warning' in obj:
-            return False
+        # Warning thresholds are operator settings and can change between dispatch and inspection.
     elif obj.get('extra_rework_override') is True or 'rework_cap_warning' in obj:
         return False
     return True
@@ -1885,6 +1980,10 @@ def _job_meta_valid(data):
         return False
     for key in _BOOL_RECEIPT_MARKERS:
         if key in data and type(data[key]) is not bool:
+            return False
+    if 'repo_hash' in data:
+        source = data.get('repo_path') or data.get('cwd')
+        if not isinstance(source, str) or data['repo_hash'] != _repo_hash(source):
             return False
     if not _rework_fields_valid(data):
         return False
@@ -2168,7 +2267,7 @@ def _disjoint_sibling(data, result, targets, inspect_repo):
     elif (mode not in ('task', *READ_MODES) or 'run_kind' in data
           or data.get('full_access', False) is not False or data.get('candidates')):
         return False
-    pending = ('unsettled', 'launch_pending', 'manifest_release_pending', 'resume_rollback_pending')
+    pending = ('unsettled', 'launch_pending', 'approval_release_pending', 'manifest_release_pending', 'resume_rollback_pending')
     for row in (data, result):
         if not isinstance(row, dict):
             continue
@@ -2193,7 +2292,10 @@ def _workspace_jobs(state_fd, repo, owned, reasons, errors, *, candidate_only=Fa
     jobs_by_id = {}
     results = {}
     recent_ids = set()
-    for name, data in _workspace_records(state_fd, 'jobs', errors):
+    # Sorted names put each job before its result. Skip unrelated result bodies
+    # only after proving disjointness from the authoritative flat job metadata.
+    skip = set()
+    for name, data in _workspace_records(state_fd, 'jobs', errors, skip=skip):
         if name == 'recent.json':
             if not isinstance(data, list) or any(not isinstance(jid, str) or not JOB_ID.fullmatch(jid) for jid in data):
                 errors.add(('unsafe_jobs', 'job:recent.json'))
@@ -2207,10 +2309,19 @@ def _workspace_jobs(state_fd, repo, owned, reasons, errors, *, candidate_only=Fa
             results[jid] = data
         elif name == jid + '.json':
             jobs_by_id[jid] = data
+            try:
+                if (_job_meta_valid(data) and data.get('job_id') == jid and data['status'] in TERMINAL
+                        and not _pending_recovery(data) and not data.get('unsettled')
+                        and not any(_paths_overlap(p, t) for p in _workspace_job_targets(data) for t in targets)):
+                    skip.add(jid + '.result.json')
+            except _STATE_ERRORS:
+                pass  # Classify ambiguous metadata in the diagnostic pass below.
         else:
             errors.add(('unsafe_jobs', 'job:' + jid))
 
     for jid in sorted(jobs_by_id.keys() | results.keys() | recent_ids):
+        if jid + '.result.json' in skip:
+            continue
         cause = 'recent_orphan' if jid not in results else 'orphan_result'
         try:
             rdata = results.get(jid)
@@ -2230,9 +2341,7 @@ def _workspace_jobs(state_fd, repo, owned, reasons, errors, *, candidate_only=Fa
             cause = 'invalid_paths'
             paths = _workspace_job_targets(data)
             cause = 'invalid_metadata'
-            if status in TERMINAL and not any(_paths_overlap(p, t) for p in paths for t in targets):
-                continue
-            if not _job_meta_valid(data):
+            if not _job_meta_valid(data) or (status in TERMINAL and data.get('unsettled')):
                 raise ValueError
             if jid in results:
                 cause = 'unreadable_result' if rdata is None else 'invalid_pair'
@@ -2643,10 +2752,7 @@ def inspect_candidate(arguments):
                 resume['delta_files_truncated'] = True
             else:
                 resume.pop('delta_files_truncated', None)
-        after = worktree.candidate_digest(path, target='base', ref=record['base_sha'])
-        if (after['candidate_digest'] != snapshot['candidate_digest']
-                or after['content_digest'] != snapshot['content_digest']):
-            raise runner.BridgeError('candidate mutated during inspection')
+        _check_snapshot_identity(path, record, snapshot, snapshot['head_sha'])
     fields = ('head_sha', 'candidate_digest', 'content_digest', 'changed_files',
               'changed_files_count', 'changed_files_truncated', 'ignored_new_entries',
               'ignored_new_count', 'ignored_new_entries_truncated', 'allowed_paths',
@@ -2665,6 +2771,16 @@ def inspect_candidate(arguments):
     return out
 
 
+def _check_snapshot_identity(path, record, before, head):
+    # Leases serialize bridge writers but cannot exclude external edits during scope replay.
+    after = worktree.candidate_digest(path, target='base', ref=record['base_sha'])
+    if any(after[key] != before[key] for key in ('candidate_digest', 'content_digest')):
+        raise runner.BridgeError('candidate mutated during inspection or snapshot verification')
+    if (worktree.owned_manifest(record['repo_path'], path, create=False) != record
+            or worktree.git(path, 'rev-parse', 'HEAD') != head):
+        raise runner.BridgeError('candidate identity changed during snapshot verification')
+
+
 def _candidate_snapshot(path, record):
     before = worktree.candidate_digest(path, target='base', ref=record['base_sha'])
     if not _resume_scope(path, record).get('resume_scope_ok', True):
@@ -2675,9 +2791,7 @@ def _candidate_snapshot(path, record):
                    if not worktree.path_in_allowed_bytes(f, allowed)]
         if outside:
             raise runner.BridgeError('candidate has out-of-scope edits: ' + ', '.join(outside))
-    after = worktree.candidate_digest(path, target='base', ref=record['base_sha'])
-    if after != before:
-        raise runner.BridgeError('candidate changed during snapshot verification')
+    _check_snapshot_identity(path, record, before, before['candidate_head_sha'])
     return before
 
 
@@ -2709,7 +2823,7 @@ def approve_candidate(arguments):
                        candidate_digest=digest['candidate_digest'],
                        content_digest=digest['content_digest'], note=note,
                        resume_count=record.get('resume_count', 0), latest_snapshot_oid=_latest_snapshot_oid(record),
-                       approved_epoch=time.time(), consumed_by=None)
+                       approved_epoch=time.time(), state='available', reserved_by=None, consumed_by=None)
         atomic(_approval_path(path), receipt)
     runner.metadata('candidate-approval', {k: receipt[k] for k in (
         'repo_path', 'worktree_path', 'branch_name', 'base_sha', 'head_sha', 'candidate_digest', 'content_digest')})
@@ -2718,14 +2832,19 @@ def approve_candidate(arguments):
                                            'candidate_digest', 'content_digest')})
 
 
-def _check_approval(repo, path, record, digest):
+def _check_approval(repo, path, record, digest, *, reserved_by=None):
     ap = _approval_path(path)
     if not ap.exists() or ap.is_symlink():
         raise runner.BridgeError('missing Step 4 GO approval for candidate; call candidate_approve after review')
     try:
-        receipt = json.loads(ap.read_text(encoding='utf-8'))
+        receipt = worktree.read_state_json(ap)
     except (OSError, ValueError):
         raise runner.BridgeError('unreadable approval receipt')
+    _validate_approval(receipt, repo, path, record, digest, reserved_by)
+    return receipt
+
+
+def _validate_approval(receipt, repo, path, record, digest, reserved_by):
     expected = dict(repo_path=repo, worktree_path=path, branch_name=record['branch_name'],
                     base_sha=record['base_sha'], head_sha=digest['candidate_head_sha'],
                     candidate_digest=digest['candidate_digest'])
@@ -2740,7 +2859,9 @@ def _check_approval(repo, path, record, digest):
     if any((not isinstance(receipt.get(k), str) or not pc.paths_equal(receipt[k], v))
            if k in ('repo_path', 'worktree_path') else receipt.get(k) != v for k, v in expected.items()):
         raise runner.BridgeError('approval receipt does not match the current candidate snapshot; re-review and re-approve')
-    if receipt.get('consumed_by'):
+    state = receipt.get('state', 'available' if receipt.get('consumed_by') is None else 'consumed')
+    if (state != ('available' if reserved_by is None else 'reserved')
+            or receipt.get('reserved_by') != reserved_by or receipt.get('consumed_by') is not None):
         raise runner.BridgeError('approval receipt already used by a landing job; re-approve before retrying')
     approved = receipt.get('approved_epoch')
     now = time.time()
@@ -2749,12 +2870,64 @@ def _check_approval(repo, path, record, digest):
         raise runner.BridgeError('approval receipt expired; re-review and re-approve')
 
 
-def _verify_land_candidates(repo, worktrees, digests):
+def _transition_approvals(repo, snapshots, job_id, *, consume):
+    # Validate the entire batch before publishing any change. Each replacement
+    # is atomic under all candidate leases. A partial consume can never launch.
+    updates = []
+    for path, record, digest in snapshots:
+        receipt = _check_approval(repo, path, record, digest, reserved_by=job_id if consume else None)
+        if consume:
+            receipt.update(state='consumed', consumed_by=job_id, consumed_epoch=time.time(), reserved_by=None)
+        else:
+            receipt.update(state='reserved', reserved_by=job_id, reserved_epoch=time.time(), consumed_by=None)
+        updates.append((_approval_path(path), receipt))
+    for ap, receipt in updates:
+        atomic(ap, receipt)
+
+
+def _release_reservations(data, *, leased=False):
+    # Revalidate each reservation independently. Never infer non-execution from Host output.
+    if (data.get('mode') != 'land' or data.get('launch_pending', False) is not False
+            or data.get('cli_pid') is not None or not isinstance(data.get('candidates'), list)
+            or not data['candidates'] or not _job_meta_valid(data)):
+        return False
+    complete = True
+    for candidate in data.get('candidates', []):
+        try:
+            repo, path = data['repo_path'], candidate['worktree_path']
+            # Lease the path even if the checkout is gone or its branch changed.
+            # Validate the target's ownership only after securing its reservation.
+            held = leased or worktree.thread_holds_exclusive_ancestor_lease(path)
+            with contextlib.nullcontext() if held else worktree.hold_ancestor_leases(path, missing_target=True):
+                ap = _approval_path(path)
+                try:
+                    receipt = worktree.read_state_json(ap)
+                except FileNotFoundError:
+                    continue
+                if (receipt.get('state') != 'reserved' or receipt.get('reserved_by') != data['job_id']
+                        or receipt.get('consumed_by') is not None):
+                    continue
+                try:
+                    record = worktree.owned_manifest(repo, path, create=False)
+                    digest = _candidate_snapshot(path, record)
+                    _validate_approval(receipt, repo, path, record, digest, data['job_id'])
+                    matches = all(candidate.get(k) == receipt[k] for k in ('candidate_digest', 'content_digest'))
+                except runner.BridgeError:
+                    # An expired or unverifiable GO must never become reusable.
+                    matches = False
+                receipt.update(state='available' if matches else 'invalidated', reserved_by=None, reserved_epoch=None)
+                atomic(ap, receipt)
+        except (KeyError, AttributeError, *_STATE_ERRORS):
+            complete = False
+    return complete
+
+
+def _verify_land_candidates(repo, worktrees, digests, *, snapshots=None):
     """Bind a full-access landing to exactly the approved, owned, idle candidate snapshots."""
     if not isinstance(worktrees, list) or not isinstance(digests, list) or len(worktrees) != len(digests):
         raise runner.BridgeError('candidate_worktrees and expected_digests must be lists of equal length')
-    if not 1 <= len(worktrees) <= LAND_MAX_CANDIDATES:
-        raise runner.BridgeError('full-access landing requires 1..' + str(LAND_MAX_CANDIDATES) + ' candidates')
+    if not 1 <= len(worktrees) <= max_land_candidates():
+        raise runner.BridgeError('full-access landing requires 1..' + str(max_land_candidates()) + ' candidates')
     seen = set()
     candidates = []
     for raw_path, expected in zip(worktrees, digests):
@@ -2769,6 +2942,8 @@ def _verify_land_candidates(repo, worktrees, digests):
         if digest['candidate_digest'] != expected:
             raise runner.BridgeError('candidate_digest mismatch; re-review the current candidate before landing')
         _check_approval(repo, path, record, digest)
+        if snapshots is not None:
+            snapshots.append((path, record, digest))
         candidates.append({'worktree_path': path, 'branch_name': record['branch_name'],
                            'base_sha': record['base_sha'], 'head_sha': digest['candidate_head_sha'],
                            'candidate_digest': expected, 'content_digest': digest['content_digest']})
@@ -2777,8 +2952,8 @@ def _verify_land_candidates(repo, worktrees, digests):
 
 def _lease_candidates(repo, worktrees):
     """Take exclusive leases on candidate worktrees so cleanup cannot race verification and launch."""
-    if not isinstance(worktrees, list) or not 1 <= len(worktrees) <= LAND_MAX_CANDIDATES:
-        raise runner.BridgeError('full-access landing requires 1..' + str(LAND_MAX_CANDIDATES) + ' candidates')
+    if not isinstance(worktrees, list) or not 1 <= len(worktrees) <= max_land_candidates():
+        raise runner.BridgeError('full-access landing requires 1..' + str(max_land_candidates()) + ' candidates')
     paths = []
     for raw_path in worktrees:
         path = runner.cwd_path(raw_path)
@@ -2815,8 +2990,7 @@ def tracked_tree_snapshot(repo_root):
 
 
 def _tracked_tree_snapshot(repo_root, depth=0, seen=None, budget=None):
-    if depth > 4:
-        raise runner.BridgeError('tracked snapshot submodule depth limit exceeded')
+    worktree._check_limit('SUBMODULE_DEPTH', worktree.max_submodule_depth(), depth)
     seen = set() if seen is None else seen
     budget = [0] if budget is None else budget
     with contextlib.ExitStack() as stack:
@@ -2844,11 +3018,10 @@ def _tracked_tree_snapshot(repo_root, depth=0, seen=None, budget=None):
 
 
 def _tracked_tree_snapshot_open(repo_root, depth, seen, budget, pin):
-    worktree._assert_clean_index_flags(repo_root)
+    flags = worktree._assert_clean_index_flags(repo_root)
     head = worktree.git(repo_root, 'rev-parse', '--verify', 'HEAD')
     branch = worktree.git(repo_root, 'rev-parse', '--abbrev-ref', 'HEAD')
     stage = worktree._git_bytes(repo_root, ['ls-files', '--stage', '-z'])
-    flags = worktree._git_bytes(repo_root, ['ls-files', '-v', '-z'])
     entries = []
     for row in stage.split(b'\0'):
         if row:
@@ -2863,8 +3036,7 @@ def _tracked_tree_snapshot_open(repo_root, depth, seen, budget, pin):
     digest = hashlib.sha256()
     def bind(part):
         budget[0] += len(part)
-        if budget[0] > worktree.MAX_DIGEST_BYTES:
-            raise runner.BridgeError('tracked snapshot exceeds maximum digest size limit')
+        worktree._check_limit('DIGEST_BYTES', worktree.max_digest_bytes(), budget[0])
         digest.update(struct.pack('!Q', len(part)))
         digest.update(part)
     for part in (head.encode(), branch.encode(), stage, flags):
@@ -2903,18 +3075,19 @@ def _hash_windows_entry(root, pin, parts, mode, record, digest, budget, depth, s
         if pc.is_reparse_point(Path(parent.final_path) / leaf):
             raise runner.BridgeError('symlink or junction in tracked snapshot')
         if stat.S_ISREG(st.st_mode):
-            try:
-                raw = parent.read_regular_file(leaf, max_bytes=worktree.MAX_DIGEST_BYTES - budget[0])
-            except ValueError as exc:
-                raise runner.BridgeError('tracked snapshot exceeds maximum digest size limit') from exc
-            if len(raw) != st.st_size or not os.path.samestat(st, parent.lstat(leaf)):
+            fd = worktree._open_pinned_fd(parent, leaf)
+            stack.callback(os.close, fd)
+            opened = os.fstat(fd)
+            if not stat.S_ISREG(opened.st_mode) or opened.st_size != st.st_size:
                 raise runner.BridgeError('tracked file changed during snapshot')
-            budget[0] += len(raw)
             record(b'kind', b'reg')
             record(b'executable', b'1' if mode == b'100755' else b'0')
-            record(b'size', str(len(raw)).encode('ascii'))
-            digest.update(raw)
-            record(b'length', str(len(raw)).encode('ascii'))
+            record(b'size', str(st.st_size).encode('ascii'))
+            budget[0] = worktree._hash_file(fd, st.st_size, budget[0], worktree.max_digest_bytes(),
+                                            'DIGEST_BYTES', digest)
+            if not os.path.samestat(st, parent.lstat(leaf)):
+                raise runner.BridgeError('tracked file changed during snapshot')
+            record(b'length', str(st.st_size).encode('ascii'))
             return
         if not stat.S_ISDIR(st.st_mode):
             raise runner.BridgeError('special file unsupported for tracked snapshot')
@@ -2972,24 +3145,12 @@ def _hash_tracked_entry(root, path, mode, digest, budget, depth, seen, pin=None)
                 fst = os.fstat(fd)
                 if not stat.S_ISREG(fst.st_mode):
                     raise runner.BridgeError('special file unsupported for tracked snapshot')
-                if fst.st_size > worktree.MAX_DIGEST_BYTES - budget[0]:
-                    raise runner.BridgeError('tracked snapshot exceeds maximum digest size limit')
                 record(b'kind', b'reg')
                 record(b'executable', b'1' if fst.st_mode & 0o100 else b'0')
                 record(b'size', str(fst.st_size).encode('ascii'))
-                written = 0
-                while True:
-                    chunk = os.read(fd, 65536)
-                    if not chunk:
-                        break
-                    written += len(chunk)
-                    budget[0] += len(chunk)
-                    if budget[0] > worktree.MAX_DIGEST_BYTES:
-                        raise runner.BridgeError('tracked snapshot exceeds maximum digest size limit')
-                    digest.update(chunk)
-                record(b'length', str(written).encode('ascii'))
-                if written != fst.st_size:
-                    raise runner.BridgeError('tracked file changed during snapshot')
+                budget[0] = worktree._hash_file(fd, fst.st_size, budget[0], worktree.max_digest_bytes(),
+                                                'DIGEST_BYTES', digest)
+                record(b'length', str(fst.st_size).encode('ascii'))
             finally:
                 os.close(fd)
         elif stat.S_ISDIR(st.st_mode):
@@ -3024,8 +3185,7 @@ def _hash_tracked_entry(root, path, mode, digest, budget, depth, seen, pin=None)
                 os.close(subfd)
         else:
             raise runner.BridgeError('special file unsupported for tracked snapshot')
-        if budget[0] > worktree.MAX_DIGEST_BYTES:
-            raise runner.BridgeError('tracked snapshot exceeds maximum digest size limit')
+        worktree._check_limit('DIGEST_BYTES', worktree.max_digest_bytes(), budget[0])
     finally:
         os.close(dfd)
 
@@ -3064,6 +3224,26 @@ def _check_host_conflicts(repo, *, verify, exclude_job_id=None):
         raise runner.BridgeError('repository has conflicting active job ' + overlap + ' before ' + action + ' execution')
 
 
+def _preflight_landing(data, prompt):
+    repo, engine = data['repo_path'], data['engine']
+    runner.require_full_access(engine)
+    runner.check_required_process()
+    runner.resolve_binary(engine)
+    runner.preflight_engine(engine, prompt, write=True)
+    git_dir = Path(worktree.git(repo, 'rev-parse', '--absolute-git-dir'))
+    for marker in ('MERGE_HEAD', 'CHERRY_PICK_HEAD', 'REVERT_HEAD', 'REBASE_HEAD', 'rebase-apply',
+                   'rebase-merge', 'sequencer', 'BISECT_START', 'index.lock'):
+        if os.path.lexists(git_dir / marker):
+            raise runner.BridgeError('target repository has a Git operation in progress')
+    worktree._assert_clean_index_flags(repo)
+    if worktree.git(repo, 'status', '--porcelain', '--untracked-files=no'):
+        raise runner.BridgeError('target repository has tracked changes')
+    if _exact_bare_branch(repo) != data['branch_name']:
+        raise runner.BridgeError('target repository branch changed before landing execution or detached')
+    if worktree.git(repo, 'rev-parse', '--verify', 'HEAD') != data['base_sha']:
+        raise runner.BridgeError('target repository HEAD changed before landing execution')
+
+
 def start_land(engine, arguments, contract):
     """Start a detached NO-SANDBOX host landing job (operator opt-in only)."""
     runner.depth()
@@ -3088,24 +3268,26 @@ def start_land(engine, arguments, contract):
     actions = sorted(authorized)
     model, effort = runner.selection(engine, arguments.get('model'),
         arguments.get('reasoning_effort' if engine == 'codex' else 'effort'))
-    timeout = runner.timeout_value(arguments.get('timeout_sec', 3600), LAND_MAX_TIMEOUT)
+    timeout = timeout_for(arguments, 3600, max_task_timeout())
     repo = worktree.repository(arguments['repo_path'])
     job_id = uuid.uuid4().hex
     with dispatch_locked():
-        if running_count() >= max_concurrent_jobs():
+        active_now = running_count()
+        if active_now >= max_concurrent_jobs():
             raise runner.BridgeError('max concurrent jobs reached; wait or cancel active jobs first')
         _check_host_conflicts(repo, verify=verify)
         if worktree.owned_worktree_paths(repo):
             raise runner.BridgeError('full-access landing and verify cannot target an owned bridge worktree')
         leases = [] if verify else _lease_candidates(repo, worktrees)
         try:
-            candidates = [] if verify else _verify_land_candidates(repo, worktrees, digests)
+            snapshots = []
+            candidates = [] if verify else _verify_land_candidates(repo, worktrees, digests, snapshots=snapshots)
             before = tracked_tree_snapshot(repo) if verify else None
             head = worktree.git(repo, 'rev-parse', 'HEAD')
             branch = _exact_bare_branch(repo) or 'HEAD'
             now = time.time()
             mode = 'verify' if verify else 'land'
-            data = dict(job_id=job_id, engine=engine, mode=mode, run_kind=run_kind, full_access=True,
+            data = dict(job_id=job_id, active_jobs=active_now + 1, engine=engine, mode=mode, run_kind=run_kind, full_access=True,
                         status='running', phase='preparing',
                         model=model, reasoning_effort=effort, started_at=datetime.datetime.now(
                             datetime.timezone.utc).isoformat(), started_epoch=now, updated_at=now,
@@ -3123,13 +3305,17 @@ def start_land(engine, arguments, contract):
             prompt = _land_prompt(contract, arguments['prompt'], candidates, actions, repo, branch,
                                   required=required if 'required_actions' in arguments else None)
             payload = dict(mode=mode, repo_path=repo, candidates=candidates, prompt=prompt)
-            # Consume approvals before launch so a receipt can never authorize two landings.
-            for c in candidates:
-                ap = _approval_path(c['worktree_path'])
-                receipt = json.loads(ap.read_text(encoding='utf-8'))
-                receipt['consumed_by'] = job_id
-                atomic(ap, receipt)
-            _launch_worker(job_id, data, payload, engine)
+            data['repo_hash'] = _repo_hash(repo)
+            if not verify:
+                _preflight_landing(data, prompt)
+            try:
+                _transition_approvals(repo, snapshots, job_id, consume=False)
+                _launch_worker(job_id, data, payload, engine)
+            except Exception:
+                # The supervisor cannot pass its own lease barrier while we hold these leases.
+                if not verify:
+                    _release_reservations(data, leased=True)
+                raise
         finally:
             # The job receipt is published (or launch failed) before releasing: cleanup then sees the job.
             for stream in leases:
@@ -3204,10 +3390,16 @@ class Progress:
 
 
 def changed_count(record):
-    return len(worktree.changed_files(record['worktree_path'], record['base_sha'], timeout=2))
+    return len(worktree.changed_files(record['worktree_path'], record['base_sha'], timeout=1))
 
 
-_RECEIPT_LINE_RE = re.compile(r'^([a-z][a-z0-9_]*):[ \t]+(\S(?:.*?\S)?)[ \t]*$')
+_RECEIPT_ENUMS = {
+    'landing_status': {'landed', 'blocked', 'rolled_back', 'remote_failed'},
+    'acceptance_verdict': {'pass', 'partial', 'fail', 'n/a'},
+    'block_cause': {'candidate', 'harness', 'env', 'n/a'},
+    'run_kind': {'landing', 'verify'},
+    'candidates_restored': {'yes', 'no', 'n/a'},
+}
 _TOP_FENCE_RE = re.compile(r'^[ ]{0,3}(`{3,}|~{3,})(.*)$')
 MAX_RESULT_BYTES = worktree.MAX_STATE_BYTES - 16384
 MAX_PATH_LIST_BYTES = 32768
@@ -3401,65 +3593,67 @@ def _scan_fences(text):
     return tagged, open_fence
 
 
-def _trailing_receipt_block(summary):
-    """Locate the trailing contiguous non-fenced colon-bearing block with exact source offsets."""
-    if not isinstance(summary, str):
-        return [], 0, 0, False
-    tagged, _ = _scan_fences(summary)
-    idx = len(tagged) - 1
-    while idx >= 0 and not tagged[idx][0].strip() and not tagged[idx][3]:
-        idx -= 1
-    if idx < 0 or tagged[idx][3]:
-        return [], 0, 0, False
-    entries = []
-    while idx >= 0:
-        raw_line, start_off, end_off, fenced = tagged[idx]
-        if fenced:
-            break
-        if not raw_line.strip() or ':' not in raw_line:
-            break
-        entries.append((raw_line, start_off, end_off))
-        idx -= 1
-    entries.reverse()
-    if not entries:
-        return [], 0, 0, False
-    lines = [e[0] for e in entries]
-    span_start = entries[0][1]
-    span_end = entries[-1][2]
-    oversized = len(lines) > 20
-    return lines, span_start, span_end, oversized
-
-
-def _parse_host_receipt_detail(summary, fields=None):
-    """Strictly parse and validate the trailing receipt block; return (public_dict, field_map, span_start, span_end)."""
-    if fields is None:
-        from server import RECEIPT_FIELDS  # server imports jobs to build its tool schemas
-        fields = RECEIPT_FIELDS
-    field_set = set(fields)
-    seen = {}
-    all_seen = {}
-    has_conflict = False
-    has_malformed = False
-    block, span_start, span_end, oversized = _trailing_receipt_block(summary)
-    for raw_line in block:
-        m = _RECEIPT_LINE_RE.match(raw_line)
-        if not m:
-            has_malformed = True
+def _receipt_blocks(text, fields):
+    """Stream known-key blocks. Fences and commentary delimit blocks, blank lines do not."""
+    seen, invalid = {}, set()
+    start = end = first_line = 0
+    for number, (line, left, right) in enumerate(_split_ascii_lines(text)):
+        if not line.strip():
             continue
-        key, val = m.group(1), m.group(2)
-        if key in all_seen and all_seen[key] != val:
-            has_conflict = True
-        else:
-            all_seen[key] = val
-        if key in field_set:
-            if key not in seen:
-                seen[key] = val
-    missing = [field for field in fields if field not in seen]
-    valid = not missing and not has_conflict and not has_malformed and not oversized
-    pub = dict(receipt_valid=valid,
-               receipt_missing_fields=missing,
-               receipt_fields_present=len(fields) - len(missing))
-    return pub, (all_seen if valid else {}), span_start, span_end
+        key, colon, value = line.strip().partition(':')
+        if not colon or key not in fields:
+            if seen or invalid:
+                yield seen, invalid, start, end
+                seen, invalid = {}, set()
+            continue
+        if not seen and not invalid:
+            start, first_line = left, number
+        end = right
+        if number - first_line >= 80 or end - start > 16384:
+            invalid.add('receipt_too_large')
+            continue
+        value = value.strip()
+        if not value or (key in seen and seen[key] != value):
+            invalid.add(key)
+        seen.setdefault(key, value)
+    if seen or invalid:
+        yield seen, invalid, start, end
+
+
+def _parse_host_receipt_detail(summary, fields=None, expected_run_kind=None):
+    from server import RECEIPT_FIELDS, RECEIPT_OPTIONAL_FIELDS
+    fields = RECEIPT_FIELDS if fields is None else fields
+    optional = set(RECEIPT_OPTIONAL_FIELDS)
+    text = summary if isinstance(summary, str) else ''
+    seen, invalid, start, end = {}, set(), 0, 0
+    for block in _receipt_blocks(text, set(fields)):
+        seen, invalid, start, end = block
+    if end - start > 16384 or len(text[start:end].encode('utf-8', 'replace')) > 16384:
+        invalid.add('receipt_too_large')
+    if 'receipt_too_large' in invalid:
+        seen = {}
+    for key, choices in _RECEIPT_ENUMS.items():
+        if key in seen and seen[key] not in choices:
+            invalid.add(key)
+    if expected_run_kind is not None and 'run_kind' in seen and seen['run_kind'] != expected_run_kind:
+        invalid.add('run_kind')
+    status = seen.get('landing_status')
+    verify = seen.get('run_kind') == 'verify'
+    if status == 'blocked' and seen.get('block_cause') == 'n/a':
+        invalid.add('block_cause')
+    if (verify or status == 'blocked') and 'remote_side_effects' in seen and seen['remote_side_effects'].strip().lower() != 'none':
+        invalid.add('remote_side_effects')
+    if status in ('rolled_back', 'remote_failed'):
+        if seen.get('acceptance_verdict') == 'pass':
+            invalid.add('acceptance_verdict')
+        if verify:
+            invalid.add('landing_status')
+    missing = [key for key in fields if key not in optional and key not in seen]
+    receipt = {key: seen.get(key, 'n/a') for key in fields if key in seen or key in optional}
+    pub = dict(receipt=receipt, receipt_valid=not missing and not invalid,
+               receipt_invalid_fields=sorted(invalid), receipt_missing_fields=missing,
+               receipt_fields_present=len(seen))
+    return pub, receipt, start, end
 
 
 def _compact_summary(raw, preserve_tail=False, tail_min=4000, receipt_span=None):
@@ -3576,13 +3770,12 @@ def _enforce_result_byte_budget(output):
             output[text_key] = val
             if text_key == 'summary':
                 output['summary_truncated'] = True
-                if 'receipt_valid' in output:
-                    output['receipt_valid'] = False
-                    output['receipt_truncated'] = True
         if encoded_len() <= MAX_RESULT_BYTES:
             return output
     # Final fail-closed postcondition: bound any remaining oversized string, list, or malformed compound field.
     for key in list(output):
+        if key == 'receipt':
+            continue
         if encoded_len() <= MAX_RESULT_BYTES:
             return output
         val = output[key]
@@ -3596,6 +3789,8 @@ def _enforce_result_byte_budget(output):
             enc_v = json.dumps(val, ensure_ascii=False, allow_nan=False)
             if len(enc_v.encode('utf-8')) > 256:
                 output[key] = enc_v[:256]
+    if encoded_len() > MAX_RESULT_BYTES and 'receipt' in output:
+        output.update(receipt={}, receipt_valid=False, receipt_truncated=True)
     return output
 
 
@@ -3620,7 +3815,7 @@ def _compact_read_text(result, output, key):
 def compact_result(result):
     limits = {'diff_stat': 4000, 'status_short': 4000}
     str_caps = {'error': 1000, 'cleanup_error': 1000, 'log_path': 1024, 'rework_cap_warning': 500}
-    output = {key: result[key] for key in ('head_sha', 'log_path', 'log_warning', 'cleaned', 'cleanup_error',
+    output = {key: result[key] for key in ('head_sha', 'log_path', 'log_warning', 'stats_warning', 'cleaned', 'cleanup_error',
               'error', 'error_kind', 'exit_code', 'timed_out', 'unsettled', 'unsettled_pgid',
               'candidate_digest', 'content_digest', 'changed_files_count', 'ignored_new_count',
               'out_of_scope_count', 'delta_out_of_scope_count', 'scope_ok', 'resume_scope_ok', 'ok', 'terminal_status',
@@ -3641,21 +3836,16 @@ def compact_result(result):
     is_host_receipt = 'receipt_valid' in result
     raw_summary = result.get('summary', '')
     if is_host_receipt:
-        orig_valid_hint = result.get('receipt_valid') is not False
-        orig_pub, orig_map, orig_start, orig_end = _parse_host_receipt_detail(raw_summary)
-        span = (orig_start, orig_end) if orig_pub['receipt_valid'] else None
-        summary, summary_truncated, receipt_truncated = _compact_summary(
-            raw_summary, preserve_tail=orig_pub['receipt_valid'], receipt_span=span)
+        span = None
+        if 'receipt' not in result:
+            pub, _, start, end = _parse_host_receipt_detail(raw_summary, expected_run_kind=result.get('run_kind'))
+            pub['receipt_valid'] = pub['receipt_valid'] and result.get('receipt_valid') is not False
+            output.update(pub)
+            if pub['receipt_valid']:
+                span = start, end
+        summary, truncated, _ = _compact_summary(raw_summary, preserve_tail=bool(span), receipt_span=span)
         output['summary'] = summary
-        output['summary_truncated'] = bool(result.get('summary_truncated')) or summary_truncated
-        was_receipt_truncated = bool(result.get('receipt_truncated') or receipt_truncated)
-        deliv_pub, deliv_map, _, _ = _parse_host_receipt_detail(summary)
-        deliv_pub['receipt_valid'] = bool(orig_valid_hint and orig_pub['receipt_valid']
-                                          and deliv_pub['receipt_valid'] and orig_map == deliv_map
-                                          and not was_receipt_truncated)
-        output.update(deliv_pub)
-        if was_receipt_truncated or (orig_valid_hint and orig_pub['receipt_valid'] and not deliv_pub['receipt_valid']):
-            output['receipt_truncated'] = True
+        output['summary_truncated'] = bool(result.get('summary_truncated')) or truncated
     else:
         summary, _, _ = _compact_summary(raw_summary, preserve_tail=False)
         output['summary'] = summary
@@ -3689,7 +3879,7 @@ def compact_result(result):
     return _enforce_result_byte_budget(output)
 
 
-def _set_launch_pending(job_id, stop=None, deadline=None):
+def _set_launch_pending(job_id, stop=None, deadline=None, before_launch=None):
     """Atomically invalidate any previous child PID and mark launch_pending BEFORE spawning a child.
 
     Returns 'ok', 'cancelled', or 'timed_out' so callers never launch a cancelled or expired engine.
@@ -3702,6 +3892,8 @@ def _set_launch_pending(job_id, stop=None, deadline=None):
             return 'cancelled'
         if deadline is not None and deadline - time.monotonic() <= 0:
             return 'timed_out'
+        if before_launch is not None:
+            before_launch()
         data.pop('cli_pid', None)
         data.pop('cli_identity', None)
         data['launch_pending'] = True
@@ -3769,12 +3961,17 @@ def worker(job_id, payload, stop):
         _publish_cli_pid(job_id, pid, record['worktree_path'], info)
 
     def monitor():
+        next_count = time.monotonic() + 5
         while not monitor_stop.wait(1):
             try:
                 sync_stage(job_id)
                 if load(job_id).get('cancel_requested'):
                     stop.set()
-                update(job_id, changed_files_count=changed_count(record))
+                if time.monotonic() >= next_count and not (monitor_stop.is_set() or stop.is_set()):
+                    next_count = time.monotonic() + 5
+                    count = changed_count(record)
+                    if not monitor_stop.is_set():
+                        update(job_id, changed_files_count=count)
             except Exception:
                 pass
 
@@ -3848,6 +4045,12 @@ def worker(job_id, payload, stop):
         monitor_stop.set()
         if thread.ident:
             thread.join(5)
+        # Per-command Git timeouts cannot bound a whole scan on a stalled filesystem.
+        # Leave the worktree for reconciliation rather than racing a lingering reader.
+        if thread.is_alive():
+            result.update(ok=False, unsettled=True, cleaned=False, error='worktree monitor did not stop')
+            _finish(job_id, result, 'unsettled', stop)
+            return
         if began:
             try:
                 if terminal != 'unsettled' and cli_group_state(load(job_id)) != 'dead':
@@ -3868,10 +4071,14 @@ def worker(job_id, payload, stop):
         result.update({key: record[key] for key in RESUME_FIELDS + RESUME_OPTIONAL_FIELDS if key in record})
         update(job_id, phase='finishing')
         try:
-            result.update(worktree.stats(record))
+            st = worktree.stats(record)
+            result.update(st)
             if record.get('resumed') and spawned:
                 add_resume_delta(result, record)
-            update(job_id, changed_files_count=changed_count(record))
+            try:
+                update(job_id, changed_files_count=st.get('changed_files_count', 0))
+            except Exception:
+                result['stats_warning'] = 'changed file count display unavailable'
         except Exception:
             if not result.get('unsettled'):
                 result.update(error='worktree statistics unavailable; identity retained')
@@ -3943,9 +4150,9 @@ def _finish(job_id, result, terminal, stop):
     return terminal
 
 
-def parse_host_receipt(summary, fields=None):
-    """Validate one contiguous final non-fenced receipt block (at most 20 lines) with strict line grammar and no conflicts."""
-    return _parse_host_receipt_detail(summary, fields)[0]
+def parse_host_receipt(summary, fields=None, expected_run_kind=None):
+    """Validate the last structured Host receipt independently of display truncation."""
+    return _parse_host_receipt_detail(summary, fields, expected_run_kind)[0]
 
 
 def land_worker(job_id, payload, stop):
@@ -3964,11 +4171,15 @@ def land_worker(job_id, payload, stop):
     verify = data.get('mode') == 'verify'
     before = data.get('pre_verify_snapshot') if verify else None
 
-    def check_landing_target():
-        if (_exact_bare_branch(repo) or 'HEAD') != data.get('branch_name'):
-            raise runner.BridgeError('target repository branch changed before landing execution')
-        if worktree.git(repo, 'rev-parse', '--verify', 'HEAD') != data.get('base_sha'):
-            raise runner.BridgeError('target repository HEAD changed before landing execution')
+    leases = contextlib.ExitStack()
+    snapshots = []
+    launch_entered = False
+    candidates_leased = False
+
+    def consume():
+        nonlocal launch_entered
+        _transition_approvals(repo, snapshots, job_id, consume=True)
+        launch_entered = True
 
     def emit(phase, label):
         with event_lock:
@@ -3992,13 +4203,17 @@ def land_worker(job_id, payload, stop):
     thread = threading.Thread(target=monitor, daemon=True)
     started = time.monotonic()
     try:
+        if data.get('run_kind', 'landing') != ('verify' if verify else 'landing'):
+            raise runner.BridgeError('host run_kind does not match job mode')
         if verify and before is None:
             before = tracked_tree_snapshot(repo)
         if not verify:
-            cands = payload.get('candidates') if isinstance(payload.get('candidates'), list) and payload['candidates'] else data.get('candidates')
-            if not isinstance(cands, list) or not cands or any(not isinstance(c, dict) or not isinstance(c.get('worktree_path'), str) for c in cands):
+            cands = payload.get('candidates', data.get('candidates'))
+            if not isinstance(cands, list) or not cands or any(
+                    not isinstance(c, dict) or not isinstance(c.get('worktree_path'), str) for c in cands):
                 raise runner.BridgeError('missing landing candidate inventory before execution')
-            check_landing_target()
+            if cands != data.get('candidates') or repo != data.get('repo_path'):
+                raise runner.BridgeError('landing inventory does not match job')
             lease_paths = [c['worktree_path'] for c in cands]
             lease_deadline = min(deadline, time.monotonic() + 5.0)
             while True:
@@ -4013,33 +4228,20 @@ def land_worker(job_id, payload, stop):
                     if stop.is_set() or time.monotonic() >= lease_deadline:
                         raise
                     time.sleep(0.02)
-            try:
-                def _recheck_candidate(cand):
-                    c_path = cand['worktree_path']
-                    if not isinstance(cand.get('content_digest'), str) or not worktree.DIGEST_PATTERN.fullmatch(cand['content_digest']):
-                        raise runner.BridgeError('missing candidate content_digest before landing execution')
-                    c_rec = worktree.owned_manifest(repo, c_path)
-                    if (c_rec.get('branch_name') != cand.get('branch_name')
-                            or c_rec.get('base_sha') != cand.get('base_sha')):
-                        raise runner.BridgeError('candidate identity changed before landing execution')
-                    c_snap = _candidate_snapshot(c_path, c_rec)
-                    c_rec_after = worktree.owned_manifest(repo, c_path)
-                    if (c_rec_after.get('branch_name') != cand.get('branch_name')
-                            or c_rec_after.get('base_sha') != cand.get('base_sha')):
-                        raise runner.BridgeError('candidate identity changed during snapshot before landing execution')
-                    if (c_snap['candidate_digest'] != cand.get('candidate_digest')
-                            or c_snap.get('content_digest') != cand['content_digest']):
-                        raise runner.BridgeError('candidate snapshot drifted before landing execution; re-review and re-approve')
-
-                # Under simultaneous exclusive leases across all candidates, one full pass (with before/after manifest
-                # branch validation) plus target-branch & active-job verification avoids redundant multi-pass disk scans.
-                for cand in cands:
-                    _recheck_candidate(cand)
-                _check_host_conflicts(repo, verify=False, exclude_job_id=job_id)
-                check_landing_target()
-            finally:
-                for lstream in cand_leases:
-                    worktree.release_lease(lstream)
+            for stream in cand_leases:
+                leases.callback(worktree.release_lease, stream)
+            candidates_leased = True
+            for cand in cands:
+                path = cand['worktree_path']
+                record = worktree.owned_manifest(repo, path)
+                digest = _candidate_snapshot(path, record)
+                if (any(record[k] != cand.get(k) for k in ('branch_name', 'base_sha'))
+                        or any(digest[k] != cand.get(k) for k in ('candidate_digest', 'content_digest'))
+                        or digest['candidate_head_sha'] != cand.get('head_sha')):
+                    raise runner.BridgeError('candidate snapshot drifted before landing execution; re-review and re-approve')
+                snapshots.append((path, record, digest))
+            _check_host_conflicts(repo, verify=False, exclude_job_id=job_id)
+            _preflight_landing(data, payload['prompt'])
         else:
             _check_host_conflicts(repo, verify=True, exclude_job_id=job_id)
         if load(job_id).get('cancel_requested'):
@@ -4053,7 +4255,11 @@ def land_worker(job_id, payload, stop):
         else:
             thread.start()
             emit('thinking', 'starting full-access verification' if verify else 'starting full-access landing')
-            gate = _set_launch_pending(job_id, stop=stop, deadline=deadline)
+            gate = _set_launch_pending(job_id, stop=stop, deadline=deadline,
+                                       before_launch=None if verify else consume)
+            if gate == 'ok':
+                leases.close()
+                candidates_leased = False
             if gate == 'cancelled':
                 result.update(ok=False, error='landing job cancelled before execution')
                 terminal = 'cancelled'
@@ -4091,6 +4297,12 @@ def land_worker(job_id, payload, stop):
         result.update(ok=False, error='full-access landing runner failed; raw details suppressed')
         terminal = 'unsettled' if result.get('unsettled') else ('cancelled' if stop.is_set() else 'failed')
     finally:
+        try:
+            if not verify and not launch_entered:
+                if not _release_reservations(load(job_id), leased=candidates_leased):
+                    update(job_id, approval_release_pending=True)
+        finally:
+            leases.close()
         monitor_stop.set()
         if thread.ident:
             thread.join(5)
@@ -4127,18 +4339,11 @@ def land_worker(job_id, payload, stop):
                 if terminal not in ('cancelled', 'unsettled'):
                     terminal = 'failed'
         raw_summary = result.get('summary', '')
-        orig_pub, orig_map, orig_start, orig_end = _parse_host_receipt_detail(raw_summary)
-        span = (orig_start, orig_end) if orig_pub['receipt_valid'] else None
-        delivered_summary, summary_truncated, receipt_truncated = _compact_summary(
-            raw_summary, preserve_tail=orig_pub['receipt_valid'], receipt_span=span)
-        result['summary'] = delivered_summary
-        result['summary_truncated'] = summary_truncated
-        deliv_pub, deliv_map, _, _ = _parse_host_receipt_detail(delivered_summary)
-        deliv_pub['receipt_valid'] = bool(orig_pub['receipt_valid'] and deliv_pub['receipt_valid']
-                                          and orig_map == deliv_map and not receipt_truncated)
-        result.update(deliv_pub)
-        if receipt_truncated or (orig_pub['receipt_valid'] and not deliv_pub['receipt_valid']):
-            result['receipt_truncated'] = True
+        pub, _, start, end = _parse_host_receipt_detail(
+            raw_summary, expected_run_kind='verify' if verify else 'landing')
+        result.update(pub)
+        result['summary'], result['summary_truncated'], _ = _compact_summary(
+            raw_summary, preserve_tail=pub['receipt_valid'], receipt_span=(start, end))
         audit_path = _job_metadata('full-access-verify' if verify else 'full-access-land', {
             'job_id': job_id, 'engine': engine, 'model': data.get('model'),
             'mode': data['mode'], 'run_kind': data.get('run_kind', 'landing'),
@@ -4164,6 +4369,9 @@ def land_worker(job_id, payload, stop):
 
 def _settle_dead_job(data, terminal):
     """Finalize only after the supervisor and both process groups are confirmed dead."""
+    if data.get('mode') == 'land':
+        data['approval_release_pending'] = (data.get('launch_pending', False) is False
+                                            and data.get('cli_pid') is None and _job_meta_valid(data))
     if data.get('launch_pending'):
         # An unpublished Windows CLI may already have run and exited.
         data.pop('resume_rollback_pending', None)
@@ -4194,7 +4402,8 @@ def _settle_dead_job(data, terminal):
 
 
 def _pending_recovery(data):
-    return data.get('manifest_release_pending') or data.get('resume_rollback_pending')
+    return (data.get('manifest_release_pending') or data.get('resume_rollback_pending')
+            or data.get('approval_release_pending'))
 
 
 def _release_settled_manifest(data, wt):
@@ -4244,6 +4453,16 @@ def _proven_removed_worktree(cur, wt):
 def _finish_reconcile_rollback(job_id, data):
     """Drain deferred manifest release and unused snapshot rollback in lease-before-job order."""
     if not _pending_recovery(data):
+        return data
+    if data.get('mode') == 'land':
+        if (data['status'] in ('failed', 'cancelled', 'timed_out') and data.get('approval_release_pending')
+                and _release_reservations(data)):
+            with locked(job_id):
+                current = load(job_id)
+                if current.get('approval_release_pending') and current['status'] in TERMINAL:
+                    current.pop('approval_release_pending')
+                    atomic(job_path(job_id), current)
+                return current
         return data
     wt = data.get('worktree_path')
     if not isinstance(wt, str) or not wt:

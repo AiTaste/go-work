@@ -283,6 +283,12 @@ class BridgeTests(unittest.TestCase):
 
             other, _ = self.repo('independent')
             independent = dict(repo_path=str(other.resolve()), worktree_root=str(other / 'ignored'), prompt='new')
+            legacy = jobs.load(second)
+            jobs.update(second, status='failed', launch_pending=True)
+            with self.assertRaisesRegex(runner.BridgeError, 'corrupt or contradictory job receipt'):
+                jobs.start('codex', exact, '')
+            self.assertIsNone(jobs.active_host_job_for_repo(other)[0])
+            jobs.atomic(jobs.job_path(second), legacy)
             jobs.update(second, status='unsettled')
             fresh = jobs.start('codex', independent, '')
             self.assertTrue(worktree.cleanup(str(other), fresh['worktree_path'], fresh['branch_name'])['cleaned'])
@@ -531,6 +537,7 @@ class BridgeTests(unittest.TestCase):
 
         try:
             with mock.patch.dict(os.environ, {'AI_BRIDGE_ALLOW_FULL_ACCESS': '1'}), \
+                 mock.patch.object(runner, 'resolve_binary', return_value=sys.executable), \
                  mock.patch.object(jobs, '_launch_worker') as launch:
                 with self.assertRaises(runner.BridgeError) as ctx:
                     server.execute('codex_land_full_access', base)
@@ -571,11 +578,22 @@ class BridgeTests(unittest.TestCase):
                     server.execute('codex_land_full_access', base)
                 jobs.job_path(busy_id).unlink()
                 self.assertFalse(launch.called)
-                # Positive control: approved, unchanged, idle candidate launches once, then receipt is consumed.
+                # A failed supervisor handoff must leave the legacy approval reusable.
+                ap = jobs._approval_path(rec['worktree_path'])
+                legacy = json.loads(ap.read_text())
+                legacy.pop('state')
+                legacy.pop('reserved_by')
+                jobs.atomic(ap, legacy)
+                launch.side_effect = runner.BridgeError('fixture handoff failed')
+                with self.assertRaisesRegex(runner.BridgeError, 'handoff failed'):
+                    server.execute('codex_land_full_access', base)
+                self.assertEqual(json.loads(ap.read_text())['state'], 'available')
+                launch.reset_mock(side_effect=True)
                 started = server.execute('codex_land_full_access', base)
                 self.assertTrue(started['ok'])
                 self.assertEqual(launch.call_count, 1)
                 self.assertEqual(started['candidates'][0]['branch_name'], rec['branch_name'])
+                self.assertEqual(json.loads(ap.read_text())['reserved_by'], started['job_id'])
                 with self.assertRaisesRegex(runner.BridgeError, 'already used'):
                     server.execute('codex_land_full_access', base)
                 self._approve(repo, rec, digest)
@@ -637,7 +655,19 @@ class BridgeTests(unittest.TestCase):
         self.assertEqual(jobs.reconcile(jid2)['status'], 'unsettled')
         with self.assertRaises(runner.BridgeError):
             worktree.cleanup(str(repo), rec['worktree_path'], rec['branch_name'])
-        self.assertEqual(jobs.cancel(jid2)['status'], 'cancelled')
+        with contextlib.ExitStack() as probes:
+            if sys.platform == 'darwin' and not data['cli_identity'] and jobs._pgroup_live_pids(p.pid) is None:
+                # Sandbox denies ps. Verify refusal first, then supply ownership only for our sole child.
+                self.assertEqual(jobs.cancel(jid2)['status'], 'unsettled')
+                self.assertIsNone(p.poll())
+                self.assertEqual(os.getpgid(p.pid), p.pid)
+                def fixture_identity(pid):
+                    return 'fixture' if pid == p.pid and p.poll() is None else ''
+                probes.enter_context(mock.patch.object(jobs, 'identity', side_effect=fixture_identity))
+                probes.enter_context(mock.patch.object(jobs, '_pgroup_live_pids',
+                                                       side_effect=lambda pid: [pid] if fixture_identity(pid) else []))
+                jobs.update(jid2, cli_identity='fixture')
+            self.assertEqual(jobs.cancel(jid2)['status'], 'cancelled')
         p.wait(timeout=5)
         self.assertTrue(worktree.cleanup(str(repo), rec['worktree_path'], rec['branch_name'])['cleaned'])
 

@@ -326,6 +326,8 @@ def render(color=False, limit=DEFAULT_LIMIT, brief=False, once=False,
         engine = row.get('engine') if row.get('engine') in runner.ENGINES else 'unknown'
         read = row.get('mode') in ('ask', 'review')
         extra = heartbeat(row) if not brief or row['status'] == 'running' else ''
+        if row.get('approval_release_pending'):
+            extra += '  [approval recovery pending]'
         if stale:
             extra += '  [stale]'
         extra = tint(extra, 'muted') if extra else ''

@@ -258,7 +258,15 @@ def directory_id(path):
     return [info.st_dev, info.st_ino]
 
 
-def plan(image=None):
+def _repo_scope(repo):
+    if repo is None:
+        return None
+    worktree._reject_symlink_components(repo)
+    return worktree.repository(repo)
+
+
+def plan(image=None, repo=None):
+    repo = _repo_scope(repo)
     hashes, rows, recent = inventory() if image is None else image
     cache, blocked, paths = {}, {}, set()
     pairs, manifests = [], []
@@ -270,8 +278,13 @@ def plan(image=None):
         job, result = rows.get(key + '.json'), rows.get(key + '.result.json')
         require(job is not None, 'orphan_result')
         require(job.get('job_id') == jid and jobs._job_meta_valid(job), 'invalid_job')
-        require(job['status'] in jobs.TERMINAL and not job.get('resume_rollback_pending')
-                and not job.get('manifest_release_pending'), 'drain_jobs')
+        require(job['status'] in jobs.TERMINAL and not jobs._pending_recovery(job)
+                and not job.get('unsettled'), 'drain_jobs')
+        if repo is not None:
+            jobs._workspace_job_targets(job)
+            source = job.get('repo_path') or job.get('cwd')
+            if not pc.paths_equal(source, repo):
+                continue
         if result is None and job['status'] != 'done':
             continue
         if result is not None and jobs._receipt_pair_valid(job, result):
@@ -296,6 +309,10 @@ def plan(image=None):
         if not key.startswith('worktrees/') or row.get('state') in ('removed', 'cleaned'):
             continue
         require(row.get('state') not in ('creating', 'removing', 'in_use', 'unsettled'), 'drain_worktrees')
+        if repo is not None:
+            require(row.get('status', 'idle') == 'idle', 'drain_worktrees')
+            if not pc.paths_equal(jobs._workspace_path(row.get('repo_path')), repo):
+                continue
         try:
             worktree.validate_snapshot_metadata(row)
             continue
@@ -315,6 +332,8 @@ def plan(image=None):
     git_dirs = {repo: directory_id(common) for repo, (common, _, _) in cache.items()}
     public = dict(job_ids=pairs, manifest_ids=manifests, blocked=blocked,
                   recent_removed=[j for j in rows.get(RECENT, []) if j in pairs])
+    if repo is not None:
+        public['repo'] = repo
     return dict(version=1, state=str(root()), inventory=digest(encode(hashes)),
                 state_id=directory_id(root()) if hashes else None, git_identity=digest(encode(git_dirs)),
                 leases=leases, job_locks=locks, **public), recent
@@ -445,7 +464,7 @@ def check_image(entry, *, recheck=False):
     if recheck:
         # Revalidate even the archived rows under their original locks. Do not
         # restore stale ownership over a newly created worktree or surviving ref.
-        reconstructed, _ = plan((hashes, dict(sorted(rows.items())), original or recent))
+        reconstructed, _ = plan((hashes, dict(sorted(rows.items())), original or recent), repo=data.get('repo'))
         require(reconstructed == data, 'recovery_plan_changed')
     return moved, original, recent
 
@@ -493,15 +512,18 @@ def report(data):
     return {key: data[key] for key in ('job_ids', 'manifest_ids', 'recent_removed', 'blocked')}
 
 
-def run(apply=None, recover=None, user_authorized=False):
+def run(apply=None, recover=None, user_authorized=False, repo=None):
+    repo = _repo_scope(repo)
     prior = journal()
+    if prior and prior['plan'].get('repo') != repo:
+        require(prior['phase'] != 'pending' and recover is None, 'transaction_scope_mismatch')
     if apply is None and recover is None:
         if prior and prior['phase'] == 'pending':
             return dict(ok=False, mode='preview', error='recovery_required', recover_token=prior['token'],
                         job_ids=prior['plan']['job_ids'], manifest_ids=prior['plan']['manifest_ids'])
-        data, _ = plan()
+        data, _ = plan(repo=repo)
         result = dict(ok=True, mode='preview', token=token(data) if data['leases'] else None, **report(data))
-        if prior and prior['phase'] == 'committed':
+        if prior and prior['phase'] == 'committed' and prior['plan'].get('repo') == repo:
             result.update(recover_token=prior['token'], backup='doctor/' + prior['backup'])
         return result
     reviewed = recover if recover is not None else apply
@@ -509,7 +531,7 @@ def run(apply=None, recover=None, user_authorized=False):
     require((apply is None) != (recover is None), 'choose_one_action')
     if apply is not None:
         require(not prior or prior['phase'] != 'pending', 'recovery_required')
-        data, _ = plan()
+        data, _ = plan(repo=repo)
         require(data['leases'] and token(data) == reviewed, 'plan_changed')
     else:
         require(prior and prior['phase'] in ('pending', 'committed') and prior['token'] == reviewed,
@@ -522,7 +544,7 @@ def run(apply=None, recover=None, user_authorized=False):
             if recover is not None:
                 rollback(prior, recheck=True)
                 return dict(ok=True, mode='recover', job_ids=data['job_ids'], manifest_ids=data['manifest_ids'])
-            current, recent = plan()
+            current, recent = plan(repo=repo)
             require(current == data, 'plan_changed')
             backup = archive(data, recent)
             return dict(ok=True, mode='apply', backup='doctor/' + backup, recover_token=reviewed,
@@ -548,6 +570,7 @@ files or unclear ownership require manual investigation. Keep backups private.
 Exit 0 means preview or action completed, 1 means refused or recovery needed,
 2 means invalid CLI usage. A null preview token means no eligible actions.""",
         formatter_class=argparse.RawDescriptionHelpFormatter)
+    parser.add_argument('--repo', metavar='PATH', help='select one absolute repository root for preview, apply and recovery')
     actions = parser.add_mutually_exclusive_group()
     actions.add_argument('--apply', metavar='TOKEN', help='archive only the exact reviewed preview')
     actions.add_argument('--recover', metavar='TOKEN', help='restore original receipts and recent index')
