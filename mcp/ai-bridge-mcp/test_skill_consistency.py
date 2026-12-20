@@ -338,6 +338,7 @@ class SkillConsistencyTests(unittest.TestCase):
 
     def test_flagship_models_match_engine_rows_and_readme(self):
         self.assertEqual(set(self.models), {'codex', 'agy', 'claude', 'opencode', 'deepseek'})
+        self.assertEqual(self.models['codex'], 'gpt-6.1-sol')
         bridge_readme = self.readmes['mcp/ai-bridge-mcp/README.md']
         for engine, model in sorted(self.models.items()):
             for name, text, marker in (
