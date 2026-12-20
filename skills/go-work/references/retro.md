@@ -29,7 +29,7 @@ Cite concrete receipts, paths, or bounded log excerpts available for this repo/s
 
 ## 4. Four-Step Closeout Loop
 
-1. **Rank proposals**: shortlist **3–7 items max** (fewer if evidence supports fewer; never pad). Format: `[Severity] concrete evidence → proposed action [script/check vs rule edit/prune] → target file & minimal diff preview`, plus deterministic verification command and privilege boundary. Diagnosis makes zero edits.
+1. **Rank proposals**: shortlist actionable items supported by evidence, ordered by impact. Format: `[Severity] concrete evidence → proposed action [script/check vs rule edit/prune] → target file & minimal diff preview`, plus deterministic verification command and privilege boundary. Diagnosis makes zero edits.
 2. **Selection** — In `/go-work retro auto` diagnose from primary evidence and automatically select and apply all recommended safe in-repo deterministic checks, ledger and rule improvements without prompting. Require anti-leak checks, locks, review and eligible fast landing per step 3. Use normal landing for other tracked changes. Never bundle unreviewed business edits or perform external actions. Report applied changes and deferred items in Block 1. Reset `rounds_since_retro` only after verified apply, never on partial or blocked application.
 
    **Outside Auto Mode** prompt via interactive Selector UI (or plain text if unavailable) with **Apply all recommended** / **Pick by number** / **Record only (no edits)**. Selection authorizes only the shown scope; **Record only** outputs chat findings without file edits or counter reset.

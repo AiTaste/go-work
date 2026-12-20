@@ -29,13 +29,14 @@ RECEIPT_FIELDS = ('landing_status', 'acceptance_verdict', 'block_cause', 'remote
                   'blockers_or_anomalies')
 RECEIPT_OPTIONAL_FIELDS = ('shared_manifest_sync', 'harness_fixes', 'key_metrics', 'artifact_paths',
                            'harness_source', 'docs_updated')
-RECEIPT_CONTRACT = ('Finish with one receipt block (field: value, up to 80 lines and 16 KiB, no conflicting '
-                    'duplicate keys). Use landing_status landed/blocked/rolled_back/remote_failed, '
+RECEIPT_CONTRACT = ('Finish with one structured receipt block, fenced or unfenced (one field: value per line, '
+                    'up to 80 lines and 16 KiB, no conflicting duplicate keys). Core fields are required and '
+                    'semantically validated. Use landing_status landed/blocked/rolled_back/remote_failed, '
                     'acceptance_verdict pass/partial/fail/n/a, block_cause candidate/harness/env/n/a, '
                     'run_kind landing/verify, candidates_restored yes/no/n/a. Blocked requires block_cause '
                     'candidate/harness/env. Verify allows only landed or blocked. Both verify and blocked require '
                     'remote_side_effects: none. Never report pass for rolled_back or remote_failed. Fields: ' + ', '.join(RECEIPT_FIELDS)
-                    + '. Optional when inapplicable: ' + ', '.join(RECEIPT_OPTIONAL_FIELDS) + '.')
+                    + '. You may omit these metadata fields when inapplicable: ' + ', '.join(RECEIPT_OPTIONAL_FIELDS) + '.')
 ACTION_CONTRACT = ('Perform only external actions explicitly granted by the user this turn in authorized_actions '
                    'below. This prompt contract has no OS enforcement. Before expensive work, preflight all needed '
                    'actions, including any omitted from required_actions. If a grant is missing, stop and report '
@@ -50,9 +51,10 @@ LAND_CONTRACT = ('FULL-ACCESS HOST LANDING (NO SANDBOX, operator opt-in). ' + AC
                  'network URLs or credentials. Close all fixtures and sockets before completion. '
                  'Use native Git to verify the worktree path, branch, base ancestry and HEAD of each candidate '
                  'against the listing before merging. Do not recreate internal bridge digests. The bridge verifies them. '
-                 'Before merging or running heavy tests, run a fast Step 0 environment pre-check (main tree status and '
-                 'git-ignored cache/build cleanliness such as __pycache__, target Python/venv and Git-hook interpreter '
-                 'reachability, and any DB/PG gate temp-root permissions, path lengths and binaries); fail fast with '
+                 'Before merging or running heavy tests, run a fast Step 0 environment pre-check under lock. '
+                 'Always verify checkout ownership, main tree status, clean tracked files, target branch/HEAD '
+                 'integrity and isolation boundaries. Preserve local/ and artifacts/. Check Python/venv, Git hooks, '
+                 'caches/build outputs or DB/PG only when active gates depend on them. Fail fast with '
                  'landing_status: blocked and block_cause: env if any check fails. '
                  'Merge exactly the reviewed candidate worktrees below into the target branch, update any deferred shared '
                  'manifests, run post-merge joint verification, then leave clean, already-merged bridge worktrees intact '
@@ -379,7 +381,7 @@ def execute(name, a, cancel=None):
     runner.depth()
     spec = next((t for t in TOOLS if t['name'] == name), None)
     if spec is None:
-        raise runner.BridgeError('unknown tool for bridge v1.14.0')
+        raise runner.BridgeError('unknown tool for bridge v1.15.0')
     validate(spec, a)
     if name == 'worktree_cleanup':
         return worktree.cleanup(**a)
@@ -575,7 +577,7 @@ class Server:
                                        'offered': params['protocolVersion'], 'negotiated': version}
             self.initialized = True
             self.reply(rid, {'protocolVersion': version, 'capabilities': {'tools': {'listChanged': False}},
-                             'serverInfo': {'name': 'ai-bridge-mcp', 'version': '1.14.0'},
+                             'serverInfo': {'name': 'ai-bridge-mcp', 'version': '1.15.0'},
                              'instructions': 'Local isolated multi-agent bridge. Never invoke recursively. '
                                              'Drain jobs before upgrading. Do not share state across versions.'})
         elif method == 'server/discover':
@@ -598,7 +600,7 @@ class Server:
                 self.error(rid, -32000, 'invalid bridge configuration: ' + str(exc))
                 return
             if name not in available:
-                self.error(rid, -32602, 'tool unavailable in this mode or bridge version (v1.14.0)')
+                self.error(rid, -32602, 'tool unavailable in this mode or bridge version (v1.15.0)')
                 return
             with self.lock:
                 control = name.endswith(('_status', '_cancel')) or name == 'candidate_inspect'

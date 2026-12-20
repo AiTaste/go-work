@@ -4,6 +4,17 @@ All notable changes to `go-work` (`skills/go-work/` and `mcp/ai-bridge-mcp/`) ar
 
 ---
 
+## v1.15.0 — 2026-12-20
+
+- **Native preflight and wait** — Check the registered main branch and HEAD, reject candidate siblings and unsafe Git drivers, and isolate the zero-write wait test from live state.
+- **CI** — Trace consecutive documentation-only commits to a successful full run using the workflow’s job definitions. Uncertain coverage requires the full suite.
+- **Runner** — Stream bounded diagnostics, separate answer limits, strip echoed contracts using their definitions and size build parallelism by active jobs.
+- **Worktrees** — Stream SHA-256 input, configure digest, manifest, cleanup and scope limits, and warn on repeated rework unless an operator sets a hard cap.
+- **Bridge** — Validate structured Host receipts independently of display truncation, reserve approvals until launch, split RPC pools and support configurable timeouts and candidate counts. Scope job history and doctor operations by repository while retaining `v1.11` state.
+- **Workflow** — Use risk, evidence and remaining calls to guide verification, rework and landing. Check environment dependencies on demand. Test runtime schemas, release pins and Markdown links.
+
+---
+
 ## v1.14.0 — 2026-12-20
 
 - **Rolling DAG scheduling** — Backfill free slots during long-tail work once dependencies have landed and paths are disjoint. A-01 requires Host commands to exclude sibling workspaces and mutable artifacts. When the base drifts, check ancestry and semantic conflicts before a three-way merge. Replacement worktrees get fresh review and retain the logical track's lineage, rework count and batch retries.

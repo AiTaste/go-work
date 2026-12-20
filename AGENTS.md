@@ -8,9 +8,9 @@
    - Single-file fixes, small doc tweaks, targeted bug patches, and post-audit remediation loops are executed directly by the active agent without launching full `/go-work` multi-track ceremony.
 2. **Complex / multi-file / multi-module tasks — use `/go-work`**:
    - New features, cross-module refactors (`worktree.py` + `jobs.py` + `server.py` + `runner.py` + `skills/go-work/`), or multi-wave release work use `/go-work` vertical slicing, isolated worktrees, and Host-Integrator landing. Workers/micro-rework run only slice-targeted tests and fast static checks, leaving the clean full run and focused synthetic run for verification/landing.
-3. **Mandatory pre-release MCP GPT audit gate (most important rule)**:
-   - After completing **any** feature, refactor, or release work on this repository (whether done directly or via `/go-work`), **always** invoke the `ai-codex` MCP server (`codex_read(kind="review", cwd=...)`, `1200s` default / `1800s` max; split into focused passes when the diff spans both Python bridge code and Skill/docs so full reasoning depth finishes cleanly within the review window) for a strict, static, contract-aware adversarial independent GPT audit across the full release diff.
-   - Check the v1.11.0 live schemas in [setup.md](skills/go-work/references/setup.md) §3 first. Wait for each detached audit and reconcile via `codex_status`. An ask, a launch receipt or incomplete coverage cannot establish GO. Stop on version mismatch or unavailable review.
+3. **Independent MCP GPT adversarial audit**
+   - Require a strict, static, independent `ai-codex` audit for all code, feature, refactor and release work, including direct edits. Only trivial docs-only corrections with no change to contracts, commands, safety, workflow or release content may skip this gate. Review the full diff with `codex_read(kind="review", cwd=...)` (default 1200s, default maximum 1800s). Split Python and Skill/docs passes when needed for complete coverage.
+   - Check the v1.15.0 live schemas in [setup.md](skills/go-work/references/setup.md) §3 first. Wait for each detached audit and reconcile via `codex_status`. An ask, a launch receipt or incomplete coverage cannot establish GO. Stop on version mismatch or unavailable review.
    - **Evaluate GPT findings rationally (anti-nitpick triage)**: GPT frequently nitpicks contrived, purely synthetic edge cases that virtually never occur in real CLI/Git/MCP usage (e.g., extreme synthetic fuzz inputs or microsecond mutations injected inside mock callbacks). Fix every **confirmed, practically triggerable P0 and P1** directly (security/sandbox holes, credential leaks, real races, contract regressions) and re-run the affected pass(es); do **not** blindly follow GPT down endless patch rabbit holes for theoretical scenarios that will not happen in practice — explicitly log them as dismissed/P2 Won't Fix with brief rationale.
    - **Never** tag, `git push`, sync `~/.agents/skills/go-work/`, or upgrade `~/.local/share/go-work` before all passes have **0 real P0 / 0 real P1** and `GATE: GO` (with any dismissed theoretical nitpicks explicitly accounted for).
 
@@ -54,8 +54,15 @@ Optional fast Skill, documentation and shell checks, also covered by clean disco
 ## 3. Repository Redlines
 
 - Keep `gpt-6.1-sol` as the repository's built-in Codex default in `runner.py`, `setup.md`, and READMEs; personal model overrides live only in machine-local configs outside Git.
-- Keep `skills/go-work/SKILL.md` `<= 12,500` bytes and every Skill line `<= 650` characters.
-- Keep **zero** Snyk remote-execution triggers (`http://`, `https://`, `github.com`, `git clone`, `git fetch`, `mcp add`, `ln -sf`, `chmod`, `server.py`, `curl `, `wget `, `pip install`, `npm install`, `npx `) anywhere under `skills/go-work/`.
+- Keep `skills/go-work/SKILL.md` concise, within a generous 24,000-byte budget. Wrap for readability.
+- **Distribution supply-chain hygiene** — Keep zero Snyk remote-execution triggers (`http://`, `https://`, `github.com`, `git clone`, `git fetch`, `mcp add`, `ln -sf`, `chmod`, `server.py`, `curl `, `wget `, `pip install`, `npm install`, `npx `) anywhere under `skills/go-work/`.
 - Keep `local/` VCS-ignored with zero tracked files; never commit secrets or personal machine state. Preserve git-ignored `local/` and `artifacts/` directories during Host Step 0 clean-tree checks and cleanup.
-- **Lean regression test budget (all 3 OSes)**: Keep `mcp/ai-bridge-mcp/test_*.py` permanently lean (~65–75 high-signal core regression tests across all 15 suites). Never pile on repetitive micro-permutation or prose-wording tests; replace or merge redundant tests whenever adding a new core regression guard, without enforcing brittle wall-clock caps across differing OS/disk speeds.
+- Maintain a lean, high-signal regression suite across all three platforms. Avoid repetitive micro-permutation tests, prose-wording tests and brittle elapsed-time thresholds.
 - For releases, tag Commit 1 (`vX.Y.Z`) with `${GO_WORK_SHA:?...}` in README install/upgrade blocks, then create Commit 2 on `main` pinning Commit 1's exact 40-char hex SHA (keeping `skills/go-work/` and `mcp/ai-bridge-mcp/*.py` byte-identical between tag and `HEAD`).
+
+### Security and acceptance
+
+- Preserve OS sandbox isolation by default. Full-access Hosts require explicit opt-in and `AI_BRIDGE_ALLOW_FULL_ACCESS=1`. Never recurse into the bridge at `AI_BRIDGE_DEPTH=1`. Treat untrusted repos as read-only until explicitly authorized. Never print secrets or private tokens.
+- Verify worktree ownership, `allowed_paths`, `candidate_digest` and `content_digest`. Reject path escapes through `..`, symlinks, NTFS junctions and reparse points. Preserve Windows DACL protections including `OWNER RIGHTS`.
+- Serialize landing and merged cleanup under `landing-*.lock`. Require `worktree_cleanup(merged_only=True)` for merged bridge candidates. Reserve single-use approvals with a 24h TTL. Never trust Host prose to release reservations or reuse consumed approvals.
+- Require explicit authorization for each external action (`push`, `remote-deploy`, `load-test`, `physical-device`, `credentialed`, `remote-read`). Require independent review and independent delta review for medium/high-risk tracks and human final milestone sign-off.

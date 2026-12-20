@@ -1,6 +1,6 @@
 # Full-Coverage Regression (`/go-work regress`)
 
-The Regression Matrix is core ledger #4 for multi-round repos. Use the single repo-wide path recorded in the handoff, either `docs/REGRESSION-MATRIX.md` or ignored `local/regression-matrix.md`, never both. Follow [handoff-and-tables.md](./handoff-and-tables.md) §1 for reuse, confirmation and anti-leak checks. Keep setup separate from verification.
+The Regression Matrix is core ledger #4 when cross-release scenarios need durable coverage. Use the single repo-wide path recorded in the handoff, either `docs/REGRESSION-MATRIX.md` or ignored `local/regression-matrix.md`, never both. Follow [handoff-and-tables.md](./handoff-and-tables.md) §1 for reuse, confirmation and anti-leak checks. Keep setup separate from verification.
 
 ## 1. Scenario-level matrix
 
@@ -21,7 +21,7 @@ Use `auto:` for commands, `live:` for authorized live or device checks, `visual:
 
 ## 2. Maintain, don't always run
 
-At normal Landing, add, update or delete **1–2 rows** only when a round adds a user-visible primary flow, changes a cross-client protocol, fixes a real-device or production P0–P1 defect, or deletes or replaces an old feature. Skip pure internal refactors and small fixes. Routine maintenance never triggers a full run. For `perf:` rows preserve the comparison conditions and flag baseline changes for review.
+At normal Landing, add, update or delete affected rows when a round adds a user-visible primary flow, changes a cross-client protocol, fixes a real-device or production P0–P1 defect, or deletes or replaces an old feature. Skip pure internal refactors and small fixes. Routine maintenance never triggers a full run. For `perf:` rows preserve the comparison conditions and flag baseline changes for review.
 
 For concurrent initialization, follow [vcs-and-mode-b.md](./vcs-and-mode-b.md) §3. Lock both paths (docs first, then local), recheck both under lock before creation, reuse any existing matrix and release in reverse order.
 

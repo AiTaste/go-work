@@ -48,11 +48,13 @@ At Pre-Flight check effective `core.longpaths` and prefer a short external `AI_B
 
 Mode A (>= v1.13.0) supports verified, ignored NTFS directory junctions to local-drive directories. Fail closed on volume mount points, UNC targets, directory symlinks, nested complex `pnpm` layouts, read-only junctions or uncertain identity. Leave bridge cleanup to the bridge. In Mode B verify each junction's path, type and target against the owned inventory before `cmd /c rmdir <junction>`. Quote the path, check `$LASTEXITCODE` and confirm the link is gone and the target intact before worktree removal. Never recurse into the target.
 
+Reject path traversal via `..`, symlinks, unexpected reparse points or unverified junctions. Preserve private state ownership checks and Windows DACL restrictions including `OWNER RIGHTS`. Never relax permissions to work around a failed check.
+
 ## 4. Dual-Drive Caches & Consumer-Appropriate Path Passing
 
 Use argv arrays for native tools. For `PYTEST_ADDOPTS`, JSON or regex consumers, use forward slashes where accepted and quote or escape for that parser. Never apply blanket slash conversion or blindly strip `\\?\`.
 
-Use the advisory `host_profile.cache_and_temp_root` on a writable drive for per-run scratch space and redirected caches. Set process-local `TEMP` and `TMP` to a short owned directory and check expanded DB/PG paths at Step 0. Keep `readonly_dep_dirs` and `python_envs` read-only, even across drives. Never rebuild, install into or clean them.
+Use the advisory `host_profile.cache_and_temp_root` on a writable drive for per-run scratch space and redirected caches. Set process-local `TEMP` and `TMP` to a short owned directory and check expanded DB/PG paths at Step 0 only for gates that use them. Keep `readonly_dep_dirs` and `python_envs` read-only, even across drives. Never rebuild, install into or clean them.
 
 Give each Stage 2 shard distinct short `TEMP`/`TMP` and PG17 data and socket directories. Validate expanded path and socket lengths before launch, including generated file names.
 
