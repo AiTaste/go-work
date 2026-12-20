@@ -178,8 +178,8 @@ class BridgeTests(unittest.TestCase):
         self.env.stop()
         self.temp.cleanup()
 
-    def repo(self):
-        repo = self.root / 'repo'
+    def repo(self, name='repo'):
+        repo = self.root / name
         repo.mkdir()
         def git(*args):
             return subprocess.check_output(['git', '-C', str(repo)] + list(args), stderr=subprocess.STDOUT, text=True).strip()
@@ -223,6 +223,74 @@ class BridgeTests(unittest.TestCase):
         return server.execute('candidate_approve', {'repo_path': str(repo), 'worktree_path': rec['worktree_path'],
                                                     'expected_digest': digest, 'note': note})
 
+
+    def test_fresh_dispatch_during_active_landing_requires_exact_base_sha(self):
+        repo, git = self.repo()
+        root = str(repo.resolve())
+        old = git('rev-parse', 'HEAD')
+        tree = git('write-tree')
+        base = git('commit-tree', tree, '-p', old, '-m', 'B0')
+        git('update-ref', 'HEAD', base, old)
+        next_head = git('commit-tree', tree, '-p', base, '-m', 'M1')
+        linked = str(self.root.resolve() / 'linked')
+        git('worktree', 'add', '--detach', linked, base)
+        jid = 'b' * 32
+        primary = dict(job_id=jid, mode='land', status='running', repo_path=root,
+                       worktree_path=root, base_sha=base, worker_pid=12345, recent_events=[])
+        jobs.atomic(jobs.job_path(jid), primary)
+        args = dict(repo_path=root, worktree_root=str(repo / 'ignored'), prompt='backfill')
+        with mock.patch.object(jobs, 'worker_state', return_value='alive'), \
+                mock.patch.dict(os.environ, AI_BRIDGE_ALLOW_FULL_ACCESS='1'), \
+                mock.patch.object(jobs, '_launch_worker') as launch:
+            for ref in (None, 'HEAD', 'main', next_head, old, base[:12]):
+                with self.subTest(ref=ref), self.assertRaisesRegex(runner.BridgeError, 'explicit 40-char base_ref'):
+                    jobs.start('codex', args if ref is None else dict(args, base_ref=ref), '')
+            with self.assertRaisesRegex(runner.BridgeError, 'explicit 40-char base_ref'):
+                jobs.start('codex', dict(args, repo_path=linked), '')
+            for kind in ('landing', 'verify'):
+                with self.subTest(kind=kind), self.assertRaisesRegex(runner.BridgeError, 'host job ' + jid):
+                    jobs.start_land('codex', dict(repo_path=linked, prompt='host', run_kind=kind), '')
+            git('update-ref', 'HEAD', next_head, base)
+            exact = dict(args, base_ref=base)
+            self.assertEqual(jobs.start('codex', exact, '')['base_sha'], base)
+            self.assertEqual(jobs.start('codex', dict(args, base_ref=base.upper()), '')['base_sha'], base)
+            self.assertEqual(launch.call_count, 2)
+            jobs.update(jid, status='unsettled')
+            with self.assertRaisesRegex(runner.BridgeError, jid + ' is unsettled'):
+                jobs.start('codex', exact, '')
+
+            jobs.update(jid, status='done')
+            jobs.start_land('codex', dict(repo_path=linked, prompt='verify', run_kind='verify'), '')
+            host_id, data, payload, _ = launch.call_args.args
+            self.assertEqual(data['git_common_dir'], str(repo.resolve() / '.git'))
+            jobs.atomic(jobs.job_path(host_id), dict(data, worker_pid=12345))
+            jobs.atomic(jobs.job_path(jid), primary)
+            with mock.patch.object(runner, 'run_engine') as engine, \
+                    mock.patch.object(jobs, 'cli_group_state', return_value='dead'):
+                jobs.land_worker(host_id, payload, threading.Event())
+                engine.assert_not_called()
+                self.assertIn('host job ' + jid, jobs.view(jobs.load(host_id))['error'])
+
+            second = 'a' * 32
+            jobs.atomic(jobs.job_path(second), dict(data, job_id=second, worker_pid=12345,
+                                                    mode='land', run_kind='landing'))
+            with self.assertRaisesRegex(runner.BridgeError, 'multiple active or unsettled host jobs.*' + second + ', ' + jid):
+                jobs.start('codex', exact, '')
+            jobs.update(jid, status='done')
+            git('worktree', 'remove', linked)
+            with self.assertRaisesRegex(runner.BridgeError, 'explicit 40-char base_ref'):
+                jobs.start('codex', args, '')
+
+            other, _ = self.repo('independent')
+            independent = dict(repo_path=str(other.resolve()), worktree_root=str(other / 'ignored'), prompt='new')
+            jobs.update(second, status='unsettled')
+            fresh = jobs.start('codex', independent, '')
+            self.assertTrue(worktree.cleanup(str(other), fresh['worktree_path'], fresh['branch_name'])['cleaned'])
+            legacy = jobs.load(second)
+            legacy.pop('git_common_dir')
+            jobs.atomic(jobs.job_path(second), legacy)
+            with self.assertRaisesRegex(runner.BridgeError, 'unable to verify repository identity.*' + second):
+                jobs.start('codex', independent, '')
 
     def test_worktree_full_lifecycle_main_unchanged(self):
         repo, git = self.repo()

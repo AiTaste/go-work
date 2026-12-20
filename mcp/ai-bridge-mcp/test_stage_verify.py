@@ -17,6 +17,7 @@ import tempfile
 import threading
 import time
 import unittest
+from concurrent.futures import ThreadPoolExecutor
 from unittest import mock
 
 import jobs
@@ -75,7 +76,9 @@ class _Fixture(unittest.TestCase):
                     started_epoch=time.time(), recent_events=[], worker_pid=999999,
                     worker_identity='fixture')
         data.update(extra)
-        jobs.atomic(jobs.job_path(self.jid), data)
+        if data['mode'] not in ('land', 'verify'):
+            data.pop('run_kind', None)
+        jobs.atomic(jobs.job_path(data['job_id']), data)
         return data
 
 
@@ -222,6 +225,169 @@ class StageVerifyTests(_Fixture):
                  'base_sha': rec['base_sha'], 'candidate_digest': st['candidate_digest'],
                  'content_digest': st['content_digest']}]
 
+
+    def landing_fixture(self, repo):
+        candidate = worktree.create(str(repo))
+        path = candidate['worktree_path']
+
+        def approve():
+            digest = worktree.candidate_digest(path, 'base', candidate['base_sha'])['candidate_digest']
+            jobs.approve_candidate(dict(repo_path=str(repo), worktree_path=path, expected_digest=digest, note='GO'))
+            return dict(repo_path=str(repo), prompt='land W2A', candidate_worktrees=[path], expected_digests=[digest])
+
+        return approve
+
+    def test_nested_vs_external_sibling_landing_and_read_matrix(self):
+        repo, _ = self.repo()
+        approve = self.landing_fixture(repo)
+        b = worktree.create(str(repo))['worktree_path']
+        with mock.patch.object(worktree, 'uid_tmp_root', return_value=self.root):
+            external = worktree.create(str(repo), worktree_root=str(self.root / 'trees'))['worktree_path']
+        ask = dict(cwd=str(repo), prompt='read')
+        verify = dict(repo_path=str(repo), prompt='verify', run_kind='verify')
+        task = dict(mode='task', worktree_path=b, owned_worktrees=[b])
+        review = dict(mode='review', cwd=b, owned_worktrees=[b], owned_worktree=b, worktree_path='')
+        land = approve()
+        worktree.begin_run(b)
+        with mock.patch.object(jobs, 'worker_state', return_value='alive'), mock.patch.object(jobs, '_launch_worker'):
+            for flag in ('manifest_release_pending', 'resume_rollback_pending'):
+                with self.subTest(verify_pending=flag), mock.patch.object(runner, 'run_engine') as engine, \
+                        mock.patch.object(jobs, 'cli_group_state', return_value='dead'):
+                    self.receipt(repo_path=str(repo), full_access=False, status='failed', **task, **{flag: True})
+                    with self.assertRaisesRegex(runner.BridgeError, 'repository root'):
+                        jobs.start_land('codex', verify, '')
+                    host = self.receipt(job_id='c' * 32, repo_path=str(repo), worktree_path=str(repo))
+                    jobs.land_worker(host['job_id'], verify, threading.Event())
+                    engine.assert_not_called()
+                    row = jobs.view(jobs.load(host['job_id']))
+                    self.assertEqual(row['status'], 'failed')
+                    self.assertIn('conflicting active job ' + self.jid, row['error'])
+            for case, fields, request, error in (
+                    ('verify', task, verify, 'repository root'),
+                    ('unsettled', dict(task, status='unsettled'), land, 'repository root'),
+                    ('pending', dict(task, manifest_release_pending=True), land, 'repository root'),
+                    ('rollback', dict(task, status='failed', resume_rollback_pending=True), land, 'repository root'),
+                    ('candidate', dict(mode='task', worktree_path=land['candidate_worktrees'][0]), land, 'candidate worktree'),
+                    ('root ask', dict(mode='ask', cwd=str(repo), worktree_path=''), land, 'repository root'),
+                    ('root review', dict(mode='review', cwd=str(repo), worktree_path=''), land, 'repository root'),
+                    ('escaping cwd', dict(task, cwd=str(repo)), land, 'repository root'),
+                    ('mixed roots', dict(review, owned_worktrees=[b, external]), land, 'repository root'),
+                    ('traversal', dict(task, owned_worktree=str(Path(b) / '..' / Path(b).name)), land, 'repository root'),
+                    ('non-idle review', review, land, 'repository root')):
+                with self.subTest(case=case):
+                    self.receipt(repo_path=str(repo), full_access=False, **fields)
+                    with self.assertRaisesRegex(runner.BridgeError, error):
+                        jobs.start_land('codex', request, '')
+                    if case == 'unsettled':
+                        with self.assertRaisesRegex(runner.BridgeError, self.jid):
+                            jobs.start_ask('codex', ask, '')
+            for case, fields in (('nested task', task), ('external task', dict(mode='task', worktree_path=external)),
+                                 ('nested review', review)):
+                with self.subTest(case=case):
+                    if case == 'nested review':
+                        worktree.end_run(b)
+                    self.receipt(repo_path=str(repo), full_access=False, **fields)
+                    if case == 'nested task':
+                        with mock.patch.object(jobs, 'pid_alive', return_value=True):
+                            status = jobs.workspace_status(dict(repo_path=str(repo)))
+                        self.assertEqual(status['state'], 'busy')
+                        self.assertIn(self.jid, status['active_jobs'])
+                    else:
+                        land = approve()
+                    self.assertTrue(jobs.start_ask('codex', ask, '')['ok'])
+                    self.assertTrue(jobs.start_land('codex', land, '')['ok'])
+
+    def test_landing_backfill_before_supervisor_recheck_and_cleanup_blocked(self):
+        repo, git = self.repo()
+        approve = self.landing_fixture(repo)
+        b = worktree.create(str(repo))
+        payloads = {}
+
+        def publish(jid, data, payload, engine):
+            jobs.atomic(jobs.job_path(jid), dict(data, worker_pid=12345, worker_identity='fixture'))
+            payloads[jid] = payload
+
+        with mock.patch.object(jobs, '_launch_worker', side_effect=publish), \
+                mock.patch.object(jobs, 'worker_state', return_value='alive'), \
+                mock.patch.object(jobs, 'cli_group_state', return_value='dead'), \
+                mock.patch.object(runner, 'run_engine', return_value=dict(ok=True, answer='landed')) as engine:
+            land = jobs.start_land('codex', approve(), '')
+            jid = land['job_id']
+            backfill = jobs.start('codex', dict(repo_path=str(repo), prompt='W3', base_ref=land['base_sha']), '')
+            self.assertIn(repo, Path(backfill['worktree_path']).parents)
+            for mode in ('land', 'verify'):
+                for status in ('running', 'unsettled'):
+                    with self.subTest(mode=mode, status=status):
+                        jobs.update(jid, mode=mode, status=status)
+                        with self.assertRaisesRegex(runner.BridgeError, 'host job ' + jid):
+                            worktree.cleanup(str(repo), b['worktree_path'], b['branch_name'])
+            jobs.update(jid, mode='land', status='running')
+            jobs.land_worker(jid, payloads[jid], threading.Event())
+            engine.assert_called_once()
+            self.assertEqual(jobs.load(jid)['status'], 'done')
+
+            cleanup_args = (str(repo), b['worktree_path'], b['branch_name'])
+            mp = worktree.manifest_path(b['worktree_path'])
+            before = worktree._read_manifest_file(mp)
+            self.receipt(mode='task', status='failed', full_access=False, manifest_release_pending=True,
+                         repo_path=str(repo), worktree_path=b['worktree_path'], branch_name=b['branch_name'])
+            with self.assertRaisesRegex(runner.BridgeError, 'candidate recovery pending'):
+                worktree.cleanup(*cleanup_args)
+            self.assertEqual(worktree._read_manifest_file(mp), before)
+            self.assertTrue(Path(b['worktree_path']).is_dir())
+            self.assertFalse(jobs.reconcile(self.jid).get('manifest_release_pending'))
+
+            request = approve()
+            in_cleanup, allow_finish = threading.Event(), threading.Event()
+            land_waiting, land_entered = threading.Event(), threading.Event()
+            nested = worktree._nested_owned_worktree
+            dispatch, count = jobs.dispatch_locked, jobs.running_count
+
+            def pause_cleanup(path):
+                in_cleanup.set()
+                self.assertTrue(allow_finish.wait(10))
+                return nested(path)
+
+            def waiting():
+                if in_cleanup.is_set():
+                    land_waiting.set()
+                return dispatch()
+
+            def entered():
+                land_entered.set()
+                self.assertEqual(worktree._read_manifest_file(mp)['state'], 'removed')
+                return count()
+
+            with mock.patch.object(worktree, '_nested_owned_worktree', side_effect=pause_cleanup), \
+                    mock.patch.object(jobs, 'dispatch_locked', side_effect=waiting), \
+                    mock.patch.object(jobs, 'running_count', side_effect=entered), \
+                    ThreadPoolExecutor(max_workers=2) as pool:
+                cleanup = pool.submit(worktree.cleanup, *cleanup_args)
+                try:
+                    self.assertTrue(in_cleanup.wait(10))
+                    landing = pool.submit(jobs.start_land, 'codex', request, '')
+                    self.assertTrue(land_waiting.wait(10))
+                    self.assertFalse(land_entered.wait(0.2))
+                finally:
+                    allow_finish.set()
+                self.assertTrue(cleanup.result()['cleaned'])
+                jid = landing.result()['job_id']
+                self.assertTrue(land_entered.is_set())
+
+            # Change HEAD only after the supervisor has scanned for overlap.
+            scan = jobs.active_job_for_worktree
+
+            def drift(*args, **kwargs):
+                result = scan(*args, **kwargs)
+                head = git('commit-tree', git('write-tree'), '-p', 'HEAD', '-m', 'target drift')
+                git('update-ref', 'HEAD', head, land['base_sha'])
+                return result
+
+            with mock.patch.object(jobs, 'active_job_for_worktree', side_effect=drift):
+                jobs.land_worker(jid, payloads[jid], threading.Event())
+            engine.assert_called_once()
+            self.assertEqual(jobs.load(jid)['status'], 'failed')
+            self.assertIn('target repository HEAD changed', jobs.view(jobs.load(jid))['error'])
 
     def test_verify_working_tree_mutation_fails_closed(self):
         row = self.run_verify(lambda repo, git: (repo / 'tracked.txt').write_text('changed'))

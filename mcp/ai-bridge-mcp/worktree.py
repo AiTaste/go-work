@@ -3104,9 +3104,13 @@ def cleanup(repo_path, worktree_path, branch_name, allow_active_job=False, exclu
     import jobs as jobs_mod
     missing = record['state'] == 'active' and _worktree_missing(path)
     with contextlib.ExitStack() as stack:
-        if missing:
-            stack.enter_context(jobs_mod.dispatch_locked())
+        # Keep host publication serialized with removal, even for disjoint siblings.
+        stack.enter_context(jobs_mod.dispatch_locked())
         stack.enter_context(hold_ancestor_leases(path, missing_target=missing))
+        host_id, _ = jobs_mod.active_host_job_for_repo(repo, exclude_job_id=None if missing else exclude_job_id)
+        if host_id:
+            raise BridgeError('repository has active or unsettled host job ' + host_id +
+                              '; wait for landing/verify to settle before cleanup')
         _reject_symlink_components(raw)
         record = read_owned()
         recovering = record.get('state') in ('unsettled', 'in_use')
@@ -3116,11 +3120,9 @@ def cleanup(repo_path, worktree_path, branch_name, allow_active_job=False, exclu
             raise BridgeError('worktree not active; manual reconciliation required')
         if missing and jobs_mod._readonly_active_job_for_worktree(str(path), candidate_only=True, repo_path=repo):
             raise BridgeError('missing worktree has an active or unsettled job')
-        # A Windows Job can be dead while its receipt still needs to release this manifest.
-        # Keep its identity intact until status has completed that recovery under the lease.
+        # Preserve the manifest until status drains any deferred release or rollback.
         active = jobs_mod.active_job_for_worktree(
-            str(path), exclude_job_id=None if missing else exclude_job_id,
-            reject_pending_recovery=bool(record.get('unsettled_job_name')))
+            str(path), exclude_job_id=None if missing else exclude_job_id, reject_pending_recovery=True)
         if active:
             raise BridgeError('worktree has active or unsettled job ' + active + '; cancel and settle first')
         if recovering:

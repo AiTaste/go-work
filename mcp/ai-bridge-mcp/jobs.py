@@ -600,7 +600,109 @@ def drain_worktree_resume_rollbacks(worktree_path):
             _finish_reconcile_rollback(path.stem, data)
 
 
-def active_job_for_worktree(worktree_path, exclude_job_id=None, exclude_modes=(), *, reject_pending_recovery=False):
+def _git_common_dir(repo):
+    return (Path(repo) / worktree.git(repo, 'rev-parse', '--git-common-dir')).resolve()
+
+
+def _same_git_common_repo(repo_a, host_repo, host_common_dir=None, host_job_id=None):
+    if _paths_same_entry(repo_a, host_repo):
+        return True
+    common_a = _git_common_dir(repo_a)
+    # A linked host checkout may disappear while its receipt is still unsettled.
+    if isinstance(host_common_dir, str) and pc.is_abs_path(host_common_dir):
+        return _paths_same_entry(common_a, host_common_dir)
+    try:
+        common_host = _git_common_dir(host_repo)
+    except (runner.BridgeError, OSError, subprocess.SubprocessError, ValueError, RuntimeError) as exc:
+        raise runner.BridgeError('unable to verify repository identity for active or unsettled host job '
+                                 + str(host_job_id or 'unknown') + '; reconcile or cancel it first') from exc
+    return _paths_same_entry(common_a, common_host)
+
+
+def active_host_job_for_repo(repo_path, exclude_job_id=None, *, modes=('land', 'verify')):
+    """Find host jobs sharing Git metadata, including through linked checkouts."""
+    matches = []
+    for path in sorted((runner.STATE / 'jobs').glob('*.json')):
+        if not JOB_ID.fullmatch(path.stem) or path.stem == exclude_job_id:
+            continue
+        data = _reconcile_for_dispatch(path.stem)
+        if data['status'] in ACTIVE_OR_UNSETTLED and data.get('mode') in modes:
+            host_repo = data.get('repo_path')
+            if not isinstance(host_repo, str) or not pc.is_abs_path(host_repo):
+                raise runner.BridgeError('invalid repository path in active host job ' + path.stem)
+            if _same_git_common_repo(repo_path, host_repo, data.get('git_common_dir'), path.stem):
+                matches.append((path.stem, data))
+    if len(matches) > 1:
+        raise runner.BridgeError('multiple active or unsettled host jobs target this repository ('
+                                 + ', '.join(jid for jid, _ in matches) + '); settle them before continuing')
+    return matches[0] if matches else (None, None)
+
+
+def _verified_running_owned_subworktree(data, repo):
+    """Prove every working target belongs to one registered checkout below repo."""
+    def checked_path(raw):
+        if not isinstance(raw, str) or not pc.is_abs_path(raw):
+            raise ValueError('invalid job path')
+        worktree._reject_symlink_components(raw)
+        return Path(raw).resolve()
+
+    try:
+        if data.get('status') != 'running' or _pending_recovery(data):
+            return False
+        mode = data.get('mode')
+        owned = data.get('owned_worktrees', [])
+        candidates = data.get('candidates', [])
+        if not isinstance(owned, list) or not isinstance(candidates, list):
+            return False
+        roots = [checked_path(p) for p in owned]
+        if 'owned_worktree' in data:
+            roots.append(checked_path(data['owned_worktree']))
+        if mode == 'task':
+            wt = checked_path(data.get('worktree_path'))
+        elif mode in READ_MODES and roots:
+            wt = roots[0]
+            if any(not _paths_same_entry(p, wt) for p in roots[1:]):
+                return False
+        else:
+            return False
+        repo = Path(repo).resolve()
+        if (_paths_same_entry(wt, repo) or repo not in wt.parents
+                or wt in repo.parents or not _paths_overlap(repo, wt)):
+            return False
+        targets = list(roots)
+        if mode in READ_MODES and 'worktree_path' in data:
+            if mode != 'review' or data['worktree_path'] != '':
+                targets.append(checked_path(data['worktree_path']))
+        if mode in READ_MODES or 'cwd' in data:
+            targets.append(checked_path(data.get('cwd')))
+        for candidate in candidates:
+            if not isinstance(candidate, dict):
+                return False
+            targets.append(checked_path(candidate.get('worktree_path')))
+        if any(_paths_same_entry(p, repo) or (wt not in p.parents and not _paths_same_entry(p, wt))
+               for p in targets):
+            return False
+
+        # owned_manifest() requires idle state, but a healthy writer is in_use.
+        mp = worktree.manifest_path(wt, create=False)
+        rec = worktree._read_manifest_file(mp) if mp is not None else None
+        if (rec is None or not worktree._matches_path(rec.get('repo_path'), repo)
+                or not worktree._matches_path(rec.get('worktree_path'), wt)
+                or not re.fullmatch('[0-9a-f]{40}', rec.get('base_sha', ''))):
+            return False
+        if mode == 'task':
+            if rec.get('state') not in ('active', 'in_use'):
+                return False
+        elif rec.get('state') != 'active' or rec.get('status', 'idle') != 'idle':
+            return False
+        worktree.verify_registered_branch(str(repo), str(wt), worktree.branch(rec.get('branch_name')))
+        return True
+    except Exception:
+        return False  # An unverifiable job keeps its normal overlap protection.
+
+
+def active_job_for_worktree(worktree_path, exclude_job_id=None, exclude_modes=(), *, reject_pending_recovery=False,
+                            ignore_running_owned_subworktrees=False):
     """Return job_id if any detached job or active/unsettled sync review targeting worktree_path is live."""
     target = Path(worktree_path).resolve()
     jobs_dir = runner.STATE / 'jobs'
@@ -631,9 +733,13 @@ def active_job_for_worktree(worktree_path, exclude_job_id=None, exclude_modes=()
             if isinstance(wt, str) and wt and (repo_target is None or not pc.paths_equal(Path(wt).resolve(), repo_target)):
                 paths.append(wt)
             resolved = [Path(p).resolve() for p in paths if isinstance(p, str) and p]
-            if data.get('status') in ACTIVE_OR_UNSETTLED and (
+            # A reconciled worker can be terminal with a provisional snapshot.
+            if (data.get('status') in ACTIVE_OR_UNSETTLED
+                    or ((ignore_running_owned_subworktrees or reject_pending_recovery) and _pending_recovery(data))) and (
                     (repo_target is not None and _paths_same_entry(target, repo_target))
                     or any(_paths_overlap(target, p) for p in resolved)):
+                if ignore_running_owned_subworktrees and _verified_running_owned_subworktree(data, target):
+                    continue
                 return data['job_id']
     if not exclude_modes or 'review' not in exclude_modes:
         sync_errors = set()
@@ -1018,10 +1124,19 @@ def _unowned_conflict_targets(cwd):
     return targets
 
 
-def _assert_no_conflicting_writer(owned, exclude_job_id=None):
+def _is_git_repo_root(path):
+    try:
+        return (worktree._has_git_dir_marker(Path(path))
+                and _paths_same_entry(worktree.repository(str(path)), path))
+    except _STATE_ERRORS:
+        return False
+
+
+def _assert_no_conflicting_writer(targets, exclude_job_id=None, *, unowned=False):
     """Fail closed if any active or unsettled writer overlaps any target path."""
-    for wt in owned:
-        active = active_job_for_worktree(str(wt), exclude_job_id=exclude_job_id, exclude_modes=READ_MODES)
+    for wt in targets:
+        active = active_job_for_worktree(str(wt), exclude_job_id=exclude_job_id, exclude_modes=READ_MODES,
+                                         ignore_running_owned_subworktrees=unowned and _is_git_repo_root(wt))
         if active:
             raise runner.BridgeError('worktree has active or unsettled job ' + active + '; wait or cancel first')
 
@@ -1050,7 +1165,7 @@ def _read_leases(leases, cwd, mode, job_id=None, expected=None):
         raise runner.BridgeError(mode + ' worktree ownership changed')
     if owned:
         worktree._assert_owned_manifests_idle(owned)
-    _assert_no_conflicting_writer(owned or _unowned_conflict_targets(cwd), exclude_job_id=job_id)
+    _assert_no_conflicting_writer(owned or _unowned_conflict_targets(cwd), exclude_job_id=job_id, unowned=not owned)
     return owned
 
 
@@ -1282,7 +1397,17 @@ def start(engine, arguments, contract):
                                              allow_extra_rework=arguments.get('allow_extra_rework', False),
                                              extra_rework_reason=arguments.get('extra_rework_reason'))
         else:
-            record = worktree.create(arguments['repo_path'], arguments.get('base_ref', 'HEAD'),
+            repo = worktree.repository(arguments['repo_path'])
+            host_id, host_data = active_host_job_for_repo(repo, modes=('land',))
+            if host_id is not None:
+                if host_data.get('status') != 'running':
+                    raise runner.BridgeError('active landing job ' + host_id +
+                                             ' is unsettled; settle it before dispatching new work')
+                base = arguments.get('base_ref')
+                if (not isinstance(base, str) or not re.fullmatch('[0-9a-fA-F]{40}', base)
+                        or base.lower() != str(host_data.get('base_sha', '')).lower()):
+                    raise runner.BridgeError('active landing requires explicit 40-char base_ref matching pre-landing base_sha')
+            record = worktree.create(repo, arguments.get('base_ref', 'HEAD'),
                                      arguments.get('branch_name'), arguments.get('worktree_root'),
                                      checkout=False, allowed_paths=arguments.get('allowed_paths'))
         try:
@@ -2922,6 +3047,19 @@ def _job_metadata(kind, fields):
         return None
 
 
+def _check_host_conflicts(repo, *, verify, exclude_job_id=None):
+    host_id, _ = active_host_job_for_repo(repo, exclude_job_id=exclude_job_id, modes=('land', 'verify'))
+    if host_id:
+        raise runner.BridgeError('repository already has active or unsettled host job ' + host_id)
+    overlap = active_job_for_worktree(repo, exclude_job_id=exclude_job_id, reject_pending_recovery=True,
+                                      ignore_running_owned_subworktrees=not verify)
+    if overlap:
+        if exclude_job_id is None:
+            raise runner.BridgeError('another active job already targets this repository root')
+        action = 'verify' if verify else 'landing'
+        raise runner.BridgeError('repository has conflicting active job ' + overlap + ' before ' + action + ' execution')
+
+
 def start_land(engine, arguments, contract):
     """Start a detached NO-SANDBOX host landing job (operator opt-in only)."""
     runner.depth()
@@ -2952,8 +3090,7 @@ def start_land(engine, arguments, contract):
     with dispatch_locked():
         if running_count() >= max_concurrent_jobs():
             raise runner.BridgeError('max concurrent jobs reached; wait or cancel active jobs first')
-        if active_job_for_worktree(repo):
-            raise runner.BridgeError('another active job already targets this repository root')
+        _check_host_conflicts(repo, verify=verify)
         if worktree.owned_worktree_paths(repo):
             raise runner.BridgeError('full-access landing and verify cannot target an owned bridge worktree')
         leases = [] if verify else _lease_candidates(repo, worktrees)
@@ -2971,7 +3108,7 @@ def start_land(engine, arguments, contract):
                         recent_events=[], changed_files_count=0, timeout_sec=timeout,
                         title=task_title(arguments.get('title'), engine=engine, job_id=job_id, mode=mode),
                         repo_path=repo, worktree_path=repo, branch_name=branch, base_sha=head,
-                        candidates=candidates, authorized_actions=actions)
+                        git_common_dir=str(_git_common_dir(repo)), candidates=candidates, authorized_actions=actions)
             owned = set(worktree.owned_worktree_paths(repo))
             for candidate in candidates:
                 owned.update(worktree.owned_worktree_paths(candidate['worktree_path']))
@@ -3823,6 +3960,12 @@ def land_worker(job_id, payload, stop):
     verify = data.get('mode') == 'verify'
     before = data.get('pre_verify_snapshot') if verify else None
 
+    def check_landing_target():
+        if (_exact_bare_branch(repo) or 'HEAD') != data.get('branch_name'):
+            raise runner.BridgeError('target repository branch changed before landing execution')
+        if worktree.git(repo, 'rev-parse', '--verify', 'HEAD') != data.get('base_sha'):
+            raise runner.BridgeError('target repository HEAD changed before landing execution')
+
     def emit(phase, label):
         with event_lock:
             if not events or events[-1] != label:
@@ -3851,8 +3994,7 @@ def land_worker(job_id, payload, stop):
             cands = payload.get('candidates') if isinstance(payload.get('candidates'), list) and payload['candidates'] else data.get('candidates')
             if not isinstance(cands, list) or not cands or any(not isinstance(c, dict) or not isinstance(c.get('worktree_path'), str) for c in cands):
                 raise runner.BridgeError('missing landing candidate inventory before execution')
-            if (_exact_bare_branch(repo) or 'HEAD') != data.get('branch_name'):
-                raise runner.BridgeError('target repository branch changed before landing execution')
+            check_landing_target()
             lease_paths = [c['worktree_path'] for c in cands]
             lease_deadline = min(deadline, time.monotonic() + 5.0)
             while True:
@@ -3889,18 +4031,13 @@ def land_worker(job_id, payload, stop):
                 # branch validation) plus target-branch & active-job verification avoids redundant multi-pass disk scans.
                 for cand in cands:
                     _recheck_candidate(cand)
-                if (_exact_bare_branch(repo) or 'HEAD') != data.get('branch_name'):
-                    raise runner.BridgeError('target repository branch changed before landing execution')
-                overlap = active_job_for_worktree(repo, exclude_job_id=job_id)
-                if overlap:
-                    raise runner.BridgeError('repository has conflicting active job ' + overlap + ' before landing execution')
+                _check_host_conflicts(repo, verify=False, exclude_job_id=job_id)
+                check_landing_target()
             finally:
                 for lstream in cand_leases:
                     worktree.release_lease(lstream)
         else:
-            overlap = active_job_for_worktree(repo, exclude_job_id=job_id)
-            if overlap:
-                raise runner.BridgeError('repository has conflicting active job ' + overlap + ' before verify execution')
+            _check_host_conflicts(repo, verify=True, exclude_job_id=job_id)
         if load(job_id).get('cancel_requested'):
             stop.set()
         if stop.is_set():

@@ -103,6 +103,42 @@ class ResumeScopeTests(Fixture):
         self.assertEqual(again['delta_files'], ['b.py'])
         self.assertEqual(again.get('resume_allowed_paths'), next_scope)
 
+    def test_rolling_merge_base_drift_narrowed_resume_and_merged_cleanup(self):
+        repo, git = self.repo()
+        root = str(repo)
+        trees = str(repo / 'ignored')
+        a = worktree.create(root, worktree_root=trees, allowed_paths=['a.py'])
+        b = worktree.create(root, worktree_root=trees, allowed_paths=['b.py', 'c.py'])
+        self.assertEqual(a['base_sha'], b['base_sha'])
+        path = Path(b['worktree_path'])
+        (Path(a['worktree_path']) / 'a.py').write_text('A\n')
+        self.commit_fixture(Path(a['worktree_path']))
+        (path / 'b.py').write_text('initial B\n')
+        git('merge', '--no-ff', '-m', 'M1', a['branch_name'])
+        m1 = git('rev-parse', 'HEAD')
+        self.assertEqual(git('rev-parse', 'HEAD^1'), b['base_sha'])
+        args = dict(repo_path=root, resume_worktree=str(path), prompt='narrowed rework',
+                    expected_digest=self.digest(b), allowed_paths=['c.py'])
+        with mock.patch.object(jobs, '_launch_worker'):
+            resumed = jobs.start('codex', args, '')
+        self.assertEqual(resumed['base_sha'], b['base_sha'])
+        (path / 'c.py').write_text('resumed B\n')
+        candidate = dict(repo_path=root, worktree_path=str(path))
+        inspected = jobs.inspect_candidate(candidate)
+        self.assertTrue(inspected['scope_ok'] and inspected['resume_scope_ok'])
+        self.assertEqual(inspected['resume_allowed_paths'], ['c.py'])
+        self.assertEqual(inspected['delta_files'], ['c.py'])
+        with mock.patch.dict(os.environ, {'AI_BRIDGE_ALLOW_FULL_ACCESS': '1'}):
+            approval = jobs.approve_candidate(dict(candidate, expected_digest=inspected['candidate_digest'], note='GO'))
+        self.assertTrue(approval['approved'])
+        b_head = self.commit_fixture(path)
+        git('merge', '--no-ff', '-m', 'M2', b['branch_name'])
+        self.assertEqual(git('show', '-s', '--format=%P', 'HEAD'), m1 + ' ' + b_head)
+        self.assertEqual(git('merge-base', m1, b_head), b['base_sha'])
+        self.assertTrue(worktree.cleanup(root, str(path), b['branch_name'], merged_only=True)['cleaned'])
+        self.assertFalse(path.exists())
+        self.assertEqual(git('status', '--porcelain'), '')
+
     def test_rolled_back_landing_then_narrowed_resume(self):
         self.exercise_rolled_back_landing(['b.py'])
 

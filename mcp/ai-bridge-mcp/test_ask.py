@@ -63,6 +63,36 @@ class ReadJobs(unittest.TestCase):
                 mock.patch.object(jobs, '_landing_lock_status', return_value=(False, False)):
             return jobs.workspace_status(dict(repo_path=str(path)))
 
+    def test_root_ask_concurrent_with_nested_running_worker_blocked_by_unsettled(self):
+        repo = str(self.cwd)
+        worktree.git(repo, 'init')
+        worktree.git(repo, 'config', 'user.name', 'Fixture')
+        worktree.git(repo, 'config', 'user.email', 'fixture@localhost')
+        (self.cwd / '.gitignore').write_text('local/\n')
+        worktree.git(repo, 'add', '.gitignore')
+        tree = worktree.git(repo, 'write-tree')
+        worktree.git(repo, 'update-ref', 'HEAD', worktree.git(repo, 'commit-tree', tree, '-m', 'base'))
+        task = jobs.start('codex', dict(repo_path=repo, prompt='write'), '')
+        path = Path(task['worktree_path'])
+        self.assertEqual(path.parent, self.cwd / 'local' / 'worktrees.noindex')
+        worktree.begin_run(path)
+        self.run.return_value = dict(ok=True, answer='read')
+        self.assertEqual(self.finish(self.ask()['job_id'])['answer'], 'read')
+        jid = task['job_id']
+        with self.assertRaisesRegex(runner.BridgeError, jid):
+            self.ask(cwd=str(path.parent))
+        jobs.update(jid, status='unsettled')
+        with self.assertRaisesRegex(runner.BridgeError, jid):
+            self.ask()
+        worktree.end_run(path)
+        jobs.update(jid, status='done')
+        for mode in ('land', 'verify'):
+            host = 'c' * 32
+            self.capture(host, dict(job_id=host, mode=mode, repo_path=repo, worktree_path=repo,
+                                    status='running', recent_events=[]), {}, 'codex')
+            with self.subTest(mode=mode), self.assertRaisesRegex(runner.BridgeError, host):
+                self.ask()
+
     def test_non_git_lifecycle_private_progress_and_public_identity(self):
         start = self.ask(reasoning_effort='medium')
         jid = start['job_id']
