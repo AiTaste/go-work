@@ -6,6 +6,7 @@ import json
 import os
 from pathlib import Path
 import re
+import shutil
 import stat
 import subprocess
 import tempfile
@@ -14,6 +15,7 @@ import time
 import uuid
 
 import platform_compat as pc
+from platform_compat import _READ as _WIN_READ
 from runner import BridgeError, STATE, _pgroup_live_members, _sanitize_path, cwd_path, depth
 
 SAFE_BRANCH = re.compile(r'ai-bridge(?:/|-)[A-Za-z0-9][A-Za-z0-9._/-]{0,150}\Z')
@@ -21,6 +23,11 @@ SNAPSHOT_REF_PREFIX = 'refs/ai-bridge-snap/'
 SNAPSHOT_REF_RE = re.compile(r'^refs/ai-bridge-snap/[A-Za-z0-9._-]+/[1-9][0-9]{0,5}$')
 DIGEST_PATTERN = re.compile(r'sha256:[a-f0-9]{64}\Z')
 MAX_DIGEST_BYTES = 128 * 1024 * 1024
+MAX_RAW_MANIFEST_BYTES = 512 * 1024 * 1024
+MAX_RAW_MANIFEST_FILES = 50000
+MAX_CHECKOUT_SIDECAR_BYTES = 16 * 1024 * 1024
+MAX_SUBMODULE_DEPTH = 4
+MAX_ALLOWED_PATHS = 256
 MAX_CLEANUP_DEPTH = 32
 MAX_CLEANUP_ENTRIES = 250000
 MAX_CLEANUP_JUNCTIONS = 256
@@ -29,6 +36,67 @@ MAX_IGNORED_REPORTED = 20
 DEFAULT_REWORK_CAP = 1
 HARD_REWORK_CAP = 2
 EXTRA_REWORK_REASON_LIMIT = 500
+
+
+def _env_limit(name, default, minimum, maximum):
+    raw = os.environ.get(name)
+    if raw is None:
+        return default
+    digits = raw.strip()
+    if raw.isascii() and digits.isdecimal():
+        # Bound conversion even on Python versions without an integer digit limit.
+        significant = digits.lstrip('0') or '0'
+        if len(significant) <= len(str(maximum)):
+            value = int(significant)
+            if minimum <= value <= maximum:
+                return value
+    raise BridgeError(f'{name} must be an ASCII decimal integer in {minimum}..{maximum}')
+
+
+def max_digest_bytes():
+    return _env_limit('AI_BRIDGE_MAX_DIGEST_BYTES', MAX_DIGEST_BYTES, 1048576, 4294967296)
+
+
+def max_raw_manifest_bytes():
+    return _env_limit('AI_BRIDGE_MAX_RAW_MANIFEST_BYTES', MAX_RAW_MANIFEST_BYTES, 1048576, 8589934592)
+
+
+def max_raw_manifest_files():
+    return _env_limit('AI_BRIDGE_MAX_RAW_MANIFEST_FILES', MAX_RAW_MANIFEST_FILES, 100, 1000000)
+
+
+def max_checkout_sidecar_bytes():
+    return _env_limit('AI_BRIDGE_MAX_CHECKOUT_SIDECAR_BYTES', MAX_CHECKOUT_SIDECAR_BYTES, 65536, 268435456)
+
+
+def max_cleanup_depth():
+    return _env_limit('AI_BRIDGE_MAX_CLEANUP_DEPTH', MAX_CLEANUP_DEPTH, 4, 256)
+
+
+def max_cleanup_entries():
+    return _env_limit('AI_BRIDGE_MAX_CLEANUP_ENTRIES', MAX_CLEANUP_ENTRIES, 100, 5000000)
+
+
+def max_cleanup_junctions():
+    return _env_limit('AI_BRIDGE_MAX_CLEANUP_JUNCTIONS', MAX_CLEANUP_JUNCTIONS, 1, 10000)
+
+
+def max_submodule_depth():
+    return _env_limit('AI_BRIDGE_MAX_SUBMODULE_DEPTH', MAX_SUBMODULE_DEPTH, 1, 32)
+
+
+def max_allowed_paths():
+    return _env_limit('AI_BRIDGE_MAX_ALLOWED_PATHS', MAX_ALLOWED_PATHS, 1, 1024)
+
+
+def rework_cap_limit():
+    return _env_limit('AI_BRIDGE_REWORK_CAP', 0, 0, 100) or None
+
+
+def _check_limit(name, limit, need):
+    if need > limit:
+        label = name.lower().replace('_', ' ')
+        raise BridgeError(f'{label} limit={limit} exceeded, need at least {need}. Raise AI_BRIDGE_MAX_{name}')
 
 
 def _safe_git_config():
@@ -205,7 +273,7 @@ def read_state_json(path, *, dir_fd=None):
     return _read_json(path, MAX_STATE_BYTES, dir_fd=dir_fd)
 
 
-def _read_json(path, limit, *, dir_fd=None, owned=False):
+def _read_json(path, limit, *, dir_fd=None, owned=False, limit_name=None):
     if pc.IS_WINDOWS or isinstance(dir_fd, (pc.PinnedDir, str, Path)):
         if dir_fd is None:
             path = Path(path).absolute()
@@ -217,6 +285,8 @@ def _read_json(path, limit, *, dir_fd=None, owned=False):
         try:
             raw = pc.open_regular_readonly(dir_fd, str(path), max_bytes=limit)
         except ValueError as exc:
+            if limit_name and str(exc) == 'oversized file':
+                _check_limit(limit_name, limit, limit + 1)
             raise OSError('unsafe bridge state file') from exc
     else:
         flags = os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK | os.O_CLOEXEC
@@ -225,12 +295,16 @@ def _read_json(path, limit, *, dir_fd=None, owned=False):
             if owned:
                 pc.verify_owner(fd, is_dir=False, allow_group_read=True)
             st = os.fstat(fd)
+            if limit_name and stat.S_ISREG(st.st_mode):
+                _check_limit(limit_name, limit, st.st_size)
             if not stat.S_ISREG(st.st_mode) or st.st_size > limit:
                 raise OSError('unsafe bridge state file')
             with os.fdopen(fd, 'rb', closefd=False) as stream:
                 raw = stream.read(limit + 1)
         finally:
             os.close(fd)
+        if limit_name:
+            _check_limit(limit_name, limit, len(raw))
         if len(raw) > limit:
             raise OSError('oversized bridge state file')
     return json.loads(raw.decode('utf-8'))
@@ -702,8 +776,10 @@ def normalize_allowed_paths(values):
     """Validate and normalize optional repo-relative allowed write path prefixes."""
     if values is None:
         return None
-    if not isinstance(values, list) or not values or len(values) > 64:
-        raise BridgeError('allowed_paths must be a non-empty list of 1..64 repo-relative paths')
+    limit = max_allowed_paths()
+    if not isinstance(values, list) or not values:
+        raise BridgeError(f'allowed_paths must be a non-empty list of 1..{limit} repo-relative paths')
+    _check_limit('ALLOWED_PATHS', limit, len(values))
     normalized = set()
     for item in values:
         if not isinstance(item, str) or not item or len(item) > 256:
@@ -781,8 +857,35 @@ def _hash_record(hasher, tag, payload):
     hasher.update(b'\x00')
 
 
+def _hash_file(fd, size, used, limit, name, *hashers):
+    """Hash the entire opened file, charging both its expected and observed size."""
+    _check_limit(name, limit, used + size)
+    written = 0
+    while True:
+        chunk = os.read(fd, 65536)
+        if not chunk:
+            break
+        written += len(chunk)
+        _check_limit(name, limit, used + written)
+        if written > size:
+            raise BridgeError('file grew during digest computation')
+        for hasher in hashers:
+            hasher.update(chunk)
+    if written != size:
+        raise BridgeError('file shrank during digest computation')
+    return used + written
+
+
+def _hash_content(fd, size, used, limit, hasher):
+    hasher.update(b'content\x00')
+    total = _hash_file(fd, size, used, limit, 'DIGEST_BYTES', hasher)
+    hasher.update(b'\x00len=' + str(size).encode('ascii') + b'\x00')
+    return total
+
+
 def _stream_git_into_hash(repo, args, tag, hasher, budget, timeout=30):
     """Stream raw bytes from a local git command into hasher under bounded memory and timeout."""
+    limit = max_digest_bytes()
     proc, job = pc.spawn_isolated_popen(
         [_git_binary(), *git_config_args(repo), '-C', str(repo)] + list(args),
         cwd=None, env=safe_git_env(), stdin=subprocess.DEVNULL,
@@ -802,8 +905,7 @@ def _stream_git_into_hash(repo, args, tag, hasher, budget, timeout=30):
                     return
                 total += len(chunk)
                 budget[0] += len(chunk)
-                if budget[0] > MAX_DIGEST_BYTES:
-                    raise BridgeError('candidate exceeds maximum digest size limit')
+                _check_limit('DIGEST_BYTES', limit, budget[0])
                 hasher.update(chunk)
         except BaseException as exc:
             errors.append(exc)
@@ -977,7 +1079,20 @@ def _windows_index_modes(root, staged=None):
     return modes
 
 
-def _windows_entry(root, parts, limit, limit_error, *, gitlink=False):
+def _open_pinned_fd(parent, leaf):
+    """Open once under PinnedDir, retaining its no-follow and parent identity checks."""
+    parent._ensure_open()
+    leaf = pc._component(leaf)
+    if parent.fd is not None:
+        # POSIX-backed pins also exercise the Windows Git path in portability tests.
+        return os.open(leaf, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK | os.O_CLOEXEC, dir_fd=parent.fd)
+    handle, _, _ = parent._open_child(leaf, _WIN_READ, False)
+    # Transfer the verified handle to a binary descriptor without reopening by path.
+    return pc._to_fd(handle, os.O_RDONLY)
+
+
+@contextlib.contextmanager
+def _windows_entry(root, parts, *, gitlink=False):
     """Read through a pinned chain. A missing parent may represent a tracked deletion."""
     try:
         with contextlib.ExitStack() as stack:
@@ -988,13 +1103,15 @@ def _windows_entry(root, parts, limit, limit_error, *, gitlink=False):
                 except FileNotFoundError:
                     if gitlink:
                         raise
-                    return 'missing', None
+                    yield 'missing', None, 0
+                    return
                 if pc.is_reparse_point(Path(parent.final_path) / part):
                     raise BridgeError('untracked path traverses symlink or junction')
                 if stat.S_ISREG(st.st_mode):
                     if gitlink:
                         raise BridgeError('unsafe gitlink parent directory')
-                    return 'missing', None
+                    yield 'missing', None, 0
+                    return
                 parent = stack.enter_context(parent.open_subdir(part))
                 try:
                     parent.lstat('.git')
@@ -1006,7 +1123,8 @@ def _windows_entry(root, parts, limit, limit_error, *, gitlink=False):
             try:
                 st = parent.lstat(leaf)
             except FileNotFoundError:
-                return 'missing', None
+                yield 'missing', None, 0
+                return
             if pc.is_reparse_point(Path(parent.final_path) / leaf):
                 raise BridgeError('symlink or junction unsupported during digest computation')
             if stat.S_ISDIR(st.st_mode):
@@ -1016,14 +1134,19 @@ def _windows_entry(root, parts, limit, limit_error, *, gitlink=False):
                     try:
                         sub.lstat('.git')
                     except FileNotFoundError:
-                        return 'dir', None
+                        yield 'dir', None, 0
+                        return
                     raise BridgeError('nested git repository unsupported')
             if gitlink or not stat.S_ISREG(st.st_mode):
                 raise BridgeError('unsupported file type during digest computation')
+            fd = _open_pinned_fd(parent, leaf)
             try:
-                return 'file', parent.read_regular_file(leaf, max_bytes=limit)
-            except ValueError as exc:
-                raise BridgeError(limit_error) from exc
+                fst = os.fstat(fd)
+                if not stat.S_ISREG(fst.st_mode) or fst.st_size != st.st_size:
+                    raise BridgeError('file changed during digest computation')
+                yield 'file', fd, fst.st_size
+            finally:
+                os.close(fd)
     except BridgeError:
         raise
     except (OSError, ValueError) as exc:
@@ -1049,17 +1172,26 @@ def _check_worktree_dirs(root, *, protected_paths=None, prune_ignored_dirs=False
             raise BridgeError('unable to verify ignored worktree directory')
         return check.returncode == 0
 
-    remaining = MAX_CLEANUP_ENTRIES
+    if cleanup:
+        entries = remaining = max_cleanup_entries()
+        depth_limit = max_cleanup_depth()
+        junction_limit = max_cleanup_junctions()
     junctions = []
 
     def walk(pin, prefix='', depth=0):
         nonlocal remaining
-        names = pin.listdir(max_entries=remaining) if cleanup else pin.listdir()
+        try:
+            names = pin.listdir(max_entries=remaining) if cleanup else pin.listdir()
+        except OSError as exc:
+            # Native enumeration stops before materializing an oversized list.
+            if cleanup and str(exc) == 'cleanup entry limit exceeded':
+                _check_limit('CLEANUP_ENTRIES', entries, entries + 1)
+            raise
         for name in names:
             if cleanup:
                 remaining -= 1
-                if remaining < 0 or depth + 1 > MAX_CLEANUP_DEPTH:
-                    raise BridgeError('worktree cleanup inventory limit exceeded')
+                _check_limit('CLEANUP_ENTRIES', entries, entries - remaining)
+                _check_limit('CLEANUP_DEPTH', depth_limit, depth + 1)
             path = Path(pin.final_path) / name
             reparse = pc.is_reparse_point(path)
             if name.lower() == '.git':
@@ -1084,8 +1216,7 @@ def _check_worktree_dirs(root, *, protected_paths=None, prune_ignored_dirs=False
                 if not (can_prune and pc.inspect_directory_junction(pin, name, **options) and ignored(rel)):
                     raise BridgeError('worktree contains unsupported symlink or junction')
                 if cleanup:
-                    if len(junctions) >= MAX_CLEANUP_JUNCTIONS:
-                        raise BridgeError('worktree cleanup junction limit exceeded')
+                    _check_limit('CLEANUP_JUNCTIONS', junction_limit, len(junctions) + 1)
                     junctions.append(tuple(rel.split('/')))
                 continue
             if not cleanup and prune_ignored_dirs and can_prune and ignored(rel):
@@ -1134,7 +1265,8 @@ def _assert_no_unsupported_gitlinks(root, base_sha, state, changed_names=None, t
         if not parts or rel_str.startswith('/') or any(p == '..' for p in parts):
             raise BridgeError('unsafe gitlink path in repository index')
         if pc.IS_WINDOWS:
-            _windows_entry(root_path, parts, 0, 'invalid gitlink', gitlink=True)
+            with _windows_entry(root_path, parts, gitlink=True):
+                pass
             continue
         dir_flags = os.O_RDONLY | getattr(os, 'O_DIRECTORY', 0) | os.O_NOFOLLOW
         dfd = _open_untracked_parent_dir(root_path, parts[:-1])
@@ -1241,7 +1373,9 @@ def _open_untracked_parent_dir(root_path, dir_parts, allow_missing=False):
         raise
 
 
-def _hash_untracked_entry(root_path, rel_bytes, hasher, budget):
+def _hash_untracked_entry(root_path, rel_bytes, hasher, budget, limit=None):
+    if limit is None:
+        limit = max_digest_bytes()
     rel_str = os.fsdecode(rel_bytes)
     if rel_str.startswith('/') or '\x00' in rel_str:
         raise BridgeError('invalid untracked path returned by git')
@@ -1251,16 +1385,12 @@ def _hash_untracked_entry(root_path, rel_bytes, hasher, budget):
     if not parts or any(p == '..' for p in parts):
         raise BridgeError('unsafe untracked path traversal')
     if pc.IS_WINDOWS:
-        kind, data = _windows_entry(root_path, parts, MAX_DIGEST_BYTES - budget[0],
-                                    'candidate exceeds maximum digest size limit')
-        if kind != 'file':
-            raise BridgeError('untracked directory or missing file during digest computation')
-        budget[0] += len(data)
-        _hash_record(hasher, b'untracked-file', rel_bytes)
-        _hash_record(hasher, b'mode', b'0o644')
-        hasher.update(b'content\x00')
-        hasher.update(data)
-        hasher.update(b'\x00len=' + str(len(data)).encode('ascii') + b'\x00')
+        with _windows_entry(root_path, parts) as (kind, fd, size):
+            if kind != 'file':
+                raise BridgeError('untracked directory or missing file during digest computation')
+            _hash_record(hasher, b'untracked-file', rel_bytes)
+            _hash_record(hasher, b'mode', b'0o644')
+            budget[0] = _hash_content(fd, size, budget[0], limit, hasher)
         return
     dfd = _open_untracked_parent_dir(root_path, parts[:-1])
     try:
@@ -1287,29 +1417,13 @@ def _hash_untracked_entry(root_path, rel_bytes, hasher, budget):
                     return
                 _hash_record(hasher, b'untracked-file', rel_bytes)
                 _hash_record(hasher, b'mode', oct(fst.st_mode & 0o777).encode('ascii'))
-                hasher.update(b'content\x00')
-                written = 0
-                while True:
-                    chunk = os.read(fd, 65536)
-                    if not chunk:
-                        break
-                    written += len(chunk)
-                    budget[0] += len(chunk)
-                    if budget[0] > MAX_DIGEST_BYTES:
-                        raise BridgeError('candidate exceeds maximum digest size limit')
-                    hasher.update(chunk)
-                hasher.update(b'\x00len=')
-                hasher.update(str(written).encode('ascii'))
-                hasher.update(b'\x00')
+                budget[0] = _hash_content(fd, fst.st_size, budget[0], limit, hasher)
             finally:
                 os.close(fd)
             return
         _hash_record(hasher, b'untracked-special', rel_bytes + b':' + oct(st.st_mode).encode('ascii'))
     finally:
         os.close(dfd)
-
-
-MAX_CHECKOUT_SIDECAR_BYTES = 16 * 1024 * 1024
 
 
 def _checkout_sidecar_path(mp):
@@ -1331,8 +1445,7 @@ def _write_checkout_sidecar(mp, base_sha, digests):
         _unlink_checkout_sidecar(mp)
         return
     encoded = json.dumps({'base_sha': base_sha, 'digests': digests}).encode('utf-8')
-    if len(encoded) > MAX_CHECKOUT_SIDECAR_BYTES:
-        raise BridgeError('checkout baseline sidecar exceeds maximum size limit')
+    _check_limit('CHECKOUT_SIDECAR_BYTES', max_checkout_sidecar_bytes(), len(encoded))
     pc.atomic_write_bytes(sp, encoded)
 
 
@@ -1344,7 +1457,7 @@ def _load_checkout_raw_digests(root, base_sha):
             return {}
         sp = _checkout_sidecar_path(mp)
         if sp.exists() and not pc.is_reparse_point(sp):
-            obj = _read_json(sp, MAX_CHECKOUT_SIDECAR_BYTES, owned=True)
+            obj = _read_json(sp, max_checkout_sidecar_bytes(), owned=True, limit_name='CHECKOUT_SIDECAR_BYTES')
             if isinstance(obj, dict) and obj.get('base_sha') == base_sha and isinstance(obj.get('digests'), dict):
                 return obj['digests']
         rec = _read_json(mp, MAX_STATE_BYTES, owned=True)
@@ -1352,6 +1465,8 @@ def _load_checkout_raw_digests(root, base_sha):
             return {}
         raw = rec.get('checkout_raw_digests')
         return raw if isinstance(raw, dict) else {}
+    except BridgeError:
+        raise
     except Exception:
         return {}
 
@@ -1374,8 +1489,31 @@ def _base_tree_raw_drifts(root, base_sha, base_raw=None, *, baseline_digests=Non
         index_modes = _windows_index_modes(root)
     drifts = set()
     root_path = Path(root)
+    byte_limit = max_raw_manifest_bytes()
+    file_limit = max_raw_manifest_files()
     scan_bytes = 0
     scan_files = 0
+
+    def check_file(fd, size, mode, rel, base_mode, base_oid):
+        nonlocal scan_bytes
+        key = encode_path_json(rel) if capture_digests or baseline else None
+        # Git's blob OID and the raw checkout fingerprint cover the same bytes.
+        blob = hashlib.sha1(b'blob %d\x00' % size)
+        fingerprint = hashlib.sha256() if capture_digests or key in baseline else None
+        hashers = (blob, fingerprint) if fingerprint is not None else (blob,)
+        scan_bytes = _hash_file(fd, size, scan_bytes, byte_limit, 'RAW_MANIFEST_BYTES', *hashers)
+        if capture_digests or key not in baseline:
+            if mode == base_mode and blob.hexdigest().encode('ascii') == base_oid:
+                return
+            if not capture_digests:
+                drifts.add(rel)
+                return
+        fp = ('1:' if mode == b'100755' else '0:') + fingerprint.hexdigest()
+        if capture_digests:
+            captured[key] = fp
+        elif baseline[key] != fp:
+            drifts.add(rel)
+
     for entry in raw.split(b'\x00'):
         if not entry or b'\t' not in entry:
             continue
@@ -1387,33 +1525,16 @@ def _base_tree_raw_drifts(root, base_sha, base_raw=None, *, baseline_digests=Non
         if mode_b == b'160000' or kind_b != b'blob':
             continue
         scan_files += 1
-        if scan_files > MAX_RAW_MANIFEST_FILES:
-            raise BridgeError('repository exceeds maximum tracked file count for raw content verification')
+        _check_limit('RAW_MANIFEST_FILES', file_limit, scan_files)
         parts = os.fsdecode(rel).split('/')
         if not all(parts) or any(p in ('.', '..') for p in parts):
             raise BridgeError('unsafe path returned by git during content digest')
         if pc.IS_WINDOWS:
-            kind, data = _windows_entry(root_path, parts, MAX_RAW_MANIFEST_BYTES - scan_bytes,
-                                        'repository exceeds maximum tracked byte budget for raw content verification')
-            if kind != 'file':
-                drifts.add(rel)
-                continue
-            scan_bytes += len(data)
-            mode = index_modes.get(rel, b'100644')
-            key = encode_path_json(rel)
-            if capture_digests or key not in baseline:
-                blob = hashlib.sha1(b'blob %d\x00' % len(data))
-                blob.update(data)
-                if mode == mode_b and blob.hexdigest().encode('ascii') == oid_b:
-                    continue
-                if not capture_digests:
+            with _windows_entry(root_path, parts) as (kind, fd, size):
+                if kind != 'file':
                     drifts.add(rel)
-                    continue
-            fp = ('1:' if mode == b'100755' else '0:') + hashlib.sha256(data).hexdigest()
-            if capture_digests:
-                captured[key] = fp
-            elif baseline[key] != fp:
-                drifts.add(rel)
+                else:
+                    check_file(fd, size, index_modes.get(rel, b'100644'), rel, mode_b, oid_b)
             continue
         dfd = _open_untracked_parent_dir(root_path, parts[:-1], allow_missing=True)
         if dfd is None:
@@ -1432,52 +1553,19 @@ def _base_tree_raw_drifts(root, base_sha, base_raw=None, *, baseline_digests=Non
                     continue
                 target = os.fsencode(os.readlink(leaf, dir_fd=dfd))
                 scan_bytes += len(target)
-                if scan_bytes > MAX_RAW_MANIFEST_BYTES:
-                    raise BridgeError('repository exceeds maximum tracked byte budget for raw content verification')
+                _check_limit('RAW_MANIFEST_BYTES', byte_limit, scan_bytes)
                 blob_sha = hashlib.sha1(b'blob %d\x00' % len(target) + target).hexdigest().encode('ascii')
                 if blob_sha != oid_b:
                     drifts.add(rel)
             elif stat.S_ISREG(st.st_mode):
-                exec_bit = '1' if (st.st_mode & 0o100) else '0'
-                want_mode = b'100755' if exec_bit == '1' else b'100644'
-                rel_key = encode_path_json(rel) if (capture_digests or baseline) else None
-                expected_fp = baseline.get(rel_key) if rel_key is not None else None
-                if mode_b != want_mode and expected_fp is None and not capture_digests:
-                    drifts.add(rel)
-                    continue
                 fd = os.open(leaf, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK, dir_fd=dfd)
                 try:
                     fst = os.fstat(fd)
                     if not stat.S_ISREG(fst.st_mode):
                         drifts.add(rel)
                         continue
-                    f_exec = '1' if (fst.st_mode & 0o100) else '0'
-                    f_mode = b'100755' if f_exec == '1' else b'100644'
-                    if fst.st_size > MAX_RAW_MANIFEST_BYTES - scan_bytes:
-                        raise BridgeError('repository exceeds maximum tracked byte budget for raw content verification')
-                    sh = hashlib.sha1(b'blob %d\x00' % fst.st_size)
-                    sh256 = hashlib.sha256() if (capture_digests or expected_fp is not None) else None
-                    read_len = 0
-                    while True:
-                        chunk = os.read(fd, 65536)
-                        if not chunk:
-                            break
-                        read_len += len(chunk)
-                        scan_bytes += len(chunk)
-                        if scan_bytes > MAX_RAW_MANIFEST_BYTES:
-                            raise BridgeError('repository exceeds maximum tracked byte budget for raw content verification')
-                        sh.update(chunk)
-                        if sh256 is not None:
-                            sh256.update(chunk)
-                    blob_diff = (read_len != fst.st_size or sh.hexdigest().encode('ascii') != oid_b or mode_b != f_mode)
-                    if capture_digests:
-                        if blob_diff and read_len == fst.st_size:
-                            captured[rel_key] = f_exec + ':' + sh256.hexdigest()
-                    elif expected_fp is not None:
-                        if read_len != fst.st_size or (f_exec + ':' + sh256.hexdigest()) != expected_fp:
-                            drifts.add(rel)
-                    elif blob_diff:
-                        drifts.add(rel)
+                    mode = b'100755' if fst.st_mode & 0o100 else b'100644'
+                    check_file(fd, fst.st_size, mode, rel, mode_b, oid_b)
                 finally:
                     os.close(fd)
             else:
@@ -1521,6 +1609,7 @@ def _compute_content_digest(root, base_sha, *, state=None, untracked=None):
         new_paths = {entry for entry in raw.split(b'\x00') if entry}
     else:
         new_paths = set(untracked)
+    limit = max_digest_bytes()
     budget = 0
     for rel in sorted(diff_paths | new_paths):
         parts = os.fsdecode(rel).split('/')
@@ -1528,19 +1617,15 @@ def _compute_content_digest(root, base_sha, *, state=None, untracked=None):
             raise BridgeError('unsafe path returned by git during content digest')
         _hash_record(h, b'path', rel)
         if pc.IS_WINDOWS:
-            kind, data = _windows_entry(root, parts, MAX_DIGEST_BYTES - budget,
-                                        'candidate exceeds maximum digest size limit')
-            if kind != 'file':
-                if rel not in diff_paths:
-                    raise BridgeError('new directory or missing file during content digest')
-                _hash_record(h, b'kind', b'deleted')
-                continue
-            budget += len(data)
-            _hash_record(h, b'kind', b'file')
-            _hash_record(h, b'executable', b'1' if modes.get(rel) == b'100755' else b'0')
-            h.update(b'content\x00')
-            h.update(data)
-            h.update(b'\x00len=' + str(len(data)).encode('ascii') + b'\x00')
+            with _windows_entry(root, parts) as (kind, fd, size):
+                if kind != 'file':
+                    if rel not in diff_paths:
+                        raise BridgeError('new directory or missing file during content digest')
+                    _hash_record(h, b'kind', b'deleted')
+                    continue
+                _hash_record(h, b'kind', b'file')
+                _hash_record(h, b'executable', b'1' if modes.get(rel) == b'100755' else b'0')
+                budget = _hash_content(fd, size, budget, limit, h)
             continue
         dfd = _open_untracked_parent_dir(root, parts[:-1], allow_missing=(rel in diff_paths))
         if dfd is None:
@@ -1573,8 +1658,7 @@ def _compute_content_digest(root, base_sha, *, state=None, untracked=None):
             elif stat.S_ISLNK(st.st_mode):
                 target = os.fsencode(os.readlink(leaf, dir_fd=dfd))
                 budget += len(target)
-                if budget > MAX_DIGEST_BYTES:
-                    raise BridgeError('candidate exceeds maximum digest size limit')
+                _check_limit('DIGEST_BYTES', limit, budget)
                 _hash_record(h, b'kind', b'symlink')
                 _hash_record(h, b'target', target)
             elif stat.S_ISREG(st.st_mode):
@@ -1583,22 +1667,9 @@ def _compute_content_digest(root, base_sha, *, state=None, untracked=None):
                     fst = os.fstat(fd)
                     if not stat.S_ISREG(fst.st_mode):
                         raise BridgeError('special file unsupported for content digest')
-                    if fst.st_size > MAX_DIGEST_BYTES - budget:
-                        raise BridgeError('candidate exceeds maximum digest size limit')
                     _hash_record(h, b'kind', b'file')
                     _hash_record(h, b'executable', b'1' if fst.st_mode & 0o100 else b'0')
-                    h.update(b'content\x00')
-                    written = 0
-                    while True:
-                        chunk = os.read(fd, 65536)
-                        if not chunk:
-                            break
-                        written += len(chunk)
-                        budget += len(chunk)
-                        if budget > MAX_DIGEST_BYTES:
-                            raise BridgeError('candidate exceeds maximum digest size limit')
-                        h.update(chunk)
-                    h.update(b'\x00len=' + str(written).encode('ascii') + b'\x00')
+                    budget = _hash_content(fd, fst.st_size, budget, limit, h)
                 finally:
                     os.close(fd)
             else:
@@ -1656,8 +1727,9 @@ def candidate_digest(cwd, target='base', ref=None):
     untracked_raw = _git_bytes(root, ['ls-files', '--others', '--exclude-standard', '-z'], timeout=15)
     untracked = sorted(entry for entry in untracked_raw.split(b'\x00') if entry)
     root_path = Path(root)
+    limit = max_digest_bytes()
     for rel_bytes in untracked:
-        _hash_untracked_entry(root_path, rel_bytes, h, budget)
+        _hash_untracked_entry(root_path, rel_bytes, h, budget, limit)
     raw_c = _compute_content_digest(root, base_sha, state=state, untracked=untracked)
     _hash_record(h, b'raw-content', raw_c.encode('ascii'))
     c_digest = raw_c if content_digest is _ORIG_CONTENT_DIGEST else content_digest(root, base_sha)
@@ -1965,10 +2037,6 @@ def remove_snapshot_ref(repo_root, ref, expected_oid=None):
     git(repo_root, 'update-ref', '--no-deref', '-d', ref, *([expected_oid] if expected_oid else []))
 
 
-MAX_RAW_MANIFEST_BYTES = 512 * 1024 * 1024
-MAX_RAW_MANIFEST_FILES = 50000
-
-
 def _raw_worktree_manifest(path, *, base_sha=None):
     """Compute exact raw working-file fingerprints independent of Git CRLF/text/filter normalization."""
     root = Path(_git_root(path))
@@ -1980,8 +2048,8 @@ def _raw_worktree_manifest(path, *, base_sha=None):
     tracked = set(_index_paths(state.index))
     untracked = {p for p in _git_bytes(root, ['ls-files', '--others', '--exclude-standard', '-z']).split(b'\x00') if p}
     all_paths = sorted(tracked | untracked)
-    if len(all_paths) > MAX_RAW_MANIFEST_FILES:
-        raise BridgeError('candidate exceeds maximum raw manifest file count')
+    _check_limit('RAW_MANIFEST_FILES', max_raw_manifest_files(), len(all_paths))
+    byte_limit = max_raw_manifest_bytes()
     manifest = {}
     budget = 0
     for rel in all_paths:
@@ -1992,14 +2060,14 @@ def _raw_worktree_manifest(path, *, base_sha=None):
         if not parts or any(p in ('.', '..') for p in parts):
             raise BridgeError('unsafe path traversal during raw manifest scan')
         if pc.IS_WINDOWS:
-            kind, data = _windows_entry(root, parts, MAX_RAW_MANIFEST_BYTES - budget,
-                                        'candidate exceeds maximum raw manifest size limit')
-            if kind == 'file':
-                budget += len(data)
-                exec_bit = '1' if modes.get(rel) == b'100755' else '0'
-                manifest[rel] = 'file:' + exec_bit + ':' + hashlib.sha256(data).hexdigest()
-            else:
-                manifest[rel] = kind
+            with _windows_entry(root, parts) as (kind, fd, size):
+                if kind == 'file':
+                    h = hashlib.sha256()
+                    budget = _hash_file(fd, size, budget, byte_limit, 'RAW_MANIFEST_BYTES', h)
+                    exec_bit = '1' if modes.get(rel) == b'100755' else '0'
+                    manifest[rel] = 'file:' + exec_bit + ':' + h.hexdigest()
+                else:
+                    manifest[rel] = kind
             continue
         dfd = _open_untracked_parent_dir(root, parts[:-1], allow_missing=(rel in tracked))
         if dfd is None:
@@ -2028,8 +2096,7 @@ def _raw_worktree_manifest(path, *, base_sha=None):
             elif stat.S_ISLNK(st.st_mode):
                 target = os.fsencode(os.readlink(leaf, dir_fd=dfd))
                 budget += len(target)
-                if budget > MAX_RAW_MANIFEST_BYTES:
-                    raise BridgeError('candidate exceeds maximum raw manifest size limit')
+                _check_limit('RAW_MANIFEST_BYTES', byte_limit, budget)
                 manifest[rel] = 'symlink:' + hashlib.sha256(target).hexdigest()
             elif stat.S_ISREG(st.st_mode):
                 fd = os.open(leaf, os.O_RDONLY | os.O_NOFOLLOW | getattr(os, 'O_NONBLOCK', 0), dir_fd=dfd)
@@ -2038,17 +2105,8 @@ def _raw_worktree_manifest(path, *, base_sha=None):
                     if not stat.S_ISREG(fst.st_mode):
                         manifest[rel] = 'special:' + oct(fst.st_mode)
                         continue
-                    if fst.st_size > MAX_RAW_MANIFEST_BYTES - budget:
-                        raise BridgeError('candidate exceeds maximum raw manifest size limit')
                     h = hashlib.sha256()
-                    while True:
-                        chunk = os.read(fd, 65536)
-                        if not chunk:
-                            break
-                        budget += len(chunk)
-                        if budget > MAX_RAW_MANIFEST_BYTES:
-                            raise BridgeError('candidate exceeds maximum raw manifest size limit')
-                        h.update(chunk)
+                    budget = _hash_file(fd, fst.st_size, budget, byte_limit, 'RAW_MANIFEST_BYTES', h)
                     exec_bit = '1' if fst.st_mode & 0o100 else '0'
                     manifest[rel] = 'file:' + exec_bit + ':' + h.hexdigest()
                 finally:
@@ -2185,7 +2243,8 @@ def _index_tree(worktree_path):
             # Both streams close before Git opens its disposable copy.
             if pc.IS_WINDOWS:
                 _reject_symlink_components(real_idx)
-            tmp_idx.write_bytes(real_idx.read_bytes())
+            with real_idx.open('rb') as source, tmp_idx.open('wb') as dest:
+                shutil.copyfileobj(source, dest, length=65536)
         else:
             proc = subprocess.run([_git_binary(), *git_config_args(path), '-C', str(path), 'read-tree', '--empty'],
                                   env=env, stdin=subprocess.DEVNULL,
@@ -2291,18 +2350,21 @@ def owned_manifest(repo, raw_path, *, create=True):
 
 
 def rework_cap_warning(resume_count, *, override=False):
-    if type(resume_count) is not int or resume_count < HARD_REWORK_CAP:
+    return _rework_warning(resume_count, rework_cap_limit(), override)
+
+
+def _rework_warning(resume_count, cap, override):
+    if type(resume_count) is not int or resume_count < (cap if cap is not None else HARD_REWORK_CAP):
         return None
-    if override:
+    if cap is None:
+        return (f'rework advisory (resume_count={resume_count}): '
+                'review unresolved issues before continuing the rework loop')
+    if override and resume_count > cap:
         return (f'extra rework override active (resume_count={resume_count}, '
-                f'hard cap={HARD_REWORK_CAP}): escalate or stop rework loop')
-    if resume_count > HARD_REWORK_CAP:
-        return (f'rework cap exceeded on this worktree (resume_count={resume_count}, '
-                f'hard cap={HARD_REWORK_CAP}): further rework requires '
-                'allow_extra_rework=true with extra_rework_reason')
-    return (f'2nd rework on this worktree (resume_count={resume_count}): '
-            'reserved for unresolved security/data-loss P0; further rework requires '
-            'allow_extra_rework=true with extra_rework_reason')
+                f'hard cap={cap}): escalate or stop rework loop')
+    status = 'exceeded' if resume_count > cap else 'reached'
+    return (f'rework cap {status} (resume_count={resume_count}, hard cap={cap}): '
+            'further rework requires allow_extra_rework=true with extra_rework_reason')
 
 
 def normalize_extra_rework_reason(value):
@@ -2369,9 +2431,11 @@ def prepare_resume(repo_path, worktree_path, expected_digest, allowed_paths=None
     table = dict(record.get('scope_table', {}))
     scopes = dict(record.get('snapshot_scopes', {}))
     seq = len(meta['refs']) + 1
-    if seq > HARD_REWORK_CAP and not allow_extra_rework:
+    cap = rework_cap_limit()
+    override_active = cap is not None and seq > cap
+    if override_active and not allow_extra_rework:
         raise BridgeError(
-            f'rework cap exceeded (current resume_count={len(meta["refs"])}, hard cap={HARD_REWORK_CAP}); '
+            f'rework cap exceeded (current resume_count={len(meta["refs"])}, hard cap={cap}); '
             'escalate or stop rework loop, or pass allow_extra_rework=true with extra_rework_reason'
         )
     prev_oid = meta['oids'][meta['refs'][-1]] if meta['refs'] else None
@@ -2408,8 +2472,7 @@ def prepare_resume(repo_path, worktree_path, expected_digest, allowed_paths=None
     out = dict(record, resumed=True, prior_digest=before['candidate_digest'],
                prior_content_digest=before['content_digest'],
                snapshot_ref=ref, snapshot_sha=snap['snapshot_sha'], snapshot_head=snap['snapshot_head'])
-    override_active = bool(allow_extra_rework and seq > HARD_REWORK_CAP)
-    warning = rework_cap_warning(seq, override=override_active)
+    warning = _rework_warning(seq, cap, override_active)
     if warning:
         out['rework_cap_warning'] = warning
     if override_active:

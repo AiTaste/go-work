@@ -16,12 +16,53 @@ from unittest import mock
 import uuid
 
 import platform_compat as pc
+import worktree as wt
 
 
 _BATCH_FLAGS = ['-c', 'model_reasoning_effort="high"', r'C:\Program Files (x86)\demo',
                 '--settings', '{"permissions":{"deny":["mcp(*)"]}}',
                 '--settings', '{"disableAllHooks":true,"sandbox":{"enabled":true}}']
 _BATCH_MODELS = ('model="openai/gpt-6.1-sol"', 'model="provider/model:latest#high"')
+
+
+class ScaleLimits(unittest.TestCase):
+    def test_operator_limits_and_redaction(self):
+        bounds = {
+            'MAX_DIGEST_BYTES': (1048576, 4294967296),
+            'MAX_RAW_MANIFEST_BYTES': (1048576, 8589934592),
+            'MAX_RAW_MANIFEST_FILES': (100, 1000000),
+            'MAX_CHECKOUT_SIDECAR_BYTES': (65536, 268435456),
+            'MAX_CLEANUP_DEPTH': (4, 256),
+            'MAX_CLEANUP_ENTRIES': (100, 5000000),
+            'MAX_CLEANUP_JUNCTIONS': (1, 10000),
+            'MAX_SUBMODULE_DEPTH': (1, 32),
+            'MAX_ALLOWED_PATHS': (1, 1024),
+            'REWORK_CAP': (0, 100),
+        }
+        with mock.patch.dict(os.environ):
+            for key, (low, high) in bounds.items():
+                name = 'AI_BRIDGE_' + key
+                get = wt.rework_cap_limit if key == 'REWORK_CAP' else getattr(wt, key.lower())
+                with self.subTest(name=name):
+                    os.environ.pop(name, None)
+                    self.assertEqual(get(), getattr(wt, key, None))
+                    for value in (low, high):
+                        os.environ[name] = f' {value}\t'
+                        self.assertEqual(get(), value or None)
+                    for bad in ('', '+5', '５０', '1_0', 'PRIVATE', '9' * 5000, str(low - 1), str(high + 1)):
+                        os.environ[name] = bad
+                        with self.assertRaises(wt.BridgeError) as error:
+                            get()
+                        self.assertIn(name, str(error.exception))
+                        self.assertIn(f'{low}..{high}', str(error.exception))
+                        self.assertNotIn('PRIVATE', str(error.exception))
+                os.environ.pop(name, None)
+            paths = [f'src/{i}' for i in range(257)]
+            self.assertEqual(len(wt.normalize_allowed_paths(paths[:256])), 256)
+            with self.assertRaisesRegex(wt.BridgeError, '256.*257.*AI_BRIDGE_MAX_ALLOWED_PATHS'):
+                wt.normalize_allowed_paths(paths)
+            os.environ['AI_BRIDGE_MAX_ALLOWED_PATHS'] = '257'
+            self.assertEqual(len(wt.normalize_allowed_paths(paths)), 257)
 
 
 class NativeFiles(unittest.TestCase):

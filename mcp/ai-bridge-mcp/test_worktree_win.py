@@ -78,6 +78,130 @@ class WorktreeTests(unittest.TestCase):
             yield platform
 
 
+    def test_streamed_candidate_and_raw_fingerprints(self):
+        files = {b'empty': b'', b'large': bytes(range(256)) * 513 + b'\x1a\r\n'}
+        for name, data in files.items():
+            (self.repo / name.decode()).write_bytes(data)
+
+        # Reconstruct the original v1 framing with whole payloads independently.
+        for platform in (contextlib.nullcontext(), self.windows_git()):
+            with platform:
+                candidate = hashlib.sha256(b'ai-bridge-candidate-v1\0')
+                content = hashlib.sha256(b'ai-bridge-content-v1\0')
+                wt._hash_record(candidate, b'mode', b'worktree')
+                for digest in (candidate, content):
+                    wt._hash_record(digest, b'base', self.base.encode())
+                wt._hash_record(candidate, b'head', self.base.encode())
+                candidate.update(b'diff-wt\0\0len=0\0diff-idx\0\0len=0\0')
+                for name, data in files.items():
+                    mode = 0o644 if wt.pc.IS_WINDOWS else (self.repo / name.decode()).stat().st_mode & 0o777
+                    wt._hash_record(candidate, b'untracked-file', name)
+                    wt._hash_record(candidate, b'mode', oct(mode).encode())
+                    wt._hash_record(content, b'path', name)
+                    wt._hash_record(content, b'kind', b'file')
+                    wt._hash_record(content, b'executable', b'0')
+                    for digest in (candidate, content):
+                        digest.update(b'content\0' + data + b'\0len=%d\0' % len(data))
+                raw = 'sha256:' + content.hexdigest()
+                wt._hash_record(candidate, b'raw-content', raw.encode())
+                result = wt.candidate_digest(self.repo, ref=self.base)
+                self.assertEqual(result['content_digest'], raw)
+                self.assertEqual(result['candidate_digest'], 'sha256:' + candidate.hexdigest())
+
+        data = files[b'large']
+        (self.repo / 'base.txt').write_bytes(data)
+        fp = '0:' + hashlib.sha256(data).hexdigest()
+        with self.windows_git(), mock.patch.object(pc.PinnedDir, 'read_regular_file', side_effect=AssertionError):
+            tree = wt._git_bytes(self.repo, ['ls-tree', '-r', '-z', self.base])
+            with mock.patch.object(os, 'read', wraps=os.read) as read:
+                captured = wt._base_tree_raw_drifts(self.repo, self.base, tree, capture_digests=True, index_modes={})
+            self.assertEqual(captured, {'base.txt': fp})
+            self.assertGreaterEqual(read.call_count, 3)
+            self.assertTrue(all(0 < call.args[1] <= 65536 for call in read.call_args_list))
+            manifest = wt._raw_worktree_manifest(self.repo)
+            self.assertEqual(set(manifest), {b'base.txt', *files})
+            self.assertEqual(manifest[b'large'], 'file:' + fp)
+            self.assertEqual(manifest[b'base.txt'], 'file:' + fp)
+
+    def test_scale_errors_report_budget_and_need(self):
+        with mock.patch.dict(os.environ, AI_BRIDGE_MAX_DIGEST_BYTES='1048576',
+                             AI_BRIDGE_MAX_RAW_MANIFEST_BYTES='1048576', AI_BRIDGE_MAX_RAW_MANIFEST_FILES='100',
+                             AI_BRIDGE_MAX_CHECKOUT_SIDECAR_BYTES='65536'):
+            (self.repo / 'large').write_bytes(b'x' * 1048577)
+            with self.assertRaisesRegex(wt.BridgeError, '1048576.*1048577.*AI_BRIDGE_MAX_DIGEST_BYTES'):
+                wt.candidate_digest(self.repo, ref=self.base)
+            with self.windows_git(), self.assertRaisesRegex(
+                    wt.BridgeError, '1048576.*1048582.*AI_BRIDGE_MAX_RAW_MANIFEST_BYTES'):
+                wt._raw_worktree_manifest(self.repo)
+            many = self.repo / 'many'
+            many.mkdir()
+            for i in range(99):
+                (many / str(i)).touch()
+            with self.assertRaisesRegex(wt.BridgeError, '100.*101.*AI_BRIDGE_MAX_RAW_MANIFEST_FILES'):
+                wt._raw_worktree_manifest(self.repo)
+            mp = wt.manifest_path(self.repo)
+            pc.atomic_write_bytes(mp, b'{}')
+            oversized = {'base.txt': 'x' * 65536}
+            with self.assertRaisesRegex(wt.BridgeError, '65536.*need.*AI_BRIDGE_MAX_CHECKOUT_SIDECAR_BYTES'):
+                wt._write_checkout_sidecar(mp, self.base, oversized)
+            with mock.patch.dict(os.environ, AI_BRIDGE_MAX_CHECKOUT_SIDECAR_BYTES='131072'):
+                wt._write_checkout_sidecar(mp, self.base, oversized)
+            with self.assertRaisesRegex(wt.BridgeError, '65536.*need.*AI_BRIDGE_MAX_CHECKOUT_SIDECAR_BYTES'):
+                wt._load_checkout_raw_digests(self.repo, self.base)
+
+        with self.windows_git() as platform, mock.patch.dict(os.environ, AI_BRIDGE_MAX_CLEANUP_ENTRIES='100',
+                                                             AI_BRIDGE_MAX_CLEANUP_DEPTH='4',
+                                                             AI_BRIDGE_MAX_CLEANUP_JUNCTIONS='1'):
+            root = self.root / 'inventory'
+            (root / '1/2/3/4/5').mkdir(parents=True)
+            with self.assertRaisesRegex(wt.BridgeError, '4.*5.*AI_BRIDGE_MAX_CLEANUP_DEPTH'):
+                wt._check_worktree_dirs(root, cleanup=True)
+            (many / '100').touch()
+            (many / '101').touch()
+            with self.assertRaisesRegex(wt.BridgeError, '100.*101.*AI_BRIDGE_MAX_CLEANUP_ENTRIES'):
+                wt._check_worktree_dirs(many, cleanup=True)
+            platform.is_reparse_point.side_effect = lambda p: Path(p).name in ('1', 'other')
+            platform.inspect_directory_junction.return_value = True
+            (root / 'other').mkdir()
+            with mock.patch.object(subprocess, 'run', return_value=mock.Mock(returncode=0)), \
+                    self.assertRaisesRegex(wt.BridgeError, '1.*2.*AI_BRIDGE_MAX_CLEANUP_JUNCTIONS'):
+                wt._check_worktree_dirs(root, protected_paths=set(), cleanup=True)
+
+    def test_soft_and_configured_rework_caps_preserve_chain(self):
+        rec = self.create()
+        path = rec['worktree_path']
+        args = (str(self.repo), path, wt.candidate_digest(path, ref=self.base)['candidate_digest'])
+        with mock.patch.dict(os.environ):
+            os.environ.pop('AI_BRIDGE_REWORK_CAP', None)
+            for invalid in (dict(allow_extra_rework=1), dict(extra_rework_reason='unexpected'),
+                            dict(allow_extra_rework=True, extra_rework_reason='x' * 501)):
+                with self.assertRaises(wt.BridgeError):
+                    wt.prepare_resume(*args, **invalid)
+            first = wt.prepare_resume(*args)
+            self.assertNotIn('rework_cap_warning', first)
+            second = wt.prepare_resume(*args)
+            self.assertIn('rework_cap_warning', second)
+            with mock.patch.dict(os.environ, AI_BRIDGE_REWORK_CAP='2'):
+                with self.assertRaisesRegex(wt.BridgeError, 'hard cap=2'):
+                    wt.prepare_resume(*args)
+                with self.assertRaisesRegex(wt.BridgeError, 'extra_rework_reason'):
+                    wt.prepare_resume(*args, allow_extra_rework=True, extra_rework_reason=' ')
+            third = wt.prepare_resume(*args)
+            self.assertIn('rework_cap_warning', third)
+            self.assertNotIn('extra_rework_override', third)
+            os.environ['AI_BRIDGE_REWORK_CAP'] = '4'
+            self.assertIsNone(wt.rework_cap_warning(3))
+            self.assertIn('hard cap=4', wt.rework_cap_warning(4))
+            os.environ['AI_BRIDGE_REWORK_CAP'] = '2'
+            fourth = wt.prepare_resume(*args, allow_extra_rework=True, extra_rework_reason='verify follow-up')
+            self.assertTrue(fourth['extra_rework_override'])
+            self.assertIn('rework_cap_warning', fourth)
+        record = wt.owned_manifest(str(self.repo), path)
+        refs = [step['snapshot_ref'] for step in (first, second, third, fourth)]
+        self.assertEqual(record['resume_count'], 4)
+        self.assertEqual(record['latest_snapshot_ref'], refs[-1])
+        self.assertEqual(wt.verify_snapshot_history(self.repo, record)['refs'], refs)
+
     def _worktree_results(self, repo, base):
         candidate = wt.candidate_digest(repo, ref=base)
         self.assertEqual(candidate['content_digest'], wt.content_digest(repo, base))
