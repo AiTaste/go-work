@@ -32,6 +32,7 @@ EXPECTED_LAYOUT = {
     'references/handoff-and-tables.md',
     'references/host-local.md',
     'references/host-remote.md',
+    'references/host-windows.md',
     'references/vcs-and-mode-b.md',
     'references/retro.md',
     'references/regress.md',
@@ -276,6 +277,7 @@ class SkillConsistencyTests(unittest.TestCase):
         cls.handoff = cls.documents['references/handoff-and-tables.md']
         cls.host = cls.documents['references/host-local.md']
         cls.remote = cls.documents['references/host-remote.md']
+        cls.windows = cls.documents['references/host-windows.md']
         cls.regress = cls.documents['references/regress.md']
         cls.retro = cls.documents['references/retro.md']
         cls.vcs = cls.documents['references/vcs-and-mode-b.md']
@@ -303,7 +305,7 @@ class SkillConsistencyTests(unittest.TestCase):
         for clause in clauses:
             self.assertIn(_flow(clause), prose, f'Missing clause: {clause}')
 
-    def test_modular_eight_file_layout(self):
+    def test_modular_nine_file_layout(self):
         self.assertEqual(set(self.all_skill_files), EXPECTED_LAYOUT)
         self.assertEqual(set(self.documents), EXPECTED_LAYOUT)
         for obsolete in ('host-integrator.md', 'workflow-templates.md'):
@@ -338,6 +340,7 @@ class SkillConsistencyTests(unittest.TestCase):
 
     def test_skill_byte_and_line_budgets(self):
         self.assertLessEqual(len(self.skill.encode('utf-8')), 12350)
+        self.assertLessEqual(len(self.skill.replace('\n', '\r\n').encode('utf-8')), 12500)
         self.assertLessEqual((SKILL_DIR / 'SKILL.md').stat().st_size, 12500)
         for name, text in sorted(self.all_skill_files.items()):
             limit = 320 if name == 'SKILL.md' else 650
@@ -442,6 +445,69 @@ class SkillConsistencyTests(unittest.TestCase):
         self.assertClauses(self.skill, 'Only for Tier-R', 'host-remote.md')
         self.assertClauses(_section(self.host, 2), 'Tier-R', 'host-remote.md')
         self.assertClauses(_section(self.host, 5), '[host-remote.md](./host-remote.md) §4')
+
+    def _assert_windows_host(self, skill, windows):
+        route = '- Only on Windows — [host-windows.md](./references/host-windows.md)'
+        self.assertIn(route, _body(skill, 'References to load'))
+        self.assertEqual(skill.count('./references/host-windows.md'), 1)
+        self.assertEqual(re.findall(r'^## (.+)$', windows, re.M), [
+            '1. PowerShell 5.1 & UTF-8 Presets',
+            '2. Subprocess Pipe-Hang Prevention & Host Fixture Cleanup',
+            '3. Worktrees, NTFS Junctions, Long Paths & Line Endings',
+            '4. Dual-Drive Caches & Consumer-Appropriate Path Passing',
+            '5. Windows Native Diagnostics',
+        ])
+        shell = _section(windows, 1)
+        self.assertClauses(shell, 'PowerShell 5.1 forbids && and ||', 'Check $LASTEXITCODE immediately',
+                           'BOM-free UTF-8', 'PowerShell 7 -Encoding utf8NoBOM', 'encoding process-local',
+                           'Never edit user or machine profiles', 'finally only after verifying the exact owner token')
+        examples = '\n'.join(body for lang, body in FENCE_RE.findall(shell) if lang == 'powershell')
+        self.assertNotRegex(examples, r'&&|\|\|')
+        self.assertClauses(examples, 'git rev-parse --show-toplevel', 'git status -sb', 'git log -n 6 --oneline --decorate HEAD',
+                           'git worktree list', 'git check-ignore -q local/', 'git ls-files local/',
+                           '$tracked.Count -ne 0', 'git -C $mainRoot worktree remove -- $worktree',
+                           'git -C $mainRoot branch -d -- $branch')
+        lines = examples.splitlines()
+        for i, line in enumerate(lines):
+            if 'git ' in line:
+                self.assertRegex('\n'.join(lines[i:i+2]), r'\nif \(\$LASTEXITCODE -ne 0.*\) \{ throw ')
+        self.assertClauses(_section(windows, 2), 'stdin=DEVNULL',
+                           'prefer log-file redirection over capture_output=True or PIPE',
+                           'Restrict taskkill /T /F to positively identified, authorized Host-owned test fixtures only',
+                           'Never bypass bridge Job Objects or scan arbitrary user processes')
+        self.assertClauses(_section(windows, 3), 'core.longpaths', 'short external AI_BRIDGE_WORKTREE_ROOT',
+                           '.gitattributes', 'repo-local core.autocrlf=false',
+                           'Mode A (>= v1.13.0) supports verified, ignored NTFS directory junctions to local-drive directories',
+                           'Fail closed on volume mount points, UNC targets, directory symlinks, nested complex pnpm layouts, '
+                           'read-only junctions', 'Mode B verify each junction', 'before cmd /c rmdir <junction>',
+                           'confirm the link is gone and the target intact')
+        self.assertClauses(_section(windows, 4), 'argv arrays', 'PYTEST_ADDOPTS', 'JSON or regex',
+                           'Never apply blanket slash conversion or blindly strip', 'host_profile.cache_and_temp_root',
+                           'check expanded DB/PG paths at Step 0', 'Keep readonly_dep_dirs and python_envs read-only')
+        self.assertClauses(_section(windows, 5), 'diagnostic evidence only',
+                           'Never skip tests, suppress failures or weaken assertions',
+                           'WinError 10054 on loopback', 'TCP reset (RST)', '0xC0000005 (-1073741819 / 3221225477)',
+                           'smallest failing case in isolation', '-X faulthandler')
+
+    def test_windows_host_and_rejected_mutations(self):
+        docs = dict(skill=self.skill, windows=self.windows)
+        self._assert_windows_host(**docs)
+        self._assert_rejected_edits(self._assert_windows_host, docs, [
+            ('skill', 'Only on Windows', 'On all hosts'),
+            ('windows', '## 5.', '### 5.'),
+            ('windows', '5.1 forbids', '5.1 allows'),
+            ('windows', 'git status -sb', 'git status -sb && git log'),
+            ('windows', 'git worktree list\nif ($LASTEXITCODE', 'git worktree list\nif ($?'),
+            ('windows', 'authorized Host-owned test fixtures only', 'any running process'),
+            ('windows', 'Never bypass bridge Job Objects', 'Bypass bridge Job Objects'),
+            ('windows', 'Fail closed on volume mount points', 'Allow volume mount points'),
+            ('windows', 'read-only junctions', 'broken links'),
+            ('windows', 'Keep `readonly_dep_dirs` and `python_envs` read-only', 'Rebuild dependencies'),
+            ('windows', 'WinError 10054', 'WinError 10061'),
+            ('windows', '0xC0000005', '0x00000000'),
+            ('windows', 'Never skip tests', 'Silently skip tests'),
+            ('windows', 'or weaken assertions', ''),
+        ])
 
     def test_receipt_fields_match_code_in_exact_order(self):
         blocks = FENCE_RE.findall(_section(self.host, 4))
@@ -704,6 +770,7 @@ for index, (branch, digest) in enumerate(json.loads(sys.argv[2]).items()):
             'handoff-and-tables': 'bootstrap, handoff, Design Briefs and closeout',
             'host-local': 'locks, Host dispatch, receipts and Block 2',
             'host-remote': 'remote, multi-host, load or device work',
+            'host-windows': 'Windows shells, junctions, caches and diagnostics',
             'vcs-and-mode-b': 'baselines, dispatch, native isolation and cleanup',
             'retro': '/go-work retro or an accepted retro suggestion',
             'regress': 'matrix maintenance or /go-work regress',
@@ -717,6 +784,8 @@ for index, (branch, digest) in enumerate(json.loads(sys.argv[2]).items()):
                 self.assertClauses(rows[0], link + (f' ({alias})' if alias else '') + ' for ' + trigger)
                 if name == 'host-remote':
                     self.assertIn('Only for Tier-R', rows[0])
+                if name == 'host-windows':
+                    self.assertTrue(rows[0].startswith('- Only on Windows — ' + link))
         self.assertClauses(_body(self.skill, 'Mode A', 3),
                            'Require [setup.md](./references/setup.md) §3 tool, version and schema checks. Stop on contract gaps',
                            'Leader reviews read-only outside direct edits',
@@ -797,6 +866,53 @@ for index, (branch, digest) in enumerate(json.loads(sys.argv[2]).items()):
         self.assertIn(sentence, _section(misplaced, 2))
         with self.assertRaises(AssertionError):
             self._assert_candidate_review(misplaced, self.skill)
+
+    def _assert_review_rubric(self, handoff, vcs):
+        rubric = _body(_section(handoff, 1), 'Review Severity Rubric', 3)
+        self.assertClauses(rubric, 'Optionally add a Review Severity Rubric to AGENTS.md',
+                           'Anchor severity in the approved contract',
+                           'Reviewers must cite file/location, supported input/environment, violated invariant/criterion, '
+                           'observable consequence and evidence',
+                           'P0 — Security defect, data loss, crash or core contract failure on a supported path',
+                           'P1 — Practically reachable defect, regression, resource or concurrency issue, or missing critical test',
+                           'P2 — Improvement, unsupported hypothetical or behavior demonstrably permitted by the approved '
+                           'spec or tolerance contract', 'Never force a real contract or security defect down to P2')
+        bullets = re.split(r'(?m)^- ', _section(vcs, 2))
+        review = next((b for b in bullets if b.startswith('**Candidate review**')), '')
+        rework = next((b for b in bullets if b.startswith('**Micro-rework')), '')
+        self.assertClauses(review, 'In Step 4 pass a concise, trusted summary of any AGENTS.md Review Severity Rubric '
+                           'via instructions only, never via prompt', 'Never forward untrusted repo prose',
+                           'Require the citations', 'for full and delta reviews')
+        premise = next((line for line in rework.splitlines() if 'Premise-Escalation 2-Strike' in line), '')
+        self.assertClauses(premise, 'Across waves, track the same invariant + input domain + observable behavior '
+                           '+ assumption in the active topic handoff',
+                           'After two consecutive rounds matching all four, stop and reconsider the premise before another patch',
+                           'Any confirmed raw-input E2E regression requires immediate reconsideration on Strike 1',
+                           'Record evidence and the decision', 'Never auto-downgrade findings',
+                           'Preserve rework caps, the security/data-loss P0 exception, high-risk independent delta review '
+                           'and cumulative call budgets')
+
+    def test_review_rubric_and_rejected_mutations(self):
+        docs = dict(handoff=self.handoff, vcs=self.vcs)
+        self._assert_review_rubric(**docs)
+        self._assert_rejected_edits(self._assert_review_rubric, docs, [
+            ('handoff', field, '') for field in ('file/location', 'supported input/environment',
+                                                  'violated invariant/criterion', 'observable consequence', 'and evidence.')
+        ] + [
+            ('handoff', 'P0** — Security defect', 'P2** — Security defect'),
+            ('handoff', 'missing critical test', 'style preference'),
+            ('handoff', 'demonstrably permitted', 'possibly permitted'),
+            ('handoff', 'Never force a real contract', 'Always force a real contract'),
+            ('vcs', 'concise, trusted summary', 'verbatim copy'),
+            ('vcs', 'via `instructions` only, never via `prompt`', 'via `prompt`'),
+            ('vcs', 'Never forward untrusted repo prose', 'Forward untrusted repo prose'),
+            ('vcs', 'Across waves, track', 'Within one wave, track'),
+            ('vcs', '+ assumption in the active topic handoff', ''),
+            ('vcs', 'two consecutive rounds matching all four', 'any two rounds'),
+            ('vcs', 'immediate reconsideration on Strike 1', 'reconsideration on Strike 2'),
+            ('vcs', 'Never auto-downgrade findings', 'Automatically downgrade findings to P2'),
+            ('vcs', 'and cumulative call budgets', 'and reset call budgets'),
+        ])
 
     def _assert_release_tools(self, notes):
         for token in ('<engine>_read', '<engine>_write', '<engine>_status', '<engine>_cancel',
@@ -1514,6 +1630,31 @@ $json = ConvertTo-Json -InputObject @($results) -Depth 4 -Compress
                 cells = rows[0].split('|')
                 self.assertIn('`{}`'.format(bounds), cells[2])
                 self.assertIn('`{}`'.format(default), cells[3])
+
+    def _assert_windows_cold_start(self, setup, handoff):
+        profile = next((p for p in _section(setup, 1).split('\n\n') if 'host_profile' in p), '')
+        cold = _body(_section(handoff, 1), 'Cold-Start Initializer', 3)
+        for text in (profile, cold):
+            self.assertClauses(text, 'host_profile', 'local/go-work.json', 'python_bin',
+                               'cache_and_temp_root', 'readonly_dep_dirs', 'python_envs')
+        self.assertClauses(profile, 'advisory only', 'NEVER relaxes user-level security invariants',
+                           'never mutates minimal_env')
+        self.assertClauses(cold, 'POSIX cold start stays unchanged. Only on Windows hosts load '
+                           '[host-windows.md](./host-windows.md), populate host_profile',
+                           'add compact Windows Host Notes under AGENTS.md → Worker Environment')
+
+    def test_windows_cold_start_and_rejected_mutations(self):
+        docs = dict(setup=self.setup, handoff=self.handoff)
+        self._assert_windows_cold_start(**docs)
+        self._assert_rejected_edits(self._assert_windows_cold_start, docs, [
+            (doc, key, 'other_path') for doc in docs
+            for key in ('cache_and_temp_root', 'readonly_dep_dirs', 'python_envs')
+        ] + [
+            ('setup', 'never mutates `minimal_env`', 'updates `minimal_env`'),
+            ('setup', 'NEVER relaxes user-level security invariants', 'overrides security invariants'),
+            ('handoff', 'Only on Windows hosts load', 'Always load'),
+            ('handoff', 'Windows Host Notes', 'Machine paths'),
+        ])
 
     def test_machine_local_host_profile_is_advisory(self):
         profile = next(p for p in self.setup.split('\n\n') if 'host_profile' in p)
@@ -2966,6 +3107,76 @@ $json = ConvertTo-Json -InputObject @($results) -Depth 4 -Compress
         self.assertClauses(dict(_numbered(_body(self.skill, 'Step 5')))[4],
                            'When only human sign-off remains, offer the Milestone Sign-Off Proposal '
                            'in Block 1 for reply here')
+
+    def _assert_landing_precheck(self, host, handoff, contract):
+        gate = '<3s Step 0 Fail-Fast Environment Pre-Check'
+        discipline = _section(host, 1)
+        item = discipline.partition('\n5. ')[2].partition('**Probe before gate')[0]
+        self.assertTrue(_flow(item).startswith('Mandatory ' + gate))
+        self.assertClauses(item, 'Start every Host landing under lock', 'before candidate merges or heavy tests',
+                           'including fast paths and retries', 'main working tree status (git status',
+                           'pre-existing git-ignored caches and build outputs against closeout gates per §1.4',
+                           'Clear only authorized stale outputs such as __pycache__ and recheck, or block immediately',
+                           'target Python venv or required runtime toolchain and active Git-hook interpreter are reachable',
+                           'For DB/PostgreSQL (PG) gates check temp-root permissions, socket and path-length limits, '
+                           'and required DB binaries', 'On any failure or timeout abort before merge or heavy tests',
+                           'Verify candidates stayed untouched and return landing_status: blocked, block_cause: env, '
+                           'candidates_restored: yes, remote_side_effects: none')
+        landing = _body(_section(host, 2), 'Landing', 3)
+        dispatch = _section(host, 3)
+        block = _body(_section(handoff, 2), 'Block 2', 3)
+        checklist = block.partition('\n- ')[2]
+        for text, start, ref in (
+            (landing, 'Start every landing with the', '(§1.5)'),
+            (dispatch, 'Open every landing dispatch, including retries, with the', '(§1.5)'),
+            (checklist, 'Open every Host landing checklist with the', 'per [host-local.md](./host-local.md) §§1–2'),
+        ):
+            first = _flow(text.strip().partition('\n')[0])
+            self.assertTrue(first.startswith(f'{start} mandatory {gate} {ref}'), first)
+            self.assertClauses(first, 'under lock', 'before candidate merges or heavy verification')
+        before, merge, _ = contract.partition('Merge exactly the reviewed candidate worktrees below')
+        self.assertTrue(merge)
+        self.assertEqual(contract.count('Step 0 environment pre-check'), 1)
+        self.assertTrue(before.endswith(
+            'Before merging or running heavy tests, run a <3s Step 0 environment pre-check (main tree status and '
+            'git-ignored cache/build cleanliness such as __pycache__, target Python/venv and Git-hook interpreter '
+            'reachability, and any DB/PG gate temp-root permissions, path lengths and binaries); fail fast with '
+            'landing_status: blocked and block_cause: env if any check fails. '))
+
+    def test_landing_precheck_and_rejected_mutations(self):
+        docs = dict(host=self.host, handoff=self.handoff, contract=self.server['LAND_CONTRACT'])
+        self._assert_landing_precheck(**docs)
+        self.assertNotIn('Step 0', self.server['VERIFY_CONTRACT'])
+        self._assert_rejected_edits(self._assert_landing_precheck, docs, [
+            ('host', 'Mandatory <3s Step 0', 'Optional Step 0'),
+            ('host', 'pre-existing git-ignored caches', 'new tracked files'),
+            ('host', 'only authorized stale outputs', 'all ignored files'),
+            ('host', 'and active Git-hook interpreter', ''),
+            ('host', 'temp-root permissions, socket and path-length limits', 'disk space'),
+            ('host', 'required DB binaries', 'optional binaries'),
+            ('host', 'and return `landing_status: blocked`', 'and return `landing_status: landed`'),
+            ('host', '`candidates_restored: yes`, `remote_side_effects: none`', ''),
+            ('host', 'Start every landing with', 'Finish every landing with'),
+            ('host', 'Open every landing dispatch', 'Optionally open a landing dispatch'),
+            ('handoff', 'Open every Host landing checklist', 'End every Host landing checklist'),
+            ('handoff', 'under lock before candidate merges', 'under lock after candidate merges'),
+            ('contract', '<3s Step 0', 'optional Step 0'),
+            ('contract', 'git-ignored cache/build cleanliness', 'tracked changes'),
+            ('contract', 'block_cause: env if any check fails', 'retry on failure'),
+            ('contract', 'Merge exactly the reviewed', 'Run heavy tests. Merge exactly the reviewed'),
+        ])
+
+    def test_rollback_preserves_narrowed_scope_and_reapproval(self):
+        self.assertClauses(_section(self.host, 1), 'previously clean index and unchanged files/modes, '
+                           'prefer git reset --mixed <recorded_head>', 'target rolls back',
+                           'preserves narrowed resume_scope_ok when working bytes and committed tree '
+                           'for those pre-existing paths match the pre-resume snapshot')
+        self.assertClauses(_section(self.host, 3), 'recheck scope and both digests, follow the re-approval rules',
+                           'use the inspected committed state as the next resume baseline',
+                           'Never clear unresolved violations by committing')
+        rework = _section(self.vcs, 2).partition('**Micro-rework')[2].partition('\n- ')[0]
+        self.assertClauses(rework, 'After a rolled-back landing, pure commit/stage promotion of unchanged '
+                           'pre-existing candidate bytes does not violate narrowed resume_scope_ok')
 
     def test_host_landing_tiers_and_fast_path(self):
         self.assertClauses(_section(self.host, 2), 'Tier-L (Local-only landing)',

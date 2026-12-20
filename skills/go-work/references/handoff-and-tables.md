@@ -64,6 +64,14 @@ Record once in `AGENTS.md` so Workers and Host-Integrators inherit it: repo-loca
 
 For large repos, document L1 slice-targeted fast checks, L2 cross-module smoke (≤5 min) and opt-in L3 full `/go-work regress`. At cold start record the canonical L2 command and any repo-mandated cheap runtime guards in `AGENTS.md`. When enabled, routine L2 runs every 2–3 landing cycles during Step 4.5a. Risk triggers in [host-local.md](./host-local.md) §2 override that cadence. Run ordinary fast suites once post-merge.
 
+### Review Severity Rubric
+
+Optionally add a `Review Severity Rubric` to `AGENTS.md`. Anchor severity in the approved contract. For each finding Reviewers must cite file/location, supported input/environment, violated invariant/criterion, observable consequence and evidence.
+
+- **P0** — Security defect, data loss, crash or core contract failure on a supported path.
+- **P1** — Practically reachable defect, regression, resource or concurrency issue, or missing critical test.
+- **P2** — Improvement, unsupported hypothetical or behavior demonstrably permitted by the approved spec or tolerance contract. Never force a real contract or security defect down to P2.
+
 ### Multi-Topic / Multi-AI Repositories
 
 Key local files by topic: `local/handoff-<topic>-YYYYMMDD.md`, `local/<topic>-<phase>-hosts.md` (or existing `local/<topic>-<phase>.md`) for Tier-R Hosts, `local/<topic>-criteria.json`, and Mode A branches `ai-bridge/<topic>/<track>` (use a session-qualified `<topic>` when concurrent sessions share a topic). The Regression Matrix stays repo-wide. For Mode B ownership, concurrent file updates and landing locks see [vcs-and-mode-b.md](./vcs-and-mode-b.md) and [host-local.md](./host-local.md) §1. Single-topic repos keep plain names.
@@ -76,6 +84,7 @@ Key local files by topic: `local/handoff-<topic>-YYYYMMDD.md`, `local/<topic>-<p
    - Unborn Git repo without `HEAD` → create an initial baseline commit via an authorized writer before worktrees.
    - Outside Auto Mode confirm before creating a missing `AGENTS.md` where permitted. Check for existing handoffs, criteria and both matrix placements first. Apply the placement rules above outside verify.
    - Record canonical build/test/race/smoke commands in `AGENTS.md` or the handoff, separating **sandbox-safe subsets** from **full Host commands**, plus `Worker Environment`.
+   - POSIX cold start stays unchanged. Only on Windows hosts load [host-windows.md](./host-windows.md), populate `host_profile` in `local/go-work.json` with `python_bin`, `cache_and_temp_root`, `readonly_dep_dirs` and `python_envs`, and add compact `Windows Host Notes` under `AGENTS.md` → `Worker Environment` for shell, junction and cache rules.
 
 ### Immutable Phase Criteria (`local/<phase>-criteria.json`)
 
@@ -145,6 +154,7 @@ Above the copyable prompt, give a **one-line note in the user's language** expla
 
 Inside the prompt, start with a mutex warning to avoid parallel cleanup or reset in the Leader window. Point to named handoff sections for the checklist. Apply [host-local.md](./host-local.md) §§3–4, including the ban on manual bridge digest reconstruction and empty `HOME` workarounds. Require the 16-field receipt. Keep chat short. Include the following in the handoff.
 
+- Open every Host landing checklist with the mandatory <3s Step 0 Fail-Fast Environment Pre-Check per [host-local.md](./host-local.md) §§1–2. Run it under lock before candidate merges or heavy verification. Abort on failure with the environment blocker receipt in HL §1.5.
 - Applicable [host-local.md](./host-local.md) §1 rules verbatim, including merged bridge cleanup. For Tier-R only add [host-remote.md](./host-remote.md) safeguards.
 - Workspace paths, branches, disjoint directories, reviewed digests, re-approval per [host-local.md](./host-local.md) §3, ignored outputs and target-branch drift commits.
 - Separate pre-merge checks per track from mandatory post-merge joint verification. Specify native commands including former `[sandbox-boundary]` suites, applicable [host-local.md](./host-local.md) §2 gates, manifest updates and review of all integration edits.

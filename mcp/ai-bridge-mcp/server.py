@@ -39,6 +39,10 @@ ACTION_CONTRACT = ('Perform only external actions explicitly granted by the user
 LAND_CONTRACT = ('FULL-ACCESS HOST LANDING (NO SANDBOX, operator opt-in). ' + ACTION_CONTRACT +
                  'Use native Git to verify the worktree path, branch, base ancestry and HEAD of each candidate '
                  'against the listing before merging. Do not recreate internal bridge digests. The bridge verifies them. '
+                 'Before merging or running heavy tests, run a <3s Step 0 environment pre-check (main tree status and '
+                 'git-ignored cache/build cleanliness such as __pycache__, target Python/venv and Git-hook interpreter '
+                 'reachability, and any DB/PG gate temp-root permissions, path lengths and binaries); fail fast with '
+                 'landing_status: blocked and block_cause: env if any check fails. '
                  'Merge exactly the reviewed candidate worktrees below into the target branch, update any deferred shared '
                  'manifests, run post-merge joint verification, then leave clean, already-merged bridge worktrees intact '
                  'for the Leader to remove via worktree_cleanup(..., merged_only=True) after this landing settles with '

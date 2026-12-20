@@ -23,7 +23,8 @@ Persist per-machine defaults once; optional per-project overrides live in VCS-ig
 }
 ```
 
-Optional machine-local `host_profile` in VCS-ignored `local/go-work.json` may record `git_version`, `canonical_test_cmd`, `offline_test_flags`, non-secret `env_var_names`, `python_bin`, `git_bin`, `tool_paths` and `sandbox_unavailable` (e.g. `["playwright", "swiftpm-cache"]`). Step 3 briefs and Step 4.5 dispatches read it directly, including retries, so Leaders never manually re-type host details. It is advisory only: NEVER relaxes user-level security invariants or grants credentials.
+Optional machine-local `host_profile` in VCS-ignored `local/go-work.json` may record `git_version`, `canonical_test_cmd`, `offline_test_flags`, non-secret `env_var_names`, `python_bin`, `git_bin`, `tool_paths` and `sandbox_unavailable` (e.g. `["playwright", "swiftpm-cache"]`). Alongside `python_bin`, use `cache_and_temp_root` for a writable scratch directory and `readonly_dep_dirs` and `python_envs` for lists of read-only paths.
+Step 3 briefs and Step 4.5 dispatches read it directly, including retries. It is advisory only and NEVER relaxes user-level security invariants or grants credentials. It never mutates `minimal_env`.
 
 For heavy native builds (SwiftPM/Xcode, dotnet/WPF, real PTY or multi-Python hosts), `local/go-work.json` may tighten `host_integrator` one way only from `"mcp-full"` to `"auto"` or `"subagent"`. Never override the user’s `"manual"` or upgrade to `"mcp-full"` (security invariant #4). Ignore other project overrides of this key.
 

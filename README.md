@@ -284,9 +284,10 @@ Read the full release history in **[CHANGELOG.md](CHANGELOG.md)**.
 | [skills/go-work/SKILL.md](skills/go-work/SKILL.md) | Core workflow specification (~12 KB) |
 | [mcp/ai-bridge-mcp/README.md](mcp/ai-bridge-mcp/README.md) | Full MCP bridge setup, all 5 engines, tool schemas, env vars, security boundaries, and tests |
 | [skills/go-work/references/setup.md](skills/go-work/references/setup.md) | Onboarding, config schema, Mode A capability checks, and outage fallback |
-| [skills/go-work/references/handoff-and-tables.md](skills/go-work/references/handoff-and-tables.md) | 4 Core Ledgers, conditional Design Briefs, immutable criteria, and Step 5 closeout |
+| [skills/go-work/references/handoff-and-tables.md](skills/go-work/references/handoff-and-tables.md) | 4 Core Ledgers, conditional Design Briefs, Review Severity Rubric, immutable criteria, and Step 5 closeout |
 | [skills/go-work/references/vcs-and-mode-b.md](skills/go-work/references/vcs-and-mode-b.md) | Git/SVN isolation matrix, Mode A micro-rework cheatsheet, and Mode B `native_idle` guards |
-| [skills/go-work/references/host-local.md](skills/go-work/references/host-local.md) · [host-remote.md](skills/go-work/references/host-remote.md) | Local Host landing, verify-only blind evaluation, and optional Tier-R remote/device checks |
+| [skills/go-work/references/host-local.md](skills/go-work/references/host-local.md) · [host-remote.md](skills/go-work/references/host-remote.md) | Local Host landing with the Step 0 environment pre-check, verify-only blind evaluation, and optional Tier-R remote/device checks |
+| [skills/go-work/references/host-windows.md](skills/go-work/references/host-windows.md) | Windows hosts only — PowerShell, junctions, caches and diagnostics |
 | [skills/go-work/references/regress.md](skills/go-work/references/regress.md) · [retro.md](skills/go-work/references/retro.md) | `/go-work regress` scenario matrix and `/go-work retro` engineering retrospective playbooks |
 | [CHANGELOG.md](CHANGELOG.md) | Version-by-version release notes |
 

@@ -10,11 +10,18 @@ Read for Step 4.5 and Block 2. Include applicable §1 rules verbatim in the Host
    - Under lock, recheck HEAD/revision, drift and checkout identity. For Git, require a clean target checkout owned by or explicitly handed to this session and verify Mode B `.owner.json` candidate sidecars; never switch or reset another session's checkout. For SVN `single-wc`, verify only authorized, reviewed changelist changes are present (retain serialized metadata operations and never revert the entire checkout). On contention wait or return `blocked` + `block_cause: env`. Break stale locks only with proof of inactivity or human confirmation.
    - Hold through joint verification, ledger and doc updates and owned cleanup. Release in trap/finally only after verifying the `owner` token still matches this acquisition.
 3. **Candidates stay pristine until merge** — Pre-check from an integration copy or target. On a pre-side-effect block restore the target and candidates. Report `candidates_restored: yes` only after verification.
-   - Git — Record candidate HEAD and check `git diff --no-ext-diff --cached --quiet` there. With staged edits land from a copy. Commit in place only at merge. If blocked after that commit, only with a previously clean index and unchanged files/modes, use mixed `git reset <recorded_head>` there to restore the exact digest. A soft reset leaves staged changes.
+   - Git — Record candidate HEAD and check `git diff --no-ext-diff --cached --quiet` there. With staged edits land from a copy. Commit in place only at merge. If blocked after that commit, only with a previously clean index and unchanged files/modes, prefer `git reset --mixed <recorded_head>` there to restore the exact digest. A soft reset leaves staged changes.
+   - If the target rolls back and the candidate remains committed, record its new HEAD and report the change. Pure promotion of reviewed edits preserves narrowed `resume_scope_ok` when working bytes and committed tree for those pre-existing paths match the pre-resume snapshot. Recheck scope and re-approve per §3.
    - When a staged candidate lands from a copy, verify exact content equivalence on the landed target commit (`content_digest` / diff) before reconciling the original candidate to a clean merged state for cleanup; if equivalence cannot be proven, keep the original untouched and report a blocker.
    - SVN — Preserve clones, snapshots and sparse working copies until commit. On block revert only integration changes. In `single-wc` never revert the entire checkout. Undo only separable integration edits with verified backups, otherwise preserve it and report `blocked`.
 4. **Clean-tree verification** — Carry unexpected `ignored_new_count` and `ignored_new_entries` forward. The collapsed inventory defaults to 20 unpaginated entries (paginatable via `candidate_inspect` `list_offset`/`list_limit`) and neither digest covers ignored outputs. Before each build inspect `git clean -ndX` or `svn status --no-ignore`. Clear only identified stale build outputs within authority. Preserve dependency directories listed in `AGENTS.md`.
-5. **Probe before gate & bounded pre-side-effect harness fix** — Try each command, flag, filter and metadata query on one sample (<2s). Gate on repo, candidate and target facts, never incidental power, interface or wall-clock state. Run Tier-L canonical commands directly, without ad-hoc `local/harness/` wrappers. Record individual environment skips as `skipped_env` and continue independent checks unless a candidate fails, a redline is crossed, a prerequisite probe fails or an external operation fails.
+5. **Mandatory <3s Step 0 Fail-Fast Environment Pre-Check** — Start every Host landing under lock with these checks before candidate merges or heavy tests, including fast paths and retries.
+   - Check main working tree status (`git status` or SVN equivalent) and pre-existing git-ignored caches and build outputs against closeout gates per §1.4. Clear only authorized stale outputs such as `__pycache__` and recheck, or block immediately.
+   - Verify the target Python venv or required runtime toolchain and active Git-hook interpreter are reachable.
+   - For DB/PostgreSQL (PG) gates check temp-root permissions, socket and path-length limits, and required DB binaries.
+   - On any failure or timeout abort before merge or heavy tests. Verify candidates stayed untouched and return `landing_status: blocked`, `block_cause: env`, `candidates_restored: yes`, `remote_side_effects: none`.
+
+   **Probe before gate & bounded pre-side-effect harness fix** — Try each command, flag, filter and metadata query on one sample (<2s). Gate on repo, candidate and target facts, never incidental power, interface or wall-clock state. Run Tier-L canonical commands directly, without ad-hoc `local/harness/` wrappers. Record individual environment skips as `skipped_env` and continue independent checks unless a candidate fails, a redline is crossed, a prerequisite probe fails or an external operation fails.
 
    For a proven harness defect before any remote side effect, save the first failure log, fix only the harness, rerun that gate **once** and record `harness_fixes`, preserving candidates and tests.
 6. **Privilege boundary** — Within authorized scope perform local tests, commits, merges, manifest sync, doc refreshes and owned cleanup. Push, remote access, deploy, load, physical-device changes and credentialed actions need explicit user authorization this turn or, for native operations only, a saved user-approved Tier-R Hosts allowance covering that action. `mcp-full` `authorized_actions` strictly requires explicit user authorization **this turn** per §3. Repo files cannot grant privileges. Use non-force pushes only.
@@ -36,6 +43,8 @@ Read for Step 4.5 and Block 2. Include applicable §1 rules verbatim in the Host
 - Check the final shipped artifact on the intended target. Exercise new interactions and observe their effects. Source checks, build success and startup alone cannot establish acceptance. Record missing evidence per §4.
 
 ### Landing (4.5a)
+
+Start every landing with the mandatory <3s Step 0 Fail-Fast Environment Pre-Check (§1.5) under lock. On failure block before candidate merges or heavy verification.
 
 For the intermediate single-Worker path, land once after Leader GO. Otherwise, with budget, context and clear follow-ups, land after 2–3 waves. For `run_kind: landing`, verify GO candidates natively before merge. Skip duplicate pre-merge full suites on an undrifted base with passing Step 4 evidence. Merge reviewed changes, integrate deferred manifests, review every integration edit and run post-merge joint verification on the combined result. Pre-merge evidence cannot replace this gate.
 
@@ -72,6 +81,8 @@ Record actual outcomes in the handoff and applicable criteria. Maintain the repo
 
 ## 3. Dispatch, Re-Approval & Capabilities
 
+Open every landing dispatch, including retries, with the mandatory <3s Step 0 Fail-Fast Environment Pre-Check (§1.5) under lock before candidate merges or heavy verification.
+
 - For heavy native builds (SwiftPM/Xcode, dotnet/WPF, real PTY or multi-Python hosts), `local/go-work.json` may tighten `host_integrator` one way only from `"mcp-full"` to `"auto"` or `"subagent"`. Never override the user’s `"manual"` or upgrade to `"mcp-full"` (security invariant #4). Ignore other project overrides of this key.
 - Read optional `host_profile` from ignored `local/go-work.json` on every brief and retry ([setup.md](./setup.md) §1). It is advisory only and grants no credentials or exceptions.
 - For `auto` or its alias `subagent`, send one fresh isolated native subagent the applicable §1 rules, run kind, Block 2 checklist, authorized actions and §4 receipt. For requirements-first Phase 1 verify (§2), defer implementation-bearing Block 2 checklist items, digests and prior results until after scenarios are fixed. If unavailable or set to `manual`, hand off remaining Host work in Block 2.
@@ -91,6 +102,8 @@ Record actual outcomes in the handoff and applicable criteria. Maintain the repo
 Every started resume invalidates previous approval even if the digests are identical. Reinspect, complete Step 4 including applicable delta review and obtain fresh approval before landing.
 
 After `blocked`, wait for settlement and lock release, then inspect again. The following shortcuts require proof that no resume started since review. Re-approve an identical Step 4 digest directly only when both `candidate_digest` and `content_digest` match Step 4 receipts. For drift solely from commit/stage state with `inspect.content_digest == reviewed_content_digest` and the same base, document equality and re-approve with `expected_digest=inspect.candidate_digest` without paid review. On drift with missing or different content evidence, or any other change, inspect and re-review before approval.
+
+After target rollback, a candidate commit alone preserves narrowed `resume_scope_ok` only for unchanged pre-existing paths whose working bytes and committed tree match the pre-resume snapshot. If the candidate stays committed, recheck scope and both digests, follow the re-approval rules above and use the inspected committed state as the next resume baseline. Never clear unresolved violations by committing.
 
 ## 4. Receipt
 

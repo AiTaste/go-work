@@ -284,9 +284,10 @@ flowchart LR
 | [skills/go-work/SKILL.md](skills/go-work/SKILL.md) | 约 12 KB 核心工作流规范 |
 | [mcp/ai-bridge-mcp/README.md](mcp/ai-bridge-mcp/README.md) | MCP 桥接完整手册：5 引擎配置、工具参数、环境变量、安全边界与测试 |
 | [skills/go-work/references/setup.md](skills/go-work/references/setup.md) | 首次引导、配置 Schema、Mode A 能力检查与运行故障兜底 |
-| [skills/go-work/references/handoff-and-tables.md](skills/go-work/references/handoff-and-tables.md) | 4 项核心记录、条件式 Design Brief、不可篡改验收标准与 Step 5 收尾 |
+| [skills/go-work/references/handoff-and-tables.md](skills/go-work/references/handoff-and-tables.md) | 4 项核心记录、条件式 Design Brief、评审严重性分级（Review Severity Rubric）、不可篡改验收标准与 Step 5 收尾 |
 | [skills/go-work/references/vcs-and-mode-b.md](skills/go-work/references/vcs-and-mode-b.md) | Git/SVN 隔离矩阵、Mode A 微返工速查与 Mode B `native_idle` 守卫 |
-| [skills/go-work/references/host-local.md](skills/go-work/references/host-local.md) · [host-remote.md](skills/go-work/references/host-remote.md) | 本地 Host 落地、需求优先盲评与可选 Tier-R 远端/真机验收 |
+| [skills/go-work/references/host-local.md](skills/go-work/references/host-local.md) · [host-remote.md](skills/go-work/references/host-remote.md) | 本地 Host 落地与 Step 0 环境预检、需求优先盲评与可选 Tier-R 远端/真机验收 |
+| [skills/go-work/references/host-windows.md](skills/go-work/references/host-windows.md) | 仅限 Windows 主机，涵盖 PowerShell、目录联接、缓存与诊断 |
 | [skills/go-work/references/regress.md](skills/go-work/references/regress.md) · [retro.md](skills/go-work/references/retro.md) | `/go-work regress` 回归矩阵与 `/go-work retro` 工程复盘手册 |
 | [CHANGELOG.md](CHANGELOG.md) | 版本变更日志 |
 
