@@ -1310,6 +1310,227 @@ class MergedCleanupTests(Fixture):
 
 
 class ResumeScopeTests(Fixture):
+    @staticmethod
+    def commit_fixture(path, *, orphan=False):
+        """Advance only a disposable fixture branch, optionally replacing its history."""
+        worktree.git(path, 'add', '-A')
+        tree = worktree.git(path, 'write-tree')
+        previous = worktree.git(path, 'rev-parse', 'HEAD')
+        parents = [] if orphan else ['-p', previous]
+        oid = worktree.git(path, 'commit-tree', tree, *parents, '-m', 'fixture landing')
+        worktree.git(path, 'update-ref', 'HEAD', oid, previous)
+        return oid
+
+    def exercise_rolled_back_landing(self, next_scope):
+        repo, git = self.repo()
+        allowed = ['a_mod.py', 'a_add.py', 'a_del.py', 'a_staged.py', 'b.py']
+        for name in ('a_mod.py', 'a_del.py', 'a_staged.py', 'b.py'):
+            (repo / name).write_text('base\n')
+        base = self.commit_fixture(repo)
+        with mock.patch.object(worktree, 'uid_tmp_root', return_value=self.root):
+            rec = worktree.create(str(repo), worktree_root=str(self.root / 'trees'), allowed_paths=allowed)
+        path = Path(rec['worktree_path'])
+        candidate = dict(repo_path=str(repo), worktree_path=str(path))
+        for name in ('a_mod.py', 'a_add.py', 'a_staged.py', 'b.py'):
+            (path / name).write_text('initial round\n')
+        (path / 'a_del.py').unlink()
+        worktree.git(path, 'add', 'a_staged.py')
+        snap = self.resumed(rec, allowed_paths=['b.py'])
+        (path / 'b.py').write_text('resume one\n')
+
+        def inspect_and_approve():
+            result = jobs.inspect_candidate(candidate)
+            self.assertTrue(result['scope_ok'])
+            self.assertTrue(result['resume_scope_ok'], result['delta_out_of_scope_files'])
+            self.assertEqual(result['delta_out_of_scope_files'], [])
+            self.assertEqual(result['delta_out_of_scope_count'], 0)
+            with mock.patch.dict(os.environ, {'AI_BRIDGE_ALLOW_FULL_ACCESS': '1'}):
+                approval = jobs.approve_candidate(dict(candidate, expected_digest=result['candidate_digest'], note='GO'))
+            self.assertTrue(approval['approved'])
+            return result
+
+        before = inspect_and_approve()
+        landed = self.commit_fixture(path)
+        git('update-ref', 'refs/heads/main', landed, base)
+        git('update-ref', 'refs/heads/main', base, landed)
+        self.assertEqual(git('rev-parse', 'HEAD'), base)
+        objects = repo / '.git' / 'objects'
+        inventory = set(objects.rglob('*'))
+        after = inspect_and_approve()
+        self.assertEqual(after['head_sha'], landed)
+        self.assertEqual(after['content_digest'], before['content_digest'])
+        self.assertNotEqual(after['candidate_digest'], before['candidate_digest'])
+        self.assertCountEqual(after['delta_files'], allowed)
+        for head in (None, snap['snapshot_head']):
+            delta = worktree.delta_files(path, snap['snapshot_ref'], allowed_paths=['b.py'], pre_head=head)
+            self.assertEqual(delta['delta_out_of_scope_files'], [])
+            self.assertEqual(delta['delta_out_of_scope_count'], 0)
+        self.assertEqual(set(objects.rglob('*')), inventory)
+
+        self.resumed(rec, allowed_paths=next_scope)
+        (path / 'b.py').write_text('resume two\n')
+        again = inspect_and_approve()
+        self.assertEqual(again['delta_files'], ['b.py'])
+        self.assertEqual(again.get('resume_allowed_paths'), next_scope)
+
+    def test_rolled_back_landing_then_narrowed_resume(self):
+        self.exercise_rolled_back_landing(['b.py'])
+
+    def test_rolled_back_landing_then_unrestricted_resume(self):
+        self.exercise_rolled_back_landing(None)
+
+    def test_stage_promotion_and_restoration_to_promoted_origin(self):
+        repo, _, rec, path = self.candidate(['a.py', 'b.py'])
+        candidate = dict(repo_path=str(repo), worktree_path=str(path))
+        (path / 'a.py').write_text('initial')
+        snap = self.resumed(rec, allowed_paths=['b.py'])
+        worktree.git(path, 'add', 'a.py')
+        delta = worktree.delta_files(path, snap['snapshot_ref'], allowed_paths=['b.py'])
+        self.assertEqual(delta['delta_files'], ['a.py'])
+        self.assertEqual(delta['delta_out_of_scope_files'], [])
+        self.assertTrue(jobs.inspect_candidate(candidate)['resume_scope_ok'])
+        (path / 'a.py').write_text('violation')
+        self.resumed(rec, allowed_paths=['b.py'])
+        self.assertFalse(jobs.inspect_candidate(candidate)['resume_scope_ok'])
+        (path / 'a.py').write_text('initial')
+        self.commit_fixture(path)
+        self.assertTrue(jobs.inspect_candidate(candidate)['resume_scope_ok'])
+        self.resumed(rec, allow_extra_rework=True, extra_rework_reason='verify historical restoration')
+        self.assertTrue(jobs.inspect_candidate(candidate)['resume_scope_ok'])
+
+    def exercise_rejected_commit(self, *, restore=False, orphan=False):
+        repo, _, rec, path = self.candidate(['a.py', 'b.py'])
+        candidate = dict(repo_path=str(repo), worktree_path=str(path))
+        (path / 'a.py').write_text('initial')
+        snap = self.resumed(rec, allowed_paths=['b.py'])
+        (path / 'b.py').write_text('allowed')
+        if not orphan:
+            (path / 'a.py').write_text('EVIL')
+        self.commit_fixture(path, orphan=orphan)
+        if restore:
+            (path / 'a.py').write_text('initial')
+            self.commit_fixture(path)
+        # An orphan root touches even the unchanged tracked fixture files.
+        expected = ['.gitignore', 'a.py', 'original.txt'] if orphan else ['a.py']
+        delta = worktree.delta_files(path, snap['snapshot_ref'], allowed_paths=['b.py'])
+        self.assertEqual(delta['delta_out_of_scope_files'], expected)
+        result = jobs.inspect_candidate(candidate)
+        self.assertTrue(result['scope_ok'])
+        self.assertFalse(result['resume_scope_ok'])
+        self.assertEqual(result['delta_out_of_scope_files'], expected)
+        with mock.patch.dict(os.environ, {'AI_BRIDGE_ALLOW_FULL_ACCESS': '1'}), \
+                self.assertRaisesRegex(runner.BridgeError, 'out-of-scope edits from narrowed resume'):
+            jobs.approve_candidate(dict(candidate, expected_digest=result['candidate_digest'], note='GO'))
+        self.resumed(rec)
+        self.assertFalse(jobs.inspect_candidate(candidate)['resume_scope_ok'])
+
+    def test_committed_working_edit_outside_resume_scope(self):
+        self.exercise_rejected_commit()
+
+    def test_intermediate_outside_commit_then_snapshot_content(self):
+        self.exercise_rejected_commit(restore=True)
+
+    def test_non_ancestor_head_with_snapshot_content(self):
+        self.exercise_rejected_commit(orphan=True)
+
+    def test_fully_reverted_outside_commit_survives_scope_replay(self):
+        repo, _, rec, path = self.candidate(['original.txt', 'b.py'])
+        candidate = dict(repo_path=str(repo), worktree_path=str(path))
+        tracked = path / 'original.txt'
+        base = tracked.read_bytes()
+        snap = self.resumed(rec, allowed_paths=['b.py'])
+        tracked.write_bytes(b'EVIL\n')
+        self.commit_fixture(path)
+        tracked.write_bytes(base)
+        self.commit_fixture(path)
+
+        objects = repo / '.git' / 'objects'
+        before = set(objects.rglob('*'))
+        result = jobs.inspect_candidate(candidate)
+        self.assertFalse(result['resume_scope_ok'])
+        self.assertEqual(result['delta_out_of_scope_files'], ['original.txt'])
+        delta = worktree.delta_files(path, snap['snapshot_ref'], allowed_paths=['b.py'])
+        self.assertEqual(delta['delta_out_of_scope_files'], ['original.txt'])
+        self.assertEqual(set(objects.rglob('*')), before)
+        with mock.patch.dict(os.environ, {'AI_BRIDGE_ALLOW_FULL_ACCESS': '1'}), \
+                self.assertRaisesRegex(runner.BridgeError, 'out-of-scope edits from narrowed resume'):
+            jobs.approve_candidate(dict(candidate, expected_digest=result['candidate_digest'], note='GO'))
+        self.resumed(rec)
+        replay = jobs.inspect_candidate(candidate)
+        self.assertFalse(replay['resume_scope_ok'])
+        self.assertEqual(replay['delta_out_of_scope_files'], ['original.txt'])
+
+    def exercise_nonignored_recreation(self, next_scope):
+        repo, _, rec, path = self.candidate(['original.txt', 'b.py'])
+        candidate = dict(repo_path=str(repo), worktree_path=str(path))
+        tracked = path / 'original.txt'
+        tracked.unlink()
+        self.resumed(rec, allowed_paths=['b.py'])
+        self.commit_fixture(path)
+        tracked.write_text('recreated')
+        result = jobs.inspect_candidate(candidate)
+        self.assertFalse(result['resume_scope_ok'])
+        self.assertEqual(result['delta_out_of_scope_files'], ['original.txt'])
+        with mock.patch.dict(os.environ, {'AI_BRIDGE_ALLOW_FULL_ACCESS': '1'}), \
+                self.assertRaisesRegex(runner.BridgeError, 'out-of-scope edits from narrowed resume'):
+            jobs.approve_candidate(dict(candidate, expected_digest=result['candidate_digest'], note='GO'))
+
+        self.resumed(rec, allowed_paths=next_scope)
+        replay = jobs.inspect_candidate(candidate)
+        self.assertEqual(replay.get('resume_allowed_paths'), next_scope)
+        self.assertFalse(replay['resume_scope_ok'])
+        self.assertEqual(replay['delta_out_of_scope_files'], ['original.txt'])
+
+    def test_nonignored_recreation_survives_narrowed_resume(self):
+        self.exercise_nonignored_recreation(['b.py'])
+
+    def test_nonignored_recreation_survives_unrestricted_resume(self):
+        self.exercise_nonignored_recreation(None)
+
+    def exercise_ignored_recreation(self, *, staged):
+        repo, _, rec, path = self.candidate(['ignored/tracked', 'b.py'])
+        candidate = dict(repo_path=str(repo), worktree_path=str(path))
+        tracked = path / 'ignored' / 'tracked'
+        tracked.parent.mkdir()
+        tracked.write_text('base')
+        worktree.git(path, 'add', '-f', 'ignored/tracked')
+        self.commit_fixture(path)
+        if staged:
+            worktree.git(path, 'rm', 'ignored/tracked')
+        else:
+            tracked.unlink()
+        snap = self.resumed(rec, allowed_paths=['b.py'])
+        self.commit_fixture(path)
+        tracked.parent.mkdir(exist_ok=True)
+        tracked.write_text('recreated')
+
+        def assert_ignored():
+            result = jobs.inspect_candidate(candidate)
+            self.assertIn('ignored/', result['ignored_new_entries'])
+            self.assertTrue(result['resume_scope_ok'])
+            self.assertEqual(result['delta_out_of_scope_files'], [])
+
+        assert_ignored()
+        self.resumed(rec, allowed_paths=['b.py'])
+        assert_ignored()
+
+        worktree.git(path, 'add', '-f', 'ignored/tracked')
+        result = jobs.inspect_candidate(candidate)
+        self.assertFalse(result['resume_scope_ok'])
+        self.assertEqual(result['delta_out_of_scope_files'], ['ignored/tracked'])
+        delta = worktree.delta_files(path, snap['snapshot_ref'], allowed_paths=['b.py'])
+        self.assertEqual(delta['delta_out_of_scope_files'], ['ignored/tracked'])
+        self.resumed(rec, allow_extra_rework=True, extra_rework_reason='verify force-staged recreation on replay')
+        replay = jobs.inspect_candidate(candidate)
+        self.assertFalse(replay['resume_scope_ok'])
+        self.assertEqual(replay['delta_out_of_scope_files'], ['ignored/tracked'])
+
+    def test_ignored_recreation_after_unstaged_deletion(self):
+        self.exercise_ignored_recreation(staged=False)
+
+    def test_ignored_recreation_after_staged_deletion(self):
+        self.exercise_ignored_recreation(staged=True)
+
     def exercise_resume_scope(self, asynchronous):
         repo, _, rec, path = self.candidate(['a.py', 'b.py'])
         (path / 'a.py').write_text('initial round')

@@ -2082,7 +2082,7 @@ def _parse_raw_manifest(raw_bytes):
     return manifest
 
 
-def _snapshot_raw_manifest(repo_or_wt, commit_sha):
+def _snapshot_raw_state(repo_or_wt, commit_sha):
     body = git(repo_or_wt, 'show', '-s', '--format=%B', commit_sha)
     bound = _parse_snapshot_headers(body)
     raw_blob = bound.get('raw-manifest')
@@ -2092,15 +2092,11 @@ def _snapshot_raw_manifest(repo_or_wt, commit_sha):
     if tree_blob != raw_blob:
         raise BridgeError('snapshot raw-manifest parent binding mismatch')
     raw_bytes = _git_bytes(repo_or_wt, ['cat-file', 'blob', raw_blob])
-    return _parse_raw_manifest(raw_bytes)
+    return _parse_raw_manifest(raw_bytes), bound.get('head')
 
 
 def _diff_raw_manifests(a, b):
-    changed = set()
-    for rel in set(a) | set(b):
-        if a.get(rel) != b.get(rel):
-            changed.add(rel)
-    return changed
+    return {p for p in a.keys() | b.keys() if a.get(p) != b.get(p)}
 
 
 def _repo_objects_dir(path):
@@ -2473,20 +2469,115 @@ def _committed_delta_bytes(repo_or_wt, pre_head, cur_head):
                                    pre_head, cur_head, '--'])
 
 
-def delta_between_snapshots_bytes(repo_or_wt, sha_a, head_a, sha_b, head_b):
+def _scope_entries(repo, tree, paths):
+    """Read mode and object identity for selected raw paths. None selects the live index."""
+    args = ['ls-files', '--stage', '-z'] if tree is None else ['ls-tree', '-r', '-z', tree]
+    entries = {}
+    for entry in _git_bytes(repo, args).split(b'\0'):
+        if not entry:
+            continue
+        meta, _, path = entry.partition(b'\t')
+        fields = meta.split()
+        if not path or len(fields) != 3:
+            raise BridgeError('invalid tree or index entry during resume scope check')
+        if tree is None and fields[2] != b'0':
+            raise BridgeError('unmerged index during resume scope check')
+        if path in paths:
+            entries[path] = (fields[0], fields[1] if tree is None else fields[2])
+    return entries
+
+
+def _check_promotion_history(repo, head_a, head_b):
+    """Collect distinct results per path, including reversions and differences against each merge parent."""
+    try:
+        _git_bytes(repo, ['merge-base', '--is-ancestor', head_a, head_b])
+        ancestor = True
+    except BridgeError:
+        ancestor = False
+    # A..B also enumerates B --not A for rewritten history.
+    raw = _git_bytes(repo, ['log', '-m', '--raw', '--root', '--no-renames', '--no-abbrev', '-z',
+                            '--no-ext-diff', '--no-textconv', '--no-color', '--no-show-signature',
+                            '--format=', head_a + '..' + head_b, '--'])
+    history = {}
+    records = iter(raw.split(b'\0'))
+    for header in records:
+        if not header:
+            continue
+        path = next(records, None)
+        fields = header.split()
+        if not path or len(fields) != 5 or not header.startswith(b':'):
+            raise BridgeError('invalid raw commit history during resume scope check')
+        mode, oid = fields[1], fields[3]
+        value = None if mode == b'000000' or not oid.strip(b'0') else (mode, oid)
+        history.setdefault(path, set()).add(value)
+    return ancestor, history
+
+
+def _scope_delta(repo, changed, working_changed, sha_a, idx_a, head_a, idx_b, head_b, raw_a, raw_b):
+    """Only unchanged working files can be promoted from snapshot A into the index or HEAD."""
+    if not head_a or not head_b:
+        return changed
+    history = {}
+    if head_a != head_b:
+        ancestor, history = _check_promotion_history(repo, head_a, head_b)
+        if not ancestor:
+            return changed | history.keys()
+
+    # Tracked deletions drop out of raw_b once they leave the index. Non-ignored
+    # or force-staged recreations appear in raw_b and stay in working_changed,
+    # so they are never exempted. Ignored untracked recreations stay outside
+    # scope and are reported in ignored_new_entries. Live checks and snapshot
+    # replay treat them the same whether the deletion was staged or unstaged.
+    deletions = {p for p in working_changed if raw_a.get(p) == 'missing' and raw_b.get(p) is None}
+    paths = (changed - working_changed) | deletions
+    lookup = paths | history.keys()
+    if not lookup:
+        return changed
+    working = _scope_entries(repo, sha_a, lookup)
+    original = _scope_entries(repo, head_a, lookup)
+    # Endpoint diffs can be empty after a commit and revert. Keep those violations
+    # even when replay compares the current state with an earlier violation origin.
+    violations = {p for p, values in history.items() if not values.issubset((original.get(p), working.get(p)))}
+    paths -= violations
+    changed = changed | violations
+    if not paths:
+        return changed
+    old_index = _scope_entries(repo, idx_a, paths)
+    new_index = _scope_entries(repo, idx_b, paths)
+    current = original if head_a == head_b else _scope_entries(repo, head_b, paths)
+    promotions = set()
+    for p in paths:
+        work, old, new = working.get(p), original.get(p), current.get(p)
+        if p in deletions and work is not None:
+            continue
+        if new_index.get(p) not in (old_index.get(p), work) or new not in (old, work):
+            continue
+        # Rebuilding a missing index from an unchanged HEAD is not a promotion.
+        if work != old or (head_b != head_a and new == work):
+            promotions.add(p)
+    return changed - promotions
+
+
+def delta_between_snapshots_bytes(repo_or_wt, sha_a, head_a, sha_b, head_b, *, scope_only=False):
     """Exact changed path bytes between two snapshots across Git trees, index, HEAD, and raw working bytes."""
     idx_a = _snapshot_index_parent(repo_or_wt, sha_a)
     idx_b = _snapshot_index_parent(repo_or_wt, sha_b)
-    work_raw = _git_bytes(repo_or_wt, ['diff-tree', '-r', '--name-only', '--no-commit-id', '-z', sha_a, sha_b, '--'])
-    idx_raw = _git_bytes(repo_or_wt, ['diff-tree', '-r', '--name-only', '--no-commit-id', '-z', idx_a, idx_b, '--'])
+    work_raw = _committed_delta_bytes(repo_or_wt, sha_a, sha_b)
+    idx_raw = _committed_delta_bytes(repo_or_wt, idx_a, idx_b)
     head_raw = _committed_delta_bytes(repo_or_wt, head_a, head_b)
-    raw_changed = _diff_raw_manifests(_snapshot_raw_manifest(repo_or_wt, sha_a), _snapshot_raw_manifest(repo_or_wt, sha_b))
-    changed = {p for p in (work_raw + b'\x00' + idx_raw + b'\x00' + head_raw).split(b'\x00') if p}
-    changed.update(raw_changed)
+    raw_a, _ = _snapshot_raw_state(repo_or_wt, sha_a)
+    raw_b, _ = _snapshot_raw_state(repo_or_wt, sha_b)
+    working_changed = _diff_raw_manifests(raw_a, raw_b)
+    working_changed.update(p for p in work_raw.split(b'\0') if p)
+    changed = working_changed | {p for p in (idx_raw + head_raw).split(b'\0') if p}
+    if scope_only:
+        changed = _scope_delta(repo_or_wt, changed, working_changed, sha_a, idx_a, head_a, idx_b, head_b,
+                               raw_a, raw_b)
     return sorted(changed)
 
 
-def _delta_files_bytes(worktree_path, snapshot_ref, expected_oid=None, pre_head=None):
+def _live_delta_bytes(worktree_path, snapshot_ref, expected_oid=None, pre_head=None, *, check_scope=False):
+    """Compute reporting and scope deltas from the same live scan."""
     validate_snapshot_ref(snapshot_ref)
     _assert_not_symbolic_ref(worktree_path, snapshot_ref)
     _assert_clean_index_flags(worktree_path)
@@ -2496,24 +2587,33 @@ def _delta_files_bytes(worktree_path, snapshot_ref, expected_oid=None, pre_head=
     if git(worktree_path, 'cat-file', '-t', sha) != 'commit':
         raise BridgeError('snapshot ref does not point directly to a commit')
     idx_parent = _snapshot_index_parent(worktree_path, sha)
-    idx_raw = _git_bytes(worktree_path, ['diff-index', '--cached', '--name-only', '-z', idx_parent, '--'])
+    idx_raw = _git_bytes(worktree_path, ['diff-index', '--cached', '--no-renames', '--name-only', '-z', idx_parent, '--'])
+    raw_a, bound_head = _snapshot_raw_state(worktree_path, sha)
+    if check_scope:
+        if not re.fullmatch('[0-9a-f]{40}', bound_head or '') or pre_head not in (None, bound_head):
+            raise BridgeError('snapshot HEAD binding mismatch')
+        pre_head = bound_head
     cur_head = git(worktree_path, 'rev-parse', '--verify', 'HEAD') if pre_head else None
-    head_raw = _committed_delta_bytes(worktree_path, pre_head, cur_head) if pre_head else b''
-    raw_changed = _diff_raw_manifests(_snapshot_raw_manifest(worktree_path, sha), _raw_worktree_manifest(worktree_path))
-    names = {p for p in (idx_raw + b'\x00' + head_raw).split(b'\x00') if p}
-    names.update(raw_changed)
-    return sha, sorted(names)
+    head_raw = _committed_delta_bytes(worktree_path, pre_head, cur_head)
+    raw_b = _raw_worktree_manifest(worktree_path)
+    raw_changed = _diff_raw_manifests(raw_a, raw_b)
+    names = raw_changed | {p for p in (idx_raw + head_raw).split(b'\0') if p}
+    scope_names = (_scope_delta(worktree_path, names, raw_changed, sha, idx_parent, pre_head, None, cur_head,
+                                raw_a, raw_b)
+                   if check_scope else names)
+    return sha, sorted(names), scope_names
 
 
 def delta_files(worktree_path, snapshot_ref, limit=200, allowed_paths=None, expected_oid=None, pre_head=None, offset=0):
-    sha, names = _delta_files_bytes(worktree_path, snapshot_ref, expected_oid=expected_oid, pre_head=pre_head)
+    sha, names, scope_names = _live_delta_bytes(worktree_path, snapshot_ref, expected_oid, pre_head,
+                                               check_scope=allowed_paths is not None)
     files = [encode_path_json(p) for p in names]
     file_page = files[offset:offset + limit]
     result = dict(delta_files=file_page, delta_files_count=len(files), snapshot_sha=sha)
     if len(file_page) < len(files):
         result['delta_files_truncated'] = True
     if allowed_paths is not None:
-        outside = [encode_path_json(p) for p in names if not path_in_allowed_bytes(p, allowed_paths)]
+        outside = [encode_path_json(p) for p in sorted(scope_names) if not path_in_allowed_bytes(p, allowed_paths)]
         out_page = outside[offset:offset + limit]
         result.update(delta_out_of_scope_files=out_page, delta_out_of_scope_count=len(outside))
         if len(out_page) < len(outside):
