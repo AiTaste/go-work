@@ -95,13 +95,13 @@ flowchart LR
 
 从 v1.11.0–v1.14.0 升级到 v1.15.0 时沿用 `v1.11` 状态目录。仅跨状态格式升级时才需使用新目录。
 
-**校验发布提交**　先从独立可信来源核验 `v1.15.0` 发布提交的完整 SHA，并设置 `GO_WORK_SHA`（PowerShell 用 `$env:GO_WORK_SHA`）。按平台选择全新安装或下方的升级脚本，只运行其中一个。全新安装还会注册 `ai-codex` 并安装 `ai-bridge-watch` 和 `ai-bridge-wait`。
+**校验发布提交**　下方命令已锁定 `v1.15.0` 发布提交 `9af3fe8e670129d99775b9d623c50fe017ab0860`。仅标签内未锁定版本需要从独立可信来源设置 `GO_WORK_SHA`（PowerShell 用 `$env:GO_WORK_SHA`）。按平台选择全新安装或下方的升级脚本，只运行其中一个。全新安装还会注册 `ai-codex` 并安装 `ai-bridge-watch` 和 `ai-bridge-wait`。
 
 **全新安装 · macOS / Linux（Bash / zsh）** —— 将 `~/.local/bin` 加入 `PATH`，安装后重启一次 AI 会话：
 
 ```bash
 ( set -euo pipefail
-  EXPECTED_SHA="${GO_WORK_SHA:?Set GO_WORK_SHA to the verified v1.15.0 release commit SHA}"
+  EXPECTED_SHA="9af3fe8e670129d99775b9d623c50fe017ab0860"
   test "${#EXPECTED_SHA}" -eq 40
   test -z "${EXPECTED_SHA//[0123456789abcdef]/}"
   git clone --no-checkout --branch v1.15.0 --depth 1 https://github.com/AiTaste/go-work.git "$HOME/.local/share/go-work"
@@ -123,8 +123,8 @@ flowchart LR
 ```powershell
 & {
     $ErrorActionPreference = 'Stop'
-    $expectedSha = [string]$env:GO_WORK_SHA
-    if ($expectedSha -cnotmatch '\A[0-9a-f]{40}\z') { throw 'Set GO_WORK_SHA to the verified v1.15.0 release commit SHA' }
+    $expectedSha = '9af3fe8e670129d99775b9d623c50fe017ab0860'
+    if ($expectedSha -cnotmatch '\A[0-9a-f]{40}\z') { throw 'Invalid pinned v1.15.0 release commit SHA' }
     if (-not $env:LOCALAPPDATA) { throw 'LOCALAPPDATA is required' }
     $repo = "$env:LOCALAPPDATA\go-work"
     git clone -c core.autocrlf=false --no-checkout --branch v1.15.0 --depth 1 https://github.com/AiTaste/go-work.git "$env:LOCALAPPDATA\go-work"
@@ -158,7 +158,7 @@ flowchart LR
 
 ```bash
 ( set -euo pipefail
-  EXPECTED_SHA="${GO_WORK_SHA:?Set GO_WORK_SHA to the verified v1.15.0 release commit SHA}"
+  EXPECTED_SHA="9af3fe8e670129d99775b9d623c50fe017ab0860"
   test "${#EXPECTED_SHA}" -eq 40
   test -z "${EXPECTED_SHA//[0123456789abcdef]/}"
   dirty="$(git -C "$HOME/.local/share/go-work" status --short)"
@@ -178,8 +178,8 @@ flowchart LR
 ```powershell
 & {
     $ErrorActionPreference = 'Stop'
-    $expectedSha = [string]$env:GO_WORK_SHA
-    if ($expectedSha -cnotmatch '\A[0-9a-f]{40}\z') { throw 'Set GO_WORK_SHA to the verified v1.15.0 release commit SHA' }
+    $expectedSha = '9af3fe8e670129d99775b9d623c50fe017ab0860'
+    if ($expectedSha -cnotmatch '\A[0-9a-f]{40}\z') { throw 'Invalid pinned v1.15.0 release commit SHA' }
     if (-not $env:LOCALAPPDATA) { throw 'LOCALAPPDATA is required' }
     $repo = "$env:LOCALAPPDATA\go-work"
     if (-not (Test-Path -LiteralPath "$repo\.git" -PathType Container)) { throw 'Missing go-work checkout' }
