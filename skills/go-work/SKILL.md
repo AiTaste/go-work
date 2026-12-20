@@ -79,8 +79,8 @@ All criteria `passing` or `waived`? Require human sign-off. For new work in the 
 - Freeze a Handoff §1 Design Brief before dispatch for shared contracts, protocol/schema, persistence, critical invariants, hard-to-reverse changes or multi-route trade-offs. Apply Schema-First. Never weaken contracts, criteria or tests.
 - **2-Strike Premise Check** — After two consecutive identical peripheral blockers or rollbacks, stop before a third patch.
   - Check physical limits. Outside Auto Mode propose one or two ways for approval. Auto Mode drops workarounds and switches to the best viable route within budget. Never weaken gates. Give one non-blocking line per pivot or outage fallback.
-- Reproduce bugs first. Slice vertically by dependency. Batch compatible same-goal hotfixes and fixture sync in one owned isolated slice. Never wait for future fixes.
-- Aim for cohesive 20–30m slices. Merge <10m same-module work unless isolating risk/parallelizing. Parallelize independent slices from verified bases.
+- Reproduce bugs first. Batch compatible same-goal hotfixes and fixture sync in one owned isolated slice. Never wait for future fixes.
+- Plan vertical 20–30m slices. Merge <10m same-module work unless isolating risk/parallelizing. Use VCS §2 rolling DAG dispatch with `depends_on`, disjoint `allowed_paths` and verified bases.
 - Add UI/snapshot/API contract tests upfront; defer shared manifests. Never edit contract tests during post-merge Host integration so reviewed bytes match landed bytes.
 - One low-risk slice → one isolated Worker, Leader review, one Host merge.
 
@@ -94,11 +94,11 @@ All criteria `passing` or `waived`? Require human sign-off. For new work in the 
 
 ## Step 3 — Execution
 
-Mandatory load — Read VCS §2 before dispatching Workers or Reviewers (and VCS §§3–4 in Mode B).
+Read VCS §2 before Worker or Reviewer dispatch (also §§3–4 in Mode B).
 
 - Brief Workers inline on goal, base, allowed paths, `AGENTS.md` Worker Environment, `host_profile.sandbox_unavailable`, frozen Design Brief contracts, invariants and acceptance tests.
-- Workers run only slice-targeted tests and fast static checks, even in rework. Leave slow suites for Step 4.5. Report ≤15 quantitative lines with `[real-regression]`, `[pre-existing]`, `[unclassified]` or `[sandbox-boundary]` (denial evidence only, never broken baselines).
-- Log dispatches in handoff. Wait async, reconcile and give one sentence per completed track before waiting on the rest. Never read private bridge state files. See VCS for settlement, unknowns and timeout/cancel salvage.
+- Workers run L1a/L1b slice checks (VCS §2). Defer slow suites to Step 4.5. Report ≤15 quantitative lines with `[real-regression]`, `[pre-existing]`, `[unclassified]` or `[sandbox-boundary]` (denial evidence only, never broken baselines).
+- Log dispatches in handoff. Multiplex all jobs via `--mode any` (VCS §2). Reconcile and report one sentence per completed track before waiting again. Never read private bridge state files.
 
 ## Step 4 — Review
 
@@ -120,14 +120,14 @@ Mandatory load — Read VCS §2 (`Micro-rework`) for rework caps, Review 2-Strik
 
 Mandatory load — Read HL before dispatching any Host-Integrator or writing Block 2. Also read [host-remote.md](./references/host-remote.md) for Tier-R.
 
-- Manual Host → Block 2 after GO; else 4.5a Landing: one fresh Host merges GO tracks under lock (HL §2). Run L2 cross-module smoke on risk triggers and, if enabled, every 2–3 landing cycles.
+- Manual Host → Block 2 after GO. Else one fresh Host merges GO tracks under lock. See HL §2 for 4.5a rolling early landing and Stage 0–3 parallel sharded verification. Run L2 cross-module smoke on risk triggers and, if enabled, every 2–3 landing cycles.
 - 4.5b Verify — Retest without candidates, approvals or tracked changes. Verify never replaces review. Prefer fresh requirements-first blind verification for critical UI/user-flow milestones. Freeze scenarios before reports/results.
 - After 3–4 landing cycles or when context grows heavy, recommend a fresh session. Use Block 3 only per Step 5.
 
 ## Step 5 — Closeout
 
 - Settle jobs. Update active 4 Core Ledgers + Optional Tier-R Hosts once per Handoff §2.
-- Give applicable blocks in order. Silently omit inapplicable blocks without omission notices.
+- Give applicable blocks in order. Silently omit the rest.
 
 1. **Block 1** always uses the user's language and fits a 10-second scan. Give 3–5 plain bullets on completed work and outcome. State risks or open issues (or None). End with one clear sentence on what to do now.
 
