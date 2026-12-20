@@ -391,6 +391,256 @@ class BridgeTests(unittest.TestCase):
         commit_only = worktree.candidate_digest(str(repo), target='commit', ref='HEAD')
         self.assertEqual(set(commit_only), {'candidate_digest', 'candidate_scope', 'candidate_commit_sha'})
 
+    def test_allowed_paths_validation_and_scope_boundary(self):
+        repo, git = self.repo()
+        (repo / 'src' / 'auth').mkdir(parents=True)
+        (repo / 'src' / 'auth' / 'a.py').write_text('ok\n')
+        git('add', '.')
+        git('commit', '-m', 'add src/auth')
+
+        for bad in ([], ['/abs/path'], ['../escape'], ['src/../etc'],
+                    (['a:b'] if pc.IS_WINDOWS else ['a\\b']), ['bad\x00path'], ['line\nbreak']):
+            with self.subTest(bad=bad), self.assertRaises(runner.BridgeError):
+                worktree.normalize_allowed_paths(bad)
+        self.assertEqual(worktree.normalize_allowed_paths(['./src/auth/', 'src/auth']), ['src/auth'])
+
+        record = worktree.create(str(repo), allowed_paths=['./src/auth/'])
+        wt = Path(record['worktree_path'])
+        try:
+            (wt / 'src' / 'auth' / 'a.py').write_text('updated\n')
+            (wt / 'src' / 'auth' / 'new.py').write_text('new\n')
+            st1 = worktree.stats(record)
+            self.assertTrue(st1['scope_ok'])
+            self.assertEqual(st1['out_of_scope_files'], [])
+            self.assertEqual(st1['out_of_scope_count'], 0)
+            self.assertEqual(st1['changed_files'], ['src/auth/a.py', 'src/auth/new.py'])
+
+            # Sibling prefix bypass attempt (src/auth_evil) must be caught.
+            (wt / 'src' / 'auth_evil').mkdir()
+            (wt / 'src' / 'auth_evil' / 'x.py').write_text('oops\n')
+            st2 = worktree.stats(record)
+            self.assertFalse(st2['scope_ok'])
+            self.assertEqual(st2['out_of_scope_files'], ['src/auth_evil/x.py'])
+            self.assertEqual(st2['out_of_scope_count'], 1)
+            (wt / 'src' / 'auth_evil' / 'x.py').unlink()
+
+            # Out-of-scope git mv into allowed_paths must still flag original.txt (--no-renames).
+            subprocess.run(['git', '-C', str(wt), 'mv', 'original.txt', 'src/auth/moved.txt'], check=True)
+            st3 = worktree.stats(record)
+            self.assertFalse(st3['scope_ok'])
+            self.assertIn('original.txt', st3['out_of_scope_files'])
+        finally:
+            worktree.cleanup(str(repo), record['worktree_path'], record['branch_name'])
+
+    def test_intermediate_symlink_worktree_root_and_dotdot_refused(self):
+        repo, _ = self.repo()
+        real_dir = repo / 'ignored' / 'real'
+        real_dir.mkdir(parents=True)
+        link = repo / 'ignored' / 'midlink'
+        directory_link(link, real_dir)
+        with self.assertRaises(runner.BridgeError):
+            worktree.create(str(repo), worktree_root=str(link / 'nested'))
+        with self.assertRaises(runner.BridgeError):
+            worktree.create(str(repo), worktree_root=str(repo / 'ignored' / '..' / 'ignored'))
+        record = worktree.create(str(repo), worktree_root=str(real_dir))
+        wt_name = Path(record['worktree_path']).name
+        with self.assertRaises(runner.BridgeError):
+            worktree.cleanup(str(repo), str(link / wt_name), record['branch_name'])
+        worktree.cleanup(str(repo), record['worktree_path'], record['branch_name'])
+
+    def test_content_digest_rejects_symlink_parent_and_nested_git_replacement(self):
+        repo, git = self.repo()
+        (repo / 'parent').mkdir()
+        (repo / 'parent' / 'tracked').write_text('tracked')
+        git('add', '.')
+        git('commit', '-m', 'parent fixture')
+        base = git('rev-parse', 'HEAD')
+        outside = self.root / 'outside'
+        outside.mkdir()
+        (outside / 'tracked').write_text('outside')
+        (repo / 'parent' / 'tracked').unlink()
+        (repo / 'parent').rmdir()
+        directory_link(repo / 'parent', outside)
+        with self.assertRaisesRegex(runner.BridgeError, 'symlink|junction'):
+            worktree.content_digest(str(repo), base)
+        if pc.IS_WINDOWS:
+            (repo / 'parent').rmdir()
+        else:
+            (repo / 'parent').unlink()
+        self.assertRegex(worktree.content_digest(str(repo), base), worktree.DIGEST_PATTERN)
+        original_read = worktree._git_bytes
+        with mock.patch.object(worktree, '_git_bytes') as read_git:
+            def vanished(root, args, timeout=30):
+                if args[:2] == ['ls-files', '--others']:
+                    return b'absent/new\x00'
+                return original_read(root, args, timeout=timeout)
+            read_git.side_effect = vanished
+            with self.assertRaises(runner.BridgeError):
+                worktree.content_digest(str(repo), base)
+        (repo / 'original.txt').unlink()
+        (repo / 'original.txt').mkdir()
+        (repo / 'original.txt' / '.git').write_text('gitdir: elsewhere')
+        with self.assertRaisesRegex(runner.BridgeError,
+                                    r'nested \.git directory/file' if pc.IS_WINDOWS else 'nested git repository unsupported'):
+            worktree.content_digest(str(repo), base)
+
+    def test_full_access_land_tool_hidden_unless_operator_opt_in(self):
+        names = [t['name'] for t in server.tools_for('all')]
+        self.assertFalse(any(n.endswith('_land_full_access') for n in names))
+        self.assertNotIn('candidate_approve', names)
+        repo, _ = self.repo()
+        args = {'prompt': 'land', 'repo_path': str(repo), 'candidate_worktrees': [str(repo)],
+                'expected_digests': ['sha256:' + '0' * 64]}
+        with self.assertRaises(runner.BridgeError):
+            server.execute('codex_land_full_access', args)
+        with self.assertRaises(runner.BridgeError):
+            server.execute('candidate_approve', {'repo_path': str(repo), 'worktree_path': str(repo),
+                                                 'expected_digest': 'sha256:' + '0' * 64, 'note': 'GO'})
+        s, sink = self.handshake('codex')
+        sink.seek(0)
+        sink.truncate()
+        s.dispatch({'jsonrpc': '2.0', 'id': 9, 'method': 'tools/call',
+                    'params': {'name': 'codex_land_full_access', 'arguments': args}})
+        self.assertEqual(json.loads(sink.getvalue())['error']['code'], -32602)
+        with mock.patch.dict(os.environ, {'AI_BRIDGE_ALLOW_FULL_ACCESS': 'true'}):
+            self.assertFalse(any(t['name'].endswith('_land_full_access') for t in server.tools_for('all')))
+        with mock.patch.dict(os.environ, {'AI_BRIDGE_ALLOW_FULL_ACCESS': '1'}):
+            land = sorted(t['name'] for t in server.tools_for('all') if t['name'].endswith('_land_full_access'))
+            self.assertEqual(land, ['claude_land_full_access', 'codex_land_full_access'])
+            self.assertEqual([t['name'] for t in server.tools_for('agy') if 'land' in t['name']], [])
+            self.assertNotIn('candidate_approve', [t['name'] for t in server.tools_for('agy')])
+            spec = next(t for t in server.tools_for('codex') if t['name'] == 'codex_land_full_access')
+            self.assertTrue(spec['annotations']['openWorldHint'])
+            self.assertTrue(spec['annotations']['destructiveHint'])
+            self.assertIn('NO SANDBOX', spec['description'])
+            self.assertEqual(len(server.tools_for('codex')), 9)
+
+    def test_land_refuses_unowned_mismatched_unapproved_busy_and_out_of_scope_candidates(self):
+        repo, _ = self.repo()
+        rec = worktree.create(str(repo), allowed_paths=['./original.txt'])
+        wt = Path(rec['worktree_path'])
+        (wt / 'original.txt').write_text('candidate\n')
+        digest = worktree.stats(rec)['candidate_digest']
+        base = {'prompt': 'land', 'repo_path': str(repo), 'candidate_worktrees': [rec['worktree_path']],
+                'expected_digests': [digest]}
+        busy_id = 'd' * 32
+
+        def wt_git(*args):
+            subprocess.run(['git', '-C', str(wt)] + list(args), check=True,
+                           stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+
+        try:
+            with mock.patch.dict(os.environ, {'AI_BRIDGE_ALLOW_FULL_ACCESS': '1'}), \
+                 mock.patch.object(jobs, '_launch_worker') as launch:
+                with self.assertRaises(runner.BridgeError) as ctx:
+                    server.execute('codex_land_full_access', base)
+                self.assertIn('approval', str(ctx.exception))
+                with self.assertRaises(runner.BridgeError):
+                    self._approve(repo, rec, 'sha256:' + '0' * 64)
+                self.assertTrue(self._approve(repo, rec, digest)['approved'])
+                for bad in (dict(base, expected_digests=['sha256:' + '0' * 64]),
+                            dict(base, expected_digests=[digest, digest]),
+                            dict(base, candidate_worktrees=[str(self.root)]),
+                            dict(base, candidate_worktrees=[rec['worktree_path'], rec['worktree_path']],
+                                 expected_digests=[digest, digest]),
+                            dict(base, authorized_actions=['rm-rf']),
+                            dict(base, expected_digests=['not-a-digest'])):
+                    with self.subTest(bad=bad), self.assertRaises(runner.BridgeError):
+                        server.execute('codex_land_full_access', bad)
+                (wt / 'original.txt').write_text('changed after review\n')
+                with self.assertRaises(runner.BridgeError):
+                    server.execute('codex_land_full_access', base)
+                (wt / 'original.txt').write_text('candidate\n')
+                wt_git('checkout', '--detach', '-q')
+                with self.assertRaises(runner.BridgeError):
+                    server.execute('codex_land_full_access', base)
+                with self.assertRaises(runner.BridgeError):
+                    self._approve(repo, rec, digest)
+                wt_git('checkout', '-q', '-b', 'ai-bridge/other-branch')
+                with self.assertRaises(runner.BridgeError):
+                    server.execute('codex_land_full_access', base)
+                wt_git('checkout', '-q', rec['branch_name'])
+                wt_git('branch', '-D', 'ai-bridge/other-branch')
+                jobs.atomic(jobs.job_path(busy_id), dict(
+                    job_id=busy_id, engine='codex', status='running', phase='thinking',
+                    started_epoch=time.time(), updated_at=time.time(), recent_events=[],
+                    changed_files_count=0, worktree_path=rec['worktree_path'],
+                    branch_name=rec['branch_name'], worker_pid=os.getpid(),
+                    worker_identity=jobs.identity(os.getpid())))
+                with self.assertRaises(runner.BridgeError):
+                    server.execute('codex_land_full_access', base)
+                jobs.job_path(busy_id).unlink()
+                self.assertFalse(launch.called)
+                # Positive control: approved, unchanged, idle candidate launches once, then receipt is consumed.
+                started = server.execute('codex_land_full_access', base)
+                self.assertTrue(started['ok'])
+                self.assertEqual(launch.call_count, 1)
+                self.assertEqual(started['candidates'][0]['branch_name'], rec['branch_name'])
+                with self.assertRaisesRegex(runner.BridgeError, 'already used'):
+                    server.execute('codex_land_full_access', base)
+                self._approve(repo, rec, digest)
+                with mock.patch.object(jobs, 'APPROVAL_TTL', 0):
+                    with self.assertRaisesRegex(runner.BridgeError, 'expired'):
+                        server.execute('codex_land_full_access', base)
+                # Out-of-scope edits across untracked/staged/committed fail approval and landing even with forged receipt.
+                ap = jobs._approval_path(rec['worktree_path'])
+                receipt = json.loads(ap.read_text())
+                (wt / 'original.txt.evil').write_text('outside scope')
+                for state in ('untracked', 'staged', 'committed'):
+                    with self.subTest(state=state):
+                        if state == 'staged':
+                            worktree.git(rec['worktree_path'], 'add', '.')
+                        elif state == 'committed':
+                            worktree.git(rec['worktree_path'], 'commit', '-m', 'outside scope')
+                        snap = worktree.candidate_digest(rec['worktree_path'], target='base', ref=rec['base_sha'])
+                        receipt.update(candidate_digest=snap['candidate_digest'], head_sha=snap['candidate_head_sha'])
+                        jobs.atomic(ap, receipt)
+                        before = ap.read_bytes()
+                        with self.assertRaisesRegex(runner.BridgeError, 'candidate has out-of-scope edits: original.txt.evil'):
+                            self._approve(repo, rec, snap['candidate_digest'])
+                        with self.assertRaisesRegex(runner.BridgeError, 'candidate has out-of-scope edits:'):
+                            jobs.start_land('codex', dict(repo_path=str(repo), prompt='land',
+                                candidate_worktrees=[rec['worktree_path']], expected_digests=[snap['candidate_digest']]), 'contract')
+                        self.assertEqual(ap.read_bytes(), before)
+                self.assertEqual(launch.call_count, 1)
+        finally:
+            if jobs.job_path(busy_id).exists():
+                jobs.job_path(busy_id).unlink()
+            worktree.cleanup(str(repo), rec['worktree_path'], rec['branch_name'])
+
+    def test_cleanup_refused_while_job_running_or_unsettled(self):
+        repo, _ = self.repo()
+        rec = worktree.create(str(repo))
+        run_id = 'b' * 32
+        jobs.atomic(jobs.job_path(run_id), dict(
+            job_id=run_id, engine='codex', mode='task', status='running', phase='thinking',
+            started_epoch=time.time(), updated_at=time.time(), recent_events=[],
+            changed_files_count=0, repo_path=str(repo), worktree_path=rec['worktree_path'],
+            branch_name=rec['branch_name'], worker_pid=os.getpid(), worker_identity=jobs.identity(os.getpid())))
+        with self.assertRaises(runner.BridgeError):
+            worktree.cleanup(str(repo), rec['worktree_path'], rec['branch_name'])
+        jobs.job_path(run_id).unlink()
+        # Supervisor loss with live isolated CLI child -> unsettled must still block cleanup until cancelled.
+        jid2 = 'c' * 32
+        p, job = pc.spawn_isolated_popen(
+            [sys.executable, '-c', 'import time;time.sleep(30)'], cwd=self.root, env=dict(os.environ),
+            stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL,
+            job_name=pc.job_object_name(jid2))
+        if job:
+            self.addCleanup(pc.close_handle, job)
+        self.addCleanup(lambda: (p.kill(), p.wait()) if p.poll() is None else None)
+        data = dict(job_id=jid2, engine='codex', status='running', phase='thinking', started_epoch=time.time(),
+                    worker_pid=999999, worker_identity='dead', cli_pid=p.pid, cli_identity=jobs.identity(p.pid),
+                    recent_events=[], changed_files_count=0, repo_path=str(repo),
+                    worktree_path=rec['worktree_path'], branch_name=rec['branch_name'])
+        jobs.atomic(jobs.job_path(jid2), data)
+        self.assertEqual(jobs.reconcile(jid2)['status'], 'unsettled')
+        with self.assertRaises(runner.BridgeError):
+            worktree.cleanup(str(repo), rec['worktree_path'], rec['branch_name'])
+        self.assertEqual(jobs.cancel(jid2)['status'], 'cancelled')
+        p.wait(timeout=5)
+        self.assertTrue(worktree.cleanup(str(repo), rec['worktree_path'], rec['branch_name'])['cleaned'])
+
 
 if __name__ == '__main__':
     unittest.main(verbosity=2)

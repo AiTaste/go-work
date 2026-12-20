@@ -335,6 +335,82 @@ class ResumeScopeTests(Fixture):
         with self.assertRaisesRegex(runner.BridgeError, 'cannot widen'):
             self.resumed(rec, allowed_paths=['c.py'])
 
+    def test_allowed_paths_cannot_widen_and_staged_only_out_of_scope_detected(self):
+        repo, _, rec, path = self.candidate(['a.py', 'b.py'])
+        with self.assertRaises(runner.BridgeError):
+            self.resumed(rec, allowed_paths=['a.py', 'other.py'])
+        (path / 'a.py').write_text('v1\n')
+        (path / 'b.py').write_text('v1\n')
+        worktree.git(path, 'add', 'a.py')
+        # Pre-resume staged edit untouched during narrowed resume must not cause a false positive.
+        snap = self.resumed(rec, allowed_paths=['b.py'])
+        self.assertEqual(snap['allowed_paths'], ['a.py', 'b.py'])
+        self.assertEqual(snap['resume_allowed_paths'], ['b.py'])
+        clean = worktree.delta_files(path, snap['snapshot_ref'], allowed_paths=['b.py'])
+        self.assertEqual(clean['delta_files'], [])
+        self.assertEqual(clean['delta_out_of_scope_count'], 0)
+        # Stage a tamper in out-of-scope a.py, then restore working bytes: staged-only edit must be caught.
+        (path / 'a.py').write_text('staged-tamper\n')
+        worktree.git(path, 'add', 'a.py')
+        (path / 'a.py').write_text('v1\n')
+        delta = worktree.delta_files(path, snap['snapshot_ref'], allowed_paths=['b.py'])
+        self.assertEqual(delta['delta_files'], ['a.py'])
+        self.assertEqual(delta['delta_out_of_scope_files'], ['a.py'])
+        self.assertEqual(delta['delta_out_of_scope_count'], 1)
+        merged = {'scope_ok': True}
+        jobs.add_resume_delta(merged, snap)
+        self.assertFalse(merged['scope_ok'])
+        self.assertEqual(merged['delta_out_of_scope_files'], ['a.py'])
+
+    def test_committed_out_of_scope_missing_index_parent_and_readonly_inspect_no_objects(self):
+        repo, _, rec, path = self.candidate(['a.py', 'b.py'])
+        (path / 'a.py').write_text('initial round')
+        snap = self.resumed(rec, allowed_paths=['b.py'])
+        # Commit out-of-scope change to a.py, then restore working tree & index to pre-resume state.
+        (path / 'a.py').write_text('committed outside')
+        worktree.git(path, 'add', 'a.py')
+        subprocess.run(['git', '-C', str(path), '-c', 'user.name=T', '-c', 'user.email=t@t',
+                        'commit', '-m', 'oos'], check=True, stdout=subprocess.DEVNULL)
+        worktree.git(path, 'rm', '--cached', 'a.py')
+        (path / 'a.py').write_text('initial round')
+        # Read-only inspect_candidate and delta_files must write zero objects into .git/objects.
+        obj_dir = repo / '.git' / 'objects'
+        (path / 'untracked_inspect_probe.txt').write_text('do not persist object\n')
+        before_objs = sorted(str(p.relative_to(obj_dir)) for p in obj_dir.rglob('*') if p.is_file())
+        candidate = dict(repo_path=str(repo), worktree_path=str(path))
+        inspected = jobs.inspect_candidate(candidate)
+        self.assertFalse(inspected['resume_scope_ok'])
+        self.assertIn('a.py', inspected['delta_out_of_scope_files'])
+        worktree.delta_files(str(path), snap['snapshot_ref'], allowed_paths=['b.py'])
+        after_objs = sorted(str(p.relative_to(obj_dir)) for p in obj_dir.rglob('*') if p.is_file())
+        self.assertEqual(after_objs, before_objs)
+        # Missing index-snapshot parent must fail closed rather than silently skipping staged edits.
+        with mock.patch.object(worktree, '_snapshot_index_parent', side_effect=runner.BridgeError('missing parent')):
+            with self.assertRaises(runner.BridgeError):
+                worktree.delta_files(str(path), snap['snapshot_ref'], allowed_paths=['b.py'])
+
+    def test_non_ancestor_head_with_snapshot_content(self):
+        self.exercise_rejected_commit(orphan=True)
+
+    def test_merged_cleanup_dirty_unmerged_and_current_head_refused_without_mutation(self):
+        repo, git, rec, path = self.candidate()
+        snap = self.resumed(rec)
+        mp = worktree.manifest_path(path)
+        original = mp.read_bytes()
+        (path / 'original.txt').write_text('dirty')
+        with self.assertRaisesRegex(runner.BridgeError, 'clean|dirty'):
+            worktree.cleanup(str(repo), str(path), rec['branch_name'], merged_only=True)
+        worktree.git(path, 'add', '.')
+        worktree.git(path, 'commit', '-m', 'unmerged')
+        with self.assertRaisesRegex(runner.BridgeError, 'merged'):
+            worktree.cleanup(str(repo), str(path), rec['branch_name'], merged_only=True)
+        git('symbolic-ref', 'HEAD', 'refs/heads/' + rec['branch_name'])
+        with self.assertRaisesRegex(runner.BridgeError, 'HEAD|current'):
+            worktree.cleanup(str(repo), str(path), rec['branch_name'], merged_only=True)
+        self.assertTrue(path.exists())
+        self.assertEqual(mp.read_bytes(), original)
+        self.assertEqual(git('rev-parse', snap['snapshot_ref']), snap['snapshot_sha'])
+
 
 if __name__ == '__main__':
     unittest.main()

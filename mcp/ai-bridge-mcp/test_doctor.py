@@ -109,6 +109,17 @@ class DoctorTests(unittest.TestCase):
         self.cli('--apply', 'a' * 64, '--user-authorized', code=1)
         self.assertEqual(before, {p: (p.stat().st_mtime_ns, p.stat().st_mode) for p in self.state.rglob('*')})
 
+    def test_orphan_index_and_active_job_prevent_apply(self):
+        self.pair()
+        token = self.cli()['token']
+        jobs.atomic(jobs.recent_index_path(), [OTHER, JID])
+        self.assertEqual(self.cli(code=1)['error'], 'orphan_recent')
+        self.cli('--apply', token, '--user-authorized', code=1)
+        self.assertEqual(jobs.load_recent_ids(), [OTHER, JID])
+        other, _ = self.pair(OTHER, modern=True)
+        jobs.atomic(jobs.job_path(OTHER), dict(other, status='running', worker_pid=os.getpid()))
+        self.assertEqual(self.cli(code=1)['error'], 'drain_jobs')
+
 
     def crash(self, token, action):
         script = """

@@ -230,6 +230,80 @@ class WorktreeTests(unittest.TestCase):
         with self.subTest(operation='cleanup'), self.assertRaisesRegex(wt.BridgeError, pattern):
             wt.cleanup(str(self.repo), str(path), rec['branch_name'])
 
+    @unittest.skipUnless(pc.IS_WINDOWS, 'NTFS junctions and Git for Windows')
+    def test_ntfs_junction_replacing_tracked_deletion(self):
+        (self.repo / '.gitignore').write_bytes(b'node_modules/\n')
+        self._stage_dependency(self.repo, 'node_modules/base.txt')
+        head = advance_head(self.repo, self.base)
+        wt.git(self.repo, 'update-index', '--force-remove', 'node_modules/base.txt')
+        (self.root / 'target').mkdir()
+        subprocess.run([os.environ['COMSPEC'], '/d', '/c', 'mklink', '/J', 'node_modules', r'..\target'],
+                       cwd=self.repo, check=True, capture_output=True, timeout=10)
+        self._assert_dependency_refused(self.repo, self.base)
+        advance_head(self.repo, head)
+        self._assert_dependency_refused(self.repo, head)
+
+    def test_windows_root_git_and_nonignored_dir_reparse_refused(self):
+        rec = self.create()
+        with self.windows_git() as platform:
+            platform.is_reparse_point.side_effect = lambda p: Path(p).name == '.git'
+            with self.assertRaisesRegex(wt.BridgeError, r'^reparse \.git'):
+                wt._check_digest_paths(Path(rec['worktree_path']))
+            self._assert_strict_scans_refuse(rec, r'^reparse \.git')
+            platform.inspect_directory_junction.assert_not_called()
+        (self.repo / 'junction').mkdir()
+        with self.windows_git() as platform:
+            platform.is_reparse_point.side_effect = lambda p: Path(p).name == 'junction'
+            platform.inspect_directory_junction.return_value = True
+            with self.assertRaisesRegex(wt.BridgeError, 'junction'):
+                wt.candidate_digest(str(self.repo), ref=self.base)
+
+    def test_cleanup_inventory_and_unbind_failure_retain_snapshot(self):
+        args, path, mp, snap = self._cleanup_fixture()
+        before = mp.read_bytes()
+        with self.windows_git() as platform, mock.patch.object(wt, '_write_manifest') as write, \
+                mock.patch.object(wt, 'remove_snapshot_ref') as delete, \
+                mock.patch.object(pc.PinnedDir, 'unbind_directory_junction') as unbind:
+            platform.is_reparse_point.side_effect = lambda p: Path(p).name == 'deps'
+            platform.inspect_directory_junction.return_value = True
+            for limit, value in (('MAX_CLEANUP_ENTRIES', 1), ('MAX_CLEANUP_DEPTH', 1),
+                                 ('MAX_CLEANUP_JUNCTIONS', 1), ('MAX_STATE_BYTES', len(before))):
+                with self.subTest(limit=limit), mock.patch.object(wt, limit, value), self.assertRaises(wt.BridgeError):
+                    wt.cleanup(*args)
+            platform.inspect_directory_junction.return_value = False
+            with self.assertRaisesRegex(wt.BridgeError, 'unsupported'):
+                wt.cleanup(*args)
+            platform.inspect_directory_junction.return_value = True
+            open_subdir = pc.PinnedDir.open_subdir
+
+            def deny_cache(pin, name):
+                if name == 'cache':
+                    raise PermissionError
+                return open_subdir(pin, name)
+
+            with mock.patch.object(pc.PinnedDir, 'open_subdir', deny_cache), \
+                    self.assertRaisesRegex(wt.BridgeError, 'inaccessible'):
+                wt.cleanup(*args)
+            (path / 'cache' / '.git').mkdir()
+            with self.assertRaisesRegex(wt.BridgeError, 'nested'):
+                wt.cleanup(*args)
+            (path / 'cache' / '.git').rmdir()
+            write.assert_not_called()
+            delete.assert_not_called()
+            unbind.assert_not_called()
+        self.assertEqual(mp.read_bytes(), before)
+        self.assertEqual(wt.git(self.repo, 'rev-parse', snap['snapshot_ref']), snap['snapshot_sha'])
+        # Unbind failure during phase 2 leaves manifest in removing state and retains worktree and snapshot ref.
+        with self.windows_git() as platform, mock.patch.object(pc.PinnedDir, 'unbind_directory_junction',
+                                                               side_effect=PermissionError):
+            platform.is_reparse_point.side_effect = lambda p: Path(p).name == 'deps'
+            platform.inspect_directory_junction.return_value = True
+            with self.assertRaisesRegex(wt.BridgeError, 'unbind'):
+                wt.cleanup(*args)
+        self.assertEqual(wt._read_manifest_file(mp)['state'], 'removing')
+        self.assertTrue(path.exists())
+        self.assertEqual(wt.git(self.repo, 'rev-parse', snap['snapshot_ref']), snap['snapshot_sha'])
+
 
 if __name__ == '__main__':
     unittest.main()

@@ -145,6 +145,31 @@ class WorkspaceStatusTests(_Fixture):
         lit_owned = server.execute('workspace_status', dict(repo_path=str(repo), lock_owner_token='tok-lit'))
         self.assertEqual((lit_owned['state'], lit_owned['landing_lock_owned']), ('idle', True))
 
+    def test_corrupt_receipts_override_busy_including_symlink_fifo_and_oversize(self):
+        repo, _ = self.repo()
+        self.receipt(repo_path=str(repo), worktree_path=str(repo))
+        other = 'b' * 32
+        path = jobs.job_path(other)
+        valid = json.dumps(dict(job_id=other, status='failed', engine='codex', mode='ask',
+                                cwd=str(repo), recent_events=[])).encode()
+        path.write_bytes(valid)
+        self.assertEqual(self.status(repo)['state'], 'busy')
+        for raw in (b'{', b'[]', b'\xff', b'{}', valid + b' ' * (1024 * 1024),
+                    json.dumps(dict(job_id=self.jid, status='done')).encode(),
+                    json.dumps(dict(job_id=other, status='running')).encode(),
+                    json.dumps(dict(job_id=other, status=[])).encode()):
+            path.write_bytes(raw)
+            self.assertEqual(self.status(repo)['state'], 'unknown')
+        path.rename(self.root / 'old')
+        if not pc.IS_WINDOWS:
+            os.mkfifo(path)
+            self.assertEqual(self.status(repo)['state'], 'unknown')
+            path.rename(self.root / 'pipe')
+        (self.root / 'old').write_bytes(valid)
+        test_bridge.file_link(path, self.root / 'old')
+        self.assertEqual(self.status(repo)['state'], 'unknown')
+        self.assertTrue(path.is_symlink())
+
 
 class StageVerifyTests(_Fixture):
 
@@ -321,6 +346,14 @@ class StageVerifyTests(_Fixture):
                         jobs.update(jid, mode=mode, status=status)
                         with self.assertRaisesRegex(runner.BridgeError, 'host job ' + jid):
                             worktree.cleanup(str(repo), b['worktree_path'], b['branch_name'])
+                        if mode == 'verify':
+                            with self.assertRaisesRegex(runner.BridgeError, 'active verify job ' + jid):
+                                jobs.start('codex', dict(repo_path=str(repo), prompt='fresh-during-verify',
+                                                         base_ref=land['base_sha']), '')
+                            b_dig = worktree.candidate_digest(b['worktree_path'], 'base', b['base_sha'])['candidate_digest']
+                            with self.assertRaisesRegex(runner.BridgeError, 'active verify job ' + jid):
+                                jobs.start('codex', dict(repo_path=str(repo), prompt='resume-during-verify',
+                                                         resume_worktree=b['worktree_path'], expected_digest=b_dig), '')
             jobs.update(jid, mode='land', status='running')
             jobs.land_worker(jid, payloads[jid], threading.Event())
             engine.assert_called_once()
@@ -408,6 +441,38 @@ class StageVerifyTests(_Fixture):
         row = self.run_verify(lambda repo, git: (repo / 'tracked.txt').write_text('changed'))
         self.assert_violation(row)
         self.assertFalse(row['head_mutated'])
+
+    def test_graceful_pause_refuses_symlink_and_cancel_checks_engine_ownership(self):
+        self.receipt()
+        target = self.root / 'do-not-touch'
+        target.write_text('unchanged')
+        test_bridge.file_link(jobs.pause_path(self.jid), target)
+        with self.assertRaises((OSError, runner.BridgeError)):
+            jobs.cancel(self.jid, 'codex', graceful=True, drain_sec=0)
+        self.assertEqual(target.read_text(), 'unchanged')
+        self.assertNotIn('pause_requested', jobs.load(self.jid))
+        jobs.pause_path(self.jid).unlink()
+        with self.assertRaises(runner.BridgeError):
+            jobs.cancel(self.jid, 'claude', graceful=True)
+        before = jobs.job_path(self.jid).read_bytes()
+        for action in ('status', 'cancel'):
+            for engine in set(runner.ENGINES) - {'codex'}:
+                with self.subTest(engine=engine, action=action), self.assertRaisesRegex(runner.BridgeError, 'ownership'):
+                    server.execute(engine + '_' + action, dict(job_id=self.jid))
+                self.assertEqual(jobs.job_path(self.jid).read_bytes(), before)
+        self.receipt(worker_pid=True)
+        with self.assertRaisesRegex(runner.BridgeError, 'manual reconciliation'):
+            jobs.cancel(self.jid, 'codex', graceful=True)
+        self.assertFalse(jobs.pause_path(self.jid).exists())
+
+    def test_snapshot_rejects_unmerged_index(self):
+        repo, git = self.repo()
+        sha = git('rev-parse', 'HEAD:tracked.txt')
+        subprocess.run(['git', '-C', str(repo), 'update-index', '--index-info'],
+                       input=('0 ' + '0' * 40 + '\ttracked.txt\n100644 ' + sha + ' 1\ttracked.txt\n').encode(),
+                       check=True, env=worktree.safe_git_env())
+        with self.assertRaises(runner.BridgeError):
+            jobs.tracked_tree_snapshot(repo)
 
 
 if __name__ == '__main__':

@@ -56,6 +56,47 @@ class NativeFiles(unittest.TestCase):
         self.assertFalse(os.path.lexists(junction))
         self.assertEqual((target / 'outside').read_bytes(), b'intact')
 
+    @unittest.skipIf(pc.IS_WINDOWS, 'POSIX mode bits')
+    def test_insecure_version_parent_blocks_even_read_only_startup(self):
+        base = self.root / 'shared'
+        base.mkdir()
+        base.chmod(0o775)
+        env = dict(os.environ, AI_BRIDGE_STATE_DIR=str(base))
+        for existing in (False, True):
+            if existing:
+                (base / 'v1.11').mkdir(mode=0o700)
+            with self.subTest(existing=existing):
+                probe = subprocess.run([sys.executable, '-B', '-c', 'import runner'],
+                                       cwd=Path(__file__).parent, env=env, capture_output=True, timeout=10)
+                self.assertNotEqual(probe.returncode, 0)
+                self.assertIn(b'unsafe owner or permissions', probe.stderr)
+                self.assertEqual(stat.S_IMODE(base.stat().st_mode), 0o775)
+                self.assertEqual((base / 'v1.11').exists(), existing)
+
+    @unittest.skipUnless(pc.IS_WINDOWS, 'NTFS junction')
+    def test_native_readonly_junction(self):
+        target = self.root / 'target'
+        target.mkdir()
+        (target / 'outside').write_bytes(b'intact')
+        subprocess.run([os.environ['COMSPEC'], '/d', '/c', 'mklink', '/J', 'junction', 'target'],
+                       cwd=self.root, check=True, capture_output=True, timeout=10)
+        link = self.root / 'junction'
+
+        def fixture_attributes(attrs):
+            buf = ct.create_string_buffer(struct.pack('<4qI4x', 0, 0, 0, 0, attrs))
+            with pc._owned(pc._create_file(link, 0x100, flags=pc._NOFOLLOW | pc._BACKUP)) as h:
+                pc._check(pc._kernel.SetFileInformationByHandle(h, 0, buf, 40))
+
+        fixture_attributes(1)
+        try:
+            with pc.open_pinned_dir(self.root) as pin:
+                with self.assertRaises(OSError):
+                    pin.unbind_directory_junction('junction')
+                self.assertTrue(pin.lstat('junction').st_file_attributes & 1)
+            self.assertEqual((target / 'outside').read_bytes(), b'intact')
+        finally:
+            fixture_attributes(0x80)
+
 
 class WindowsLogic(unittest.TestCase):
     HANDLE = 0x123456789 if ct.sizeof(ct.c_void_p) == 8 else 0x1234567
@@ -197,6 +238,82 @@ class WindowsLogic(unittest.TestCase):
                 self.assertEqual(query.call_args_list, [mock.call(self.HANDLE)] * 2)
                 wait.assert_called_once_with(mock.ANY, 2)
                 self.kernel.GenerateConsoleCtrlEvent.assert_not_called()
+
+    def test_state_base_acl_grants_and_owner_rights(self):
+        self.security.EqualSid.return_value = False
+        self.security.IsWellKnownSid.return_value = False
+        acl = (ct.c_uint16 * 4)(2, 8, 1, 0)
+        ace = (ct.c_uint32 * 5)(20 << 16, 0, 0, 0, 0)
+
+        def get_ace(ptr, index, out):
+            self.assertEqual(index, 0)
+            out._obj.value = ct.addressof(ace)
+            return True
+
+        self.security.GetAce.side_effect = get_ace
+
+        def check():
+            pc._check_state_acl(ct.addressof(acl), 123)
+
+        with self.assertRaises(PermissionError):
+            pc._check_state_acl(None, 123)
+        for mask in (2, 4, 0x40, 0x10000, 0x40000, 0x80000, 0x10000000, 0x40000000):
+            ace[1] = mask
+            with self.subTest(denied_mask=hex(mask)), self.assertRaises(PermissionError):
+                check()
+        ace[1] = 0x1200a9  # read + execute
+        check()
+        ace[1] = 0x1f01ff
+        ace[0] |= 0x800  # inherit-only
+        check()
+        ace[0] &= ~0x800
+        self.security.EqualSid.return_value = True
+        check()
+        self.security.EqualSid.return_value = False
+        # LocalSystem (22), BUILTIN/Administrators (26), and Windows 11 OWNER RIGHTS S-1-3-4 (71).
+        for trusted in (22, 26, 71):
+            with self.subTest(trusted_well_known_sid=trusted):
+                self.security.IsWellKnownSid.side_effect = lambda sid, kind, t=trusted: kind == t
+                check()
+        # Non-trusted well-known SIDs (e.g. Everyone=1, Authenticated Users=11) with broad write must fail.
+        for untrusted in (1, 11):
+            with self.subTest(untrusted_well_known_sid=untrusted):
+                self.security.IsWellKnownSid.side_effect = lambda sid, kind, u=untrusted: kind == u
+                with self.assertRaises(PermissionError):
+                    check()
+
+    def test_inspect_local_junction_and_malformed_reparse_data(self):
+        for target in (r'\??\C:\missing', r'\??\d:\deps\缓存', '\\??\\Z:\\'):
+            with self.subTest(valid_target=target):
+                self.assertTrue(self._inspect(target))
+        for target in ('\\??\\Volume{1234}\\', r'\??\UNC\server\share', r'\\server\share',
+                       r'\\?\C:\deps', r'\Device\HarddiskVolume1', r'\??\C:deps', r'\??\1:\deps',
+                       r'C:\deps', r'..\deps', r'\??\C:\a' + '\0b'):
+            with self.subTest(rejected_target=target):
+                self.assertFalse(self._inspect(target))
+        raw = r'\??\C:\deps'.encode('utf-16-le')
+        size = 8 + len(raw)
+        for values in ((0xA000000C, size, 0, len(raw)), (0xA0000003, size + 2, 0, len(raw)),
+                       (0xA0000003, size - 2, 0, len(raw)), (0xA0000003, size, 0, 0),
+                       (0xA0000003, size, 1, 2), (0xA0000003, size, 0, 3),
+                       (0xA0000003, size, 65534, 2), (0xA0000003, size, 0, 65534)):
+            tag, length, start, count = values
+            data = struct.pack('<I6H', tag, length, 0, start, count, 0, 0) + raw
+            with self.subTest(malformed=values):
+                self.assertFalse(self._inspect(payload=data))
+        for count in (0, 15, 16385):
+            self.assertFalse(self._inspect(returned=count))
+        bad_utf16 = struct.pack('<I6H', 0xA0000003, size, 0, 0, len(raw), 0, 0) + raw[:-2] + b'\0\xd8'
+        self.assertFalse(self._inspect(payload=bad_utf16))
+
+    def test_lock_handle_reparse(self):
+        self.kernel.CreateFileW.return_value = self.HANDLE
+        self.kernel.GetFileType.return_value = 1
+        self.kernel.GetFileInformationByHandle.side_effect = self._file_info(0x400)
+        with self.assertRaises(PermissionError):
+            pc.open_lock_file(r'C:\lock', readonly=True, create=False)
+        self.kernel.CloseHandle.assert_called_once_with(self.HANDLE)
+        self.assertEqual(self.kernel.CreateFileW.call_args.args[2:6], (7, None, 3, 0x200000))
 
 
 if __name__ == '__main__':
