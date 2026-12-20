@@ -4221,6 +4221,23 @@ def _release_settled_manifest(data, wt):
     worktree.end_run(wt)
 
 
+def _proven_removed_worktree(cur, wt):
+    """Prove under lease that an already-removed manifest matches cur and Git/FS show absence."""
+    mp = worktree.manifest_path(wt, create=False)
+    manifest = worktree._read_manifest_file(mp) if mp else None
+    repo = cur.get('repo_path')
+    if (not isinstance(manifest, dict) or manifest.get('state') not in ('removed', 'cleaned')
+            or not isinstance(repo, str) or not repo
+            or not worktree._matches_path(manifest.get('worktree_path'), wt)
+            or not worktree._matches_path(manifest.get('repo_path'), repo)
+            or manifest.get('branch_name') != cur.get('branch_name')
+            or (cur.get('base_sha') and manifest.get('base_sha') != cur['base_sha'])):
+        return False
+    if not worktree._worktree_missing(Path(wt)):
+        return False
+    return pc.normalize_path_key(Path(wt).resolve()) not in worktree.registered_worktrees(repo)
+
+
 def _finish_reconcile_rollback(job_id, data):
     """Drain deferred manifest release and unused snapshot rollback in lease-before-job order."""
     if not _pending_recovery(data):
@@ -4229,15 +4246,21 @@ def _finish_reconcile_rollback(job_id, data):
     if not isinstance(wt, str) or not wt:
         return data
     try:
+        mp0 = worktree.manifest_path(wt, create=False)
+        rec0 = worktree._read_manifest_file(mp0) if mp0 else None
+        already_removed = (isinstance(rec0, dict) and rec0.get('state') in ('removed', 'cleaned')
+                           and worktree._worktree_missing(Path(wt)))
         with contextlib.ExitStack() as leases:
             if not worktree.thread_holds_exclusive_ancestor_lease(wt):
-                leases.enter_context(worktree.hold_ancestor_leases(wt))
+                leases.enter_context(worktree.hold_ancestor_leases(wt, missing_target=already_removed))
             with locked(job_id):
                 cur = load(job_id)
             if (not _pending_recovery(cur) or cur.get('worktree_path') != wt
                     or cur['status'] not in ('failed', 'cancelled') or cur.get('launch_pending')
                     or cur.get('mode') in (*READ_MODES, 'land', 'verify') or cur.get('full_access')
                     or _readonly_active_job_for_worktree(wt)):
+                return cur
+            if already_removed and not _proven_removed_worktree(cur, wt):
                 return cur
             _release_settled_manifest(cur, wt)
             with locked(job_id):
@@ -4260,6 +4283,10 @@ def _finish_reconcile_rollback(job_id, data):
                 clear_flag = False
                 if not isinstance(manifest, dict):
                     clear_flag = True
+                elif manifest.get('state') in ('removed', 'cleaned'):
+                    if (_proven_removed_worktree(cur, wt)
+                            and not worktree.git(cur['repo_path'], 'for-each-ref', '--format=%(refname)', ref)):
+                        clear_flag = True
                 else:
                     refs = manifest.get('snapshot_refs', [])
                     if not isinstance(refs, list) or ref not in refs:

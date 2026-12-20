@@ -374,6 +374,21 @@ class StageVerifyTests(_Fixture):
                 jid = landing.result()['job_id']
                 self.assertTrue(land_entered.is_set())
 
+            # Interrupted keep_worktree=False auto-cleanup: manifest is already removed before terminal write.
+            rem_id = 'd' * 32
+            self.receipt(job_id=rem_id, mode='task', status='failed', full_access=False,
+                         manifest_release_pending=True, repo_path=str(repo),
+                         worktree_path=b['worktree_path'], branch_name=b['branch_name'], base_sha=b['base_sha'])
+            # Uncertain removal (directory still present) must fail closed and keep pending recovery.
+            Path(b['worktree_path']).mkdir()
+            self.assertTrue(jobs.reconcile(rem_id).get('manifest_release_pending'))
+            Path(b['worktree_path']).rmdir()
+            # Once directory and registration are proven absent, reconcile drains pending recovery cleanly.
+            self.assertFalse(jobs.reconcile(rem_id).get('manifest_release_pending'))
+            self.assertIsNone(jobs.active_job_for_worktree(str(repo), exclude_job_id=jid,
+                                                           reject_pending_recovery=True,
+                                                           ignore_running_owned_subworktrees=True))
+
             # Change HEAD only after the supervisor has scanned for overlap.
             scan = jobs.active_job_for_worktree
 

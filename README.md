@@ -91,7 +91,7 @@ Invoke `/go-work` in your AI coding session. On the first run, it asks **at most
 
 - **Prerequisites**: macOS, Linux (POSIX), or native Windows (no WSL2); Python >= 3.9 (zero third-party packages); authenticated CLI(s) for the engine(s) you enable; Git >= 2.30 recommended; Git >= 2.20 supported for core worktrees. On Windows, use Git for Windows and the `py -3` launcher.
 
-**From v1.11.0, v1.11.1, or v1.12.0**, keep the same state base. A fresh base is only needed when crossing a state format boundary.
+**From v1.11.0, v1.11.1, v1.12.0, or v1.13.0**, keep the same state base. A fresh base is only needed when crossing a state format boundary.
 
 **Before upgrading**, stop dispatch and drain all jobs and child processes with the old version. Reconcile results and resolve pending candidates. If you cannot confirm that all work has settled, pause the upgrade. Then stop the old server, clients and helpers. Preserve the old installation, worktrees, snapshots, receipts and private state. Never share state across versions with different state formats.
 
