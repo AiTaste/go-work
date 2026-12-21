@@ -843,6 +843,13 @@ def max_answer_bytes():
     return _operator_count('AI_BRIDGE_MAX_ANSWER_BYTES', 256 * 1024, 64 * 1024 * 1024) or MAX_OUTPUT
 
 
+def validate_limits():
+    """Reject invalid worker settings before allocating job or worktree state."""
+    resource_controls()
+    max_diag_bytes()
+    max_answer_bytes()
+
+
 def resource_controls(active_jobs=None):
     """Return the engine nice adjustment and build parallelism, or None for unset controls."""
     profile = os.environ.get('AI_BRIDGE_RESOURCE_PROFILE', 'off')

@@ -4,7 +4,7 @@
 
 [English](README.md) · 简体中文
 
-[![Release](https://img.shields.io/badge/release-v1.15.0-blue)](CHANGELOG.md)
+[![Release](https://img.shields.io/badge/release-v1.16.0-blue)](CHANGELOG.md)
 [![License: MIT](https://img.shields.io/badge/license-MIT-green)](LICENSE)
 [![Platforms](https://img.shields.io/badge/platforms-macOS%20%7C%20Linux%20%7C%20Windows-lightgrey)](mcp/ai-bridge-mcp/README.md)
 [![Python](https://img.shields.io/badge/MCP%20bridge-Python%203.9%2B%20%7C%20zero--deps-informational)](mcp/ai-bridge-mcp/README.md)
@@ -93,19 +93,19 @@ flowchart LR
 
 **升级前**，停止派发，等待所有任务及子进程结束，用旧版核对结果并处理待合并的候选改动。状态不明时暂停升级。确认完成后，停止旧服务、客户端和辅助工具，保留旧安装、工作树、快照、回执和私有状态。状态格式不同的版本不得共享状态。
 
-从 v1.11.0–v1.14.0 升级到 v1.15.0 时沿用 `v1.11` 状态目录。仅跨状态格式升级时才需使用新目录。
+从 v1.11.0–v1.15.0 升级到 v1.16.0 时沿用 `v1.11` 状态目录。仅跨状态格式升级时才需使用新目录。
 
-**校验发布提交**　下方命令已锁定 `v1.15.0` 发布提交 `9af3fe8e670129d99775b9d623c50fe017ab0860`。仅标签内未锁定版本需要从独立可信来源设置 `GO_WORK_SHA`（PowerShell 用 `$env:GO_WORK_SHA`）。按平台选择全新安装或下方的升级脚本，只运行其中一个。全新安装还会注册 `ai-codex` 并安装 `ai-bridge-watch` 和 `ai-bridge-wait`。
+**校验发布提交**　先从独立可信来源核验 `v1.16.0` 发布提交的完整 SHA，并设置 `GO_WORK_SHA`（PowerShell 用 `$env:GO_WORK_SHA`）。按平台选择全新安装或下方的升级脚本，只运行其中一个。全新安装还会注册 `ai-codex` 并安装 `ai-bridge-watch` 和 `ai-bridge-wait`。
 
 **全新安装 · macOS / Linux（Bash / zsh）** —— 将 `~/.local/bin` 加入 `PATH`，安装后重启一次 AI 会话：
 
 ```bash
 ( set -euo pipefail
-  EXPECTED_SHA="9af3fe8e670129d99775b9d623c50fe017ab0860"
+  EXPECTED_SHA="${GO_WORK_SHA:?Set GO_WORK_SHA to the verified v1.16.0 release commit SHA}"
   test "${#EXPECTED_SHA}" -eq 40
   test -z "${EXPECTED_SHA//[0123456789abcdef]/}"
-  git clone --no-checkout --branch v1.15.0 --depth 1 https://github.com/AiTaste/go-work.git "$HOME/.local/share/go-work"
-  test "$(git -C "$HOME/.local/share/go-work" rev-parse 'v1.15.0^{commit}')" = "$EXPECTED_SHA"
+  git clone --no-checkout --branch v1.16.0 --depth 1 https://github.com/AiTaste/go-work.git "$HOME/.local/share/go-work"
+  test "$(git -C "$HOME/.local/share/go-work" rev-parse 'v1.16.0^{commit}')" = "$EXPECTED_SHA"
   git -C "$HOME/.local/share/go-work" checkout --detach "$EXPECTED_SHA"
   agy mcp add ai-codex -- python3 "$HOME/.local/share/go-work/mcp/ai-bridge-mcp/server.py" --mode codex
   mkdir -p "$HOME/.local/bin"
@@ -123,13 +123,13 @@ flowchart LR
 ```powershell
 & {
     $ErrorActionPreference = 'Stop'
-    $expectedSha = '9af3fe8e670129d99775b9d623c50fe017ab0860'
-    if ($expectedSha -cnotmatch '\A[0-9a-f]{40}\z') { throw 'Invalid pinned v1.15.0 release commit SHA' }
+    $expectedSha = [string]$env:GO_WORK_SHA
+    if ($expectedSha -cnotmatch '\A[0-9a-f]{40}\z') { throw 'Set GO_WORK_SHA to the verified v1.16.0 release commit SHA' }
     if (-not $env:LOCALAPPDATA) { throw 'LOCALAPPDATA is required' }
     $repo = "$env:LOCALAPPDATA\go-work"
-    git clone -c core.autocrlf=false --no-checkout --branch v1.15.0 --depth 1 https://github.com/AiTaste/go-work.git "$env:LOCALAPPDATA\go-work"
+    git clone -c core.autocrlf=false --no-checkout --branch v1.16.0 --depth 1 https://github.com/AiTaste/go-work.git "$env:LOCALAPPDATA\go-work"
     if ($LASTEXITCODE -ne 0) { throw 'Clone failed' }
-    $actualSha = git -C $repo rev-parse 'v1.15.0^{commit}'
+    $actualSha = git -C $repo rev-parse 'v1.16.0^{commit}'
     if ($LASTEXITCODE -ne 0 -or $actualSha -cne $expectedSha) { throw 'Release SHA mismatch' }
     git -C $repo -c core.autocrlf=false checkout --detach $expectedSha
     if ($LASTEXITCODE -ne 0) { throw 'Checkout failed' }
@@ -158,13 +158,13 @@ flowchart LR
 
 ```bash
 ( set -euo pipefail
-  EXPECTED_SHA="9af3fe8e670129d99775b9d623c50fe017ab0860"
+  EXPECTED_SHA="${GO_WORK_SHA:?Set GO_WORK_SHA to the verified v1.16.0 release commit SHA}"
   test "${#EXPECTED_SHA}" -eq 40
   test -z "${EXPECTED_SHA//[0123456789abcdef]/}"
   dirty="$(git -C "$HOME/.local/share/go-work" status --short)"
   test -z "$dirty"
-  git -C "$HOME/.local/share/go-work" fetch --tags --depth 1 origin tag v1.15.0
-  test "$(git -C "$HOME/.local/share/go-work" rev-parse 'v1.15.0^{commit}')" = "$EXPECTED_SHA"
+  git -C "$HOME/.local/share/go-work" fetch --tags --depth 1 origin tag v1.16.0
+  test "$(git -C "$HOME/.local/share/go-work" rev-parse 'v1.16.0^{commit}')" = "$EXPECTED_SHA"
   git -C "$HOME/.local/share/go-work" checkout --detach "$EXPECTED_SHA"
   mkdir -p "$HOME/.local/bin"
   chmod +x "$HOME/.local/share/go-work/mcp/ai-bridge-mcp/watch.py" "$HOME/.local/share/go-work/mcp/ai-bridge-mcp/wait.py"
@@ -178,16 +178,16 @@ flowchart LR
 ```powershell
 & {
     $ErrorActionPreference = 'Stop'
-    $expectedSha = '9af3fe8e670129d99775b9d623c50fe017ab0860'
-    if ($expectedSha -cnotmatch '\A[0-9a-f]{40}\z') { throw 'Invalid pinned v1.15.0 release commit SHA' }
+    $expectedSha = [string]$env:GO_WORK_SHA
+    if ($expectedSha -cnotmatch '\A[0-9a-f]{40}\z') { throw 'Set GO_WORK_SHA to the verified v1.16.0 release commit SHA' }
     if (-not $env:LOCALAPPDATA) { throw 'LOCALAPPDATA is required' }
     $repo = "$env:LOCALAPPDATA\go-work"
     if (-not (Test-Path -LiteralPath "$repo\.git" -PathType Container)) { throw 'Missing go-work checkout' }
     $dirty = git -C $repo status --short
     if ($LASTEXITCODE -ne 0 -or $dirty) { throw 'A clean checkout is required' }
-    git -C $repo fetch --tags --depth 1 origin tag v1.15.0
+    git -C $repo fetch --tags --depth 1 origin tag v1.16.0
     if ($LASTEXITCODE -ne 0) { throw 'Fetch failed' }
-    $actualSha = git -C $repo rev-parse 'v1.15.0^{commit}'
+    $actualSha = git -C $repo rev-parse 'v1.16.0^{commit}'
     if ($LASTEXITCODE -ne 0 -or $actualSha -cne $expectedSha) { throw 'Release SHA mismatch' }
     git -C $repo -c core.autocrlf=false checkout --detach $expectedSha
     if ($LASTEXITCODE -ne 0) { throw 'Checkout failed' }
@@ -253,12 +253,13 @@ flowchart LR
 
 ---
 
-## `v1.15.0` 核心更新
+## `v1.16.0` 核心更新
 
-- **原生检查与 CI**　核对主检出分支、HEAD、候选工作树和 Git 驱动，隔离等待命令的零写入测试。CI 按工作流定义回溯连续文档提交，确认已有完整测试通过。
-- **资源控制**　流式处理诊断输出和 SHA-256 输入，分别限制诊断与回答大小，按活跃任务数分配构建并行度。工作树规模、超时和配额可配置。
-- **宿主与并发**　结构化回执独立于 8,000 字符摘要。单次审批先预留，启动时消费。控制与派发 RPC 分开限流，按仓库隔离任务记录，支持 `doctor.py --repo`。
-- **工作流**　按需检查落地环境，按影响范围复用证据。返工默认提示，落地轮数默认仅统计。新增运行时契约与文档链接检查。
+- **宿主回执与评审**　回执支持有限的 YAML 和 Markdown 写法。评审期间任一摘要发生变化，评审即失效。可选的 `invalidated_review` 仅供诊断，不能作为 GO 证据。
+- **本地验证与落地**　统一临时测试环境、临时回环端点和明确指定的本地应用、IPC、PTY/UI 测试规则。创建或恢复工作树前先校验输出限制，取消任务时返回恢复后的状态。
+- **预算与调度**　按复杂度估算调用次数，`soft_target` 和验证修复预留额度均计入同一个硬上限 `call_cap`。逐条说明 `depends_on` 依赖，任务结束后及时安排就绪批次落地。满足隔离条件时，可从已验证的不可变引用打包，与无关任务并行。
+- **评审与验证**　初审和增量评审可选用不同的旗舰模型。资源允许时，第二阶段默认并行运行已隔离的测试分片。评审需确认防御性改动保留正常前台交互。Block 1 分列本地测试、契约校验和真实外部协议验证结果。自动模式下的远端只读探测须在本轮获得明确授权。
+- **交接与热修复**　归档历史证据，活跃交接内容控制在约 20 KB。紧急隔离热修复一次通过只需三次调用，依次由 Worker、独立评审和宿主完成。
 
 - **模型选择**　主控和独立评审应使用旗舰推理模型，推理强度设为 `high` 或 `xhigh`。[配置指南](skills/go-work/references/setup.md#strong-model-requirement--weak-model-warning)说明了使用弱模型或低推理强度时的警告和处理方式。
 
@@ -272,9 +273,15 @@ flowchart LR
 <details>
 <summary>Mode A 接口核对清单</summary>
 
-四工具接口下限为 `serverInfo.version >= 1.11.0`；依赖 `v1.15.0` 运行时语义（审批预留状态机、独立结构化宿主回执、分离 RPC 并发池与按仓隔离）须明确校验 `serverInfo.version >= 1.15.0`（若版本更旧或宿主隐藏版本号，则按旧版启动前消费审批与严格 16 字段文本回执处理）。无论能否读取版本号，都要通过 `tools/list` 核对四个常规工具和三个共享工具 `workspace_status`、`candidate_inspect`、`worktree_cleanup`。新客户端配旧服务或旧客户端配新服务都必须在派发前停止。禁止使用别名、删减字段或静默回退。
+若能读取版本号，四工具接口下限为 `serverInfo.version >= 1.11.0`。宿主隐藏版本号时，只能核对实时接口。以下能力均须明确核实版本。
 
-- `<engine>_read` 必填 `kind` 和 `cwd`。服务按字段是否出现校验。`ask` 只接受非空 `prompt` 和通用选项。`review` 禁用 `prompt`，可传 `instructions`、`expected_digest`，并从 `uncommitted`、`base`、`commit`、`since_snapshot` 中至多选一项。
+- `serverInfo.version >= 1.14.0` 支持在嵌套工作树仍有任务运行时并发落地。须先通过 A-01 检查，确认各工作区和可变产物相互隔离，否则串行落地。滚动并发建议将 `AI_BRIDGE_WORKTREE_ROOT` 设为已验证的仓库外目录。
+- `serverInfo.version >= 1.15.0` 支持审批预留、结构化回执、独立的 RPC 并发池及按仓库隔离。无法确认时，按启动前已消费审批处理，并要求严格的 16 字段无围栏回执。
+- `serverInfo.version >= 1.16.0` 支持有限的 YAML/Markdown 宿主回执语法、仅供诊断的 `invalidated_review`，并统一本地验证和落地的宿主规则。
+
+无论能否读取版本号，都要通过 `tools/list` 核对四个常规工具和三个共享工具 `workspace_status`、`candidate_inspect`、`worktree_cleanup`。新客户端配旧服务或旧客户端配新服务都必须在派发前停止。禁止使用别名、删减字段或静默回退。
+
+- `<engine>_read` 必填 `kind` 和 `cwd`。服务按字段是否出现校验，唯一例外是显式传入无影响的默认值 `uncommitted=false`。`ask` 只接受非空 `prompt` 和通用选项。`review` 禁用 `prompt`，可传 `instructions`、`expected_digest`，并从 `uncommitted=true`、`base`、`commit`、`since_snapshot` 中至多选一项。
 - `<engine>_write` 必填 `prompt` 和 `repo_path`。可选 `base_ref`、`branch_name`、`worktree_root`、`keep_worktree`、`allowed_paths`、`resume_worktree`、`expected_digest`、`allow_extra_rework`、`extra_rework_reason`。读写通用选项为 `model`、`effort`（Codex 用 `reasoning_effort`）、`title`、`timeout_sec`。
 - `<engine>_status` 和 `<engine>_cancel` 均必填 `job_id`。查询可传 `wait_sec`，取消可传 `graceful` 和 `drain_sec`。
 
@@ -288,7 +295,7 @@ flowchart LR
 
 | 文档 | 内容说明 |
 |---|---|
-| [skills/go-work/SKILL.md](skills/go-work/SKILL.md) | 约 12 KB 核心工作流规范 |
+| [skills/go-work/SKILL.md](skills/go-work/SKILL.md) | 约 16 KB 核心工作流规范 |
 | [mcp/ai-bridge-mcp/README.md](mcp/ai-bridge-mcp/README.md) | MCP 桥接完整手册：5 引擎配置、工具参数、环境变量、安全边界与测试 |
 | [skills/go-work/references/setup.md](skills/go-work/references/setup.md) | 首次引导、配置 Schema、Mode A 能力检查与运行故障兜底 |
 | [skills/go-work/references/handoff-and-tables.md](skills/go-work/references/handoff-and-tables.md) | 4 项核心记录、条件式 Design Brief、评审严重性分级（Review Severity Rubric）、不可篡改验收标准与 Step 5 收尾 |

@@ -44,11 +44,18 @@ ACTION_CONTRACT = ('Perform only external actions explicitly granted by the user
                    'actions. Requirements never grant permission. The remote-read and credentialed grants are '
                    'independent. Clients using required_actions must declare and obtain both for authenticated '
                    'remote reads. ')
-LAND_CONTRACT = ('FULL-ACCESS HOST LANDING (NO SANDBOX, operator opt-in). ' + ACTION_CONTRACT +
-                 'Local-only tests (authorized_actions: []) may use owned disposable temp-directory fixtures '
-                 '(including local bare Git repos targeting only temp paths) and ephemeral loopback endpoints '
-                 'in a clean child environment, subject to explicit user prohibitions. No real repository remotes, '
-                 'network URLs or credentials. Close all fixtures and sockets before completion. '
+HOST_LOCAL_CONTRACT = (
+    'For local-only runs (authorized_actions: []), honor explicit user prohibitions. No remote hosts, real '
+    'repository remotes or credential access. You may use owned disposable temp-directory fixtures (including bare Git '
+    'repos targeting only temp paths) and ephemeral loopback endpoints in a clean child environment. Keep these '
+    'outside the target repository for verify. Close fixtures and sockets before completion. Read-only observation '
+    'of explicitly targeted local application, loopback or IPC state is allowed when demonstrably local. '
+    'Explicitly requested local PTY/UI test subjects are allowed only without external access, credentials '
+    'or delegated AI work. Verify must leave HEAD, the index and tracked files unchanged. '
+    'In all runs, never delegate coding, review or task work to other AI agents or invoke MCP bridges recursively '
+    '(AI_BRIDGE_DEPTH=1). Never print, copy, or exfiltrate secrets or credentials, and never use credentials '
+    'outside explicit credentialed authorization. ')
+LAND_CONTRACT = ('FULL-ACCESS HOST LANDING (NO SANDBOX, operator opt-in). ' + ACTION_CONTRACT + HOST_LOCAL_CONTRACT +
                  'Use native Git to verify the worktree path, branch, base ancestry and HEAD of each candidate '
                  'against the listing before merging. Do not recreate internal bridge digests. The bridge verifies them. '
                  'Before merging or running heavy tests, run a fast Step 0 environment pre-check under lock. '
@@ -65,8 +72,7 @@ LAND_CONTRACT = ('FULL-ACCESS HOST LANDING (NO SANDBOX, operator opt-in). ' + AC
                  'AI_BRIDGE_DEPTH=1. Do not edit candidates except to resolve merge conflicts, and report every '
                  'integration edit. Check explicit grants for pushes, remote reads and deploys, load tests, '
                  'physical-device changes and credentialed operations. '
-                 'Never print, copy, or exfiltrate secrets or credentials. Do not invoke other AI tools, spawn agents, or '
-                 'use MCP bridges. If a pre-merge or landing gate fails before any remote side effect, stop with '
+                 'If a pre-merge or landing gate fails before any remote side effect, stop with '
                  'landing_status: blocked (remote_side_effects: none), restore the target branch and candidate state, '
                  'and report block_cause (candidate | harness | env). On an operational failure after remote side '
                  'effects, run cleanup, roll back when possible, and report landing_status: rolled_back or '
@@ -85,12 +91,7 @@ VERIFY_CONTRACT = ('FULL-ACCESS HOST VERIFY-ONLY (NO SANDBOX, operator opt-in). 
                    'untracked or ignored. HEAD and tracked-tree mutations will be flagged as violations, '
                    'including assume-unchanged and skip-worktree flags. Remote writes (git push, remote deploy, '
                    'quota/grant mutation, or service restart) are strictly forbidden. Only read-only or diagnostic '
-                   'external actions are eligible. ' + ACTION_CONTRACT +
-                   'Read-only or diagnostic tests may use owned disposable temp-directory fixtures only, outside '
-                   'the target repository. Leave the repository, HEAD, index and tracked files unchanged. '
-                   'Honor explicit user prohibitions, isolate fixtures from remotes, network URLs and credentials, '
-                   'and close them before completion. '
-                   'Never print or read credentials. Do not invoke other AI tools, spawn agents, or use MCP bridges. '
+                   'external actions are eligible. ' + ACTION_CONTRACT + HOST_LOCAL_CONTRACT +
                    'Honor AI_BRIDGE_PAUSE_FILE by stopping at a safe boundary; publish structured stages to '
                    'AI_BRIDGE_PROGRESS_FILE. Report run_kind: verify and docs_updated: local/ only; '
                    'keep all documentation updates untracked or ignored, with zero tracked writes. ' + RECEIPT_CONTRACT)
@@ -381,7 +382,7 @@ def execute(name, a, cancel=None):
     runner.depth()
     spec = next((t for t in TOOLS if t['name'] == name), None)
     if spec is None:
-        raise runner.BridgeError('unknown tool for bridge v1.15.0')
+        raise runner.BridgeError('unknown tool for bridge v1.16.0')
     validate(spec, a)
     if name == 'worktree_cleanup':
         return worktree.cleanup(**a)
@@ -577,7 +578,7 @@ class Server:
                                        'offered': params['protocolVersion'], 'negotiated': version}
             self.initialized = True
             self.reply(rid, {'protocolVersion': version, 'capabilities': {'tools': {'listChanged': False}},
-                             'serverInfo': {'name': 'ai-bridge-mcp', 'version': '1.15.0'},
+                             'serverInfo': {'name': 'ai-bridge-mcp', 'version': '1.16.0'},
                              'instructions': 'Local isolated multi-agent bridge. Never invoke recursively. '
                                              'Drain jobs before upgrading. Do not share state across versions.'})
         elif method == 'server/discover':
@@ -600,7 +601,7 @@ class Server:
                 self.error(rid, -32000, 'invalid bridge configuration: ' + str(exc))
                 return
             if name not in available:
-                self.error(rid, -32602, 'tool unavailable in this mode or bridge version (v1.15.0)')
+                self.error(rid, -32602, 'tool unavailable in this mode or bridge version (v1.16.0)')
                 return
             with self.lock:
                 control = name.endswith(('_status', '_cancel')) or name == 'candidate_inspect'

@@ -40,6 +40,34 @@ class Fixture(unittest.TestCase):
 
 
 class ResumeScopeTests(Fixture):
+    def test_invalid_output_limits_precede_creation_and_resume(self):
+        args = dict(repo_path=str(self.root), prompt='write')
+        resume = dict(args, resume_worktree=str(self.root / 'tree'), expected_digest='sha256:' + 'a' * 64)
+        with mock.patch.object(worktree, 'create') as create, mock.patch.object(worktree, 'prepare_resume') as prepare:
+            for key in ('AI_BRIDGE_MAX_DIAG_BYTES', 'AI_BRIDGE_MAX_ANSWER_BYTES'):
+                with self.subTest(key=key), mock.patch.dict(os.environ, {key: 'invalid'}):
+                    for request in (args, resume):
+                        with self.assertRaisesRegex(runner.BridgeError, key):
+                            jobs.start('codex', request, '')
+            create.assert_not_called()
+            prepare.assert_not_called()
+
+    def test_mutation_preserves_engine_failure(self):
+        context = dict(cwd=str(self.root), extra={}, before=dict(candidate_digest='before'),
+                       digest_target='uncommitted', digest_ref=None)
+        for failure in (dict(ok=False, error_kind='engine', error='engine failed'), dict(timed_out=True),
+                        dict(unsettled=True), dict(error_kind='sandbox-mismatch'), dict(review='  ')):
+            result = dict(ok=True, review='private')
+            result.update(failure)
+            with self.subTest(failure=failure), mock.patch.object(jobs, '_run_read_engine', return_value=result), \
+                    mock.patch.object(worktree, 'candidate_digest', return_value=dict(candidate_digest='after')):
+                row = jobs.run_review(context, '')
+                self.assertFalse(row['ok'])
+                self.assertTrue(row['candidate_mutated'])
+                self.assertTrue(set(jobs.INVALIDATED_REVIEW_FIELDS).isdisjoint(row))
+                for key, value in failure.items():
+                    self.assertEqual(row[key], value)
+
     @staticmethod
     def commit_fixture(path, *, orphan=False):
         """Advance only a disposable fixture branch, optionally replacing its history."""

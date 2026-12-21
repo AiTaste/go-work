@@ -13,6 +13,7 @@ from unittest import mock
 import jobs
 import platform_compat as pc
 import runner
+import server
 import worktree
 
 
@@ -93,6 +94,97 @@ class ReadJobs(unittest.TestCase):
                                     status='running', recent_events=[]), {}, 'codex')
             with self.subTest(mode=mode), self.assertRaisesRegex(runner.BridgeError, host):
                 self.ask()
+
+    def test_read_limits_precede_launch(self):
+        with mock.patch.dict(os.environ, AI_BRIDGE_MAX_DIAG_BYTES='0'):
+            with self.assertRaisesRegex(runner.BridgeError, 'AI_BRIDGE_MAX_DIAG_BYTES'):
+                self.ask()
+        self.launch.assert_not_called()
+
+    def test_mutated_review_disclosure_and_pair_validation(self):
+        jid = jobs.start_review('codex', dict(cwd=str(self.cwd)), '')['job_id']
+        def mutate(*args, **kwargs):
+            self.digest.return_value = dict(self.digest.return_value, content_digest='sha256:' + '3' * 64)
+            return dict(ok=True, answer='private-reasoning', answer_full_chars=80000, answer_truncated=True)
+        self.run.side_effect = mutate
+        row = self.finish(jid)
+        self.assertEqual(row['status'], 'failed')
+        self.assertFalse(row['ok'])
+        self.assertTrue(row['candidate_mutated'])
+        self.assertEqual(row['invalidated_review'], 'private-reasoning')
+        self.assertEqual(row['invalidated_review_full_chars'], 80000)
+        self.assertTrue(row['invalidated_review_truncated'])
+        self.assertTrue({'review', 'review_full_chars', 'review_truncated', 'summary'}.isdisjoint(row))
+        transport = mock.Mock()
+        server.Server('codex', transport).call(1, 'codex_status', dict(job_id=jid), threading.Event())
+        reply = transport.send.call_args.args[0]['result']
+        self.assertTrue(reply['isError'])
+        self.assertIn('private-reasoning', reply['content'][0]['text'])
+        self.assertTrue(list((runner.STATE / 'logs').glob('*.json')))
+        path = jobs.job_path(jid).with_suffix('.result.json')
+        for other in runner.STATE.rglob('*.json'):
+            if other != path:
+                self.assertNotIn(b'private-reasoning', other.read_bytes())
+                self.assertNotIn(b'invalidated_review', other.read_bytes())
+        data = jobs.load(jid)
+        receipt = worktree.read_state_json(path)
+        legacy = {k: v for k, v in receipt.items() if k not in jobs.INVALIDATED_REVIEW_FIELDS}
+        self.assertTrue(jobs._receipt_pair_valid(data, legacy))
+        self.assertFalse(jobs._receipt_pair_valid(dict(data, mode='ask'), receipt))
+        for truncated in (False, True):
+            self.assertTrue(jobs._receipt_pair_valid(data, dict(
+                receipt, invalidated_review_full_chars=len(receipt['invalidated_review']),
+                invalidated_review_truncated=truncated)))
+        corrupt_receipts = [dict(receipt, **changes) for changes in (
+            dict(candidate_mutated=1), dict(terminal_status='cancelled'), dict(invalidated_review=' '),
+            dict(invalidated_review_full_chars=True), dict(invalidated_review_truncated=1),
+            dict(invalidated_review_full_chars=0, invalidated_review_truncated=False),
+            dict(invalidated_review_full_chars=80000, invalidated_review_truncated=False))]
+        corrupt_receipts.extend({k: v for k, v in receipt.items() if k != missing}
+                                for missing in ('invalidated_review_full_chars', 'invalidated_review_truncated'))
+        for corrupt in corrupt_receipts:
+            with self.subTest(corrupt=corrupt):
+                jobs.atomic(path, corrupt)
+                bad = jobs.view(data)
+                self.assertTrue(bad['result_unverified'])
+                self.assertTrue(set(jobs.INVALIDATED_REVIEW_FIELDS).isdisjoint(bad))
+
+    def test_invalidated_review_final_arbitration(self):
+        for terminal, changes in (('failed', dict(cancel_requested=True)), ('timed_out', {}),
+                                  ('unsettled', {}), ('failed', dict(candidate_mutated=False)),
+                                  ('failed', dict(error_kind='sandbox-mismatch')), ('done', {})):
+            with self.subTest(terminal=terminal, changes=changes):
+                jid = jobs.start_review('codex', dict(cwd=str(self.cwd)), '')['job_id']
+                result = dict(ok=True, candidate_mutated=True, review='review', invalidated_review='private',
+                              invalidated_review_full_chars=7, invalidated_review_truncated=False)
+                if changes.get('cancel_requested'):
+                    jobs.update(jid, cancel_requested=True)
+                else:
+                    result.update(changes)
+                final = jobs._finish(jid, result, terminal, threading.Event())
+                self.assertEqual(final, 'cancelled' if changes.get('cancel_requested') else terminal)
+                saved = worktree.read_state_json(jobs.job_path(jid).with_suffix('.result.json'))
+                self.assertTrue(set(jobs.INVALIDATED_REVIEW_FIELDS).isdisjoint(saved))
+                self.assertTrue(set(jobs.INVALIDATED_REVIEW_FIELDS).isdisjoint(jobs.view(jobs.load(jid))))
+
+    def test_invalidated_review_byte_budget(self):
+        text = 'head' + '界' * 70000 + 'tail'
+        result = dict(ok=False, candidate_mutated=True, invalidated_review=text)
+        compact = jobs.compact_result(result)
+        self.assertLessEqual(len(compact['invalidated_review']), 65536)
+        with mock.patch.object(jobs, 'MAX_RESULT_BYTES', 4096):
+            clipped = jobs.compact_result(compact)
+            self.assertLessEqual(len(json.dumps(clipped, ensure_ascii=False).encode()), jobs.MAX_RESULT_BYTES)
+        self.assertTrue(clipped['invalidated_review'].startswith('head'))
+        self.assertTrue(clipped['invalidated_review'].endswith('tail'))
+        self.assertEqual(clipped['invalidated_review_full_chars'], len(text))
+        self.assertTrue(clipped['invalidated_review_truncated'])
+        with mock.patch.object(jobs, 'MAX_RESULT_BYTES', 200):
+            minimal = jobs.compact_result(dict(result, terminal_status='failed'))
+            self.assertLessEqual(len(json.dumps(minimal).encode()), jobs.MAX_RESULT_BYTES)
+            self.assertTrue(jobs._result_self_consistent(minimal))
+        ask = jobs.compact_result(dict(result, answer='private'))
+        self.assertTrue(set(jobs.INVALIDATED_REVIEW_FIELDS).isdisjoint(ask))
 
     def test_worker_environment_and_repository_index(self):
         limits = dict(AI_BRIDGE_MAX_DIGEST_BYTES='1048576', AI_BRIDGE_MAX_ANSWER_BYTES='524288',

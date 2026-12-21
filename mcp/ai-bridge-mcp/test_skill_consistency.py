@@ -25,11 +25,11 @@ FENCE_RE = re.compile(
     r'^[ \t]*```([\w-]*)[ \t]*\n(.*?)^[ \t]*```[ \t]*$',
     re.MULTILINE | re.DOTALL,
 )
-BASH_ENV_PIN = '${GO_WORK_SHA:?Set GO_WORK_SHA to the verified v1.15.0 release commit SHA}'
+BASH_ENV_PIN = '${GO_WORK_SHA:?Set GO_WORK_SHA to the verified v1.16.0 release commit SHA}'
 POWERSHELL_ENV_PIN = '[string]$env:GO_WORK_SHA'
 RELEASE_HEADINGS = {
-    'README.md': "What's New in `v1.15.0`",
-    'README.zh-CN.md': '`v1.15.0` 核心更新',
+    'README.md': "What's New in `v1.16.0`",
+    'README.zh-CN.md': '`v1.16.0` 核心更新',
 }
 
 
@@ -257,13 +257,13 @@ print(json.dumps(dict(info=json.loads(sink.getvalue())['result']['serverInfo'],
                                    cwd=tmp, env=env, capture_output=True, timeout=15)
             self.assertEqual(probe.returncode, 0, probe.stderr)
             runtime = json.loads(probe.stdout)
-        self.assertEqual(runtime['info']['version'], '1.15.0')
+        self.assertEqual(runtime['info']['version'], '1.16.0')
         for name, heading in RELEASE_HEADINGS.items():
             self.assertIn('## ' + heading, self.readmes[name].splitlines())
-        self.assertIn('## v1.15.0 — 2026-12-20', self.changelog.splitlines())
-        self.assertIn("## What's New in `v1.15.0`", self.bridge.splitlines())
+        self.assertIn('## v1.16.0 — 2026-12-21', self.changelog.splitlines())
+        self.assertIn("## What's New in `v1.16.0`", self.bridge.splitlines())
         for doc in (self.skill, self.setup):
-            self.assertIn('v1.15.0', doc)
+            self.assertIn('v1.16.0', doc)
         models = runtime['models']
         self.assertEqual(set(models), {'codex', 'agy', 'claude', 'opencode', 'deepseek'})
         self.assertEqual(models['codex'], 'gpt-6.1-sol')
@@ -344,7 +344,7 @@ print(json.dumps(dict(info=json.loads(sink.getvalue())['result']['serverInfo'],
     def test_install_upgrade_subshells_verify_pinned_sha_before_checkout(self):
         repo = '"$HOME/.local/share/go-work"'
         register = 'agy mcp add ai-codex -- python3 "$HOME/.local/share/go-work/mcp/ai-bridge-mcp/server.py" --mode codex'
-        check = f'''test "$(git -C {repo} rev-parse 'v1.15.0^{{commit}}')" = "$EXPECTED_SHA"'''
+        check = f'''test "$(git -C {repo} rev-parse 'v1.16.0^{{commit}}')" = "$EXPECTED_SHA"'''
         checkout = f'git -C {repo} checkout --detach "$EXPECTED_SHA"'
         pins = set()
         install_blocks = []
@@ -382,7 +382,7 @@ print(json.dumps(dict(info=json.loads(sink.getvalue())['result']['serverInfo'],
                             self.assertGreater(i, commands.index(checkout))
                         if line.startswith('git clone '):
                             actions.append('clone')
-                            self.assertRegex(line, r'--no-checkout\b.*--branch v1\.15\.0\b')
+                            self.assertRegex(line, r'--no-checkout\b.*--branch v1\.16\.0\b')
                             self.assertTrue(line.endswith(repo))
                             self.assertLess(i, commands.index(check))
                         if ' fetch ' in line:
@@ -392,7 +392,7 @@ print(json.dumps(dict(info=json.loads(sink.getvalue())['result']['serverInfo'],
                             self.assertIn('test -z "$dirty"', commands[:i])
                             self.assertLess(commands.index(f'dirty="$(git -C {repo} status --short)"'),
                                             commands.index('test -z "$dirty"'))
-                            self.assertTrue(line.endswith('origin tag v1.15.0'))
+                            self.assertTrue(line.endswith('origin tag v1.16.0'))
                             self.assertLess(i, commands.index(check))
                     self.assertEqual([c for c in commands if 'mcp add' in c],
                                      [register] if name in RELEASE_HEADINGS and not is_upgrade else [])
@@ -449,7 +449,7 @@ print(json.dumps(dict(info=json.loads(sink.getvalue())['result']['serverInfo'],
                                    assignments[0])
                 self.assertIsNotNone(pin, assignments[0])
                 if pin[2] is None:
-                    self.assertIn("throw 'Set GO_WORK_SHA to the verified v1.15.0 release commit SHA'", body)
+                    self.assertIn("throw 'Set GO_WORK_SHA to the verified v1.16.0 release commit SHA'", body)
                 ordered = [
                     assignments[0],
                     r"if ($expectedSha -cnotmatch '\A[0-9a-f]{40}\z') { throw ",
@@ -458,13 +458,13 @@ print(json.dumps(dict(info=json.loads(sink.getvalue())['result']['serverInfo'],
                 if upgrade:
                     ordered += ['$dirty = git -C $repo status --short',
                                 'if ($LASTEXITCODE -ne 0 -or $dirty) { throw ',
-                                'git -C $repo fetch --tags --depth 1 origin tag v1.15.0']
+                                'git -C $repo fetch --tags --depth 1 origin tag v1.16.0']
                 else:
-                    ordered.append('git clone -c core.autocrlf=false --no-checkout --branch v1.15.0 --depth 1 '
+                    ordered.append('git clone -c core.autocrlf=false --no-checkout --branch v1.16.0 --depth 1 '
                                    r'https://github.com/AiTaste/go-work.git "$env:LOCALAPPDATA\go-work"')
                 ordered += [
                     'if ($LASTEXITCODE -ne 0) { throw ',
-                    "$actualSha = git -C $repo rev-parse 'v1.15.0^{commit}'",
+                    "$actualSha = git -C $repo rev-parse 'v1.16.0^{commit}'",
                     'if ($LASTEXITCODE -ne 0 -or $actualSha -cne $expectedSha) { throw ',
                     'git -C $repo -c core.autocrlf=false checkout --detach $expectedSha',
                     'if ($LASTEXITCODE -ne 0) { throw ',
@@ -656,7 +656,7 @@ $json = ConvertTo-Json -InputObject @($results) -Depth 4 -Compress
             '  printf "git %s\\n" "$*" >> "$log"\n'
             '  case "$*" in\n'
             '    *"status --short"*) [ "${STUB_STATUS_RC:-0}" -eq 0 ] || return "$STUB_STATUS_RC"; printf "%s" "${STUB_STATUS_OUT:-}"; return 0 ;;\n'
-            '    *"rev-parse v1.15.0^{commit}"*) printf "%s\\n" "${STUB_REV_SHA:-}" ; return 0 ;;\n'
+            '    *"rev-parse v1.16.0^{commit}"*) printf "%s\\n" "${STUB_REV_SHA:-}" ; return 0 ;;\n'
             '    *) return 0 ;;\n'
             '  esac\n'
             '}\n'

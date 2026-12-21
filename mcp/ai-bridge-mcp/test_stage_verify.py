@@ -522,6 +522,125 @@ class StageVerifyTests(_Fixture):
             self.assertFalse(jobs.load(jid).get('approval_release_pending'))
             self.assertEqual(worktree.read_state_json(jobs._approval_path(path))['state'], 'invalidated')
 
+    def test_host_receipt_variants_selection_and_spans(self):
+        block = """- **landing_status**: "landed"
+* `acceptance_verdict`: pass
+block_cause: 'n/a'
+---
+# internal comment
+remote_side_effects: "none"
+run_kind: `verify`
+new_base_sha: unchanged
+merged_tracks: #11
+candidates_restored: n/a
+checks:
+  - "a=pass"
+  - 'b=pass'
+- **checks**: a=pass; b=pass
+...
+  artifact_paths: "a#1"
+    b#2
+blockers_or_anomalies: none""".replace('\n', '\r\n')
+        raw = 'x' * 12000 + '\n~~~yaml\n' + block + '\n  ~~~\nchecks: see above'
+        parsed, receipt, start, end = jobs._parse_host_receipt_detail(raw, expected_run_kind='verify')
+        self.assertTrue(parsed['receipt_valid'], parsed)
+        self.assertEqual(raw[start:end], block)
+        self.assertEqual(receipt['checks'], 'a=pass; b=pass')
+        self.assertEqual(receipt['merged_tracks'], '#11')
+        self.assertEqual(receipt['artifact_paths'], 'a#1 b#2')
+        compact = jobs.compact_result(dict(summary=raw, receipt_valid=True))
+        self.assertIn(block, compact['summary'])
+        self.assertTrue(jobs.parse_host_receipt(block + '\nNote\nchecks: see above')['receipt_valid'])
+        aside = jobs.parse_host_receipt(block + '\nNote\nchecks: ""')
+        self.assertTrue(aside['receipt_valid'], aside)
+        self.assertEqual(aside['receipt'], receipt)
+        for tail in ('landing_status: blocked',
+                     'landing_status: blocked\nmissing_authorization: credentialed\nremote_side_effects: none',
+                     'checks: remote verification blocked\nmissing_authorization: remote-read',
+                     'checks: remote verification blocked\n**missing_authorization:** remote-read',
+                     'missing_authorization: remote-read'):
+            with self.subTest(tail=tail):
+                final = jobs.parse_host_receipt(block + '\nFinal authorization check\n' + tail)
+                self.assertFalse(final['receipt_valid'])
+                self.assertIn('run_kind', final['receipt_missing_fields'])
+                if 'landing_status' in tail:
+                    self.assertEqual(final['receipt']['landing_status'], 'blocked')
+                else:
+                    self.assertIn('landing_status', final['receipt_missing_fields'])
+                    self.assertNotEqual(final['receipt'].get('landing_status'), 'landed')
+                if 'remote_side_effects' in tail:
+                    self.assertEqual(final['receipt']['remote_side_effects'], 'none')
+                    self.assertEqual(final['receipt_fields_present'], 2)
+        colon_inside = block.replace('- **landing_status**:', '- **landing_status:**').replace('* `acceptance_verdict`:', '* `acceptance_verdict:`')
+        self.assertTrue(jobs.parse_host_receipt(colon_inside, expected_run_kind='verify')['receipt_valid'])
+        for inline in ('missing_authorization: credentialed', 'missing_authorization:\r\n  - remote-read',
+                       'missing_authorization: ""'):
+            with self.subTest(contradictory_inline=inline):
+                bad = jobs.parse_host_receipt(block.replace('remote_side_effects:', inline + '\r\nremote_side_effects:'))
+                self.assertFalse(bad['receipt_valid'])
+                self.assertIn('landing_status', bad['receipt_invalid_fields'])
+                self.assertNotIn('', bad['receipt_invalid_fields'])
+        for benign in ('none', 'n/a'):
+            with self.subTest(benign_missing_auth=benign):
+                ok = jobs.parse_host_receipt(block.replace('remote_side_effects:',
+                                                           f'missing_authorization: {benign}\r\nremote_side_effects:'))
+                self.assertTrue(ok['receipt_valid'], ok)
+                self.assertTrue(jobs.parse_host_receipt(block + f'\nNote\nmissing_authorization: {benign}')['receipt_valid'])
+        blocked = block.replace('"landed"', 'blocked').replace("block_cause: 'n/a'", 'block_cause: env')
+        for key in ('missing_authorization', '- **missing_authorization**', '* `missing_authorization`'):
+            with self.subTest(auxiliary_key=key):
+                complete = blocked.replace('remote_side_effects:', key + ': credentialed\r\n'
+                                           '  approval required\r\nremote_side_effects:')
+                blocks = list(jobs._receipt_blocks(complete, set(server.RECEIPT_FIELDS)))
+                self.assertEqual(len(blocks), 1)
+                parsed, selected, left, right = jobs._parse_host_receipt_detail(complete)
+                self.assertTrue(parsed['receipt_valid'], parsed)
+                self.assertEqual(complete[left:right], complete)
+                self.assertNotIn('missing_authorization', selected)
+                self.assertEqual(selected['remote_side_effects'], 'none')
+        for suffix in ('\nlanding_status: blocked\nchecks: incomplete', '\n```\nchecks: partial\n```'):
+            final = jobs.parse_host_receipt(raw + '\nFinal' + suffix)
+            self.assertFalse(final['receipt_valid'])
+            self.assertIn('run_kind', final['receipt_missing_fields'])
+        for old, new, key in (
+                ('a=pass; b=pass', 'a=pass', 'checks'),
+                ('#11', '""', 'merged_tracks'),
+                ('#11', '', 'merged_tracks'),
+                ('"landed"', '"landed\'', 'landing_status'),
+                ('`verify`', 'verify\n  extra', 'run_kind'),
+                ('"none"', 'none\n  - push', 'remote_side_effects')):
+            with self.subTest(new=new):
+                broken = jobs.parse_host_receipt(block.replace(old, new))
+                self.assertIn(key, broken['receipt_invalid_fields'])
+        row = self.run_verify(runner_result=dict(ok=True, answer=block, answer_truncated=True))
+        self.assertTrue(row['receipt_valid'] and row['summary_truncated'])
+        self.assertFalse(row.get('receipt_truncated'))
+
+    def test_receipt_physical_limits(self):
+        def parse(padding):
+            return jobs.parse_host_receipt('checks:\n' + padding + '  - ok\nrun_kind: verify',
+                                           fields=('checks', 'run_kind'))
+        self.assertTrue(parse('#\n\n' * 38 + '---\n')['receipt_valid'])
+        self.assertIn('receipt_too_large', parse('#\n\n' * 39)['receipt_invalid_fields'])
+        size = len('checks:\n#\n  - ok\nrun_kind: verify')
+        padding = '#' + 'é' * ((16384 - size) // 2) + '\n'
+        self.assertTrue(parse(padding)['receipt_valid'])
+        self.assertIn('receipt_too_large', parse('#' + padding + '\n')['receipt_invalid_fields'])
+
+    def test_host_limits_before_preflight_and_cancel_after_recovery(self):
+        with mock.patch.dict(os.environ, AI_BRIDGE_MAX_ANSWER_BYTES='1'), \
+                mock.patch.object(jobs, '_launch_worker') as launch:
+            with self.assertRaisesRegex(runner.BridgeError, 'AI_BRIDGE_MAX_ANSWER_BYTES'):
+                jobs.start_land('codex', dict(repo_path=str(self.root), run_kind='verify'), '')
+            launch.assert_not_called()
+        for graceful in (True, False):
+            self.receipt(mode='land', run_kind='landing', status='failed', approval_release_pending=True)
+            with mock.patch.object(jobs, '_release_reservations', return_value=True) as release:
+                row = jobs.cancel(self.jid, graceful=graceful)
+            release.assert_called_once()
+            self.assertNotIn('approval_release_pending', row)
+            self.assertEqual(row['status'], 'failed')
+
     def test_host_receipt_and_tracked_limits(self):
         values = dict(landing_status='landed', acceptance_verdict='pass', block_cause='n/a',
                       remote_side_effects='none', run_kind='verify', new_base_sha='unchanged',
@@ -535,10 +654,15 @@ class StageVerifyTests(_Fixture):
                  ['block_cause', 'remote_side_effects']),
                 (dict(landing_status='rolled_back'), ['acceptance_verdict', 'landing_status']),
                 (dict(run_kind='landing', landing_status='remote_failed'), ['acceptance_verdict']),
-                (dict(remote_side_effects='push'), ['remote_side_effects'])):
+                (dict(remote_side_effects='push'), ['remote_side_effects']),
+                (dict(new_base_sha='abc1234; def5678'), ['new_base_sha']),
+                (dict(new_base_sha='abc1234, def5678'), ['new_base_sha']),
+                (dict(new_base_sha='abc1234 def5678'), ['new_base_sha'])):
             parsed = parse(**changes)
             self.assertFalse(parsed['receipt_valid'])
             self.assertEqual(parsed['receipt_invalid_fields'], invalid)
+        for sha in ('abc1234', 'unchanged', 'n/a'):
+            self.assertTrue(parse(new_base_sha=sha)['receipt_valid'])
         self.assertTrue(parse(landing_status='blocked', block_cause='env', remote_side_effects=' NONE ')['receipt_valid'])
         self.assertTrue(parse(run_kind='landing', acceptance_verdict='fail')['receipt_valid'])
         raw = 'run_kind: landing\n' + 'x' * 50000 + '\n```text\n' + block + '\n```\nClosing note.'

@@ -4,6 +4,29 @@ All notable changes to `go-work` (`skills/go-work/` and `mcp/ai-bridge-mcp/`) ar
 
 ---
 
+## v1.16.0 — 2026-12-21
+
+### Bridge (`ai-bridge-mcp`)
+
+- **B1 — Host receipts.** The bounded parser accepts balanced outer quotes, bold or inline-code keys, full-line `#` comments, `---` and `...` markers, and folded descriptive lists and continuations. `missing_authorization` stays inside the block as auxiliary information. Enums and `new_base_sha` remain single values. The final substantive block wins, including a later override of a core field. Summary compaction preserves the exact valid span when it fits and propagates upstream truncation.
+- **B2 — Review drift.** A clean engine run invalidated by digest drift still fails with `candidate_mutated=true` and `isError=true`. Its private result may retain budget-limited `invalidated_review`, `invalidated_review_full_chars` and `invalidated_review_truncated` for diagnosis only. These fields never establish GO. Cancellation, timeout, unsettled execution and sandbox mismatch suppress them. Logs, recent jobs, wait and watch omit them. Older `v1.11` receipts remain valid.
+- **B3 — Local-only Hosts.** `LAND_CONTRACT` and `VERIFY_CONTRACT` align on owned temporary fixtures, ephemeral loopback, read-only observation of explicitly targeted local apps or IPC, and explicitly requested local PTY/UI test subjects. No external access, credentials or delegated AI work. All six `LAND_ACTIONS` remain unchanged.
+- **B4 — Dispatch and recovery.** `cancel()` and `_graceful_cancel()` refresh `view()` after pending rollback recovery. Shared `runner.validate_limits()` checks output limits before worktree creation or resume. RPC tests isolate their environment from operator settings.
+
+### Workflow (`skills/go-work`)
+
+- **S1 — Budget.** Auto Mode estimates calls from track complexity, planned landings and verification. `soft_target` and `verify_remediation_reserve` share one hard `call_cap`.
+- **S2 — Rolling Early Landing.** Justify each `depends_on` edge. Reconcile each wake and prioritize ready batches that unblock queued work. Prefer an external `AI_BRIDGE_WORKTREE_ROOT`. Isolated platform packaging from an immutable verified ref may overlap unrelated Workers.
+- **S3 — Reviewers.** Optionally pair a primary flagship `review_model` with a faster flagship `delta_review_model` for bounded changes on a reviewed base.
+- **S4 — Verification.** Advisory `host_profile.verify_shards` and `verify_serial_suites` identify isolated Stage 2 groups and serial Stage 3 suites. Run isolated groups in parallel by default within CPU and concurrency limits.
+- **S5 — Review and evidence.** Require evidence that defensive changes preserve foreground interaction across state transitions. Block 1 separates local tests, contract checks and live external protocol evidence or gaps. Auto Mode requires explicit grants this turn for trusted remote read probes and separate consent for credentials.
+- **S6 — Handoffs.** Archive settled history while keeping active context near 20 KB without truncating evidence.
+- **S7 — Urgent Isolated Hotfix.** A clean first pass uses three calls — Worker, independent flagship reviewer and Host. Retain approval and verification gates and budget separately for rework and independent delta review.
+
+**Bridge compatibility.** `serverInfo.version` reports `1.16.0`. The four-tool interface and `v1.11` state directory are unchanged. From v1.11.0–v1.15.0 to v1.16.0, drain and reconcile jobs, retain the state base and restart matching components together.
+
+---
+
 ## v1.15.0 — 2026-12-20
 
 - **Native preflight and wait** — Check the registered main branch and HEAD, reject candidate siblings and unsafe Git drivers, and isolate the zero-write wait test from live state.

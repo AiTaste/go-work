@@ -4,7 +4,7 @@
 
 English · [简体中文](README.zh-CN.md)
 
-[![Release](https://img.shields.io/badge/release-v1.15.0-blue)](CHANGELOG.md)
+[![Release](https://img.shields.io/badge/release-v1.16.0-blue)](CHANGELOG.md)
 [![License: MIT](https://img.shields.io/badge/license-MIT-green)](LICENSE)
 [![Platforms](https://img.shields.io/badge/platforms-macOS%20%7C%20Linux%20%7C%20Windows-lightgrey)](mcp/ai-bridge-mcp/README.md)
 [![Python](https://img.shields.io/badge/MCP%20bridge-Python%203.9%2B%20%7C%20zero--deps-informational)](mcp/ai-bridge-mcp/README.md)
@@ -93,19 +93,19 @@ Invoke `/go-work` in your AI coding session. On the first run, it asks **at most
 
 **Before upgrading**, stop dispatch and drain all jobs and child processes with the old version. Reconcile results and resolve pending candidates. If you cannot confirm that all work has settled, pause the upgrade. Then stop the old server, clients and helpers. Preserve the old installation, worktrees, snapshots, receipts and private state. Never share state across versions with different state formats.
 
-**From v1.11.0–v1.14.0 to v1.15.0**, retain the `v1.11` state directory after draining. Use a fresh base only across state format changes.
+**From v1.11.0–v1.15.0 to v1.16.0**, retain the `v1.11` state directory after draining. Use a fresh base only across state format changes.
 
-**Verify the release.** These commands pin the `v1.15.0` release commit `9af3fe8e670129d99775b9d623c50fe017ab0860`. Only the unpinned instructions in the tag require `GO_WORK_SHA` (PowerShell `$env:GO_WORK_SHA`) from an independent trusted source. Run just one block for your platform, either a fresh install or the upgrade below. Fresh installs also register `ai-codex` and install `ai-bridge-watch` and `ai-bridge-wait`.
+**Verify the release.** Set `GO_WORK_SHA` (PowerShell `$env:GO_WORK_SHA`) to the independently verified `v1.16.0` release commit SHA. Run just one block for your platform, either a fresh install or the upgrade below. Fresh installs also register `ai-codex` and install `ai-bridge-watch` and `ai-bridge-wait`.
 
 **Fresh install · macOS and Linux (Bash / zsh)** — Put `~/.local/bin` on `PATH` and restart your AI session once:
 
 ```bash
 ( set -euo pipefail
-  EXPECTED_SHA="9af3fe8e670129d99775b9d623c50fe017ab0860"
+  EXPECTED_SHA="${GO_WORK_SHA:?Set GO_WORK_SHA to the verified v1.16.0 release commit SHA}"
   test "${#EXPECTED_SHA}" -eq 40
   test -z "${EXPECTED_SHA//[0123456789abcdef]/}"
-  git clone --no-checkout --branch v1.15.0 --depth 1 https://github.com/AiTaste/go-work.git "$HOME/.local/share/go-work"
-  test "$(git -C "$HOME/.local/share/go-work" rev-parse 'v1.15.0^{commit}')" = "$EXPECTED_SHA"
+  git clone --no-checkout --branch v1.16.0 --depth 1 https://github.com/AiTaste/go-work.git "$HOME/.local/share/go-work"
+  test "$(git -C "$HOME/.local/share/go-work" rev-parse 'v1.16.0^{commit}')" = "$EXPECTED_SHA"
   git -C "$HOME/.local/share/go-work" checkout --detach "$EXPECTED_SHA"
   agy mcp add ai-codex -- python3 "$HOME/.local/share/go-work/mcp/ai-bridge-mcp/server.py" --mode codex
   mkdir -p "$HOME/.local/bin"
@@ -123,13 +123,13 @@ Add `"$env:LOCALAPPDATA\go-work\bin"` to your user `PATH` and restart your AI se
 ```powershell
 & {
     $ErrorActionPreference = 'Stop'
-    $expectedSha = '9af3fe8e670129d99775b9d623c50fe017ab0860'
-    if ($expectedSha -cnotmatch '\A[0-9a-f]{40}\z') { throw 'Invalid pinned v1.15.0 release commit SHA' }
+    $expectedSha = [string]$env:GO_WORK_SHA
+    if ($expectedSha -cnotmatch '\A[0-9a-f]{40}\z') { throw 'Set GO_WORK_SHA to the verified v1.16.0 release commit SHA' }
     if (-not $env:LOCALAPPDATA) { throw 'LOCALAPPDATA is required' }
     $repo = "$env:LOCALAPPDATA\go-work"
-    git clone -c core.autocrlf=false --no-checkout --branch v1.15.0 --depth 1 https://github.com/AiTaste/go-work.git "$env:LOCALAPPDATA\go-work"
+    git clone -c core.autocrlf=false --no-checkout --branch v1.16.0 --depth 1 https://github.com/AiTaste/go-work.git "$env:LOCALAPPDATA\go-work"
     if ($LASTEXITCODE -ne 0) { throw 'Clone failed' }
-    $actualSha = git -C $repo rev-parse 'v1.15.0^{commit}'
+    $actualSha = git -C $repo rev-parse 'v1.16.0^{commit}'
     if ($LASTEXITCODE -ne 0 -or $actualSha -cne $expectedSha) { throw 'Release SHA mismatch' }
     git -C $repo -c core.autocrlf=false checkout --detach $expectedSha
     if ($LASTEXITCODE -ne 0) { throw 'Checkout failed' }
@@ -158,13 +158,13 @@ Add `"$env:LOCALAPPDATA\go-work\bin"` to your user `PATH` and restart your AI se
 
 ```bash
 ( set -euo pipefail
-  EXPECTED_SHA="9af3fe8e670129d99775b9d623c50fe017ab0860"
+  EXPECTED_SHA="${GO_WORK_SHA:?Set GO_WORK_SHA to the verified v1.16.0 release commit SHA}"
   test "${#EXPECTED_SHA}" -eq 40
   test -z "${EXPECTED_SHA//[0123456789abcdef]/}"
   dirty="$(git -C "$HOME/.local/share/go-work" status --short)"
   test -z "$dirty"
-  git -C "$HOME/.local/share/go-work" fetch --tags --depth 1 origin tag v1.15.0
-  test "$(git -C "$HOME/.local/share/go-work" rev-parse 'v1.15.0^{commit}')" = "$EXPECTED_SHA"
+  git -C "$HOME/.local/share/go-work" fetch --tags --depth 1 origin tag v1.16.0
+  test "$(git -C "$HOME/.local/share/go-work" rev-parse 'v1.16.0^{commit}')" = "$EXPECTED_SHA"
   git -C "$HOME/.local/share/go-work" checkout --detach "$EXPECTED_SHA"
   mkdir -p "$HOME/.local/bin"
   chmod +x "$HOME/.local/share/go-work/mcp/ai-bridge-mcp/watch.py" "$HOME/.local/share/go-work/mcp/ai-bridge-mcp/wait.py"
@@ -178,16 +178,16 @@ Add `"$env:LOCALAPPDATA\go-work\bin"` to your user `PATH` and restart your AI se
 ```powershell
 & {
     $ErrorActionPreference = 'Stop'
-    $expectedSha = '9af3fe8e670129d99775b9d623c50fe017ab0860'
-    if ($expectedSha -cnotmatch '\A[0-9a-f]{40}\z') { throw 'Invalid pinned v1.15.0 release commit SHA' }
+    $expectedSha = [string]$env:GO_WORK_SHA
+    if ($expectedSha -cnotmatch '\A[0-9a-f]{40}\z') { throw 'Set GO_WORK_SHA to the verified v1.16.0 release commit SHA' }
     if (-not $env:LOCALAPPDATA) { throw 'LOCALAPPDATA is required' }
     $repo = "$env:LOCALAPPDATA\go-work"
     if (-not (Test-Path -LiteralPath "$repo\.git" -PathType Container)) { throw 'Missing go-work checkout' }
     $dirty = git -C $repo status --short
     if ($LASTEXITCODE -ne 0 -or $dirty) { throw 'A clean checkout is required' }
-    git -C $repo fetch --tags --depth 1 origin tag v1.15.0
+    git -C $repo fetch --tags --depth 1 origin tag v1.16.0
     if ($LASTEXITCODE -ne 0) { throw 'Fetch failed' }
-    $actualSha = git -C $repo rev-parse 'v1.15.0^{commit}'
+    $actualSha = git -C $repo rev-parse 'v1.16.0^{commit}'
     if ($LASTEXITCODE -ne 0 -or $actualSha -cne $expectedSha) { throw 'Release SHA mismatch' }
     git -C $repo -c core.autocrlf=false checkout --detach $expectedSha
     if ($LASTEXITCODE -ne 0) { throw 'Checkout failed' }
@@ -253,12 +253,13 @@ Works with **Claude Code**, **Codex**, **Antigravity (`agy`)**, **Cursor**, **Wi
 
 ---
 
-## What's New in `v1.15.0`
+## What's New in `v1.16.0`
 
-- **Native checks and CI** validate checkout identity and Git drivers, isolate the zero-write wait test and trace consecutive docs commits to full CI coverage using workflow job definitions.
-- **Resource controls** stream diagnostics and SHA-256 input, separate answer and diagnostic limits and size builds by active jobs. Operators can tune worktree quotas and timeouts.
-- **Host and concurrency** validate structured receipts independently of the 8,000-character summary, reserve single-use approvals until launch and separate control from dispatch RPCs. Job records and `doctor.py --repo` support repository isolation.
-- **Workflow** checks landing dependencies on demand and reuses evidence by impact. Rework defaults to warnings and landing cycles to metrics. Tests exercise runtime contracts and documentation links.
+- **Host receipts** accept a bounded subset of YAML and Markdown. If either digest changes during review, the review fails. Optional `invalidated_review` text helps diagnose drift and never counts as GO evidence.
+- **Local verification and landing** share rules for disposable fixtures, ephemeral loopback and explicitly targeted local app, IPC and PTY/UI tests. The bridge checks output limits before worktree creation or resume. Cancel returns the recovered job state.
+- **Planning and landing** use a complexity estimate and keep both `soft_target` and a Verify repair reserve inside one hard `call_cap`. Justify each `depends_on` edge, land ready batches as jobs settle and package verified immutable refs alongside unrelated work when isolated.
+- **Review and verification** can use separate flagship models for initial and delta reviews. Stage 2 runs isolated shards in parallel when capacity permits. Reviewers check that defensive changes preserve foreground interaction. Block 1 separates local, contract and live protocol evidence. Auto Mode requires explicit grants this turn for remote read probes.
+- **Handoffs and hotfixes** keep active context near 20 KB by archiving older evidence. An Urgent Isolated Hotfix takes three calls on a clean pass — Worker, independent reviewer and Host.
 
 - **Model selection** — Use flagship reasoning models at `high` or `xhigh` for the Leader and independent reviewers. [Setup](skills/go-work/references/setup.md#strong-model-requirement--weak-model-warning) explains the warnings for weak models and low effort.
 
@@ -272,9 +273,15 @@ Each enabled engine exposes just four ordinary tools. Use `<engine>_read` for qu
 <details>
 <summary>Mode A schema checklist</summary>
 
-The four-tool schema floor is `serverInfo.version >= 1.11.0` when available; relying on v1.15.0 operational behavior (approval reservations, tolerant structured Host receipts, separate RPC pools and per-repo isolation) requires positive `serverInfo.version >= 1.15.0` (when version metadata is older or hidden, treat approvals as pre-launch consumed and require strict 16-field receipts). Always check `tools/list` for the four ordinary tools and three shared tools `workspace_status`, `candidate_inspect` and `worktree_cleanup`. Reject mismatches in both directions and stop before dispatch. No aliases, field stripping or silent fallback.
+The four-tool schema floor is `serverInfo.version >= 1.11.0` when exposed. If the host hides the version, live schemas establish only the interface floor. Require positive version evidence for each feature.
 
-- `<engine>_read` requires `kind` and `cwd`. The server validates fields by presence. Beyond common options, `ask` takes only a nonblank `prompt`. A `review` rejects `prompt` and accepts optional `instructions`, `expected_digest` and at most one of `uncommitted`, `base`, `commit` or `since_snapshot`.
+- `serverInfo.version >= 1.14.0` permits concurrent landing with nested Workers only after A-01 proves isolation of sibling workspaces and mutable artifacts. Otherwise serialize landing. Prefer a validated external `AI_BRIDGE_WORKTREE_ROOT` for rolling concurrency.
+- `serverInfo.version >= 1.15.0` supports approval reservations, structured receipts, separate RPC pools and per-repository isolation. Without proof, treat approvals as consumed before launch and require strict 16-field unfenced receipts.
+- `serverInfo.version >= 1.16.0` adds bounded YAML/Markdown Host receipt parsing, non-authoritative `invalidated_review` diagnostics and aligned local-only Host rules for verify and landing.
+
+Always check `tools/list` for the four ordinary tools and three shared tools `workspace_status`, `candidate_inspect` and `worktree_cleanup`. Reject mismatches in both directions and stop before dispatch. No aliases, field stripping or silent fallback.
+
+- `<engine>_read` requires `kind` and `cwd`. The server validates fields by presence, tolerating only the harmless explicit default `uncommitted=false`. Beyond common options, `ask` takes only a nonblank `prompt`. A `review` rejects `prompt` and accepts optional `instructions`, `expected_digest` and at most one of `uncommitted=true`, `base`, `commit` or `since_snapshot`.
 - `<engine>_write` requires `prompt` and `repo_path`. Options include `base_ref`, `branch_name`, `worktree_root`, `keep_worktree`, `allowed_paths`, `resume_worktree`, `expected_digest`, `allow_extra_rework` and `extra_rework_reason`. Both read and write accept `model`, `effort` (`reasoning_effort` for Codex), `title` and `timeout_sec`.
 - `<engine>_status` and `<engine>_cancel` require `job_id`. Status accepts `wait_sec`. Cancel accepts `graceful` and `drain_sec`.
 
@@ -288,7 +295,7 @@ Read the full release history in **[CHANGELOG.md](CHANGELOG.md)**.
 
 | Guide | What it covers |
 |---|---|
-| [skills/go-work/SKILL.md](skills/go-work/SKILL.md) | Core workflow specification (~12 KB) |
+| [skills/go-work/SKILL.md](skills/go-work/SKILL.md) | Core workflow specification (~16 KB) |
 | [mcp/ai-bridge-mcp/README.md](mcp/ai-bridge-mcp/README.md) | Full MCP bridge setup, all 5 engines, tool schemas, env vars, security boundaries, and tests |
 | [skills/go-work/references/setup.md](skills/go-work/references/setup.md) | Onboarding, config schema, Mode A capability checks, and outage fallback |
 | [skills/go-work/references/handoff-and-tables.md](skills/go-work/references/handoff-and-tables.md) | 4 Core Ledgers, conditional Design Briefs, Review Severity Rubric, immutable criteria, and Step 5 closeout |

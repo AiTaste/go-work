@@ -41,6 +41,7 @@ REVIEW_FIELDS = ('since_snapshot', 'snapshot_sha', 'delta_files_count', 'candida
                  'candidate_digest_before', 'candidate_digest_after', 'content_digest_before',
                  'content_digest_after', 'candidate_scope', 'candidate_base_sha', 'candidate_head_sha',
                  'candidate_commit_sha')
+INVALIDATED_REVIEW_FIELDS = ('invalidated_review', 'invalidated_review_full_chars', 'invalidated_review_truncated')
 DEFAULT_MAX_CONCURRENT = 8
 HARD_MAX_CONCURRENT = 32
 RECENT_INDEX_LIMIT = 64
@@ -1099,6 +1100,11 @@ def run_review(context, contract, cancel=None, progress=None, on_spawn=None, rev
         raise runner.BridgeError('candidate_digest mismatch before review launch')
     result = _run_read_engine('review', context, contract, cancel, progress, on_spawn, exclude_job_id,
                               deadline, cancel_check, before_launch, active_tracker)
+    for key in INVALIDATED_REVIEW_FIELDS:
+        result.pop(key, None)
+    clean_engine = (result.get('ok') is True and isinstance(result.get('review'), str)
+                    and bool(result['review'].strip()) and not result.get('timed_out')
+                    and not result.get('unsettled') and result.get('error_kind') != 'sandbox-mismatch')
     if 'review' not in result and not result.get('ok'):
         # A pre-launch timeout or cancellation needs no second Git scan.
         return result
@@ -1107,8 +1113,12 @@ def run_review(context, contract, cancel=None, progress=None, on_spawn=None, rev
     after = worktree.candidate_digest(cwd, context['digest_target'], context['digest_ref'])
     if any(after.get(key) != before.get(key) for key in ('candidate_digest', 'content_digest')):
         result.update(ok=False, candidate_mutated=True, candidate_digest_before=before['candidate_digest'],
-                      candidate_digest_after=after['candidate_digest'],
-                      error='candidate mutated during review; review receipt invalidated')
+                      candidate_digest_after=after['candidate_digest'])
+        if clean_engine:
+            for key in ('review', 'review_full_chars', 'review_truncated'):
+                if key in result:
+                    result['invalidated_' + key] = result[key]
+        result.setdefault('error', 'candidate mutated during review; review receipt invalidated')
         if 'content_digest' in before:
             result.update(content_digest_before=before['content_digest'], content_digest_after=after['content_digest'])
     return result
@@ -1272,7 +1282,7 @@ def _read_leases(leases, cwd, mode, job_id=None, expected=None):
 
 def _start_read(mode, engine, args, contract):
     runner.depth()
-    runner.resource_controls()
+    runner.validate_limits()
     if mode == 'review':
         runner.preflight_engine(engine, contract + '\n' + args.get('instructions', ''))
     cwd = runner.cwd_path(args['cwd'])
@@ -1458,7 +1468,7 @@ def _write_prompt(contract, prompt, path, allowed):
 
 def start(engine, arguments, contract):
     runner.depth()
-    runner.resource_controls()
+    runner.validate_limits()
     model, effort = runner.selection(engine, arguments.get('model'),
         arguments.get('reasoning_effort' if engine == 'codex' else 'effort'))
     timeout = timeout_for(arguments, 3600, max_task_timeout())
@@ -2020,6 +2030,16 @@ def _result_self_consistent(result_data):
     term = result_data.get('terminal_status')
     if term is not None and (not isinstance(term, str) or term not in TERMINAL | {'unsettled'}):
         return False
+    if any(key in result_data for key in INVALIDATED_REVIEW_FIELDS):
+        text = result_data.get('invalidated_review')
+        full = result_data.get('invalidated_review_full_chars')
+        trunc = result_data.get('invalidated_review_truncated')
+        if (rok or result_data.get('candidate_mutated') is not True or term not in (None, 'failed')
+                or not isinstance(text, str) or not text.strip() or type(full) is not int or full < len(text)
+                or type(trunc) is not bool or (full > len(text) and not trunc)
+                or result_data.get('timed_out') or result_data.get('unsettled')
+                or result_data.get('error_kind') == 'sandbox-mismatch' or 'answer' in result_data):
+            return False
     if result_data.get('launch_pending') is True:
         return False
     if 'unsettled' in result_data and type(result_data['unsettled']) is not bool:
@@ -2049,6 +2069,10 @@ def _receipt_pair_valid(job_data, result_data):
     if not _job_meta_valid(job_data) or not _result_self_consistent(result_data):
         return False
     st = job_data['status']
+    if any(key in result_data for key in INVALIDATED_REVIEW_FIELDS):
+        if (st != 'failed' or job_data.get('mode') != 'review' or job_data.get('cancel_requested')
+                or job_data.get('timed_out') or job_data.get('unsettled')):
+            return False
     if any(key in result_data and result_data[key] != job_data.get(key)
            for key in ('job_id', 'engine', 'mode', 'timeout_sec')):
         return False
@@ -3252,7 +3276,7 @@ def start_land(engine, arguments, contract):
     """Start a detached NO-SANDBOX host landing job (operator opt-in only)."""
     runner.depth()
     runner.require_full_access(engine)
-    runner.resource_controls()
+    runner.validate_limits()
     run_kind = arguments.get('run_kind', 'landing')
     if run_kind not in ('landing', 'verify'):
         raise runner.BridgeError('run_kind must be landing or verify')
@@ -3425,6 +3449,8 @@ _RECEIPT_ENUMS = {
     'run_kind': {'landing', 'verify'},
     'candidates_restored': {'yes', 'no', 'n/a'},
 }
+_RECEIPT_SINGLE_VALUE_FIELDS = set(_RECEIPT_ENUMS) | {'new_base_sha'}
+_RECEIPT_CORE_OVERRIDE_FIELDS = _RECEIPT_SINGLE_VALUE_FIELDS | {'remote_side_effects'}
 _TOP_FENCE_RE = re.compile(r'^[ ]{0,3}(`{3,}|~{3,})(.*)$')
 MAX_RESULT_BYTES = worktree.MAX_STATE_BYTES - 16384
 MAX_PATH_LIST_BYTES = 32768
@@ -3618,31 +3644,98 @@ def _scan_fences(text):
     return tagged, open_fence
 
 
+def _receipt_scalar(value):
+    value = value.strip()
+    if len(value) >= 2 and value[0] in ('"', "'", '`') and value[-1] == value[0]:
+        return value[1:-1]
+    return value
+
+
 def _receipt_blocks(text, fields):
-    """Stream known-key blocks. Fences and commentary delimit blocks, blank lines do not."""
+    """Stream bounded blocks, retaining physical offsets and top-level fence context."""
     seen, invalid = {}, set()
     start = end = first_line = 0
+    fence = current = None
+    parts = []
+    missing_auth = False
+
+    def finish_field():
+        nonlocal missing_auth
+        value = ''.join(parts)
+        if current == '':
+            if value.strip().lower() not in ('none', 'n/a'):
+                missing_auth = True
+        else:
+            previous = seen.setdefault(current, value)
+            if not value.strip() or previous != value:
+                invalid.add(current)
+        parts.clear()
+
     for number, (line, left, right) in enumerate(_split_ascii_lines(text)):
-        if not line.strip():
+        stripped = line.strip()
+        if not stripped or stripped.startswith('#') or stripped in ('---', '...'):
             continue
-        key, colon, value = line.strip().partition(':')
-        if not colon or key not in fields:
-            if seen or invalid:
-                yield seen, invalid, start, end
-                seen, invalid = {}, set()
+        marker = _TOP_FENCE_RE.match(line)
+        bullet = stripped.startswith(('- ', '* ')) or stripped in ('-', '*')
+        content = stripped[2:].lstrip() if bullet else stripped
+        key, colon, value = content.partition(':')
+        key = key.rstrip()
+        if key.startswith('**') and key.endswith('**'):
+            key = key[2:-2]
+        elif key.startswith('**') and value.startswith('**'):
+            key, value = key[2:], value[2:]
+        elif key.startswith('`') and key.endswith('`'):
+            key = key[1:-1]
+        elif key.startswith('`') and value.startswith('`'):
+            key, value = key[1:], value[1:]
+        key = key.strip()
+        known = colon and key in fields
+        auxiliary = colon and key == 'missing_authorization'
+        continuation = current is not None and not marker and line.startswith(('  ', '\t'))
+        if not known and not auxiliary and not continuation:
+            if current is not None:
+                finish_field()
+                if seen or invalid or missing_auth:
+                    yield seen, invalid, start, end, fence is not None, missing_auth
+                seen, invalid, current, missing_auth = {}, set(), None, False
+            if marker:
+                seq, rest = marker.groups()
+                if fence is None:
+                    if seq[0] != '`' or '`' not in rest:
+                        fence = seq[0], len(seq)
+                elif seq[0] == fence[0] and len(seq) >= fence[1] and not rest.strip():
+                    fence = None
             continue
-        if not seen and not invalid:
-            start, first_line = left, number
+
+        if known or auxiliary:
+            if current is None:
+                start, first_line = left, number
+            else:
+                finish_field()
+            current = key if known else ''
         end = right
         if number - first_line >= 80 or end - start > 16384:
             invalid.add('receipt_too_large')
             continue
-        value = value.strip()
-        if not value or (key in seen and seen[key] != value):
-            invalid.add(key)
-        seen.setdefault(key, value)
-    if seen or invalid:
-        yield seen, invalid, start, end
+        if known or auxiliary:
+            if not value.strip() and current not in _RECEIPT_SINGLE_VALUE_FIELDS:
+                continue
+            item = _receipt_scalar(value)
+        elif current in _RECEIPT_SINGLE_VALUE_FIELDS:
+            invalid.add(current)
+            continue
+        else:
+            item = _receipt_scalar(content)
+            if parts:
+                parts.append('; ' if bullet else ' ')
+        if not item.strip() and current:
+            invalid.add(current)
+        parts.append(item)
+    if current is not None:
+        finish_field()
+        if seen or invalid or missing_auth:
+            yield seen, invalid, start, end, fence is not None, missing_auth
+        current = None
 
 
 def _parse_host_receipt_detail(summary, fields=None, expected_run_kind=None):
@@ -3650,9 +3743,16 @@ def _parse_host_receipt_detail(summary, fields=None, expected_run_kind=None):
     fields = RECEIPT_FIELDS if fields is None else fields
     optional = set(RECEIPT_OPTIONAL_FIELDS)
     text = summary if isinstance(summary, str) else ''
-    seen, invalid, start, end = {}, set(), 0, 0
-    for block in _receipt_blocks(text, set(fields)):
-        seen, invalid, start, end = block
+    seen, invalid, start, end, missing_auth = {}, set(), 0, 0, False
+    # A trailing unfenced aside may be ignored, but never skip a broken final receipt.
+    substantive = False
+    for values, errors, left, right, fenced, block_missing_auth in _receipt_blocks(text, set(fields)):
+        block_keys = set(values) | (errors - {'receipt_too_large'})
+        if fenced or block_missing_auth or len(block_keys) >= 2 or bool(block_keys & _RECEIPT_CORE_OVERRIDE_FIELDS):
+            substantive = True
+        elif substantive:
+            continue
+        seen, invalid, start, end, missing_auth = values, errors, left, right, block_missing_auth
     if end - start > 16384 or len(text[start:end].encode('utf-8', 'replace')) > 16384:
         invalid.add('receipt_too_large')
     if 'receipt_too_large' in invalid:
@@ -3660,10 +3760,14 @@ def _parse_host_receipt_detail(summary, fields=None, expected_run_kind=None):
     for key, choices in _RECEIPT_ENUMS.items():
         if key in seen and seen[key] not in choices:
             invalid.add(key)
+    if 'new_base_sha' in seen and any(ch.isspace() or ch in ',;' for ch in seen['new_base_sha']):
+        invalid.add('new_base_sha')
     if expected_run_kind is not None and 'run_kind' in seen and seen['run_kind'] != expected_run_kind:
         invalid.add('run_kind')
     status = seen.get('landing_status')
     verify = seen.get('run_kind') == 'verify'
+    if missing_auth and 'landing_status' in seen and status != 'blocked':
+        invalid.add('landing_status')
     if status == 'blocked' and seen.get('block_cause') == 'n/a':
         invalid.add('block_cause')
     if (verify or status == 'blocked') and 'remote_side_effects' in seen and seen['remote_side_effects'].strip().lower() != 'none':
@@ -3783,10 +3887,10 @@ def _enforce_result_byte_budget(output):
                 output.setdefault(key + '_count', orig_len)
         if encoded_len() <= MAX_RESULT_BYTES:
             return output
-    for text_key in ('diff_stat', 'status_short', 'answer', 'review', 'summary'):
+    for text_key in ('diff_stat', 'status_short', 'answer', 'review', 'invalidated_review', 'summary'):
         val = output.get(text_key)
         while isinstance(val, str) and val and encoded_len() > MAX_RESULT_BYTES:
-            if text_key in ('answer', 'review'):
+            if text_key in ('answer', 'review', 'invalidated_review'):
                 keep = len(val) // 4
                 val = val[:keep] + val[-keep:] if keep else ''
                 output[text_key + '_truncated'] = True
@@ -3795,6 +3899,11 @@ def _enforce_result_byte_budget(output):
             output[text_key] = val
             if text_key == 'summary':
                 output['summary_truncated'] = True
+            if text_key == 'invalidated_review' and not val.strip():
+                # An empty diagnostic would invalidate the entire failed receipt.
+                for key in INVALIDATED_REVIEW_FIELDS:
+                    output.pop(key, None)
+                break
         if encoded_len() <= MAX_RESULT_BYTES:
             return output
     # Final fail-closed postcondition: bound any remaining oversized string, list, or malformed compound field.
@@ -3858,6 +3967,9 @@ def compact_result(result):
         else:
             _compact_read_text(result, output, 'answer')
         return _enforce_result_byte_budget(output)
+    if (result.get('candidate_mutated') is True and result.get('ok') is False
+            and 'invalidated_review' in result):
+        _compact_read_text(result, output, 'invalidated_review')
     is_host_receipt = 'receipt_valid' in result
     raw_summary = result.get('summary', '')
     if is_host_receipt:
@@ -4160,6 +4272,13 @@ def _finish(job_id, result, terminal, stop):
             result.setdefault('error', 'job timed out')
         if terminal != 'done':
             result['ok'] = False
+        if not (mode == 'review' and terminal == 'failed' and result.get('candidate_mutated') is True
+                and isinstance(result.get('invalidated_review'), str) and result['invalidated_review'].strip()
+                and not current.get('cancel_requested') and not stop.is_set()
+                and not result.get('timed_out') and not result.get('unsettled')
+                and result.get('error_kind') != 'sandbox-mismatch'):
+            for key in INVALIDATED_REVIEW_FIELDS:
+                result.pop(key, None)
         if current.get('graceful_cancel'):
             current['graceful_drained'] = (terminal in ('done', 'failed') and
                                            not current.get('cancel_requested') and not stop.is_set())
@@ -4373,6 +4492,8 @@ def land_worker(job_id, payload, stop):
         result.update(pub)
         result['summary'], result['summary_truncated'], _ = _compact_summary(
             raw_summary, preserve_tail=pub['receipt_valid'], receipt_span=(start, end))
+        if result.get('answer_truncated'):
+            result['summary_truncated'] = True
         audit_path = _job_metadata('full-access-verify' if verify else 'full-access-land', {
             'job_id': job_id, 'engine': engine, 'model': data.get('model'),
             'mode': data['mode'], 'run_kind': data.get('run_kind', 'landing'),
@@ -4711,6 +4832,10 @@ def view(data):
     if mode == 'review' and (not pair_ok or data['status'] != 'done'):
         for field in ('review', 'review_full_chars', 'review_truncated', 'summary'):
             result.pop(field, None)
+    if not (mode == 'review' and pair_ok and data['status'] == 'failed'
+            and receipt.get('candidate_mutated') is True):
+        for field in INVALIDATED_REVIEW_FIELDS:
+            result.pop(field, None)
     result.update({key: data[key] for key in JOB_FIELDS if key in data}, mode=mode)
     return result
 
@@ -4829,10 +4954,9 @@ def _graceful_cancel(job_id, engine, drain_sec):
     with locked(job_id):
         data = load(job_id, engine)
         if data['status'] in TERMINAL:
-            res = view(data)
             if not _pending_recovery(data):
-                return res
-            pending_terminal = (data, res)
+                return view(data)
+            pending_terminal = data
         if pending_terminal is None:
             if not _has_active_ownership(data):
                 raise runner.BridgeError('incomplete or corrupt active job receipt (' + job_id +
@@ -4851,8 +4975,8 @@ def _graceful_cancel(job_id, engine, drain_sec):
             data.update(pause_requested=True, graceful_cancel=True, updated_at=time.time())
             atomic(job_path(job_id), data)
     if pending_terminal is not None:
-        _finish_reconcile_rollback(job_id, pending_terminal[0])
-        return pending_terminal[1]
+        recovered = _finish_reconcile_rollback(job_id, pending_terminal)
+        return view(recovered)
     deadline = time.monotonic() + drain_sec
     while True:
         data = reconcile(job_id, engine)
@@ -4904,10 +5028,9 @@ def cancel(job_id, engine=None, graceful=False, drain_sec=30):
     with locked(job_id):
         data = load(job_id, engine)
         if data['status'] in TERMINAL:
-            res = view(data)
             if not _pending_recovery(data):
-                return res
-            pending_terminal = (data, res)
+                return view(data)
+            pending_terminal = data
         if pending_terminal is None:
             if not _has_active_ownership(data):
                 raise runner.BridgeError('incomplete or corrupt active job receipt (' + job_id + '); manual reconciliation required')
@@ -4950,8 +5073,8 @@ def cancel(job_id, engine=None, graceful=False, drain_sec=30):
             data['updated_at'] = time.time()
             atomic(job_path(job_id), data)
     if pending_terminal is not None:
-        _finish_reconcile_rollback(job_id, pending_terminal[0])
-        return pending_terminal[1]
+        recovered = _finish_reconcile_rollback(job_id, pending_terminal)
+        return view(recovered)
     if pc.IS_WINDOWS and wstate == 'alive':
         return _cancel_windows_worker(job_id, engine, data)
     return status(job_id, 10, engine)

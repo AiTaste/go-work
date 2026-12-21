@@ -100,6 +100,7 @@ class ApiTests(unittest.TestCase):
         self.entry['start_ask'].assert_called_once()
         self.entry['start_review'].assert_called_once()
 
+    @mock.patch.dict(os.environ, AI_BRIDGE_MAX_RPC_INFLIGHT='16')
     def test_runtime_limits_and_independent_rpc_pools(self):
         with mock.patch.dict(os.environ, AI_BRIDGE_MAX_RPC_INFLIGHT='１６'):
             with self.assertRaises(runner.BridgeError):
