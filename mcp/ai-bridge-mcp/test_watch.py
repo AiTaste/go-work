@@ -5,6 +5,7 @@ import io
 import json
 import os
 from pathlib import Path
+import re
 import runpy
 import subprocess
 import sys
@@ -75,6 +76,59 @@ class ReadOnlyTests(unittest.TestCase):
                     self.assertIn('snapshot-2', limited)
                     self.assertNotIn('snapshot-1', limited)
             self.assertEqual(disk_state(), before)
+
+    def test_brief_shows_model_and_effort_without_tz_or_job_id_prefix(self):
+        with tempfile.TemporaryDirectory(prefix='ai-bridge-watch-layout-') as tmp:
+            root = Path(tmp)
+            directory = root / 'jobs'
+            directory.mkdir()
+            long_model = 'openrouter/anthropic/claude-opus-5-5-extended-reasoning-preview'
+            rows = [
+                dict(job_id='aa11bb22' + '0' * 24, engine='codex', mode='review', title='review-row',
+                     status='done', phase='done', started_epoch=1700000150, finished_epoch=1700000213,
+                     branch_name='ai-bridge/r', model='gpt-6.3-astra', reasoning_effort='xhigh',
+                     changed_files_count=0, recent_events=[]),
+                dict(job_id='cc33dd44' + '0' * 24, engine='claude', mode='task', title='task-row',
+                     status='done', phase='done', started_epoch=1700000100, finished_epoch=1700000130,
+                     branch_name='ai-bridge/t', model=None, reasoning_effort='high',
+                     changed_files_count=2, recent_events=[]),
+                dict(job_id='ee55ff66' + '0' * 24, engine='opencode', mode='ask', title='ask-row',
+                     status='done', phase='done', started_epoch=1700000050, finished_epoch=1700000060,
+                     model='provider/model', reasoning_effort='', recent_events=[]),
+                dict(job_id='11223344' + '0' * 24, engine='opencode', mode='task', title='long-model-row',
+                     status='done', phase='done', started_epoch=1700000000, finished_epoch=1700000025,
+                     branch_name='ai-bridge/l', model=long_model, reasoning_effort='xhigh',
+                     changed_files_count=1, recent_events=[]),
+            ]
+            for row in rows:
+                (directory / (row['job_id'] + '.json')).write_text(json.dumps(row))
+
+            brief_out = self.snapshot(root, brief=True, limit=None, color=False)
+            data_lines = [ln for ln in brief_out.splitlines()[3:] if ln.strip()]
+            self.assertEqual(len(data_lines), 4)
+            for line in data_lines:
+                self.assertRegex(line, r'^\d{4}-\d{2}-\d{2} \d{2}:\d{2}:\d{2}  DONE')
+                self.assertNotRegex(line, r'[+-]\d{4}\b')
+            for prefix in ('aa11bb22', 'cc33dd44', 'ee55ff66', '11223344'):
+                self.assertNotIn(prefix, brief_out)
+            self.assertIn('codex     gpt-6.3-astra/xhigh                   [REVIEW] review-row', data_lines[0])
+            self.assertIn('claude    cli-default/high                      [TASK] task-row', data_lines[1])
+            self.assertIn('opencode  provider/model                        [ASK] ask-row', data_lines[2])
+            self.assertIn('opencode  openrouter/anthropic/claude.../xhigh  [TASK] long-model-row', data_lines[3])
+            subject_cols = {line.index('[') for line in data_lines}
+            self.assertEqual(len(subject_cols), 1, data_lines)
+
+            color_out = self.snapshot(root, brief=True, limit=None, color=True)
+            self.assertIn('\033[35mgpt-6.3-astra/xhigh\033[0m', color_out)
+            self.assertIn('\033[35mopenrouter/anthropic/claude.../xhigh\033[0m', color_out)
+
+            detail_out = self.snapshot(root, brief=False, limit=None, color=False)
+            self.assertNotRegex(detail_out, r'[+-]\d{4}\b')
+            self.assertIn('aa11bb22' + '0' * 24, detail_out)
+            self.assertIn('Model: gpt-6.3-astra/xhigh', detail_out)
+            self.assertIn('Model: cli-default/high', detail_out)
+            self.assertIn('Model: provider/model  Phase:', detail_out)
+            self.assertIn(f'Model: {long_model}/xhigh', detail_out)
 
 
 class TTYOutput(io.StringIO):

@@ -546,7 +546,7 @@ Live `top`-style controls: `b` brief, `d` detail, `Tab`/`Space` toggle, `a` togg
 
 Interactive controls require TTY input and output. POSIX uses `termios`/`tty`, cbreak and `select`, restoring terminal settings in `finally`. Supported native Windows consoles and ConPTY terminals use Win32 console input events for reliable keyboard controls and `Ctrl+C`/`q` exit. The dashboard restores changed console modes even after partial setup and uses plain output when VT is unavailable. Redirected or unsupported transports show non-interactive one-second snapshots. Live modes handle `SIGINT`, `SIGTERM` and `SIGBREAK` on a best-effort basis where available. `--once` prints a single snapshot.
 
-Watch shows `[ASK]`, `[REVIEW]`, `[TASK]`, `[VERIFY]` and `[FULL-ACCESS]` (landing), along with engine, title, status and elapsed time. Detail mode adds model and effort. Heartbeat indicators show `[<stage> <progress>%]`, `[cmd:<category>]`, and `[pausing]`. The live dashboard uses bounded best-effort reconciliation and can show stale data for busy jobs. `--once` performs full reconciliation unless `--read-only` disables it.
+Watch shows `[ASK]`, `[REVIEW]`, `[TASK]`, `[VERIFY]` and `[FULL-ACCESS]` (landing), along with local timestamp, status, elapsed time, engine, model/effort and title. Detail mode adds full job ID, phase, recent events and (for write/Host jobs) branch and changed file count. Heartbeat indicators show `[<stage> <progress>%]`, `[cmd:<category>]`, and `[pausing]`. The live dashboard uses bounded best-effort reconciliation and can show stale data for busy jobs. `--once` performs full reconciliation unless `--read-only` disables it.
 
 ## Optional Full-Access Host Landing (Dangerous, Off by Default)
 

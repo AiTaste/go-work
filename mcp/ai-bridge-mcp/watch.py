@@ -100,11 +100,34 @@ def _task_subject(row):
     return safe(branch or 'untitled') + ' (historical: from branch)'
 
 
+BRIEF_MODEL_MAX_WIDTH = 36
+
+
+def model_label(row):
+    model = safe(row.get('model') or '').strip() or 'cli-default'
+    effort = safe(row['reasoning_effort']).strip()
+    return f'{model}/{effort}' if effort else model
+
+
+def brief_model_label(row):
+    model = safe(row.get('model') or '').strip() or 'cli-default'
+    effort = safe(row['reasoning_effort']).strip()
+    full = f'{model}/{effort}' if effort else model
+    if len(full) <= BRIEF_MODEL_MAX_WIDTH:
+        return full
+    if effort:
+        suffix = '/' + effort
+        keep = BRIEF_MODEL_MAX_WIDTH - len(suffix) - 3
+        if keep >= 1:
+            return model[:keep] + '...' + suffix
+    return full[:BRIEF_MODEL_MAX_WIDTH - 3] + '...'
+
+
 def timestamp(value, fallback=None):
     try:
         if value is None and fallback:
             value = datetime.datetime.fromisoformat(fallback.replace('Z', '+00:00')).timestamp()
-        return datetime.datetime.fromtimestamp(value).astimezone().strftime('%Y-%m-%d %H:%M:%S %z')
+        return datetime.datetime.fromtimestamp(value).astimezone().strftime('%Y-%m-%d %H:%M:%S')
     except (TypeError, ValueError, OverflowError, OSError):
         return 'unknown'
 
@@ -302,6 +325,7 @@ def render(color=False, limit=DEFAULT_LIMIT, brief=False, once=False,
     if interactive and prompt_text:
         lines.append(tint(safe(prompt_text), 'heading'))
     lines.append('')
+    reconciled = []
     for row in recent:
         if check_stop:
             check_stop()
@@ -322,8 +346,17 @@ def render(color=False, limit=DEFAULT_LIMIT, brief=False, once=False,
                 continue
         if not _valid_row(row, job_id):
             continue
-        elapsed = max(0, row.get('finished_epoch', time.time()) - row['started_epoch'])
         engine = row.get('engine') if row.get('engine') in runner.ENGINES else 'unknown'
+        label = brief_model_label(row) if brief else model_label(row)
+        reconciled.append((row, stale, engine, label))
+
+    engine_width = max((len(engine) for _, _, engine, _ in reconciled), default=0) if brief else 0
+    model_width = max((len(label) for _, _, _, label in reconciled), default=0) if brief else 0
+
+    for row, stale, engine, label in reconciled:
+        if check_stop:
+            check_stop()
+        elapsed = max(0, row.get('finished_epoch', time.time()) - row['started_epoch'])
         read = row.get('mode') in ('ask', 'review')
         extra = heartbeat(row) if not brief or row['status'] == 'running' else ''
         if row.get('approval_release_pending'):
@@ -332,10 +365,13 @@ def render(color=False, limit=DEFAULT_LIMIT, brief=False, once=False,
             extra += '  [stale]'
         extra = tint(extra, 'muted') if extra else ''
         if brief:
+            engine_pad = ' ' * max(0, engine_width - len(engine))
+            model_pad = ' ' * max(0, model_width - len(label))
             lines.append(tint(timestamp(row.get('started_epoch'), row.get('started_at')), 'muted') + '  ' +
                          tint('%-9s' % PHASES.get(row['status'], safe(row['status'])), row['status']) + ' ' +
                          tint('%6s' % ('%dm%02ds' % divmod(int(elapsed), 60)), 'muted') + '  ' +
-                         tint(safe(row['job_id'])[:8], 'muted') + '  ' + engine + '  ' +
+                         engine + engine_pad + '  ' +
+                         tint(label, 'model') + model_pad + '  ' +
                          tint(task_subject(row), 'title') +
                          extra)
             continue
@@ -348,7 +384,6 @@ def render(color=False, limit=DEFAULT_LIMIT, brief=False, once=False,
                 'model reported error (details suppressed)', 'model completed, finalizing')]
         actions = tint(' -> ', 'muted').join(tint(safe(event), 'muted' if i < len(events) - 1 else row['status'])
                     for i, event in enumerate(events)) or tint('no events yet', 'muted')
-        model_label = safe(row.get('model') or 'cli-default') + '/' + safe(row['reasoning_effort'])
         lines += [tint(safe(row['job_id']), 'muted') + '  ' +
                   tint(PHASES.get(row['status'], safe(row['status'])), row['status']) +
                   '  Engine: ' + engine + '  Title: ' + tint(task_subject(row), 'title'),
@@ -356,7 +391,7 @@ def render(color=False, limit=DEFAULT_LIMIT, brief=False, once=False,
                   '  End: ' + tint('in progress' if row['status'] == 'running' else timestamp(row.get('finished_epoch')), 'muted') +
                   '  Elapsed: ' + tint('%dm%02ds' % divmod(int(elapsed), 60), row['status']),
                   ('' if read else '  Branch: ' + tint(safe(row['branch_name']), 'muted')) +
-                  '  Model: ' + tint(model_label, 'model') +
+                  '  Model: ' + tint(label, 'model') +
                   '  Phase: ' + tint(phase, row['status']) +
                   ('' if read else '  Files: ' + tint(str(row['changed_files_count']),
                                                      'changed' if row['changed_files_count'] else 'muted')) +
