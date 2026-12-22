@@ -229,6 +229,59 @@ After updating the checkout and `watch`/`wait` shims, upgrade the Skill (includi
 
 </details>
 
+<details>
+<summary><strong>Recommended Full-Power / High-Throughput Setup</strong> (trusted local repos only, opt-in)</summary>
+
+For maximum parallel throughput with minimal prompts on **trusted local repositories**, combine an external worktree directory (avoiding in-repo sibling scan conflicts for concurrent rolling landing, still subject to A-01 isolation and landing-lock checks), higher concurrency/buffer ceilings, and opt-in full-access Host landing. Enabling `AI_BRIDGE_ALLOW_FULL_ACCESS=1`, `AI_BRIDGE_CODEX_WRITE_NETWORK=1`, or OpenCode unsandboxed write relaxes OS sandbox/network isolation — keep them off on untrusted repos; `candidate_digest`, `allowed_paths`, `landing-*.lock`, independent flagship review, and human sign-off stay active.
+
+**1. `~/.config/go-work/config.json`** (for pure OpenCode/wrapper setups without Codex or Claude, keep `"host_integrator": "auto"`):
+
+```json
+{
+  "mode": "auto",
+  "small_task_policy": "auto",
+  "leader_model": "gemini-4-neon-high",
+  "worker_model": "gpt-6.1-sol",
+  "worker_reasoning": "high",
+  "worker_timeout_sec": 7200,
+  "default_call_cap": 30,
+  "mcp_bridge": "ai-codex",
+  "svn_isolation": "auto",
+  "host_integrator": "mcp-full"
+}
+```
+
+**2. MCP bridge registration example (macOS / Linux · `agy` + Codex)** — swap `agy mcp add` for your host CLI (`claude`/`codex`/`opencode`), and restart your AI session once:
+
+```bash
+mkdir -p "$HOME/.cache/gw-wt"
+chmod 700 "$HOME/.cache/gw-wt"
+agy mcp add \
+  --env AI_BRIDGE_WORKTREE_ROOT="$HOME/.cache/gw-wt" \
+  --env AI_BRIDGE_ALLOW_FULL_ACCESS=1 \
+  --env AI_BRIDGE_CODEX_WRITE_NETWORK=1 \
+  --env AI_BRIDGE_RESOURCE_PROFILE=off \
+  --env AI_BRIDGE_MAX_CONCURRENT_JOBS=16 \
+  --env AI_BRIDGE_MAX_RPC_INFLIGHT=32 \
+  --env AI_BRIDGE_MAX_DIAG_BYTES=67108864 \
+  --env AI_BRIDGE_MAX_ANSWER_BYTES=67108864 \
+  --env AI_BRIDGE_MAX_DIGEST_BYTES=4294967296 \
+  --env AI_BRIDGE_MAX_RAW_MANIFEST_BYTES=8589934592 \
+  --env AI_BRIDGE_MAX_RAW_MANIFEST_FILES=1000000 \
+  --env AI_BRIDGE_MAX_ALLOWED_PATHS=1024 \
+  --env AI_BRIDGE_MAX_LAND_CANDIDATES=128 \
+  --env AI_BRIDGE_MAX_TIMEOUT_SEC=28800 \
+  --env AI_BRIDGE_MAX_READ_TIMEOUT_SEC=7200 \
+  --env AI_BRIDGE_MAX_ASK_TIMEOUT_SEC=3600 \
+  ai-codex -- python3 "$HOME/.local/share/go-work/mcp/ai-bridge-mcp/server.py" --mode codex
+```
+
+- **Windows**: set `AI_BRIDGE_WORKTREE_ROOT` to an external directory outside `%LOCALAPPDATA%` and `%TEMP%` (for example `D:\gw-wt`) so Codex's Windows sandbox accepts it, and use `py -3 "$env:LOCALAPPDATA\go-work\mcp\ai-bridge-mcp\server.py"`.
+- **OpenCode / custom wrappers**: register `ai-opencode` with `--mode opencode`, set `mcp_bridge: "ai-opencode"`, `host_integrator: "auto"`, and an OpenCode `provider/model` `worker_model`, and swap the Codex opt-ins for `AI_BRIDGE_ALLOW_OPENCODE_APP_POLICY=1` and `AI_BRIDGE_ALLOW_UNSANDBOXED_WRITE=1` (plus `AI_BRIDGE_OPENCODE_BIN` / `AI_BRIDGE_OPENCODE_MODEL` as needed; `mcp-full` applies to Codex and Claude only).
+- **Unattended runs**: start a round with `/go-work auto` (session-only; never persisted in config). See [Optional Environment Variables](mcp/ai-bridge-mcp/README.md#optional-environment-variables) and [Optional Full-Access Host Landing](mcp/ai-bridge-mcp/README.md#optional-full-access-host-landing-dangerous-off-by-default) for all bounds and risk details.
+
+</details>
+
 ---
 
 ## Two Modes, One Workflow

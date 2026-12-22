@@ -229,6 +229,59 @@ opencode mcp add --global ai-codex -- python3 "$HOME/.local/share/go-work/mcp/ai
 
 </details>
 
+<details>
+<summary><strong>满血 / 高吞吐推荐配置</strong>（仅限受信任的本地仓库，按需开启）</summary>
+
+在**受信任的本地仓库**中追求最高并行吞吐与最少打断时，建议同时开启：仓外独立 worktree 目录（避免仓内兄弟目录扫描冲突，在满足 A-01 隔离与合入锁检查前提下更顺畅地滚动并发落地）、拉高并发与大仓/日志上限，以及全权限宿主自动合入。开启 `AI_BRIDGE_ALLOW_FULL_ACCESS=1`、`AI_BRIDGE_CODEX_WRITE_NETWORK=1` 或 OpenCode 无沙箱写会放宽 OS 沙箱/断网隔离，请勿用于陌生仓库；`candidate_digest`、`allowed_paths`、`landing-*.lock`、独立旗舰审校与人工终签仍保持生效。
+
+**1. `~/.config/go-work/config.json`**（纯 OpenCode/换壳环境且未配 Codex/Claude 时，`"host_integrator"` 保持 `"auto"`）：
+
+```json
+{
+  "mode": "auto",
+  "small_task_policy": "auto",
+  "leader_model": "gemini-4-neon-high",
+  "worker_model": "gpt-6.1-sol",
+  "worker_reasoning": "high",
+  "worker_timeout_sec": 7200,
+  "default_call_cap": 30,
+  "mcp_bridge": "ai-codex",
+  "svn_isolation": "auto",
+  "host_integrator": "mcp-full"
+}
+```
+
+**2. MCP 桥接注册示例（macOS / Linux · `agy` + Codex）** —— 如用其他宿主 CLI（`claude`/`codex`/`opencode`），替换 `agy mcp add` 前缀即可；改完重启一次 AI 会话生效：
+
+```bash
+mkdir -p "$HOME/.cache/gw-wt"
+chmod 700 "$HOME/.cache/gw-wt"
+agy mcp add \
+  --env AI_BRIDGE_WORKTREE_ROOT="$HOME/.cache/gw-wt" \
+  --env AI_BRIDGE_ALLOW_FULL_ACCESS=1 \
+  --env AI_BRIDGE_CODEX_WRITE_NETWORK=1 \
+  --env AI_BRIDGE_RESOURCE_PROFILE=off \
+  --env AI_BRIDGE_MAX_CONCURRENT_JOBS=16 \
+  --env AI_BRIDGE_MAX_RPC_INFLIGHT=32 \
+  --env AI_BRIDGE_MAX_DIAG_BYTES=67108864 \
+  --env AI_BRIDGE_MAX_ANSWER_BYTES=67108864 \
+  --env AI_BRIDGE_MAX_DIGEST_BYTES=4294967296 \
+  --env AI_BRIDGE_MAX_RAW_MANIFEST_BYTES=8589934592 \
+  --env AI_BRIDGE_MAX_RAW_MANIFEST_FILES=1000000 \
+  --env AI_BRIDGE_MAX_ALLOWED_PATHS=1024 \
+  --env AI_BRIDGE_MAX_LAND_CANDIDATES=128 \
+  --env AI_BRIDGE_MAX_TIMEOUT_SEC=28800 \
+  --env AI_BRIDGE_MAX_READ_TIMEOUT_SEC=7200 \
+  --env AI_BRIDGE_MAX_ASK_TIMEOUT_SEC=3600 \
+  ai-codex -- python3 "$HOME/.local/share/go-work/mcp/ai-bridge-mcp/server.py" --mode codex
+```
+
+- **Windows**：将 `AI_BRIDGE_WORKTREE_ROOT` 设到 `%LOCALAPPDATA%` 和 `%TEMP%` 之外的仓外目录（如 `D:\gw-wt`）以兼容 Codex Windows 沙箱，启动命令改用 `py -3 "$env:LOCALAPPDATA\go-work\mcp\ai-bridge-mcp\server.py"`。
+- **OpenCode / 自定义包装脚本**：改用 `ai-opencode` 与 `--mode opencode` 注册，在 `config.json` 中设 `mcp_bridge: "ai-opencode"`、`host_integrator: "auto"` 与 `provider/model` 格式的 `worker_model`，并将 Codex 权限项替换为 `AI_BRIDGE_ALLOW_OPENCODE_APP_POLICY=1` 和 `AI_BRIDGE_ALLOW_UNSANDBOXED_WRITE=1`（按需配 `AI_BRIDGE_OPENCODE_BIN` / `AI_BRIDGE_OPENCODE_MODEL`；`mcp-full` 仅支持 Codex 和 Claude）。
+- **无人值守启动**：每次需要自动跑完全程时输入 `/go-work auto`（仅当次会话生效，不写入配置）。全部参数上下界与风险说明见[可选环境变量](mcp/ai-bridge-mcp/README.md#optional-environment-variables)与[全权限宿主落地说明](mcp/ai-bridge-mcp/README.md#optional-full-access-host-landing-dangerous-off-by-default)。
+
+</details>
+
 ---
 
 ## 两种模式，一套工作流
