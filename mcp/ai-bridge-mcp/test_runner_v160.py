@@ -158,6 +158,43 @@ class RunnerPlatformTests(unittest.TestCase):
         for output, obs in (({'stderr': payload}, None), ({}, observer)):
             self.assertEqual(runner._failure_kind('codex', {}, output, prompt, observer=obs), 'auth')
 
+    def test_posix_environment_login_names(self):
+        with mock.patch.object(pc, 'IS_WINDOWS', False), mock.patch.object(runner, 'default_path', return_value=''), \
+                mock.patch.dict(os.environ, USER='spoof', LOGNAME='spoof', clear=True), \
+                mock.patch.object(pc, 'current_posix_username', return_value='owner') as lookup:
+            for depth, engine in ((0, None), (1, 'codex')):
+                child = runner.minimal_env(depth, engine)
+                self.assertEqual((child['USER'], child['LOGNAME'], child['TERM']), ('owner', 'owner', 'dumb'))
+            child = runner.minimal_env(1, extra=dict(USER='worker', LOGNAME='override'))
+            self.assertEqual((child['USER'], child['LOGNAME']), ('worker', 'override'))
+            lookup.return_value = None
+            self.assertTrue({'USER', 'LOGNAME'}.isdisjoint(runner.minimal_env(1)))
+
+    def test_assembled_host_contract_echo(self):
+        forbidden = ('$' + '{', '}', '"', '\\', '\n')
+        for contract in (server.HOST_LOCAL_CONTRACT, server.LAND_CONTRACT, server.VERIFY_CONTRACT,
+                         server.RECEIPT_CONTRACT):
+            self.assertFalse(any(token in contract for token in forbidden))
+        for contract in (server.LAND_CONTRACT, server.VERIFY_CONTRACT):
+            for reason in (None, 'detached_head'):
+                with self.subTest(contract=contract[:29], reason=reason):
+                    prompt = server.jobs._land_prompt(contract, 'Check fixture', [], [], '/repo', 'main',
+                                                      lock_reason=reason)
+                    line = prompt.partition('\n')[0]
+                    self.assertIn(reason or 'lock is active', line)
+                    self.assertFalse(any(token in line for token in forbidden))
+                    contracts = runner._bridge_contracts(prompt)
+                    wrapped = textwrap.fill(line, width=81, break_long_words=False, break_on_hyphens=False)
+                    for echo in (line, wrapped, line.rsplit(' ', 4)[0]):
+                        self.assertEqual(runner._strip_contract_spans(echo, contracts=contracts), '')
+                        for error, kind in (('invalid credentials', 'auth'), ('request timed out', 'timeout')):
+                            payload = json.dumps(dict(message=echo, error=error))
+                            cleaned = runner._strip_contract_spans(payload, contracts=contracts)
+                            self.assertEqual(json.loads(cleaned), dict(message='', error=error))
+                            self.assertEqual(runner._failure_kind('codex', {}, dict(stderr=payload), prompt), kind)
+                            self.assertEqual(runner._strip_contract_spans(echo + '\n' + error, contracts=contracts),
+                                             '\n' + error)
+
     def test_windows_python_encoding_defaults_and_overrides(self):
         with mock.patch.object(pc, 'IS_WINDOWS', True), mock.patch.object(runner, 'default_path', return_value=''), \
                 mock.patch.dict(os.environ, clear=True):

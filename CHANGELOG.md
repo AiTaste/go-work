@@ -4,6 +4,30 @@ All notable changes to `go-work` (`skills/go-work/` and `mcp/ai-bridge-mcp/`) ar
 
 ---
 
+## v1.17.0 — 2026-12-23
+
+### Bridge (`ai-bridge-mcp`)
+
+- **B1 — Managed landing locks.** The bridge manages nonrecursive `mcp-full` branch locks across macOS, Linux and Windows. Callers can require a lock with `require_managed_lock`. Durable `reserving`, `spawning` and `spawned` stages record the launch handoff. Verify checks the dispatch baseline before execution. A failed final lock integrity check overrides success.
+  - The supervisor releases the lock after settlement. `wait.py` and `status(wait_sec)` wait through pending release while the supervisor may still be alive. The reaper and the owning `<engine>_cancel(job_id)` can recover after a crash. Read-only tools leave the repository untouched.
+  - `_host_exclusion_active` unifies exclusion across linked checkouts, conflicting resumes and cleanup through pending release. `workspace_status` reports lock kind, owner validity and owner state without writes.
+- **B2 — Host contracts.** `minimal_env` derives POSIX `USER` and `LOGNAME` from the OS UID when available. Single-line Host contracts keep the lock notice on the first line for safe echo stripping. They preserve the six-action authorization boundary, exclude LAN discovery from local-only runs, protect `HOME` and require first-failure evidence before repairing disposable wrappers. `RECEIPT_CONTRACT` warns against custom keys inside the final receipt.
+- **B3 — Rework convergence.** Candidate inspection and terminal task results compare raw path bytes across up to five recent delta segments. Both paths isolate diagnostic failures and enforce byte budgets for hotspot lists. The ping-pong warning omits filenames. Older `v1.11` receipts remain valid without the new fields.
+- **B4 — Dashboard responsiveness.** Live `ai-bridge-watch` pins the jobs directory once per frame for receipt reads, skips redundant reconciliation on already-terminal jobs, aborts stale mid-draw frames on interactive view switches, and drains Windows console event bursts within bounded batches.
+
+### Workflow (`skills/go-work`)
+
+- **S1 — Host context.** Keep `host_profile` claim-free. Record `known_baseline_failures` and `known_flakes` only in the active handoff.
+- **S2 — Anti-Ping-Pong Escalation.** Compare failure fingerprints and resolved findings with rework signals. When the same mechanism recurs without progress, stop patching and rewrite the Design Brief around the invariants the fix must preserve.
+- **S3 — Review and landing.** Reviewers record evidence of a repo-wide search for adjacent contract tests. Shared DOM, CSS and selector changes trigger risk-based Landing smoke checks.
+- **S4 — Verification.** Stage 0 targets a read-only pre-probe of about 10 seconds. The two-column Phase 1 checklist separates blind verifier inputs from withheld claims. Fast-Track fixes after Verify require strict re-verification of affected behavior and evidence for any suite reuse. A five-row matrix assigns lock ownership. None of the six external actions authorizes LAN multicast, mDNS or link-local discovery.
+- **S5 — Planning and handoff.** Step 2 analyzes the dependency DAG for concurrency. After landing and cleanup, a handoff above 25 KB triggers a Wave Compaction checkpoint. A short reading order guides recovery after compaction. Field-scoped `call_cap` and `default_call_cap` limits remain `1..150`. Reconcile `calls_used = productive_calls + harness_env_retry_calls`.
+- **S6 — Physical Skill split.** Exactly 12 files separate shared, Mode A, Mode B, SVN and Legacy contracts; conditional routing and deduplication slim hot/recovery paths. Nineteen UTF-8 caps, complete links/anchors, load-graph isolation and in-memory leak counterexamples guard the split. Routine Worker floor is `gpt-6.1-sol medium`; high default and flagship high/xhigh independent review gates remain.
+
+**Bridge compatibility.** `serverInfo.version: 1.17.0`. The four ordinary tools per engine, three shared tools and `v1.11` state directory are unchanged. Only the gated `*_land_full_access` tools add optional boolean `require_managed_lock` (default `false`). Before upgrading from v1.11.0–v1.16.0 to v1.17.0 or downgrading, drain and settle all active jobs and any Host jobs still awaiting managed lock release.
+
+---
+
 ## v1.16.0 — 2026-12-21
 
 ### Bridge (`ai-bridge-mcp`)

@@ -167,6 +167,49 @@ class WorktreeTests(unittest.TestCase):
                     self.assertRaisesRegex(wt.BridgeError, '1.*2.*AI_BRIDGE_MAX_CLEANUP_JUNCTIONS'):
                 wt._check_worktree_dirs(root, protected_paths=set(), cleanup=True)
 
+    def test_convergence_window_and_snapshot_reuse(self):
+        refs = list('abcdef')
+        meta = dict(refs=refs, oids={ref: ref for ref in refs}, heads=dict.fromkeys(refs, self.base))
+        for count, broken, streak, capped in ((5, None, 5, False), (6, None, 5, True),
+                                             (6, 'b', 4, False), (6, 'e', 1, False)):
+            def diff(repo, left, right):
+                if left not in refs:
+                    return b''
+                return b'other\0' if left == broken else b'hot\0'
+
+            with self.subTest(count=count, broken=broken), \
+                    mock.patch.object(wt, 'git_config_args', wraps=wt.git_config_args) as probe, \
+                    mock.patch.object(wt, '_snapshot_index_parent', return_value=self.base) as parent, \
+                    mock.patch.object(wt, '_snapshot_raw_state', return_value=({}, self.base)) as raw, \
+                    mock.patch.object(wt, '_committed_delta_bytes', side_effect=diff):
+                row = wt.rework_convergence(self.repo, {}, meta=dict(meta, refs=refs[:count]),
+                                            latest_raw_delta=[b'hot'])
+                self.assertEqual(row['consecutive_same_file_resumes'], streak)
+                self.assertIs(row['consecutive_same_file_resumes_capped'], capped)
+                self.assertEqual(row['rework_hotspot_files'], ['hot'] if streak >= 2 else [])
+                if capped:
+                    self.assertIn('5+', row['rework_pingpong_warning'])
+                probe.assert_called_once_with(self.repo)
+                for reader in (raw, parent):
+                    self.assertCountEqual([call.args[1] for call in reader.call_args_list],
+                                          refs[:count][-(2 if streak == 1 else 5):])
+
+    @unittest.skipIf(pc.IS_WINDOWS, 'raw POSIX path bytes')
+    def test_convergence_raw_paths_and_hotspot_limit(self):
+        # Inject raw Git records even on filesystems that cannot store invalid UTF-8.
+        paths = [b'\xff', b'non-utf8:hex:ff', b'line\nbreak', b'z']
+        refs = list('abc')
+        meta = dict(refs=refs, oids={ref: ref for ref in refs}, heads=dict.fromkeys(refs, self.base))
+        for filenames in (paths, paths + [b'x%d' % i for i in range(22)]):
+            with mock.patch.object(wt, 'delta_between_snapshots_bytes', return_value=filenames):
+                row = wt.rework_convergence(self.repo, {}, meta=meta, latest_raw_delta=filenames + [b'only'])
+            self.assertEqual(row['rework_hotspot_files'], [wt.encode_path_json(p) for p in sorted(filenames)[:20]])
+            self.assertIs(row.get('rework_hotspot_files_truncated', False), len(filenames) > 20)
+            self.assertEqual(row['previous_delta_files_count'], len(filenames))
+            self.assertIn(str(len(filenames)), row['rework_pingpong_warning'])
+            self.assertNotIn('line', row['rework_pingpong_warning'])
+            self.assertNotIn('non-utf8', row['rework_pingpong_warning'])
+
     def test_soft_and_configured_rework_caps_preserve_chain(self):
         rec = self.create()
         path = rec['worktree_path']

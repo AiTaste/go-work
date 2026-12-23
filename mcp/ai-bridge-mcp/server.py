@@ -35,8 +35,12 @@ RECEIPT_CONTRACT = ('Finish with one structured receipt block, fenced or unfence
                     'acceptance_verdict pass/partial/fail/n/a, block_cause candidate/harness/env/n/a, '
                     'run_kind landing/verify, candidates_restored yes/no/n/a. Blocked requires block_cause '
                     'candidate/harness/env. Verify allows only landed or blocked. Both verify and blocked require '
-                    'remote_side_effects: none. Never report pass for rolled_back or remote_failed. Fields: ' + ', '.join(RECEIPT_FIELDS)
-                    + '. You may omit these metadata fields when inapplicable: ' + ', '.join(RECEIPT_OPTIONAL_FIELDS) + '.')
+                    'remote_side_effects: none. Never report pass for rolled_back or remote_failed. '
+                    'Use only these 16 canonical fields: ' + ', '.join(RECEIPT_FIELDS)
+                    + '. You may omit these metadata fields when inapplicable: ' + ', '.join(RECEIPT_OPTIONAL_FIELDS)
+                    + '. Add missing_authorization only to report missing grants. Unknown or custom top-level keys '
+                    'can split, supersede or contaminate the parsed receipt and cause receipt_valid: false. '
+                    'Put extra diagnostics before the final receipt block and avoid receipt-like key: value lines there.')
 ACTION_CONTRACT = ('Perform only external actions explicitly granted by the user this turn in authorized_actions '
                    'below. This prompt contract has no OS enforcement. Before expensive work, preflight all needed '
                    'actions, including any omitted from required_actions. If a grant is missing, stop and report '
@@ -47,14 +51,22 @@ ACTION_CONTRACT = ('Perform only external actions explicitly granted by the user
 HOST_LOCAL_CONTRACT = (
     'For local-only runs (authorized_actions: []), honor explicit user prohibitions. No remote hosts, real '
     'repository remotes or credential access. You may use owned disposable temp-directory fixtures (including bare Git '
-    'repos targeting only temp paths) and ephemeral loopback endpoints in a clean child environment. Keep these '
+    'repos targeting only temp paths) and ephemeral loopback endpoints (127.0.0.1 or ::1) in a clean child environment. Keep these '
     'outside the target repository for verify. Close fixtures and sockets before completion. Read-only observation '
     'of explicitly targeted local application, loopback or IPC state is allowed when demonstrably local. '
+    'Exclude LAN multicast, mDNS and link-local discovery. Mark these checks skipped_env in local-only mcp-full. '
+    'Do not use remote-read to authorize LAN discovery. Within the authorized boundary, never wrap canonical '
+    'local tests in ad-hoc network sandboxes such as sandbox-exec profiles that break permitted loopback. '
     'Explicitly requested local PTY/UI test subjects are allowed only without external access, credentials '
     'or delegated AI work. Verify must leave HEAD, the index and tracked files unchanged. '
     'In all runs, never delegate coding, review or task work to other AI agents or invoke MCP bridges recursively '
     '(AI_BRIDGE_DEPTH=1). Never print, copy, or exfiltrate secrets or credentials, and never use credentials '
-    'outside explicit credentialed authorization. ')
+    'outside explicit credentialed authorization. minimal_env sets TERM=dumb and derives POSIX USER and LOGNAME '
+    'from the OS UID when available. Default optional variables before set -u. Never clear or empty global HOME '
+    'to mask Host failures. Canonical repository scripts may isolate HOME for test children or read-only checks. '
+    'Prefer canonical repository gate and test entry points over ad-hoc stdout or JSON parsers. Before any remote '
+    'side effect, if a harness bug breaks your own disposable wrapper, preserve its first failure log, fix only '
+    'that wrapper in place and rerun the gate before judging the outcome. ')
 LAND_CONTRACT = ('FULL-ACCESS HOST LANDING (NO SANDBOX, operator opt-in). ' + ACTION_CONTRACT + HOST_LOCAL_CONTRACT +
                  'Use native Git to verify the worktree path, branch, base ancestry and HEAD of each candidate '
                  'against the listing before merging. Do not recreate internal bridge digests. The bridge verifies them. '
@@ -203,6 +215,7 @@ for _engine in runner.ENGINES:
     if _engine in runner.FULL_ACCESS_ENGINES:
         _land_props = {'prompt': COMMON['prompt'], 'model': COMMON['model'], _ek: COMMON[_ek],
                        'repo_path': PATH_PROP,
+                       'require_managed_lock': prop('boolean', default=False),
                        'run_kind': prop('string', enum=['landing', 'verify'], default='landing'),
                        'candidate_worktrees': prop('array', minItems=0, maxItems=jobs.LAND_MAX_CANDIDATES,
                                                    items=prop('string', minLength=1, maxLength=4096),
@@ -382,7 +395,7 @@ def execute(name, a, cancel=None):
     runner.depth()
     spec = next((t for t in TOOLS if t['name'] == name), None)
     if spec is None:
-        raise runner.BridgeError('unknown tool for bridge v1.16.0')
+        raise runner.BridgeError('unknown tool for bridge v1.17.0')
     validate(spec, a)
     if name == 'worktree_cleanup':
         return worktree.cleanup(**a)
@@ -578,7 +591,7 @@ class Server:
                                        'offered': params['protocolVersion'], 'negotiated': version}
             self.initialized = True
             self.reply(rid, {'protocolVersion': version, 'capabilities': {'tools': {'listChanged': False}},
-                             'serverInfo': {'name': 'ai-bridge-mcp', 'version': '1.16.0'},
+                             'serverInfo': {'name': 'ai-bridge-mcp', 'version': '1.17.0'},
                              'instructions': 'Local isolated multi-agent bridge. Never invoke recursively. '
                                              'Drain jobs before upgrading. Do not share state across versions.'})
         elif method == 'server/discover':
@@ -601,7 +614,7 @@ class Server:
                 self.error(rid, -32000, 'invalid bridge configuration: ' + str(exc))
                 return
             if name not in available:
-                self.error(rid, -32602, 'tool unavailable in this mode or bridge version (v1.16.0)')
+                self.error(rid, -32602, 'tool unavailable in this mode or bridge version (v1.17.0)')
                 return
             with self.lock:
                 control = name.endswith(('_status', '_cancel')) or name == 'candidate_inspect'

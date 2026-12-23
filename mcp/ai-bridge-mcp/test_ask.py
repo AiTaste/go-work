@@ -95,6 +95,18 @@ class ReadJobs(unittest.TestCase):
             with self.subTest(mode=mode), self.assertRaisesRegex(runner.BridgeError, host):
                 self.ask()
 
+    def test_pending_host_recovery_blocks_read_without_release(self):
+        host = 'd' * 32
+        self.capture(host, dict(job_id=host, mode='verify', repo_path=str(self.cwd),
+                                worktree_path=str(self.cwd), status='failed', recent_events=[],
+                                landing_lock_release_pending=True), {}, 'codex')
+        with mock.patch.object(pc, 'release_landing_lock') as release:
+            self.assertEqual(jobs.running_count(), 0)
+            with self.assertRaisesRegex(runner.BridgeError, host):
+                self.ask()
+            self.assertEqual(self.workspace(self.cwd)['state'], 'busy')
+            release.assert_not_called()
+
     def test_read_limits_precede_launch(self):
         with mock.patch.dict(os.environ, AI_BRIDGE_MAX_DIAG_BYTES='0'):
             with self.assertRaisesRegex(runner.BridgeError, 'AI_BRIDGE_MAX_DIAG_BYTES'):

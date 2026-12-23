@@ -13,6 +13,7 @@ import jobs
 import platform_compat as pc
 import runner
 import server
+import watch
 import worktree
 import test_bridge
 
@@ -40,6 +41,80 @@ class Fixture(unittest.TestCase):
 
 
 class ResumeScopeTests(Fixture):
+    def test_convergence_reporting_and_pagination(self):
+        repo, _, rec, path = self.candidate()
+        args = dict(repo_path=str(repo), worktree_path=str(path))
+        self.assertTrue(set(jobs.CONVERGENCE_OPTIONAL_FIELDS).isdisjoint(jobs.inspect_candidate(args)))
+        first = self.resumed(rec)
+        original = path / 'original.txt'
+        base = original.read_bytes()
+        original.write_bytes(b'one')
+        (path / 'prior').write_bytes(b'one')
+        result = {}
+        jobs.add_resume_delta(result, first)
+        self.assertTrue(set(jobs.CONVERGENCE_OPTIONAL_FIELDS).isdisjoint(result))
+        second = self.resumed(rec)
+
+        def check(row, streak, files):
+            self.assertEqual(row['previous_delta_files_count'], 2)
+            self.assertEqual(row['consecutive_same_file_resumes'], streak)
+            self.assertIs(row['consecutive_same_file_resumes_capped'], False)
+            self.assertEqual(row['rework_hotspot_files'], files)
+            self.assertNotIn('rework_pingpong_warning', row)
+
+        check(jobs.inspect_candidate(args), 0, [])
+        (path / 'other').write_bytes(b'two')
+        check(jobs.inspect_candidate(args), 1, [])
+        original.write_bytes(base)  # Historical inspection will omit this restored hotspot.
+        with mock.patch.object(worktree, '_live_delta_bytes', wraps=worktree._live_delta_bytes) as scan:
+            result = {}
+            jobs.add_resume_delta(result, second)
+            check(result, 2, ['original.txt'])
+            scan.assert_called_once()
+        for history in ({}, dict(since_snapshot=first['snapshot_ref'])):
+            page = jobs.inspect_candidate(dict(args, list_limit=1, list_offset=1, **history))
+            self.assertEqual(page['delta_files'], ['prior' if history else 'other'])
+            check(page, 2, ['original.txt'])
+
+    def test_convergence_scope_isolation_and_inspection_budget(self):
+        repo, _, rec, path = self.candidate(['original.txt', 'allowed'])
+        args = dict(repo_path=str(repo), worktree_path=str(path))
+        self.resumed(rec)
+        original = path / 'original.txt'
+        original.write_bytes(b'one')
+        second = self.resumed(rec, allowed_paths=['allowed'])
+        worktree.git(path, 'add', 'original.txt')
+        promoted = jobs.inspect_candidate(args)
+        self.assertTrue(promoted['resume_scope_ok'])
+        self.assertEqual(promoted['rework_hotspot_files'], ['original.txt'])
+        original.write_bytes(b'outside')
+        with mock.patch.object(worktree, 'rework_convergence', side_effect=RuntimeError) as failed:
+            result = dict(ok=True)
+            jobs.add_resume_delta(result, second)
+            for row in (result, jobs.inspect_candidate(args)):
+                self.assertTrue(row['ok'])
+                self.assertFalse(row['resume_scope_ok'])
+                self.assertEqual(row['delta_files'], ['original.txt'])
+                self.assertEqual(row['delta_out_of_scope_files'], ['original.txt'])
+                self.assertTrue(set(jobs.CONVERGENCE_OPTIONAL_FIELDS).isdisjoint(row))
+            self.assertEqual(failed.call_count, 2)
+            with self.assertRaisesRegex(runner.BridgeError, 'identity changed'):
+                jobs.add_resume_delta({}, dict(second, base_sha='0' * 40))
+            def mutate_and_fail(*a, **kw):
+                original.write_bytes(b'concurrent edit')
+                raise RuntimeError
+            failed.side_effect = mutate_and_fail
+            with self.assertRaisesRegex(runner.BridgeError, 'mutated'):
+                jobs.inspect_candidate(args)
+        oversized = dict(rework_hotspot_files=['first', '界' * 12000], rework_pingpong_warning='x' * 501)
+        with mock.patch.object(worktree, 'rework_convergence', return_value=dict(oversized)):
+            inspected = jobs.inspect_candidate(args)
+        for row in (inspected, jobs.compact_result(oversized)):
+            self.assertEqual(row['rework_hotspot_files'], ['first'])
+            self.assertIs(row['rework_hotspot_files_truncated'], True)
+            self.assertEqual(len(row['rework_pingpong_warning']), 500)
+            self.assertNotIn('rework_hotspot_files_count', row)
+
     def test_invalid_output_limits_precede_creation_and_resume(self):
         args = dict(repo_path=str(self.root), prompt='write')
         resume = dict(args, resume_worktree=str(self.root / 'tree'), expected_digest='sha256:' + 'a' * 64)
@@ -382,12 +457,30 @@ class ResumeScopeTests(Fixture):
                 mock.patch.object(jobs, 'changed_count', side_effect=TimeoutError) as count, \
                 mock.patch.object(jobs, 'update', side_effect=refresh):
             self.resumed(rec)
+            (path / 'original.txt').write_text('one')
             self.resumed(rec)
+            (path / 'original.txt').write_text('two')
             row = test_bridge.run_job('codex_write', dict(args, expected_digest=self.digest(rec)))
             count.assert_not_called()
         self.assertEqual(row['status'], 'done')
         self.assertIn('stats_warning', row)
         self.assertEqual(row['changed_files_count'], 1)
+        self.assertIn('rework_cap_warning', row)
+        self.assertEqual(row['consecutive_same_file_resumes'], 3)
+        self.assertEqual(row['rework_hotspot_files'], ['original.txt'])
+        warning = row['rework_pingpong_warning']
+        self.assertIn('3', warning)
+        self.assertIn('1', warning)
+        self.assertNotIn('original.txt', warning)
+        jid = row['job_id']
+        with jobs.dispatch_locked():
+            jobs.record_recent(jid)  # The in-process fixture skips _launch_worker.
+        surfaces = [jobs.job_path(jid).read_text(), jobs.recent_index_path().read_text(),
+                    Path(row['log_path']).read_text(), watch.render(read_only=True), watch.render(once=True)]
+        for surface in surfaces:
+            self.assertFalse(any(key in surface for key in jobs.CONVERGENCE_OPTIONAL_FIELDS))
+            self.assertNotIn('original.txt', surface)
+            self.assertNotIn(warning, surface)
         with mock.patch.dict(os.environ, AI_BRIDGE_REWORK_CAP='5'):
             self.assertTrue(jobs.status(row['job_id'])['ok'])
             self.assertEqual(jobs.inspect_candidate(dict(repo_path=str(repo), worktree_path=str(path)))['resume_count'], 3)

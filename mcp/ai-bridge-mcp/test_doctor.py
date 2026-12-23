@@ -139,6 +139,10 @@ class DoctorTests(unittest.TestCase):
         self.cli('--apply', token, '--user-authorized', code=1)
         self.assertEqual(jobs.load_recent_ids(), [OTHER, JID])
         other, _ = self.pair(OTHER, modern=True)
+        jobs.atomic(jobs.job_path(OTHER), dict(other, mode='verify', landing_lock_release_pending=True))
+        before = self.snapshot()
+        self.assertEqual(self.cli(code=1)['error'], 'drain_jobs')
+        self.assertEqual(self.snapshot(), before)
         jobs.atomic(jobs.job_path(OTHER), dict(other, status='running', worker_pid=os.getpid()))
         self.assertEqual(self.cli(code=1)['error'], 'drain_jobs')
 

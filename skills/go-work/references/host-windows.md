@@ -6,7 +6,7 @@ Load only on Windows hosts. Keep machine paths in ignored `local/go-work.json`.
 
 Windows PowerShell 5.1 forbids `&&` and `||`. PowerShell 7 supports them, but use separate commands for portability. Check `$LASTEXITCODE` immediately after every native command. Use terminating errors for cmdlets. On 5.1, `-Encoding UTF8` adds a BOM. For BOM-free UTF-8 use `[IO.File]::WriteAllText($absolutePath, $text, [Text.UTF8Encoding]::new($false))` or PowerShell 7 `-Encoding utf8NoBOM`. Keep encoding process-local. Never edit user or machine profiles.
 
-Run the Git Pre-Flight baseline and `local/` anti-leak check from the repo root in a dedicated process. For SVN run each command in [vcs-and-mode-b.md](./vcs-and-mode-b.md) §1 separately with the same exit checks.
+Apply the kernel shared-main-root anti-leak check too on linked checkouts. Run the Git Pre-Flight baseline and `local/` anti-leak check from the repo root in a dedicated process. For other repositories use the active VCS protocol with the same exit checks.
 
 ```powershell
 $ErrorActionPreference = 'Stop'
@@ -25,28 +25,19 @@ $tracked = @(git ls-files local/)
 if ($LASTEXITCODE -ne 0 -or $tracked.Count -ne 0) { throw 'local/ unsafe' }
 ```
 
-For Mode B merged cleanup, first verify ownership, idle state, clean tree, merged ancestry and sidecar per [vcs-and-mode-b.md](./vcs-and-mode-b.md) §3. Unbind junctions per §3 below. Use the verified integration checkout as `$mainRoot`. Under the landing lock per [host-local.md](./host-local.md) §1, run these commands from outside the candidate and remove the matching sidecar only on success.
-
-```powershell
-git -C $mainRoot worktree remove -- $worktree
-if ($LASTEXITCODE -ne 0) { throw 'keep branch and sidecar' }
-git -C $mainRoot branch -d -- $branch
-if ($LASTEXITCODE -ne 0) { throw 'keep sidecar' }
-```
-
 Release the lock in `finally` only after verifying the exact owner token for this acquisition. Remove only the verified owner file with `Remove-Item -LiteralPath $ownerFile -ErrorAction Stop`, then the empty lock directory with `[IO.Directory]::Delete($lockDir, $false)`. Stop on uncertainty. Never recurse.
 
 ## 2. Subprocess Pipe-Hang Prevention & Host Fixture Cleanup
 
-For external CLIs, GUIs and servers, pass `stdin=DEVNULL` and prefer log-file redirection over `capture_output=True` or `PIPE`. Descendants can keep inherited pipes open after the parent exits. Bound waits and close handles. Prefer graceful shutdown. Restrict `taskkill /T /F` to positively identified, authorized Host-owned test fixtures only. Verify the recorded PID, start time and tree ownership before use. Never bypass bridge Job Objects or scan arbitrary user processes.
+For external CLIs, GUIs and servers, pass `stdin=DEVNULL` and prefer log-file redirection over `capture_output=True` or `PIPE`. Descendants can keep inherited pipes open after the parent exits. Bound waits and close handles. Prefer graceful shutdown. Restrict `taskkill /T /F` to positively identified, authorized Host-owned test fixtures only. Verify the recorded PID, start time and tree ownership before use. Never bypass managed Job Objects or scan arbitrary user processes.
 
 For Stage 2 launch each shard with closed input (`stdin=DEVNULL`) and redirect stdout and stderr to dedicated logs. Register teardown first, drain and stop owned services gracefully, then verify exit via recorded handles without scanning unrelated processes.
 
 ## 3. Worktrees, NTFS Junctions, Long Paths & Line Endings
 
-At Pre-Flight check effective `core.longpaths` and prefer a short external `AI_BRIDGE_WORKTREE_ROOT` on a local drive. Other tools can have shorter limits than Git. At cold start define line endings in `.gitattributes` and use repo-local `core.autocrlf=false` where authorized and consistent with repo policy. Avoid incidental renormalization.
+At Pre-Flight check effective `core.longpaths` and prefer a short external workspace root on a local drive. Other tools can have shorter limits than Git. At cold start define line endings in `.gitattributes` and use repo-local `core.autocrlf=false` where authorized and consistent with repo policy. Avoid incidental renormalization.
 
-Mode A (>= v1.13.0) supports verified, ignored NTFS directory junctions to local-drive directories. Fail closed on volume mount points, UNC targets, directory symlinks, nested complex `pnpm` layouts, read-only junctions or uncertain identity. Leave bridge cleanup to the bridge. In Mode B verify each junction's path, type and target against the owned inventory before `cmd /c rmdir <junction>`. Quote the path, check `$LASTEXITCODE` and confirm the link is gone and the target intact before worktree removal. Never recurse into the target.
+Use the active mode protocol for junction eligibility and owned cleanup. Never recurse into a junction target.
 
 Reject path traversal via `..`, symlinks, unexpected reparse points or unverified junctions. Preserve private state ownership checks and Windows DACL restrictions including `OWNER RIGHTS`. Never relax permissions to work around a failed check.
 

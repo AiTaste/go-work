@@ -4,11 +4,11 @@
 
 [English](README.md) · 简体中文
 
-[![Release](https://img.shields.io/badge/release-v1.16.0-blue)](CHANGELOG.md)
+[![Release](https://img.shields.io/badge/release-v1.17.0-blue)](CHANGELOG.md)
 [![License: MIT](https://img.shields.io/badge/license-MIT-green)](LICENSE)
 [![Platforms](https://img.shields.io/badge/platforms-macOS%20%7C%20Linux%20%7C%20Windows-lightgrey)](mcp/ai-bridge-mcp/README.md)
 [![Python](https://img.shields.io/badge/MCP%20bridge-Python%203.9%2B%20%7C%20zero--deps-informational)](mcp/ai-bridge-mcp/README.md)
-[![VCS](https://img.shields.io/badge/VCS-Git%20%26%20SVN-orange)](skills/go-work/references/vcs-and-mode-b.md)
+[![VCS](https://img.shields.io/badge/VCS-Git%20%26%20SVN-orange)](skills/go-work/references/vcs-svn.md)
 
 `go-work` 是一套可移植的 **Agent Skill**，并附带零依赖 Python **MCP 桥接服务（`ai-bridge-mcp`）**，支持 **Claude Code、Codex、Antigravity、Cursor、Windsurf、OpenCode 和 GitHub Copilot**，覆盖 **macOS、Linux 与原生 Windows（免 WSL2）**。
 
@@ -77,6 +77,8 @@ flowchart LR
 - **OpenCode**：`mkdir -p ~/.config/opencode/skills && cp -R skills/go-work ~/.config/opencode/skills/go-work`
 - **通用共享目录**：`mkdir -p ~/.agents/skills && cp -R skills/go-work ~/.agents/skills/go-work`
 
+手动升级时，从同一已核实固定发布版本干净替换整个 Skill 目录；不要覆盖合并，避免残留 `vcs-and-mode-b.md` 或嵌套 `go-work/go-work/`。核对下方 12 文件清单与链接，保留 `~/.config/go-work/` 和桥接状态。
+
 </details>
 
 ### 2. 在任意 Git 或 SVN 仓库中输入 `/go-work`
@@ -90,15 +92,17 @@ flowchart LR
 - **环境要求**：macOS、Linux（POSIX）或原生 Windows（免 WSL2）；Python >= 3.9（零第三方依赖）；已登录目标引擎 CLI；推荐 Git >= 2.30（核心 worktree 支持 >= 2.20；Windows 使用 Git for Windows 与 `py -3`）。
 - **如果你用 Claude Code、Codex CLI 或 OpenCode（而非 Antigravity `agy`）**：请把下方脚本里的 `agy mcp add ...` 那一行替换为紧随其后折叠块里对应的注册命令（否则 `set -e` 会在创建 `watch`/`wait` 链接前中断）。**已有旧版需要升级？** 先排空在途任务，再使用下方升级脚本。
 
-**全新安装 · macOS / Linux（Bash / zsh）** —— 已锁定 `v1.16.0` 发布提交 `591b6021e7ddc6ecd2fbfdd0d5063f3f7d209449`；将 `~/.local/bin` 加入 `PATH` 并重启一次 AI 会话：
+安装或升级前，请从独立可信来源核实 `v1.17.0` 发布提交的 SHA。在 Bash 或 zsh 中将其导出为 `GO_WORK_SHA`，在 PowerShell 中设置 `$env:GO_WORK_SHA`。脚本会在检出前核对标签指向的提交与这 40 位小写十六进制值是否一致。
+
+**全新安装 · macOS / Linux（Bash / zsh）** —— 将 `~/.local/bin` 加入 `PATH`，安装完成后重启 AI 会话。
 
 ```bash
 ( set -euo pipefail
-  EXPECTED_SHA="591b6021e7ddc6ecd2fbfdd0d5063f3f7d209449"
+  EXPECTED_SHA="${GO_WORK_SHA:?Set GO_WORK_SHA to the verified v1.17.0 release commit SHA}"
   test "${#EXPECTED_SHA}" -eq 40
   test -z "${EXPECTED_SHA//[0123456789abcdef]/}"
-  git clone --no-checkout --branch v1.16.0 --depth 1 https://github.com/AiTaste/go-work.git "$HOME/.local/share/go-work"
-  test "$(git -C "$HOME/.local/share/go-work" rev-parse 'v1.16.0^{commit}')" = "$EXPECTED_SHA"
+  git clone --no-checkout --branch v1.17.0 --depth 1 https://github.com/AiTaste/go-work.git "$HOME/.local/share/go-work"
+  test "$(git -C "$HOME/.local/share/go-work" rev-parse 'v1.17.0^{commit}')" = "$EXPECTED_SHA"
   git -C "$HOME/.local/share/go-work" checkout --detach "$EXPECTED_SHA"
   agy mcp add ai-codex -- python3 "$HOME/.local/share/go-work/mcp/ai-bridge-mcp/server.py" --mode codex
   mkdir -p "$HOME/.local/bin"
@@ -141,13 +145,13 @@ opencode mcp add --global ai-codex -- python3 "$HOME/.local/share/go-work/mcp/ai
 ```powershell
 & {
     $ErrorActionPreference = 'Stop'
-    $expectedSha = '591b6021e7ddc6ecd2fbfdd0d5063f3f7d209449'
-    if ($expectedSha -cnotmatch '\A[0-9a-f]{40}\z') { throw 'Invalid pinned v1.16.0 release commit SHA' }
+    $expectedSha = [string]$env:GO_WORK_SHA
+    if ($expectedSha -cnotmatch '\A[0-9a-f]{40}\z') { throw 'Set GO_WORK_SHA to the verified v1.17.0 release commit SHA' }
     if (-not $env:LOCALAPPDATA) { throw 'LOCALAPPDATA is required' }
     $repo = "$env:LOCALAPPDATA\go-work"
-    git clone -c core.autocrlf=false --no-checkout --branch v1.16.0 --depth 1 https://github.com/AiTaste/go-work.git "$env:LOCALAPPDATA\go-work"
+    git clone -c core.autocrlf=false --no-checkout --branch v1.17.0 --depth 1 https://github.com/AiTaste/go-work.git "$env:LOCALAPPDATA\go-work"
     if ($LASTEXITCODE -ne 0) { throw 'Clone failed' }
-    $actualSha = git -C $repo rev-parse 'v1.16.0^{commit}'
+    $actualSha = git -C $repo rev-parse 'v1.17.0^{commit}'
     if ($LASTEXITCODE -ne 0 -or $actualSha -cne $expectedSha) { throw 'Release SHA mismatch' }
     git -C $repo -c core.autocrlf=false checkout --detach $expectedSha
     if ($LASTEXITCODE -ne 0) { throw 'Checkout failed' }
@@ -172,19 +176,19 @@ opencode mcp add --global ai-codex -- python3 "$HOME/.local/share/go-work/mcp/ai
 <details>
 <summary><strong>升级已有安装（仅限干净的工作区）</strong></summary>
 
-**升级前**：停止派发、用旧版本排空所有在途任务与子进程、处理完待合并候选改动，再停止旧服务和辅助工具（保留旧状态与工作树）。从 **v1.11.0–v1.15.0 升级到 v1.16.0** 排空后直接沿用 `v1.11` 状态目录；若从 `v1.11.0` 之前跨状态格式升级，请设置全新的私有 `AI_BRIDGE_STATE_DIR` 并按[完整升级流程](mcp/ai-bridge-mcp/README.md#register-as-an-mcp-server)操作。（仅使用未锁定 SHA 的 tag 副本时，需从独立可信来源设置 `GO_WORK_SHA` / `$env:GO_WORK_SHA`。）
+**升级或降级前**，停止派发，用当前版本排空所有在途任务和子进程，包括仍在等待桥接服务释放托管锁的 Host 任务。确认所有任务均已结束、锁已释放，处理待合并的候选改动，再停止旧服务和辅助工具。保留状态和工作树。从 **v1.11.0–v1.16.0 升级到 v1.17.0** 时沿用 `v1.11` 状态目录。从 `v1.11.0` 之前的版本升级时，请设置全新的私有 `AI_BRIDGE_STATE_DIR` 并按[完整升级流程](mcp/ai-bridge-mcp/README.md#register-as-an-mcp-server)操作。请将 `GO_WORK_SHA` 或 `$env:GO_WORK_SHA` 设为独立核实的 `v1.17.0` 发布提交 SHA。
 
 **macOS / Linux (Bash / zsh)**
 
 ```bash
 ( set -euo pipefail
-  EXPECTED_SHA="591b6021e7ddc6ecd2fbfdd0d5063f3f7d209449"
+  EXPECTED_SHA="${GO_WORK_SHA:?Set GO_WORK_SHA to the verified v1.17.0 release commit SHA}"
   test "${#EXPECTED_SHA}" -eq 40
   test -z "${EXPECTED_SHA//[0123456789abcdef]/}"
   dirty="$(git -C "$HOME/.local/share/go-work" status --short)"
   test -z "$dirty"
-  git -C "$HOME/.local/share/go-work" fetch --tags --depth 1 origin tag v1.16.0
-  test "$(git -C "$HOME/.local/share/go-work" rev-parse 'v1.16.0^{commit}')" = "$EXPECTED_SHA"
+  git -C "$HOME/.local/share/go-work" fetch --tags --depth 1 origin tag v1.17.0
+  test "$(git -C "$HOME/.local/share/go-work" rev-parse 'v1.17.0^{commit}')" = "$EXPECTED_SHA"
   git -C "$HOME/.local/share/go-work" checkout --detach "$EXPECTED_SHA"
   mkdir -p "$HOME/.local/bin"
   chmod +x "$HOME/.local/share/go-work/mcp/ai-bridge-mcp/watch.py" "$HOME/.local/share/go-work/mcp/ai-bridge-mcp/wait.py"
@@ -198,16 +202,16 @@ opencode mcp add --global ai-codex -- python3 "$HOME/.local/share/go-work/mcp/ai
 ```powershell
 & {
     $ErrorActionPreference = 'Stop'
-    $expectedSha = '591b6021e7ddc6ecd2fbfdd0d5063f3f7d209449'
-    if ($expectedSha -cnotmatch '\A[0-9a-f]{40}\z') { throw 'Invalid pinned v1.16.0 release commit SHA' }
+    $expectedSha = [string]$env:GO_WORK_SHA
+    if ($expectedSha -cnotmatch '\A[0-9a-f]{40}\z') { throw 'Set GO_WORK_SHA to the verified v1.17.0 release commit SHA' }
     if (-not $env:LOCALAPPDATA) { throw 'LOCALAPPDATA is required' }
     $repo = "$env:LOCALAPPDATA\go-work"
     if (-not (Test-Path -LiteralPath "$repo\.git" -PathType Container)) { throw 'Missing go-work checkout' }
     $dirty = git -C $repo status --short
     if ($LASTEXITCODE -ne 0 -or $dirty) { throw 'A clean checkout is required' }
-    git -C $repo fetch --tags --depth 1 origin tag v1.16.0
+    git -C $repo fetch --tags --depth 1 origin tag v1.17.0
     if ($LASTEXITCODE -ne 0) { throw 'Fetch failed' }
-    $actualSha = git -C $repo rev-parse 'v1.16.0^{commit}'
+    $actualSha = git -C $repo rev-parse 'v1.17.0^{commit}'
     if ($LASTEXITCODE -ne 0 -or $actualSha -cne $expectedSha) { throw 'Release SHA mismatch' }
     git -C $repo -c core.autocrlf=false checkout --detach $expectedSha
     if ($LASTEXITCODE -ne 0) { throw 'Checkout failed' }
@@ -225,7 +229,7 @@ opencode mcp add --global ai-codex -- python3 "$HOME/.local/share/go-work/mcp/ai
 }
 ```
 
-升级检出目录和 `watch`/`wait` 快捷脚本后，请同步将 Skill（含参考文档）更新到同一版本，重启桥接服务与 AI 会话，并通过 `tools/list` 核对实时接口。
+升级检出目录和 `watch`/`wait` 快捷脚本后，请同步将 Skill（含参考文档）更新到同一版本，重启桥接服务与 AI 会话，并通过 `tools/list` 核对实时接口。 手动升级时，从同一已核实固定发布版本干净替换整个 Skill 目录；不要覆盖合并，避免残留 `vcs-and-mode-b.md` 或嵌套 `go-work/go-work/`。核对下方 12 文件清单与链接，保留 `~/.config/go-work/` 和桥接状态。
 
 </details>
 
@@ -286,6 +290,8 @@ agy mcp add \
 
 ## 两种模式，一套工作流
 
+文档按三条路径物理隔离：Git Mode A、Git Mode B、SVN（仅原生执行 §1 + SVN 协议）。旧桥接附录仅在版本较旧、未知或迁移时加载；已配置正常运行不读取 setup。
+
 `mode` 为 `"auto"` 时自动按环境适配（也支持固定为 `"mcp"` 或 `"native"`）：
 
 | | 原生模式（Mode B） | MCP 桥接模式（Mode A · `ai-bridge-mcp`） |
@@ -314,6 +320,8 @@ agy mcp add \
 | **OpenCode (`opencode`)** | `opencode` | `anthropic/claude-opus-5-5`（`high`） | Tier 2 —— 默认 fail-closed；只读为应用层策略，写任务需显式开启**无 OS 内核文件系统沙箱**权限 |
 | **DeepSeek Harness (`deepseek`)** | `dsh` | `deepseek-flash-max`（`high`） | Tier 2 —— 默认 fail-closed；隔离能力取决于操作者显式配置的已验证只读/写 Profile |
 
+常规 Worker 推荐最低 `gpt-6.1-sol medium`（合格 medium 无警告），内置默认仍为 `gpt-6.1-sol high`。主控保留旗舰 high/xhigh 警告及风险确认；Primary/Delta/Milestone Final 独立评审严格旗舰 high/xhigh，不能降级；无合格评审则保留候选并交接。
+
 > **强模型要求**：主控（Leader）与独立评审应使用 `high` / `xhigh` 推理强度的旗舰模型；弱模型与低强度预警细则见[强模型配置指南](skills/go-work/references/setup.md#strong-model-requirement--weak-model-warning)。
 
 ---
@@ -328,27 +336,34 @@ agy mcp add \
 
 ---
 
-## `v1.16.0` 核心更新
+## `v1.17.0` 核心更新
 
-- **更聪明的自动模式预算**：结合任务复杂度、计划落地次数与验证需求估算调用上限，把常规返工与验证修复预留额度纳入同一个硬上限 `call_cap`。
-- **更快的滚动交付与并行验证**：逐条核实任务依赖，让就绪批次在无关 Worker 继续运行时提前落地；资源允许时默认并行运行已隔离的测试分片；支持从已验证的不可变引用独立打包跨平台产物。
-- **双层旗舰评审与清晰验收**：支持主审旗舰搭配更快的增量旗舰评审有界返工，审校防御性状态机/UI 改动时验证前台交互不受误伤，收尾分列本地/契约/真实协议证据，并在评审期间文件漂移导致失效时保留仅供诊断的评审文本。
-- **3 次调用紧急隔离热修复与轻量化交接**：紧急单点中高风险修复首次干净通过仅需 3 次调用（Worker → 独立旗舰评审 → Host 落地），同时保留完整评审与审批门禁；已结算波次支持历史归档，将活跃交接维持在约 20 KB。
-- **更健壮的桥接与统一本地宿主规则**：宿主回执兼容规范的 YAML/Markdown 写法，本地验证与落地统一临时测试环境、回环端点与定向本地 IPC/PTY/UI 测试规则，创建或恢复工作树前即校验输出上限，取消任务时返回恢复后的最新状态。
+- **S6：文档物理隔离。** 12 文件按共享 / Mode A / Mode B / SVN / Legacy 拆分、去重瘦身；条件加载、恢复与模型门禁均保持。
 
-桥接四工具接口与 `v1.11` 状态目录保持不变（`serverInfo.version: 1.16.0`）。详细接口规范见 [Mode A 工具与 Schema 核对清单](mcp/ai-bridge-mcp/README.md#exposed-tools-per-enabled-engine-e)，完整版本记录见 **[CHANGELOG.md](CHANGELOG.md)**。
+- **桥接服务托管合入锁**。在具名分支上，`/go-work` 为 `mcp-full` 合入和验证设置 `require_managed_lock=true`。桥接服务在关联工作树之间统一执行互斥检查，可通过零写入的 `workspace_status` 查看锁归属。清理前须确认锁已释放。
+- **Host 执行环境与回执**。在 POSIX 系统上，桥接服务尽可能根据系统 UID 设置 `USER` 和 `LOGNAME`。单行前言兼容提示词回显过滤，并提醒 Host 将自定义字段写在回执块之外。
+- **返工收敛判断**。桥接服务检查最近最多五段变更，标出反复修改的文件。Leader 结合失败指纹判断修复是否有效，若问题反复出现且没有实质进展，则重写设计简报。
+- **评审与验证**。评审者在全仓搜索相关契约测试。盲验第一阶段不提供历史失败记录。验证后即使只做微小修复，也须重新验证受影响的行为。
+- **计划与交接**。第 2 步分析依赖图，找出可并行的工作。累计调用上限 `call_cap` 可设为 1–150 次，测试工具和环境问题引发的重试也计入预算。合入并清理后，若交接文档超过 25 KB，则检查并归档符合条件的历史记录。
+
+桥接四工具接口与 `v1.11` 状态目录保持不变（`serverInfo.version: 1.17.0`）。详细接口规范见 [Mode A 工具与 Schema 核对清单](mcp/ai-bridge-mcp/README.md#exposed-tools-per-enabled-engine-e)，完整版本记录见 **[CHANGELOG.md](CHANGELOG.md)**。
 
 ---
 
 ## 文档导航
 
+严格 12 文件包，UTF-8 总计 ≤158,000 字节；单文件和 7 种读取集合均有硬预算。
+
 | 文档 | 内容说明 |
 |---|---|
-| [skills/go-work/SKILL.md](skills/go-work/SKILL.md) | 约 16 KB 核心工作流规范 |
+| [skills/go-work/SKILL.md](skills/go-work/SKILL.md) | 条件路由入口与共享工作流（UTF-8 ≤15,000 字节） |
 | [mcp/ai-bridge-mcp/README.md](mcp/ai-bridge-mcp/README.md) | MCP 桥接完整手册：5 引擎配置、工具 Schema、环境变量、本地辅助工具、安全边界与测试 |
-| [skills/go-work/references/setup.md](skills/go-work/references/setup.md) | 首次引导、配置 Schema、强模型规则、Mode A 能力检查与运行故障兜底 |
+| [skills/go-work/references/setup.md](skills/go-work/references/setup.md) | 冷路径：首次引导、配置 Schema、强模型规则与模式中立故障兜底 |
 | [skills/go-work/references/handoff-and-tables.md](skills/go-work/references/handoff-and-tables.md) | 4 项核心记录、波次归档、条件式 Design Brief、评审严重性分级、不可篡改验收标准与收尾 |
-| [skills/go-work/references/vcs-and-mode-b.md](skills/go-work/references/vcs-and-mode-b.md) | Git/SVN 隔离矩阵、滚动 DAG 与紧急热修复速查、微返工与 Mode B `native_idle` 守卫 |
+| [skills/go-work/references/mode-a-bridge.md](skills/go-work/references/mode-a-bridge.md) | Mode A：实时 Schema、工作树、独立评审、审批与托管 Host 契约 |
+| [skills/go-work/references/legacy-bridge.md](skills/go-work/references/legacy-bridge.md) | 仅旧版/未知版本 Mode A 与升级降级迁移 |
+| [skills/go-work/references/mode-b-native.md](skills/go-work/references/mode-b-native.md) | Mode B：通用原生 CLI 执行与 Git 隔离 |
+| [skills/go-work/references/vcs-svn.md](skills/go-work/references/vcs-svn.md) | 仅 SVN：隔离、合入、验证与发布边界 |
 | [skills/go-work/references/host-local.md](skills/go-work/references/host-local.md) · [host-remote.md](skills/go-work/references/host-remote.md) | 本地 Host 落地、Step 0 预检、分片并行验证、需求优先盲评与可选 Tier-R 远端/真机验收 |
 | [skills/go-work/references/host-windows.md](skills/go-work/references/host-windows.md) | 仅限 Windows 主机，涵盖 PowerShell、NTFS 目录联接、缓存与诊断 |
 | [skills/go-work/references/regress.md](skills/go-work/references/regress.md) · [retro.md](skills/go-work/references/retro.md) | `/go-work regress` 回归矩阵与 `/go-work retro` 工程复盘手册 |

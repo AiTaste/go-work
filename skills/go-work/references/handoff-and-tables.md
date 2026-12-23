@@ -4,50 +4,79 @@
 
 ### Scale the four ledger roles to the task
 
-Use only the records needed to preserve decisions, ownership, review and acceptance evidence. A bounded slice can use an existing handoff or a compact session record. For long-running, shared or high-risk work persist the applicable records below. The bounded Urgent Isolated Hotfix in [vcs-and-mode-b.md](./vcs-and-mode-b.md) §2 may use inline criteria and skip a new `criteria.json` only for eligible non-milestone hotfixes requiring local verification only. Whenever UI/live real-target milestone acceptance rules apply (SKILL Step 4 and [host-remote.md](./host-remote.md) §2), retain or create mandatory `criteria.json`: reuse the active milestone criteria file or record real-target acceptance in `local/<phase>-criteria.json`. Keep existing milestone evidence and all review gates. Avoid empty files and duplicate reports.
+Use minimal records preserving decisions, ownership, review and acceptance. Bounded slices reuse handoff/session records. Urgent isolated hotfix rules are in the kernel; UI/live milestones always retain criteria.json and real-target gates. Avoid empty files/duplicate reports.
 
 1. **`AGENTS.md`** is fixed and VCS-tracked. Keep durable repo rules, canonical build/test commands, safety redlines and `Worker Environment` here.
 2. **Cross-session handoff** is VCS-ignored. Use `local/master-handoff-YYYYMMDD.md` for a single topic or `local/handoff-<topic>-YYYYMMDD.md` per topic. Record the verified baseline and each track's `logical_track_id`, `depends_on`, `allowed_paths` and state (`queued|running|in_review|rework|go_ready|landing|landed|blocked`).
-   - Checkpoint each dispatch with `job_id`, branch, workspace and `base_sha`. Append the summary, review verdicts, `candidate_digest` and `content_digest` on settlement. Link replacements to the prior worktree and increment `candidate_generation`. Preserve `logical_track_id`, prior landing batch ID and retries across generations and rebatching.
-   - Record attempts across generations to assess progress and cumulative spend. The manifest’s `resume_count` applies to one generation and any operator cap.
-   - Durably checkpoint all planned tracks before landing. During landing only the Host writes integration receipts, `criteria.json` and the Regression Matrix. Buffer Design Brief drafts in memory until settlement, then revalidate and record before use.
-   - Before landing or backfill, check every active or proposed sibling's actual workspace and mutable artifacts against the `Worker Environment` exclusions below per [vcs-and-mode-b.md](./vcs-and-mode-b.md) §2 A-01. Serialize landing with any sibling whose in-repo paths lack proven exclusions.
-   - During landing the Leader may dispatch and write dispatch rows only with A-01 isolation and documented Host exclusions for `local/`. Both handoff writers must use `<canonical-file-slug>.lock` per VCS §3 even within one session. Without these safeguards defer new dispatches and row updates until settlement, including with external worktrees.
-   - As relevant, record `round_metrics`, `rounds_since_retro`, `last_retro_summary`, `last_regress_ref` and `rounds_since_regress` along with the active matrix path, any Tier-R Hosts path, the current milestone and next priorities.
+   - Dispatch: job ID/branch/workspace/base; settlement: summary/review/origin evidence.
+     Replacements increment candidate_generation, preserve logical_track_id, attempts,
+     previous batch and spend. >=3 slices list ready work, dependencies and A-01 capacity.
+   - Each rework records failure fingerprint, files/state machine, closures/new findings,
+     convergence evidence and revised Brief on escalation. Per-generation limits stay
+     under active protocol. Preserve cross-generation history.
+   - Checkpoint planned tracks before landing. Host alone writes integration receipts,
+     criteria and Matrix during landing; Leader buffers Brief drafts until settlement,
+     revalidates then persists. Leader dispatch/row updates during landing require A-01
+     and explicit local/sibling exclusions plus BOTH writers' canonical file lock even
+     one session/external workspaces; otherwise defer until settlement.
+   - Keep round_metrics, retro/regress counters, last summaries/refs, active Matrix/
+     Tier-R paths, milestone and priorities as relevant.
 3. **`local/<phase>-criteria.json`** is VCS-ignored. Use it for complex milestones with multiple acceptance gates, shared handoffs or real-target verification. For simple work outside mandatory UI/live real-target milestone acceptance, record criteria and evidence inline. Preserve immutable criteria and human final milestone sign-off in either format.
 4. **Regression Matrix** tracks durable cross-release scenarios as needed. One-off audits and the Direct-Edit Fast Lane create zero ledgers.
 
+### Mode-neutral Compaction Recovery Header
+
+Keep this header hot; reconcile against actual state, never treat it as authority.
+
+| Field | Required meaning |
+|---|---|
+| `vcs`, `target_ref`, `workspace_identity` | Proven VCS, stable target and owned integration workspace |
+| `verified_base` | Last verified commit/revision, not an interim merge |
+| `effective_mode`, `host_integrator`, `fallback_reason` | Active resolution and session-only pivot reason; config remains separate |
+| `direct_edit_inhibited` | Remains true while frozen/unsettled origin items prevent idleness |
+| Per-track `candidate_origin`, `frozen`, `unsettled_items` | Origin enum bridge/native, preserved freeze and unresolved ownership/jobs/locks/reviews |
+| Budget/reserves/limits | calls_used, productive_calls, harness_env_retry_calls, call_cap, soft_target, verify_remediation_reserve balance, cycles and explicit limit |
+| Re-authorization reminder list | Actions needing FRESH authorization; NEVER persisted turn grants or Auto activation |
+
+Single-origin recovery loads only its active protocol. Post-outage native work
+keeps previous-origin candidates FROZEN: no takeover, merge, cleanup or re-approval.
+Resettlement occurs in a separate original-mode context under original contracts.
+Never interpret a recovery header as approval, GO, exclusivity or sign-off.
+
 ### Historical wave compaction
 
-Aim for an active handoff of about 20 KB UTF-8 or less so recovery fits in one read. Treat this as a guideline. Never truncate evidence to meet it. After a wave settles and its worktrees are cleaned, compact its history even mid-milestone. Milestone archival and criteria rotation still require final human sign-off.
+Aim for an active handoff of about 20 KB UTF-8 or less so recovery fits in one read. Treat this as a guideline. Never truncate evidence to meet it. After every `landing_status: landed` settlement and applicable depth-0 cleanup, measure the active handoff in UTF-8 bytes. If **> 25 KB**, compact eligible settled history now using the transaction below. A wave identifies an archive batch only. Never wait for unrelated DAG tracks. If indispensable hot state exceeds 20 KB, retain it and record why. Milestone archival and criteria rotation still require final human sign-off.
 
-- **Hot** — Keep goal, branch, verified baseline, `call_cap`, spend, soft target, reserve balance and limits, active and blocked tracks, dependencies and ownership, unresolved findings and first failures, current acceptance status and evidence pointers, durable decisions and constraints, archive index and next action.
+- **Hot** — Keep goal, branch, verified baseline, `call_cap`, spend, soft target, reserve balance and limits, active and blocked tracks, dependencies and ownership, pending recovery, approval evidence, open reviews, unresolved findings, first failures, active baseline and flake records, runner and environment facts, accounting breakdown, current acceptance status and evidence pointers, durable decisions and constraints, archive index and next action.
 - **Cold** — Move settled dispatch chronology, verbose review rounds, superseded generations, repetitive historical receipts and settled decision rationale to `local/archive/<topic>-YYYYMMDD-waveN.md`. Index by wave, track and decision IDs so each summary leads to its evidence.
-- Pass the anti-leak check below and follow the [shared-file lock protocol](./vcs-and-mode-b.md#lock-protocol-for-both-modes) for handoff and archive. Re-read under lock. Choose an unused wave number and create exclusively, never overwriting an archive. Write and read back the cold file to verify completeness before atomically replacing the hot handoff with indexed summaries. Preserve other writers’ rows. On failure keep the original handoff intact.
+- Pass the anti-leak check below and follow the [shared-file lock protocol](./host-local.md#lock-protocol-for-both-modes) for handoff and archive. Re-read under lock. Choose an unused wave number and create exclusively, never overwriting an archive. Write and read back the cold file to verify completeness before atomically replacing the hot handoff with indexed summaries. Preserve other writers’ rows. On failure keep the original handoff intact.
 
 ### Regression Matrix placement
 
-When needed, keep one active file per repo. Never use both placements or split by topic, phase or session. Record the active matrix path in the handoff.
+One repo-wide Matrix only; record active path. Reuse tracked docs/REGRESSION-MATRIX.md;
+otherwise existing local/regression-matrix.md. If both exist tracked wins; leave local
+untouched and flag duplicate. Before local writes pass cold-start anti-leak.
+Auto may create missing tracked AGENTS/Matrix only for trusted owned ongoing work
+warranting them, through normal review/landing; log decision. Never in untrusted
+repos/external PRs/one-off audits/fast direct edits/Verify. Other Auto cases use ignored
+placement only when writes allowed and neither exists. Interactive asks before new
+tracked Matrix/AGENTS; ignored Matrix is default while confirmation absent.
 
-- Reuse `docs/REGRESSION-MATRIX.md` in place if present. Never create a local copy. If both already exist, only the tracked file is active. Leave the local file untouched and flag the duplicate in the handoff.
-- Otherwise reuse `local/regression-matrix.md` in place if present. Before any local write, pass the cold-start anti-leak gate below.
-- In Auto Mode for trusted, owned multi-round repos, create a missing tracked `AGENTS.md` when durable rules need it. Create `docs/REGRESSION-MATRIX.md` only if ongoing coverage warrants a matrix and neither placement exists. Route both through normal review and landing. Apply the dual-lock initialization below to concurrent creation and recheck both placements at landing under both locks. If another session won, reuse its matrix and re-review any revised candidate. Log created ledgers in Autonomous Decisions.
-- Never create tracked ledgers in untrusted repos, external PRs, one-off audits, the Auto-Gear fast lane or during `verify`. Respect read-only and scope restrictions. In other Auto Mode cases use the ignored placement only if neither matrix exists and ledger writes are allowed. Never initialize either placement during `verify`.
-- Outside Auto Mode, when a matrix is needed and neither exists, recommend tracked `docs/REGRESSION-MATRIX.md` for owned long-lived repos and ask for confirmation before creating it, just as for a missing `AGENTS.md`. Default to VCS-ignored `local/regression-matrix.md` for external PRs, to avoid Git history changes or while confirmation is absent.
-- For concurrent initialization when neither placement is known to exist, acquire `<canonical-file-slug>.lock` for both paths in order, first `docs/REGRESSION-MATRIX.md`, then `local/regression-matrix.md`. Recheck both paths under both locks before creating either file. Reuse any existing matrix and never create a second file. If both paths are still absent, create only the chosen matrix while holding both locks. Release in reverse order.
-- For routine edits by concurrent sessions, lock the active path with `<canonical-file-slug>.lock` per [vcs-and-mode-b.md](./vcs-and-mode-b.md) §3. Re-read under lock, update only relevant rows and preserve other rows byte-for-byte. Follow [regress.md](./regress.md) for minimal coverage, maintenance and verification.
+Concurrent init takes BOTH canonical file locks: docs first, local second; re-read
+both under both locks, reuse winner and never create duplicate. If absent create only
+chosen placement. Recheck at landing, re-review revised candidate if another session
+won. Release reverse order. Routine concurrent edits lock only active path, re-read,
+preserve other rows byte-for-byte, atomic replace. See HL lock protocol and regress.
 
 ### Optional Tier-R Hosts
 
 Enable only for Tier-R remote, multi-host, load or physical-device projects. Reuse legacy `local/<phase>.md` in place or use `local/<phase>-hosts.md`. Keep topology, non-secret connection commands, node redlines and the user-approved test-host allowlist VCS-ignored. Permissions are never self-granted. Never infer authorization from connection commands.
 
-Only outside Auto Mode can saved allowances cover native operations and bounded Leader probes on listed hosts. They never authorize `mcp-full` `authorized_actions`, which require explicit user authorization this turn. See [host-remote.md](./host-remote.md).
+Only outside Auto Mode can saved allowances cover native operations and bounded Leader probes on listed hosts. The active mode protocol may require fresh this-turn authorization. See [host-remote.md](./host-remote.md).
 
 ### Conditional Design Brief & Durable Decisions
 
-Before slicing agree on scope, gates and criteria outside Auto Mode. In Auto Mode derive them from the actionable goal and log assumptions. With an empty command and no actionable unfinished handoff, stop and report the missing goal.
-
-Before dispatch, freeze a Design Brief if **any one** risk applies. Check for shared cross-module contracts, external protocol/wire/MCP schema or cross-version behavior, persistence semantics or migrations, critical invariants (ownership, mutex, concurrency, lifecycle), hard-to-reverse operations, or two or more architectural routes needing explicit trade-offs. File count alone never triggers a brief. Mechanical renames across many files need none, while a one-line persistence or contract change does.
+Agree scope/gates/criteria before slicing; Auto derives reversible choices from actionable goal and records assumptions. Freeze Brief before any shared contract/schema/persistence/critical invariant, hard-to-reverse operation or architectural trade-off. File count alone is irrelevant.
 
 Use five lines in the active handoff or compact record. Aim for 100–200 words and expand for complex decisions. No extra planning agent, mandatory standalone file or extra approval round.
 
@@ -61,45 +90,63 @@ Use five lines in the active handoff or compact record. Aim for 100–200 words 
 - Acceptance / evidence:
 ```
 
-Freeze observable behavior, module contracts, invariants, compatibility and acceptance. Workers choose internal helper decomposition, private naming and local implementation details.
+Freeze observable module contracts/invariants/compatibility/acceptance; Workers own internals. Bind producer/consumer tracks to canonical exact fields, nesting/types/errors/defaults/examples before splitting; unclear contracts need a contract-first slice. Name real endpoint flow under acceptance. Every initial/rework/replacement brief includes relevant frozen clauses inline, never just a handoff pointer. On conflict Worker pauses affected work and reports clause/location/evidence/blast radius; Leader resolves, updates/re-notifies affected tracks and rechecks old results. Never weaken tests/criteria; independent work may continue.
 
-Before splitting producer and consumer tracks, bind both to a shared canonical schema in the Design Brief or freeze exact field names, nesting, types, errors, defaults and edge-case examples under **Contracts / invariants**. Never guess the contract from mocks or invent mock payloads to fill gaps. If unclear, complete a contract-first slice before splitting. Under **Acceptance / evidence**, name the primary flow that connects both real endpoints and its expected result.
-
-Every affected Worker brief (initial, resumed, rework or replacement) must include the relevant frozen contracts, invariants and acceptance criteria inline. A decision ID is optional. Never send only a `local/` path or “see handoff”. Omit unrelated notes.
-
-On conflict, the Worker pauses affected work and reports the conflicting clause, code location or reproducible evidence, and blast radius to the Leader for a decision. Workers must never unilaterally weaken contracts, edit acceptance criteria or relax tests. If the Leader revises a shared contract, update the handoff, re-notify all affected tracks and re-check prior results for validity. Independent work may continue.
-
-**6-month rule** — Track only decisions a maintainer six months later without session logs must know to change the system safely. Examples include long-term module boundaries, persisted formats and compatibility commitments, concurrency and ownership invariants, and durable trade-offs. Update existing `ARCHITECTURE.md`, ADRs or module docs in VCS when present. Never scaffold an ADR directory by default. Keep temporary plans, Worker splits, temporary test workarounds and round-only rejected options in `local/` handoffs.
-
-**Auto Mode** — Resolve requirement clarifications, product/API micro-decisions and Design Brief trade-offs without pausing. Pick the best reversible option consistent with repo conventions and log it per §2. Never change frozen obligations to unblock work. Apply the [Step 2 convergence rule](../SKILL.md#convergence-rule). Preserve security, tests and acceptance. Hand off when progress requires human action.
+**6-month rule:** keep only decisions needed to change system safely six months
+later: module boundaries, persisted formats, compatibility, ownership/concurrency and
+durable trade-offs. Update existing architecture/ADRs/module docs, never scaffold ADRs
+by default. Temporary plans, splits/workarounds/rejected options stay ignored local.
+Auto resolves reversible product/API/Brief choices and logs them; never weakens frozen
+obligations or gates to progress. Human-only needs hand off.
 
 ### `Worker Environment` Section
 
-Record once in `AGENTS.md` so Workers and Host-Integrators inherit it: repo-local toolchain paths, required flags, host-only suites (e.g., Playwright/Chromium under macOS Seatbelt), read-only dependency dirs Workers may use but never rebuild (e.g., `node_modules`), and ignored build-output dirs the Host cleans (`obj/`, `bin/`, generated `artifacts/`). Machine-specific absolute paths live in VCS-ignored `local/go-work.json`.
+Record Worker Environment once in tracked AGENTS or cold-start handoff: toolchain,
+flags, host-only suites, read-only dependencies (never rebuild/install/clean), ignored
+Host outputs. Absolute machine paths stay in ignored local/go-work.json.
 
-For large repos, document L1 slice-targeted fast checks, L2 cross-module smoke and opt-in L3 full `/go-work regress`. At cold start record the canonical L2 command and any repo-mandated cheap runtime guards in `AGENTS.md`. Schedule routine L2 by accumulated impact and evidence freshness. Risk triggers in [host-local.md](./host-local.md) §2 override that cadence. Run ordinary fast suites once post-merge.
+Document L1 targeted fast checks, risk-triggered L2 and opt-in L3 with canonical commands/IDs and mandatory cheap guards. Define complete suite inventory, isolated shard groups, max_parallel_shards, per-shard caps and serial suites. Profile may only lower concurrency and name registered suite IDs, never command strings. Apply HL sharding/A-01, external workspace preference, all in-repo exclusions and shared handoff locks. Never clean siblings/artifacts.
 
-**Cold-start recommendation** — Have the operator configure a validated external `AI_BRIDGE_WORKTREE_ROOT` to avoid per-command exclusion audits for nested worktrees. A-01 still requires isolated artifacts, caches and resources and shared handoff locking during landing. Document explicit exclusions in `AGENTS.md` for all Host build, test, lint, packaging, inventory and cleanup commands. Cover `local/` and every actual in-repo sibling path, including default `local/worktrees.*`, native worktrees and any explicit ignored `worktree_root`. Never clean sibling workspaces or artifacts as build outputs. Serialize landing with any unexcluded sibling.
+Record applicable Suite IDs, runner revision and environment facts in the handoff. Across compactions the Leader cites the tracked IDs or points to the canonical handoff commands and directs Host/Verify to read `host_profile` directly per the kernel Runtime Config contract. Never retype flags. Blind Phase 1 sees only the filtered projection.
 
-In `AGENTS.md` map trusted suite IDs to canonical commands and document mandatory coverage, proven-isolated groups, `max_parallel_shards`, per-shard worker caps and serial suites. The advisory `host_profile` may lower concurrency via `verify_max_parallel` and list Stage 2 groups in `verify_shards` and Stage 3 IDs in `verify_serial_suites`. Accept only canonical IDs, never shell commands. Follow [host-local.md](./host-local.md) §2.
+### Baseline and flake evidence
+
+Keep both exception lists **only in the active handoff**, never in `host_profile`. Withhold them from Step 4.5b Phase 1 until scenarios freeze. Neither list waives a mandatory gate or establishes `passing`. Only a human may approve a distinct `waived` status.
+
+- `known_baseline_failures` — Require `{comparison_ref, suite_id, runner_rev, env_config, test_id, normalized_failure_signature, executed_skipped_failed_inventory, verified_at, log_ref, reason}` per failure. Use the effective pre-landing target SHA for `comparison_ref`, including drift. The Host isolates that baseline and compares both runs with the same suite, runner revision and environment. Verify “only declared baseline failures, 0 new failures” against complete inventories. Block any new failure, changed signature, missing or unexecuted test, or uncertain comparison. Report even matching failures as failures.
+- `known_flakes` — Require `{suite_id, test_id, normalized_failure_signature, root_cause, max_retries, evidence_ref}`. Retry only the identified test with the same signature under trusted policy (`max_retries <= 2`, subject to any lower limit). Preserve the first failure and every attempt. Stop on mismatch or exhausted retries. Product assertions, safety checks and unexplained failures always block.
+
+### L1a / L1b shared principles
+
+L1a: initial/high-impact work runs full slice-targeted tests plus fast static and
+contract checks. Shared contracts/APIs, concurrency/state machines, process/rollback,
+auth/sandbox, persistence/migration/transaction, shared helpers, uncertain impact
+or unreliable selectors require L1a. L1b: only bounded localized rework outside
+those triggers, with exact Leader-supplied selector; run fixed-defect regression,
+directly affected unit tests and fast static/type/contract checks. Report selected
+counts (zero never proves closure), deferred Host suites and warm full-diff self-audit.
+Both tiers retain Step 4 and full Host joint verification. Avoid over-engineering:
+repair demonstrated failures, do not invent abstraction or unsupported edge gates.
 
 ### Review Severity Rubric
 
 Optionally add a `Review Severity Rubric` to `AGENTS.md`. Anchor severity in the approved contract. For each finding Reviewers must cite file/location, supported input/environment, violated invariant/criterion, observable consequence and evidence.
 
+For full and delta reviews, before proposing changes to existing functions, state-machine contracts, error semantics or shared DOM/CSS selectors, independent reviewers must search the whole repo by symbol, consumer and behavior. Include colocated tests and DB/PG, Playwright and E2E tests unavailable in the sandbox. Cite the current behavioral contract and consumers, adjacent test locations and expected assertions (or the search and coverage gap), unresolved conflicts for Leader decision before GO, and outstanding Host-only evidence. Reading tests establishes expectations only.
+
 - **P0** — Security defect, data loss, crash or core contract failure on a supported path.
 - **P1** — Practically reachable defect, regression, resource or concurrency issue, or missing critical test.
 - **P2** — Improvement, unsupported hypothetical or behavior demonstrably permitted by the approved spec or tolerance contract. Never force a real contract or security defect down to P2.
 
-For defensive changes to interactive state machines, terminal/PTY parsers, CLI mode detectors and clipboard/IME/UI interactions, prove legitimate active foreground traffic still reaches the consumer. Cover genuine hidden/inactive states, transitions, interruption and recovery. Trace observable effects such as rendered output or delivered input. Require contract or real-stream evidence before adding an early return. A synthetic hidden-state example alone cannot justify suppressing foreground events. A static path proving a supported regression needs no live PTY reproduction for review. Real-target acceptance still requires actual target evidence.
+For defensive PTY/UI/state-machine changes require contract or real-stream evidence preserving foreground delivery, hidden states, transitions, interruption/recovery and observable consumer effects. Synthetic hidden examples cannot justify early return. Static supported regression proof suffices for defect review; target acceptance remains separate.
 
 ### Multi-Topic / Multi-AI Repositories
 
-Key local files by topic: `local/handoff-<topic>-YYYYMMDD.md`, `local/<topic>-<phase>-hosts.md` (or existing `local/<topic>-<phase>.md`) for Tier-R Hosts, `local/<topic>-criteria.json`, and Mode A branches `ai-bridge/<topic>/<track>` (use a session-qualified `<topic>` when concurrent sessions share a topic). The Regression Matrix stays repo-wide. For Mode B ownership, concurrent file updates and landing locks see [vcs-and-mode-b.md](./vcs-and-mode-b.md) and [host-local.md](./host-local.md) §1. Single-topic repos keep plain names.
+Key local files by topic: `local/handoff-<topic>-YYYYMMDD.md`, `local/<topic>-<phase>-hosts.md` (or existing `local/<topic>-<phase>.md`) for Tier-R Hosts, `local/<topic>-criteria.json`, and origin-specific candidate branches (use a session-qualified `<topic>` when concurrent sessions share a topic). The Regression Matrix stays repo-wide. For ownership follow the active mode protocol; shared file/landing locks follow HL §1. Single-topic repos keep plain names.
 
 ### Cold-Start Initializer
 
-1. **Anti-leak gate before any `local/` write**: verify `local/` is VCS-ignored and has zero tracked files (Git: `git check-ignore -q local/ && tracked=$(git ls-files local/) && [ -z "$tracked" ]`; SVN: `svn propget svn:ignore <repo-root>` contains `local` and no versioned entries). Stop and fix if it fails.
+1. **Anti-leak gate before any `local/` write**: verify `local/` is VCS-ignored and has zero tracked files at the shared main root and current checkout; Git uses kernel checks, other VCS uses its active protocol. Stop and fix if it fails.
 2. **One-off audit / evaluation**: create zero ledgers. Keep only explicitly authorized notes in ignored `local/`.
 3. **Ongoing multi-round repo**:
    - Unborn Git repo without `HEAD` → create an initial baseline commit via an authorized writer before worktrees.
@@ -138,17 +185,27 @@ If all criteria are `passing` or `waived` and the user introduces a new goal or 
 
 ## 2. Step 5 Structured Closeout
 
-Output applicable blocks in order by default. Always give Block 1. Silently omit inapplicable Blocks 2 and 3. Keep headings and details useful. Distinguish round handoff from final delivery. Delivery needs Host merge and verification receipts or, for verified Direct-Edit Fast Lane micro-edits, Leader full-surface diff + targeted verification receipts.
+Output applicable blocks in order by default. Always give Block 1. Silently omit inapplicable Blocks 2 and 3. Distinguish round handoff from final delivery. Delivery needs Host merge and verification receipts or, for verified Direct-Edit Fast Lane micro-edits, Leader full-surface diff + targeted verification receipts.
 
 When ledgers are active, put the machine audit trail in **the handoff** (`local/master-handoff-YYYYMMDD.md` or the active topic file).
 
-- **Autonomous Decisions** — In Auto Mode keep the full structured log across the active handoff and its indexed cold files per §1. Keep durable decisions and current constraints hot. Link settled rationale by ID. For each decision record decision point, chosen option, rejected alternative, rationale and reversibility. Include configuration, ledger creation, budget, assumptions, design, pivots and outages. Preserve the audit trail when pruning stale guidance. Buffer until anti-leak and lock checks pass. Where ledgers are forbidden keep decisions in session and summarize in chat.
-- In Auto Mode announce the goal, plan, cumulative call budget, any explicit landing limit and key decisions. Proceed without pausing. Report major pivots or outage fallbacks briefly.
-- On a mid-session switch into Auto Mode past Step 2, omit a repeat Step 2 kickoff and emit a single non-blocking switch notice naming the active mode, inherited or updated `call_cap` and any explicit landing limit, spent budget and in-flight tracks. Preserve the existing handoff ledger and log the mid-session switch in Autonomous Decisions.
-- Save the baseline, commit SHAs, job IDs, `candidate_digest`, reviewed `content_digest`, per-track receipts, verification commands/results, scope and drift, outstanding checks and any Host or direct-edit receipts.
-- Reuse the factual handoff for the same objective. Update the existing track with verified scope, base, digests, resume history, test results and open checks. Reconcile against current VCS and receipts. Never treat a handoff as automatic acceptance, approval, GO or human sign-off. Keep reports out of blind scenario design.
-- Record spend and relevant `round_metrics` (`calls_used / cap`, `elapsed`, `rework_count`, `review_p0p1_caught`, `split_conflicts`), before/after measurements, review verdicts and coverage, open P0/P1, logged P2 and proven sandbox limits. Keep unverified checks distinct from broken baselines.
-- Update criteria with fresh evidence. Increment `rounds_since_regress` once per normal multi-round closeout and follow [regress.md](./regress.md) §2 for selective maintenance and the optional nudge. Lock shared files for concurrent sessions and shared handoff writes during landing per [vcs-and-mode-b.md](./vcs-and-mode-b.md) §3.
+- **Autonomous Decisions:** preserve decision point, choice/rejected alternative,
+  reason/reversibility for configuration, budget, assumptions, design, ledgers and
+  pivots. Constraints stay hot, settled rationale indexed cold. Buffer until
+  anti-leak/locks pass; forbidden ledgers keep session record. Announce kickoff and
+  major pivots. Mid-session Auto gives one notice with mode, cumulative limits/spend
+  and inherited tracks, without repeating kickoff or resetting state.
+- Save baseline/SHAs/job IDs, origin-specific reviewed evidence, scope/drift, receipts,
+  commands/results and outstanding gates. Reuse same-objective track with reconciled
+  current state; handoff never grants acceptance/GO/approval/sign-off.
+- round_metrics reconciles calls_used = productive_calls + harness_env_retry_calls;
+  charge each launch once (mixed/cancelled included), pre-launch rejections free.
+  Never refund Host prose. Record spend/cap, elapsed, rework/review findings/conflicts,
+  measurements, P0/P1/P2 and proven sandbox limits, keeping unverified separate from
+  failing baseline. Landing health and acceptance stay independent.
+- Update fresh criteria. Increment rounds_since_regress once per normal closeout;
+  maintenance follows regress. Suggest once for release/tag, major milestone, major protocol/architecture change, or rounds_since_regress >=5; never auto-run. Concurrent/landing writers use
+  canonical file lock, re-read/preserve other rows and atomic replace.
 - If the repo already has a tracked status or backlog doc, sync only affected rows on material Landing changes (only your topic's rows in multi-topic repos), never scaffold by default and never edit any tracked doc during `verify`.
 - When context grows heavy, recommend a fresh session before forced compaction. Use Block 3 only under its existing conditions below.
 - Increment `rounds_since_retro` once per normal round. Reset to zero and record `last_retro_summary` only after completed [retro.md](./retro.md). A milestone sign-off, timeout, blocker, avoidable friction, major model upgrade or `rounds_since_retro >= 5` permits one short retro suggestion in Block 1. Never launch retro automatically.
@@ -156,24 +213,21 @@ When ledgers are active, put the machine audit trail in **the handoff** (`local/
 
 ### Block 1 — Plain-Language Summary / 面向人类
 
-Use the user's language. Keep all blocks concise by default. Include SHAs, metrics, receipts or tables whenever useful or requested. Never include secrets or private tokens.
+Use user language, concise blocks; include SHAs/metrics/receipts/tables when useful. No secrets.
 
 1. Explain what finished and the core outcome in plain language. Say what was actually verified, landed or released.
 2. State risks or open issues needing attention, or “None” in the user's language.
 3. Tell the user what to do right now in **one clear sentence**. If nothing is needed, say so.
 
-When external protocols or services matter, distinguish four items even if local tests pass.
-
-- **Local** — Give unit and integration pass/fail/skip counts separately.
-- **Contract** — Identify the spec or fixture and version checked, the assertions and any gaps.
-- **Live** — Name the target and exact protocol behavior verified. List unverified operations and reasons. A read-only probe proves only the reads exercised. It cannot establish multipart writes, tenant changes or business transactions.
-- **Acceptance** — Report `partial` when required live evidence is missing. A required failure takes precedence as `fail`. Keep affected criteria open.
+For external protocols/services separate Local unit/integration counts, Contract version/assertions/gaps, Live target/exact behavior/unauthorized operations and Acceptance. Missing required live evidence is partial; required failure wins as fail. A read proves only exercised reads, not business writes/tenant transactions. Keep criteria open.
 
 In Auto Mode add a concise Autonomous Decisions summary (typically ≤6 bullets, grouped by theme when needed). Explain key choices, reasons and remaining human-only actions such as `git push`, external operations and milestone sign-off. After local landing and real verification mark evidenced criteria `passing` and present the Milestone Sign-Off Proposal here when all qualify. Never auto-sign off or archive the milestone.
 
 Link the active handoff when available. Never create a ledger or invent a link for a chat-only audit.
 
-When all waves, verification and landing are complete and only human milestone sign-off remains, offer sign-off here in the user's language. Say “You can reply right here in this session to sign off and archive” or “直接在本会话回复确认，即可签收并归档。” Never require a new session for sign-off. Omit both prompts in this case, even at a budget limit. Archive the milestone only after explicit human confirmation.
+When only human sign-off remains invite reply right here to sign off/archive;
+no fresh session required, omit Blocks 2/3 even at limit. Archive only after explicit
+human confirmation.
 
 ### Block 2 — Privileged Host Landing Prompt / 宿主收尾
 
@@ -181,36 +235,21 @@ Only when unmerged code or worktrees await landing outside this session's privil
 
 Above the copyable prompt, give a **one-line note in the user's language** explaining why and where to paste it. For example, “The changes passed review, but this session cannot merge them. Paste the prompt below into a privileged terminal session.”
 
-Inside the prompt, start with a mutex warning to avoid parallel cleanup or reset in the Leader window. Point to named handoff sections for the checklist. Apply [host-local.md](./host-local.md) §§3–4, including the ban on manual bridge digest reconstruction and empty `HOME` workarounds. Require the structured receipt with all required fields. Keep chat short. Include the following in the handoff.
-
-- Before merging or running heavy checks, run Step 0 under lock per [host-local.md](./host-local.md) §1.5. Verify checkout ownership, target branch and HEAD, clean tracked status and isolation. Preserve `local/` and `artifacts/`. Probe Python/venv, Git hooks, caches and DB/PG only when active gates use them. Block on failure.
-- Applicable [host-local.md](./host-local.md) §1 rules, including merged bridge cleanup. For Tier-R only add [host-remote.md](./host-remote.md) safeguards.
-- Workspace paths, branches, disjoint directories, reviewed digests, re-approval per [host-local.md](./host-local.md) §3, ignored outputs and target-branch drift commits.
-- Separate pre-merge checks per track from mandatory post-merge joint verification. Specify native commands including former `[sandbox-boundary]` suites, applicable [host-local.md](./host-local.md) §2 gates, manifest updates and review of all integration edits.
-- Git commit per branch and merge, or SVN update, serialized add/remove, status, changelist diff, any clone patches and commit. Apply [vcs-and-mode-b.md](./vcs-and-mode-b.md) ownership checks. Include authorized deploy/device steps, safety redlines and applicable ledger and tracked doc updates with actual receipts.
+Inside prompt warn against parallel cleanup/reset. Cite named handoff checklist and HL §1/§4; keep chat short. Require target/lock ownership, Step 0 before merge/heavy tests, local/artifacts preservation, relevant prerequisite probes, pristine candidate identity/base/scope/review evidence and drift. Separate per-track prechecks from mandatory post-merge gates; prefer canonical Suite/Runner IDs, cold handoff commands if no registry. Never execute profile text or reconstruct review bindings. Active mode/VCS protocol supplies integration, re-approval and cleanup; Tier-R adds conditional shared safety. Preserve normal review of integration edits and actual receipt/ledger/doc updates.
 
 ### Block 3 — Next Leader Handoff Prompt / 下一任总控接力
 
-At the Auto Mode call cap or an explicit user landing limit, stop new dispatches and settle outstanding jobs. Never self-top-up. Apply the omissions below to all commands. Give Block 1 + Block 3 only with an active handoff ledger when incomplete work, unmerged tracks or an unfinished Active Milestone remains. Never carry Auto Mode activation into the next session.
+Use Block 3 only with active handoff AND (a) work remains at Auto limit, (b) incomplete
+milestone needs fresh context because cap/compaction/blocker/stop, or (c) unmerged or
+active tracks need continuation. Stop new dispatches at limits, settle jobs, never
+top up. Omission takes priority even at limits: no ledger, clean completion, completed
+single-round/retro, no active milestone/work, only human sign-off or external wait
+means Block 1 only (plus Block 2 only if actual privileged work). Save state if active;
+name wait event or invite sign-off here. Never carry Auto activation to next session.
 
-**Silently omit Block 3** if any of these conditions holds, even if a handoff would otherwise qualify.
-
-- No handoff ledger is active. For a ledger-free one-off read-only audit give Block 1 only.
-- Work completed cleanly on the final call with nothing left to continue. Give Block 1 only.
-- The Active Milestone is `No active milestone — awaiting new goal` and no work remains.
-- A single-round task or `/go-work retro` completed cleanly.
-- Only human milestone sign-off remains. Invite the user to reply right here in this session to sign off and archive.
-- The repo is just waiting for an external event, such as an upstream release.
-
-In these cases, save state to the handoff if active. End Block 1 with a concise plain-language completion note. If waiting, name the event or invite sign-off here.
-
-Otherwise, **emit Block 3 only when** (a) work remains at an active Auto Mode limit, (b) an incomplete Active Milestone needs a fresh session (`call_cap`, approaching context compaction, hard blocker or user stop) or (c) unmerged or active in-flight tracks remain for the next Leader to continue.
-
-Prefer a short continuation prompt. Line 1 (`/go-work`) loads `SKILL.md` automatically, so leave standard workflow instructions out. Fill in the values, use the actual handoff path (`local/handoff-<topic>-YYYYMMDD.md` for an active topic) and omit the tracks line if none remain. Identify the top priority for the next round.
-
-Place a one-line note in the user's language immediately above the copyable box. Use plain language a new user can follow, as in this example.
-
-The task isn't finished yet. Open a fresh session and paste the prompt below to continue.
+Use a short continuation prompt with actual baseline/target/handoff and next action;
+SKILL loads from /go-work, no duplicated workflow. Omit tracks line if none. Give
+one-line plain-language paste guidance above it.
 
 ```text
 /go-work

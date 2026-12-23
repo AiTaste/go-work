@@ -288,27 +288,52 @@ def _snapshot_rows(check_stop=None):
     return rows
 
 
+def _live_rows(limit, check_stop=None):
+    """Pin the jobs directory once for the initial receipt scan, avoiding repeated
+    directory ACL updates for N receipts. Active/unsettled rows still reconcile
+    through jobs.try_reconcile/jobs.reconcile in render().
+    """
+    rows = []
+    jdir = jobs.directory()
+    try:
+        with pc.open_pinned_dir(jdir) as directory:
+            recent_ids = None
+            if limit is not None and limit <= jobs.RECENT_INDEX_LIMIT:
+                try:
+                    raw = json.loads(directory.read_regular_file('recent.json', max_bytes=MAX_RECEIPT_BYTES))
+                    if isinstance(raw, list):
+                        recent_ids = list(dict.fromkeys(
+                            jid for jid in raw if isinstance(jid, str)
+                            and jobs.JOB_ID.fullmatch(jid)))[:jobs.RECENT_INDEX_LIMIT]
+                except (OSError, ValueError, RecursionError):
+                    pass
+            names = (directory.listdir() if recent_ids is None else
+                     (jid + '.json' for jid in recent_ids))
+            for name in names:
+                if check_stop:
+                    check_stop()
+                if not name.endswith('.json') or not jobs.JOB_ID.fullmatch(name[:-5]):
+                    continue
+                try:
+                    row = json.loads(directory.read_regular_file(name, max_bytes=MAX_RECEIPT_BYTES))
+                    if _valid_row(row, name[:-5]):
+                        rows.append(row)
+                except (OSError, ValueError, RecursionError):
+                    continue
+    except (OSError, ValueError, TypeError):
+        return rows
+    return rows
+
+
 def render(color=False, limit=DEFAULT_LIMIT, brief=False, once=False,
            interactive=False, prompt_text=None, read_only=False, check_stop=None):
-    """Live loops supply a stop checkpoint. Standalone snapshots retain full reconciliation."""
+    """Live loops supply a stop checkpoint. Leave recovery to the owning bridge."""
     once = once or read_only
     live = not once and (interactive or check_stop is not None)
     if read_only or not HAS_SUPERVISOR:
         rows = _snapshot_rows(check_stop)
     else:
-        job_ids = jobs.load_recent_ids() if limit is not None and limit <= jobs.RECENT_INDEX_LIMIT else None
-        if job_ids is None:
-            job_ids = scan_job_ids(None, check_stop) if check_stop else scan_job_ids(None)
-        rows = []
-        for job_id in job_ids:
-            if check_stop:
-                check_stop()
-            try:
-                row = jobs.load(job_id)
-                if _valid_row(row, job_id):
-                    rows.append(row)
-            except (BridgeError, ValueError, OSError):
-                continue
+        rows = _live_rows(limit, check_stop)
     ordered = sorted(rows, key=lambda r: (r.get('started_epoch', 0), r['job_id']), reverse=True)
     recent = ordered if limit is None else ordered[:limit]
 
@@ -331,13 +356,13 @@ def render(color=False, limit=DEFAULT_LIMIT, brief=False, once=False,
             check_stop()
         job_id = row['job_id']
         stale = False
-        if not read_only and HAS_SUPERVISOR:
+        if not read_only and HAS_SUPERVISOR and row['status'] in jobs.ACTIVE_OR_UNSETTLED:
             try:
                 if live:
                     with _defer_interrupt():
                         row = jobs.try_reconcile(job_id)
                 else:
-                    row = jobs.reconcile(job_id)
+                    row = jobs.reconcile(job_id, _rollback=False)
             except BlockingIOError:
                 if not live:
                     continue
@@ -359,6 +384,8 @@ def render(color=False, limit=DEFAULT_LIMIT, brief=False, once=False,
         elapsed = max(0, row.get('finished_epoch', time.time()) - row['started_epoch'])
         read = row.get('mode') in ('ask', 'review')
         extra = heartbeat(row) if not brief or row['status'] == 'running' else ''
+        if row.get('landing_lock_release_pending'):
+            extra += '  [landing lock recovery pending]'
         if row.get('approval_release_pending'):
             extra += '  [approval recovery pending]'
         if stale:
@@ -505,6 +532,7 @@ def _draw(state, color, clear=True, check_stop=_check_stop):
     frame = render(color=color, limit=state.effective_limit, brief=state.brief,
                    once=False, interactive=True, prompt_text=state.prompt_text,
                    check_stop=check_stop)
+    check_stop()
     _check_stop()
     _print_frame(frame, clear)
 
@@ -538,6 +566,7 @@ def _interactive_loop(state, color):
                 state.handle_key(key)
                 if state.quit_requested:
                     break
+            if keys and not state.quit_requested:
                 _draw(state, color)
                 next_refresh = time.monotonic() + 1.0
             if not state.quit_requested and time.monotonic() >= next_refresh:
@@ -614,6 +643,10 @@ def _windows_key(record):
     return {0x09: '\t', 0x08: '\b', 0x1B: '\x1b', 0x0D: '\r'}.get(vk)
 
 
+class _ViewChanged(Exception):
+    pass
+
+
 def _interactive_loop_windows(state, color):
     """Return False if stream handles or native console input are unavailable."""
     try:
@@ -635,24 +668,33 @@ def _interactive_loop_windows(state, color):
         if now < next_poll:
             return
         next_poll = now + 0.05
-        if not api.PeekConsoleInputW(source, records, len(records), ct.byref(count)):
-            raise OSError('cannot peek console input')
-        if not count.value:
-            return
-        if not api.ReadConsoleInputW(source, records, count.value, ct.byref(count)):
-            raise OSError('cannot read console input')
-        for i in range(count.value):
-            ch = _windows_key(records[i])
-            if ch is not None:
-                state.handle_key(ch)
-                if state.quit_requested:
-                    return
-                dirty = True
+        # Bound draining so a continuous mouse stream cannot monopolize the loop.
+        for _ in range(16):
+            if not api.PeekConsoleInputW(source, records, len(records), ct.byref(count)):
+                raise OSError('cannot peek console input')
+            if not count.value:
+                break
+            full_batch = count.value == len(records)
+            if not api.ReadConsoleInputW(source, records, count.value, ct.byref(count)):
+                raise OSError('cannot read console input')
+            for i in range(count.value):
+                ch = _windows_key(records[i])
+                if ch is not None:
+                    before = vars(state).copy()
+                    state.handle_key(ch)
+                    if state.quit_requested:
+                        return
+                    dirty = dirty or vars(state) != before
+            if not full_batch:
+                break
+        next_poll = time.monotonic() + 0.05
 
     def check_during_draw():
         poll()
         if state.quit_requested:
             raise KeyboardInterrupt
+        if dirty:
+            raise _ViewChanged
 
     restore = ExitStack()
     try:
@@ -666,7 +708,10 @@ def _interactive_loop_windows(state, color):
             _check_stop()
             if dirty or time.monotonic() >= next_refresh:
                 dirty = False
-                _draw(state, color and vt, clear=vt, check_stop=check_during_draw)
+                try:
+                    _draw(state, color and vt, clear=vt, check_stop=check_during_draw)
+                except _ViewChanged:
+                    continue
                 next_refresh = time.monotonic() + 1.0
             poll()
             if not dirty and not state.quit_requested:

@@ -764,6 +764,9 @@ def minimal_env(next_depth, engine=None, extra=None, active_jobs=None):
         env['PYTHONIOENCODING'] = 'utf-8'
         env['PYTHONUTF8'] = '0' if os.environ.get('PYTHONUTF8') == '0' else '1'
     else:
+        user = pc.current_posix_username()
+        if user:
+            env.update(USER=user, LOGNAME=user)
         for key in ('HTTP_PROXY', 'HTTPS_PROXY', 'ALL_PROXY', 'NO_PROXY',
                     'http_proxy', 'https_proxy', 'all_proxy', 'no_proxy'):
             if key in os.environ:

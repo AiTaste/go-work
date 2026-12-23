@@ -25,6 +25,30 @@ _BATCH_FLAGS = ['-c', 'model_reasoning_effort="high"', r'C:\Program Files (x86)\
 _BATCH_MODELS = ('model="openai/gpt-6.1-sol"', 'model="provider/model:latest#high"')
 
 
+class UsernameTests(unittest.TestCase):
+    @unittest.skipIf(pc.IS_WINDOWS, 'requires POSIX account database')
+    def test_native_uid(self):
+        import pwd
+        self.assertEqual(pc.current_posix_username(), pwd.getpwuid(os.getuid()).pw_name)
+
+    def test_missing_or_invalid_account(self):
+        with mock.patch.object(pc, 'IS_WINDOWS', True):
+            self.assertIsNone(pc.current_posix_username())
+        database = mock.Mock()
+        with mock.patch.object(pc, 'IS_WINDOWS', False), mock.patch.dict(sys.modules, pwd=database), \
+                mock.patch.object(os, 'getuid', return_value=123, create=True):
+            with mock.patch.object(os, 'getuid', None):
+                self.assertIsNone(pc.current_posix_username())
+            with mock.patch.dict(sys.modules, pwd=None):
+                self.assertIsNone(pc.current_posix_username())
+            for name in ('', None, 123, 'a\0b', 'a\nb', 'a\rb', 'a\tb', 'a\x7fb'):
+                database.getpwuid.return_value.pw_name = name
+                self.assertIsNone(pc.current_posix_username())
+            for error in (KeyError, OSError):
+                database.getpwuid.side_effect = error
+                self.assertIsNone(pc.current_posix_username())
+
+
 class ScaleLimits(unittest.TestCase):
     def test_operator_limits_and_redaction(self):
         bounds = {
@@ -71,6 +95,95 @@ class NativeFiles(unittest.TestCase):
         self.addCleanup(tmp.cleanup)
         self.root = Path(tmp.name).resolve()
 
+
+    def test_landing_lock_identity_contention_and_nonrecursive_release(self):
+        name, temp = 'landing-fixture.lock', '.owner-test'
+        raw = b'owner_token=abc\n'
+        lock = self.root / 'local/locks' / name
+        identity = pc.acquire_landing_lock(self.root, name, raw, temp)
+        self.assertEqual(len(identity), 2)
+        self.assertTrue(all(type(n) is int for n in identity))
+        args = (self.root, name, identity, 'abc')
+        pc.verify_landing_lock(*args)
+        with self.assertRaises(pc.LandingLockContended):
+            pc.acquire_landing_lock(self.root, name, raw, temp)
+        for bad in (('other', identity), ('abc', [0, 0])):
+            with self.assertRaises(OSError):
+                pc.release_landing_lock(self.root, name, bad[1], bad[0])
+        extra = lock / 'unexpected'
+        extra.mkdir()
+        with self.assertRaises(OSError):
+            pc.release_landing_lock(*args)
+        self.assertTrue(extra.exists())
+        self.assertEqual((lock / 'owner').read_bytes(), raw)
+        extra.rename(self.root / 'saved')
+        marker = []
+        pc.release_landing_lock(*args, on_before_unlink=marker.append)
+        self.assertEqual(marker, [identity])
+        self.assertFalse(lock.exists())
+        with self.assertRaises(FileNotFoundError):
+            pc.release_landing_lock(*args)
+        pc.release_landing_lock(*args, owner_unlinked=True)
+
+    def test_acquiring_crash_before_and_after_unlink(self):
+        args = self.root, 'landing-fixture.lock', None, 'token'
+        temp = '.owner-test'
+        lock = self.root / 'local/locks' / args[1]
+        recovery = dict(origin='acquiring', temp_name=temp)
+        pc.release_landing_lock(*args, **recovery)
+        raw = b'owner_token=token\n'
+        publish = 'rename' if pc.IS_WINDOWS else 'link'
+        with mock.patch.object(os, publish, side_effect=FileExistsError):
+            with self.assertRaises(FileExistsError):
+                pc.acquire_landing_lock(self.root, args[1], raw, temp)
+        if not pc.IS_WINDOWS:
+            os.link(lock / temp, lock / 'owner')
+        original = pc._remove_landing_entry
+        marker = []
+
+        def interrupt(parent, name, identity, directory):
+            if directory:
+                raise OSError('crash')
+            original(parent, name, identity, directory)
+
+        with mock.patch.object(pc, '_remove_landing_entry', side_effect=interrupt), self.assertRaises(OSError):
+            pc.release_landing_lock(*args, **recovery, on_before_unlink=marker.append)
+        self.assertEqual(list(lock.iterdir()), [])
+        with self.assertRaises(OSError):
+            pc.release_landing_lock(*args, **recovery)
+        pc.release_landing_lock(self.root, args[1], marker[0], 'token', **recovery, owner_unlinked=True)
+        self.assertFalse(lock.exists())
+
+    @unittest.skipIf(pc.IS_WINDOWS, 'POSIX permissions')
+    def test_landing_rejects_unsafe_main_before_creating_local(self):
+        self.root.chmod(0o775)
+        with self.assertRaises(PermissionError):
+            pc.acquire_landing_lock(self.root, 'lock', b'owner_token=abc\n', '.tmp')
+        self.assertEqual(stat.S_IMODE(self.root.stat().st_mode), 0o775)
+        self.assertFalse((self.root / 'local').exists())
+
+    @unittest.skipIf(pc.IS_WINDOWS, 'POSIX permissions')
+    def test_landing_lock_under_setgid_parent(self):
+        locks = self.root / 'local/locks'
+        locks.mkdir(parents=True)
+        locks.chmod(0o2755)
+        parent_mode = stat.S_IMODE(locks.stat().st_mode)
+        with mock.patch.object(os, 'fchmod', wraps=os.fchmod) as chmod:
+            identity = pc.acquire_landing_lock(self.root, 'lock', b'owner_token=abc\n', '.tmp')
+            chmod.assert_any_call(mock.ANY, 0o700)
+        self.assertEqual(stat.S_IMODE((locks / 'lock').stat().st_mode), 0o700)
+        self.assertEqual(stat.S_IMODE(locks.stat().st_mode), parent_mode)
+        pc.release_landing_lock(self.root, 'lock', identity, 'abc')
+
+    @unittest.skipIf(pc.IS_WINDOWS, 'POSIX permissions')
+    def test_landing_rejects_unsafe_parent_without_repair(self):
+        local = self.root / 'local'
+        local.mkdir()
+        local.chmod(0o770)
+        with self.assertRaises(PermissionError):
+            pc.acquire_landing_lock(self.root, 'lock', b'owner_token=abc\n', '.tmp')
+        self.assertEqual(stat.S_IMODE(local.stat().st_mode), 0o770)
+        self.assertFalse((local / 'locks').exists())
 
     @unittest.skipUnless(pc.IS_WINDOWS, 'NTFS junction')
     def test_native_junction(self):
@@ -264,6 +377,22 @@ class WindowsLogic(unittest.TestCase):
             disposition.assert_not_called()
             self.kernel.SetFileAttributesW.assert_not_called()
 
+
+    def test_landing_disposition_rechecks_identity_after_sharing_violation(self):
+        parent = mock.Mock()
+        path = r'C:\locks\owner'
+        busy = OSError('sharing violation')
+        busy.winerror = 32
+        parent._open_child.side_effect = [busy, (41, mock.Mock(identity=(1, 2)), path),
+                                          (42, mock.Mock(identity=(1, 3)), path)]
+        with mock.patch.object(pc, '_verify_handle') as verify, \
+                mock.patch.object(pc, '_final_path', return_value=path), mock.patch.object(time, 'sleep'):
+            pc._remove_landing_entry(parent, 'owner', (1, 2), False)
+            verify.assert_called_once_with(41, False, state_base=True)
+            with self.assertRaises(PermissionError):
+                pc._remove_landing_entry(parent, 'owner', (1, 2), False)
+        self.kernel.SetFileInformationByHandle.assert_called_once()
+        self.kernel.CloseHandle.assert_has_calls([mock.call(41), mock.call(42)])
 
     def test_dead_leader_job_termination_still_verifies_exit(self):
         self.kernel.OpenProcess.return_value = 0

@@ -204,7 +204,7 @@ class BridgeTests(unittest.TestCase):
         for version in ('2025-11-25', '2025-06-18'):
             s, sink = self.handshake(version=version)
             self.assertEqual(json.loads(sink.getvalue())['result']['protocolVersion'], version)
-            self.assertEqual(json.loads(sink.getvalue())['result']['serverInfo']['version'], '1.16.0')
+            self.assertEqual(json.loads(sink.getvalue())['result']['serverInfo']['version'], '1.17.0')
             self.assertTrue(s.ready)
 
 
@@ -529,6 +529,7 @@ class BridgeTests(unittest.TestCase):
         digest = worktree.stats(rec)['candidate_digest']
         base = {'prompt': 'land', 'repo_path': str(repo), 'candidate_worktrees': [rec['worktree_path']],
                 'expected_digests': [digest]}
+        real_launch = jobs._launch_worker
         busy_id = 'd' * 32
 
         def wt_git(*args):
@@ -584,11 +585,18 @@ class BridgeTests(unittest.TestCase):
                 legacy.pop('state')
                 legacy.pop('reserved_by')
                 jobs.atomic(ap, legacy)
-                launch.side_effect = runner.BridgeError('fixture handoff failed')
-                with self.assertRaisesRegex(runner.BridgeError, 'handoff failed'):
+                def fail_handoff(jid, data, payload, engine, *, snapshots):
+                    with mock.patch.object(jobs, 'identity', return_value='fixture'), \
+                            mock.patch.object(jobs, '_payload_fd', side_effect=OSError):
+                        real_launch(jid, data, payload, engine, snapshots=snapshots)
+
+                launch.side_effect = fail_handoff
+                with self.assertRaisesRegex(runner.BridgeError, 'Host launch failed'):
                     server.execute('codex_land_full_access', base)
                 self.assertEqual(json.loads(ap.read_text())['state'], 'available')
                 launch.reset_mock(side_effect=True)
+                launch.side_effect = lambda jid, data, payload, engine, snapshots: jobs._transition_approvals(
+                    data['repo_path'], snapshots, jid, consume=False)
                 started = server.execute('codex_land_full_access', base)
                 self.assertTrue(started['ok'])
                 self.assertEqual(launch.call_count, 1)

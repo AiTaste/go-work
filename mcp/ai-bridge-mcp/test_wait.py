@@ -124,6 +124,14 @@ class WaitTests(unittest.TestCase):
                               text=True, timeout=5)
 
 
+    def test_landing_release_waits_for_worker_and_flags_crash(self):
+        path = self.receipt(status='done', landing_lock_release_pending=True)
+        before = path.read_bytes()
+        for state, expected in (('alive', 'running'), ('unknown', 'running'), ('dead', 'needs_reconcile')):
+            self.worker.return_value = state
+            self.assertEqual(self.status(), expected)
+        self.assertEqual(path.read_bytes(), before)
+
     def test_any_and_all_and_timeout_contract(self):
         self.receipt(status='done')
         self.receipt(OTHER)

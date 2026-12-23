@@ -25,12 +25,373 @@ FENCE_RE = re.compile(
     r'^[ \t]*```([\w-]*)[ \t]*\n(.*?)^[ \t]*```[ \t]*$',
     re.MULTILINE | re.DOTALL,
 )
-BASH_ENV_PIN = '${GO_WORK_SHA:?Set GO_WORK_SHA to the verified v1.16.0 release commit SHA}'
+BASH_ENV_PIN = '${GO_WORK_SHA:?Set GO_WORK_SHA to the verified v1.17.0 release commit SHA}'
 POWERSHELL_ENV_PIN = '[string]$env:GO_WORK_SHA'
 RELEASE_HEADINGS = {
-    'README.md': "What's New in `v1.16.0`",
-    'README.zh-CN.md': '`v1.16.0` 核心更新',
+    'README.md': "What's New in `v1.17.0`",
+    'README.zh-CN.md': '`v1.17.0` 核心更新',
 }
+
+
+# Physical package and independently bounded runtime read sets (UTF-8 bytes).
+FILE_CAPS = {
+    'SKILL.md': 15000, 'references/setup.md': 16000,
+    'references/host-local.md': 28000, 'references/handoff-and-tables.md': 26000,
+    'references/host-windows.md': 7000, 'references/host-remote.md': 8000,
+    'references/regress.md': 8000, 'references/retro.md': 8000,
+    'references/mode-a-bridge.md': 32000, 'references/legacy-bridge.md': 8000,
+    'references/mode-b-native.md': 15000, 'references/vcs-svn.md': 8000,
+}
+A, B, SVN, LEGACY, SETUP, WINDOWS, REMOTE = (
+    'references/' + name + '.md' for name in
+    ('mode-a-bridge', 'mode-b-native', 'vcs-svn', 'legacy-bridge', 'setup', 'host-windows', 'host-remote'))
+HOT_SHARED = ('SKILL.md', 'references/host-local.md', 'references/handoff-and-tables.md')
+READ_SET_CAPS = {
+    'Git A hot': (HOT_SHARED + (A,), 96000),
+    'Git B hot': (HOT_SHARED + (B,), 80000),
+    'SVN B hot': (HOT_SHARED + (B, SVN), 86000),
+    'Git A recovery': (('SKILL.md', A), 46000),
+    'Git B recovery': (('SKILL.md', B), 30000),
+    'SVN recovery': (('SKILL.md', B, SVN), 38000),
+    'full package': (tuple(FILE_CAPS), 158000),
+}
+SHARED_FILES = set(FILE_CAPS) - {A, B, SVN, LEGACY}
+MODE_FILES = {A, B, SVN, LEGACY}
+SVN_OPS = r'\bsvn\b|svn_isolation|single-wc|SVN工作区'
+EXCLUSIVE_NAMES = r'(?:mode-a-bridge|mode-b-native|vcs-svn|legacy-bridge)\.md'
+BRIDGE_OPS = (
+    r'workspace_status|candidate_inspect|candidate_approve|worktree_cleanup|'
+    r'(?<!\w)(?:<(?:e|engine)>|codex|claude|agy|opencode|deepseek|engine|e|\*)_'
+    r'(?:read|write|status|cancel|land_full_access)\b|'
+    r'AI_BRIDGE_[A-Z_]+|candidate_digest|content_digest|reviewed_content_digest|'
+    r'resume_worktree|since_snapshot|resume_scope_ok|snapshot_oids|'
+    r'landing_lock_(?:managed|state|release_pending|owner_state|tampered)|'
+    r'approval_release_pending|require_managed_lock|'
+    r'receipt_(?:valid|missing_fields|invalid_fields|fields_present|truncated)|summary_truncated|'
+    r'required_actions|authorized_actions|ai-bridge(?:-wait|-watch|-mcp|-snap)?|mcp_bridge|'
+    r'mcp_servers|mcpServers|mcp\(\*\)'
+)
+NATIVE_CLEANUP = r'git\s+(?:-C\s+(?:"[^"\n]+"|\S+)\s+)?(?:worktree\s+remove|branch\s+-[dD]\b)'
+NATIVE_OPS = r'native_idle|\.owner\.json|worktrees\.native|go-work-native|\bN[1-8]\b'
+SHARED_OPS = (BRIDGE_OPS + '|' + NATIVE_OPS + '|' + NATIVE_CLEANUP + '|' +
+              r'svn_isolation|single-wc|SVN工作区|'
+              r'\bsvn\s+(?:info|status|diff|log|update|commit|checkout|propget|changelist)\b')
+NATIVE_SECTION = '1-generic-native-execution-and-cli-capability-matrix'
+NATIVE_HEADING = '## 1. Generic native execution and CLI capability matrix'
+GIT_ONLY_HEADING = '## 2. Git-only native isolation'
+PROTOCOL_ROUTES = {'Git + Mode A': A, 'Mode B': B, 'SVN only': SVN}
+
+# Four-tuples: file, exact heading, actual structured field, exact neutral span.
+# Each field is enforced below; no section-wide or whole-row exemptions.
+ISOLATION_ALLOWLIST = (
+    ('SKILL.md', '### Active protocols', 'route:Git + Mode A',
+     '[mode-a-bridge.md](./references/mode-a-bridge.md)'),
+    ('SKILL.md', '### Active protocols', 'route:Mode B',
+     '[mode-b-native.md](./references/mode-b-native.md#' + NATIVE_SECTION + ')'),
+    ('SKILL.md', '### Active protocols', 'route:SVN only',
+     '[vcs-svn.md](./references/vcs-svn.md)'),
+    ('SKILL.md', '### Active protocols', 'route-condition:SVN only', 'SVN'),
+    (SETUP, '## 1. Config Schema (`~/.config/go-work/config.json`)', 'json:mode', '"mode": "auto"'),
+    (SETUP, '## 1. Config Schema (`~/.config/go-work/config.json`)', 'json:mcp_bridge', '"mcp_bridge": "none"'),
+    (SETUP, '## 1. Config Schema (`~/.config/go-work/config.json`)', 'json:host_integrator', '"host_integrator": "auto"'),
+    (SETUP, '## 1. Config Schema (`~/.config/go-work/config.json`)', 'json:svn_isolation', '"svn_isolation": "auto"'),
+    (B, '## 1. Generic native execution and CLI capability matrix', 'cli:codex', '-c mcp_servers={}'),
+    (B, '## 1. Generic native execution and CLI capability matrix', 'cli:agy', '"mcpServers": {}'),
+    (B, '## 1. Generic native execution and CLI capability matrix', 'cli:agy', 'permissions.deny: ["mcp(*)"]'),
+    (B, '#### N1–N2 · Confirm trust and exclusive use', 'N2:config', 'mcp_bridge: "none"'),
+    (B, '#### N3–N7 · Check the checkout, local files and outstanding work', 'N7:config', 'mcp_bridge != "none"'),
+    (B, '#### N3–N7 · Check the checkout, local files and outstanding work', 'N7:public-refs',
+     "git for-each-ref --format='%(refname)' 'refs/heads/ai-bridge' 'refs/heads/ai-bridge-*' 'refs/heads/ai-bridge-*/**' 'refs/ai-bridge-snap' 'refs/heads/go-work'"),
+    (B, '#### N3–N7 · Check the checkout, local files and outstanding work', 'N7:basename', 'ai-bridge-*'),
+    (B, '#### N3–N7 · Check the checkout, local files and outstanding work', 'N7:branch', 'refs/heads/ai-bridge/*'),
+    (B, '#### N3–N7 · Check the checkout, local files and outstanding work', 'N7:branch', 'refs/heads/ai-bridge-*'),
+)
+
+
+def _normalize_text(text):
+    return text.replace('\r\n', '\n')
+
+
+def _section(text, heading):
+    """Extract a section through the next heading of equal or higher level."""
+    text = _normalize_text(text)
+    match = re.search(r'^' + re.escape(heading) + r'\n', text, re.MULTILINE)
+    if not match:
+        return ''
+    level = len(heading.split(' ', 1)[0])
+    return re.split(r'^#{1,' + str(level) + r'} ', text[match.end():],
+                    maxsplit=1, flags=re.MULTILINE)[0]
+
+
+def _heading_lines(text):
+    """Track the actual nearest heading; fenced examples cannot change context."""
+    heading, fenced = '', False
+    for line in _normalize_text(text).splitlines():
+        if line.lstrip().startswith('```'):
+            fenced = not fenced
+        if not fenced and re.match(r'^#{1,6} ', line):
+            heading = line
+        yield heading, line
+
+
+def _isolation_lines(name, body):
+    """Remove only authorized spans within their actual list item/field/cell."""
+    item, fence, json_depth = None, '', 0
+    for heading, original in _heading_lines(body):
+        line = original
+        if re.match(r'^#{1,6} ', original) and not fence:
+            item = None
+        if not fence and re.match(r'^- ', original):
+            match = re.match(r'^- \*\*(N[1-8])\b', original)
+            item = match[1] if match else None
+        if original.lstrip().startswith('```'):
+            fence = '' if fence else original.strip()[3:]
+            json_depth = 0
+        for file, section, field, exact in ISOLATION_ALLOWLIST:
+            if name != file or heading != section:
+                continue
+            kind, key = field.split(':')
+            if kind == 'json':
+                # A full key/value field in the config JSON fence only.
+                match = re.fullmatch(r'(\s*)(' + re.escape(exact) + r')(,?\s*)', line)
+                if (fence == 'json' and json_depth == 1 and match
+                        and re.match(r'\s*"' + re.escape(key) + r'"\s*:', line)
+                        and key in {'mode', 'mcp_bridge', 'host_integrator', 'svn_isolation'}):
+                    line = match[1] + match[3]
+            elif kind == 'cli':
+                cells = line.split('|')
+                if len(cells) == 6 and cells[1].strip() == '`' + key + '`':
+                    cells[4] = cells[4].replace(exact, '', 1)
+                    line = '|'.join(cells)
+            elif (kind == 'N2' and key == 'config' and item == 'N2'
+                  and original.startswith('- **N2 Exclusive use**')):
+                line = line.replace(exact, '', 1)
+            elif kind == 'N7' and item == 'N7':
+                if key == 'config' and original.startswith('- **N7 Mixed mode and bridge residue**'):
+                    line = line.replace(exact, '', 1)
+                elif key == 'public-refs' and fence == 'text' and original.strip() == exact:
+                    line = line.replace(exact, '', 1)
+                elif key in {'basename', 'branch'} and original.startswith('  Inspect `git worktree list --porcelain -z` for candidate basename '):
+                    fields = re.search(r'for candidate basename (?P<basename>.*?) or branch '
+                                       r'(?P<branch>.*?)\. Match only the basename or branch,', line)
+                    if fields:
+                        start, end = fields.span(key)
+                        line = line[:start] + line[start:end].replace('`' + exact + '`', '', 1) + line[end:]
+            elif kind in {'route', 'route-condition'}:
+                cells = line.split('|')
+                if len(cells) == 4 and cells[1].strip() == key:
+                    # Replace only the exact span in its designated cell. Other
+                    # cells and appended execution prose stay visible.
+                    cell = 2 if kind == 'route' else 1
+                    cells[cell] = cells[cell].replace(exact, '', 1)
+                    line = '|'.join(cells)
+        if fence == 'json':
+            structure = re.sub(r'"(?:\\.|[^"\\])*"', '', original)
+            json_depth += structure.count('{') + structure.count('[') - structure.count('}') - structure.count(']')
+        yield line
+
+
+def _isolation_leaks(name, body):
+    normalized = re.sub(r'\s+', ' ', '\n'.join(_isolation_lines(name, body))).casefold()
+    if name in (A, LEGACY):
+        patterns = [SVN_OPS, NATIVE_OPS, NATIVE_CLEANUP, r'mode\s*b\b', r'mode-b-native\.md|vcs-svn\.md']
+    elif name == B:
+        patterns = [SVN_OPS, BRIDGE_OPS, r'mode\s*a\b', r'mode-a-bridge\.md|vcs-svn\.md|legacy-bridge\.md']
+    elif name == SVN:
+        patterns = [BRIDGE_OPS, r'mode\s*a\b', EXCLUSIVE_NAMES]
+    else:
+        patterns = [SHARED_OPS, EXCLUSIVE_NAMES]
+    leaks = [m.group() for pattern in patterns for m in re.finditer(pattern, normalized, re.IGNORECASE)]
+    if re.search(r'vcs-and-mode-b\.md|VCS\s*§|HL\s*§3', body, re.IGNORECASE):
+        leaks.append('stale reference')
+    return leaks
+
+
+def _runtime_edges(name, body):
+    """Parse Markdown edges with source section, trigger and table-cell context."""
+    body = _normalize_text(body)
+    source = SKILL_DIR / name
+    # Preserve line boundaries while removing fenced examples.
+    visible = FENCE_RE.sub(lambda m: '\n' * m[0].count('\n'), body)
+    contexts, offset = {}, 0
+    for (heading, _), raw_line in zip(_heading_lines(visible), visible.splitlines(keepends=True)):
+        contexts[offset] = heading
+        offset += len(raw_line)
+    for path, fragment, match in _links(visible):
+        start = visible.rfind('\n', 0, match.start()) + 1
+        end = visible.find('\n', match.end())
+        line = visible[start:end if end != -1 else len(visible)]
+        heading = contexts[start]
+        cells = line.split('|') if line.startswith('|') else []
+        condition = cells[1].strip() if len(cells) == 4 else None
+        target = (source.parent / path).resolve() if path else source
+        if not target.is_relative_to(SKILL_DIR):
+            continue
+        ref = target.relative_to(SKILL_DIR).as_posix()
+        in_load_cell = bool(cells and match.start() - start >= len(cells[0]) + len(cells[1]) + 2)
+        yield ref, fragment, heading, condition, in_load_cell, line
+
+
+def _check_runtime_graph(documents):
+    """Reject forbidden actual edges before any trigger selection or traversal."""
+    generic = _section(documents[B], NATIVE_HEADING)
+    generic_headings = {NATIVE_HEADING} | {heading for heading, _ in _heading_lines(generic) if heading}
+    git_only_anchors = _anchors(GIT_ONLY_HEADING + '\n' + _section(documents[B], GIT_ONLY_HEADING))
+    routes = {}
+    for name, body in documents.items():
+        for ref, fragment, heading, condition, in_cell, line in _runtime_edges(name, body):
+            if name == B and ref == B and heading in generic_headings and fragment in git_only_anchors:
+                raise ValueError('generic native §1 links to Git-only §2')
+            if ref in MODE_FILES:
+                if name == 'SKILL.md':
+                    if (heading != '### Active protocols' or not in_cell
+                            or PROTOCOL_ROUTES.get(condition) != ref or condition in routes):
+                        raise ValueError(f'unconditional/invalid protocol route: {name}: {line}')
+                    routes[condition] = (ref, fragment, line)
+                elif ref == name:
+                    pass  # Local section links do not cross protocol boundaries.
+                elif name == A and ref == LEGACY:
+                    if not (heading == '## 1. Live seven-tool and version/schema gate'
+                            and condition == 'Confirmed older than v1.17.0' and in_cell):
+                        raise ValueError('legacy edge lacks version trigger')
+                elif name == LEGACY and ref == A:
+                    pass  # Same-mode schema recheck, never an opposite-mode load.
+                else:
+                    raise ValueError(f'cross-protocol edge: {name} -> {ref}')
+            if name in SHARED_FILES - {'SKILL.md'} and ref == SETUP:
+                raise ValueError('shared reference bypasses cold routing')
+    if set(routes) != set(PROTOCOL_ROUTES):
+        raise ValueError('missing protocol routing cells')
+    if routes['Mode B'][1] != NATIVE_SECTION or 'Git only: §2' not in routes['Mode B'][2]:
+        raise ValueError('native route must bind generic §1; §2 is Git only')
+    if 'native §1 only; never §2' not in routes['SVN only'][2]:
+        raise ValueError('SVN must use native §1 only')
+
+
+def _runtime_loads(documents, *, vcs='git', mode='a', legacy=False, cold=False,
+                   windows=False, tier_r=False, regress=False, retro=False,
+                   recovery=None):
+    """Traverse actual edges selected by SOURCE triggers, never destination allowlists."""
+    _check_runtime_graph(documents)
+    if recovery == 'post-outage-native':
+        mode = 'b'  # Frozen origin is resettled in its own separate context.
+    elif recovery not in (None, 'single-origin', 'original-origin-resettlement'):
+        raise ValueError('unknown recovery context')
+    triggers = {
+        'Git + Mode A': vcs == 'git' and mode == 'a', 'Mode B': mode == 'b',
+        'SVN only': vcs == 'svn',
+        'Onboarding/config edit/model warning/outage only': cold,
+        'Bootstrap/criteria/handoff/closeout': recovery is None,
+        'Landing/Verify/locks/Block 2': recovery is None,
+        'Windows only': windows, 'Tier-R only': tier_r,
+        '`/go-work regress` or Matrix maintenance': regress,
+        '`/go-work retro`, accepted suggestion or natural-language retrospective request': retro,
+        'Confirmed older than v1.17.0': legacy,
+    }
+    found, pending = set(), ['SKILL.md']
+    while pending:
+        name = pending.pop()
+        if name in found:
+            continue
+        found.add(name)
+        body = documents[name]
+        if recovery is not None and name != 'SKILL.md':
+            # Minimal recovery restores active protocols. Operational links need
+            # their resumed phase (bootstrap, landing, locks, etc.), not recovery.
+            continue
+        if name == B and vcs == 'svn':
+            # SVN loads only generic native §1. Never follow Git-only §2 links.
+            body = _section(body, NATIVE_HEADING)
+        for ref, _, heading, condition, _, line in _runtime_edges(name, body):
+            enabled = True
+            if name == 'SKILL.md' and heading in {'### Active protocols', '### Shared and optional references'}:
+                if condition not in triggers:
+                    raise ValueError(f'unknown routing trigger: {condition}')
+                enabled = triggers[condition]
+            elif name == A and condition == 'Confirmed older than v1.17.0':
+                enabled = legacy
+            elif 'Only on Windows hosts load' in line:
+                enabled = windows
+            elif 'Tier-R' in line or 'Tier-R' in heading:
+                enabled = tier_r
+            elif 'completed [retro.md]' in line:
+                enabled = retro
+            if enabled and ref in documents:
+                pending.append(ref)
+    return found
+
+
+# Bind bounds immediately to their field, or to that field's table Contract cell.
+BOUND_FIELDS = ('default_call_cap', 'call_cap', 'AI_BRIDGE_REWORK_CAP', 'extra_rework_reason')
+BOUND_RE = re.compile(r'(?<![\w])(?:' + '|'.join(BOUND_FIELDS) + r')(?![\w])')
+
+
+def _bound_blocks(body):
+    """Join wrapped prose without crossing paragraphs, list items or rows."""
+    block = []
+    for line in _normalize_text(body).splitlines():
+        line = line.strip()
+        standalone = re.match(r'(?:\||#{1,6}\s|`{3,}|~{3,})', line)
+        new_item = re.match(r'(?:[-+*]|\d+[.)])\s+', line)
+        if not line or standalone or new_item:
+            if block:
+                yield ' '.join(block)
+                block = []
+        if standalone:
+            yield line
+        elif line:
+            block.append(line)
+    if block:
+        yield ' '.join(block)
+
+
+def _field_bounds(body, field):
+    bounds = []
+    for line in _bound_blocks(body):
+        fields = list(BOUND_RE.finditer(line))
+        for index, match in enumerate(fields):
+            if match[0] != field:
+                continue
+            end = fields[index + 1].start() if index + 1 < len(fields) else len(line)
+            suffix = line[match.end():end]
+            # A range anywhere in this field's clause is still a declaration;
+            # punctuation or prose must not hide a stale range at another site.
+            ranges = re.findall(r'(?<![\w.])[-+]?\d+\s*(?:\.\.|[-–])\s*[-+]?\d+(?!\w|\.\d|\.\.)', suffix)
+            if ranges:
+                bounds.extend(ranges)
+                continue
+            # A declaration starts in a table Contract cell, parentheses, or an
+            # immediately adjacent numeric/cumulative clause. Ordinary references
+            # are ignored; malformed declarations remain visible and fail.
+            prefix = re.match(r'`?(?:\s*\|\s*|\s+\(\s*|\s+cumulative\s+|\s+(?=`?\d))', suffix)
+            if prefix:
+                value = suffix[prefix.end():].lstrip('`')
+                token = re.match(r'[^\s,|);`]+', value)
+                bounds.append(token[0] if token else '<missing>')
+    return bounds
+
+
+def _check_bound_sites(documents):
+    for name, field, expected in (
+            ('SKILL.md', 'call_cap', '1..150'),
+            ('SKILL.md', 'default_call_cap', '1..150'),
+            (SETUP, 'call_cap', '1..150'), (SETUP, 'default_call_cap', '1..150'),
+            ('references/host-local.md', 'call_cap', '1..150'),
+            (A, 'AI_BRIDGE_REWORK_CAP', '1..100'), (A, 'extra_rework_reason', '1..500')):
+        bounds = _field_bounds(documents[name], field)
+        if not bounds or any(bound != expected for bound in bounds):
+            raise ValueError(f'{name}: {field}: expected {expected}, found {bounds}')
+    # Check every current Skill file, including declarations outside required
+    # sites. Historical CHANGELOG content is not part of this package inventory.
+    for name in FILE_CAPS:
+        body = _normalize_text(documents[name])
+        for field in ('call_cap', 'default_call_cap'):
+            bounds = _field_bounds(body, field)
+            if any(bound != '1..150' for bound in bounds):
+                raise ValueError(f'{name}: {field}: expected 1..150, found {bounds}')
+        for match in re.finditer(r'"(default_call_cap|call_cap)"\s*:\s*([^,}\]\s]+)', body):
+            if not re.fullmatch(r'\d+', match[2]) or not 1 <= int(match[2]) <= 150:
+                raise ValueError(f'{name}: {match[1]}: JSON value must be an integer in 1..150: {match[2]}')
 
 
 def _probe_env():
@@ -47,7 +408,7 @@ def _probe_env():
 def _anchors(text):
     # GitHub-style ATX headings, including Unicode text and duplicate suffixes.
     anchors = set()
-    for title in re.findall(r'^#{1,6}[ \t]+(.+)$', FENCE_RE.sub('', text), re.MULTILINE):
+    for title in re.findall(r'^#{1,6}[ \t]+(.+)$', FENCE_RE.sub('', _normalize_text(text)), re.MULTILINE):
         title = LINK_RE.sub('', title)
         base = re.sub(r'[^\w -]', '', title.strip().lower()).replace(' ', '-')
         slug, suffix = base, 0
@@ -59,7 +420,7 @@ def _anchors(text):
 
 
 def _links(text):
-    for match in LINK_RE.finditer(FENCE_RE.sub('', text)):
+    for match in LINK_RE.finditer(FENCE_RE.sub('', _normalize_text(text))):
         raw = (match[1] or match[2]).strip('<>')
         target = urlsplit(raw)
         if not target.scheme and not target.netloc:
@@ -186,11 +547,13 @@ done
 class SkillConsistencyTests(unittest.TestCase):
     @classmethod
     def setUpClass(cls):
-        cls.all_skill_files = {
-            path.relative_to(SKILL_DIR).as_posix(): path.read_text(encoding='utf-8')
+        cls.raw_skill_files = {
+            path.relative_to(SKILL_DIR).as_posix(): path.read_bytes()
             for path in sorted(SKILL_DIR.rglob('*'))
             if path.is_file()
         }
+        cls.all_skill_files = {name: _normalize_text(raw.decode('utf-8'))
+                               for name, raw in cls.raw_skill_files.items()}
         cls.documents = {
             name: text for name, text in cls.all_skill_files.items()
             if name.lower().endswith('.md')
@@ -210,6 +573,21 @@ class SkillConsistencyTests(unittest.TestCase):
 
     def test_markdown_links_and_heading_anchors(self):
         headings = {path: _anchors(body) for path, body in self.markdown.items()}
+        preserved = {
+            'SKILL.md': {'convergence-rule', 'dispatch-and-review'},
+            'references/host-local.md': {'5-accounting', '1-local-landing-discipline', '4-receipt',
+                                         'lock-protocol-for-both-modes'},
+            'references/handoff-and-tables.md': {'historical-wave-compaction',
+                                                'baseline-and-flake-evidence', 'cold-start-initializer'},
+            SETUP: {'strong-model-requirement--weak-model-warning'},
+            A: {'conditional-full-access', 'rolling-dag-dispatch-and-long-tail-backfill'},
+        }
+        self.assertEqual(sum(map(len, preserved.values())), 12)
+        for name, anchors in preserved.items():
+            self.assertLessEqual(anchors, headings[SKILL_DIR / name], name)
+        self.assertIn('rolling-dag-dispatch-and-long-tail-backfill',
+                      headings[SKILL_DIR / 'references/host-local.md'])
+
         for source, body in self.markdown.items():
             for path, fragment, match in _links(body):
                 with self.subTest(source=source.relative_to(ROOT), link=match[0]):
@@ -221,7 +599,186 @@ class SkillConsistencyTests(unittest.TestCase):
                         self.assertIn(fragment, headings[target], target)
 
     def test_skill_size(self):
-        self.assertLessEqual((SKILL_DIR / 'SKILL.md').stat().st_size, 24000)
+        self.assertEqual(set(self.all_skill_files), set(FILE_CAPS))
+        self.assertFalse((SKILL_DIR / 'references/vcs-and-mode-b.md').exists())
+        for name, cap in FILE_CAPS.items():
+            with self.subTest(file=name):
+                if name != 'SKILL.md':
+                    self.assertRegex(name, r'^references/[a-z0-9-]+\.md$')
+                self.assertLess(len(self.raw_skill_files[name]), cap)
+                self.raw_skill_files[name].decode('utf-8')
+        self.assertEqual(len(FILE_CAPS) + len(READ_SET_CAPS), 19)
+        for label, (names, cap) in READ_SET_CAPS.items():
+            with self.subTest(read_set=label):
+                self.assertLess(sum(len(self.raw_skill_files[n]) for n in names), cap)
+
+    def test_runtime_load_graph_isolation(self):
+        _check_runtime_graph(self.documents)
+        for name, text in self.documents.items():
+            self.assertNotRegex(text, r'vcs-and-mode-b\.md|VCS\s*§|HL\s*§3', name)
+        cases = [
+            ('git-a', {}, {A}), ('git-b', dict(mode='b'), {B}),
+            ('svn-b', dict(vcs='svn', mode='b'), {B, SVN}),
+            ('git-a-recovery', dict(recovery='single-origin'), {A}),
+            ('git-b-recovery', dict(mode='b', recovery='single-origin'), {B}),
+            ('svn-recovery', dict(vcs='svn', mode='b', recovery='single-origin'), {B, SVN}),
+            ('outage-native', dict(recovery='post-outage-native', cold=True), {B}),
+            ('origin-resettlement', dict(recovery='original-origin-resettlement'), {A}),
+        ]
+        for label, flags, exclusive in cases:
+            with self.subTest(context=label):
+                loaded = _runtime_loads(self.documents, **flags)
+                self.assertEqual(loaded & MODE_FILES, exclusive)
+                if 'recovery' in flags:
+                    expected = {'SKILL.md'} | exclusive | ({SETUP} if flags.get('cold') else set())
+                    self.assertEqual(loaded, expected)
+                    if not flags.get('cold'):
+                        budget = ('SVN recovery' if SVN in exclusive else
+                                  'Git ' + flags.get('mode', 'a').upper() + ' recovery')
+                        self.assertEqual(loaded, set(READ_SET_CAPS[budget][0]))
+                else:
+                    self.assertLessEqual(set(HOT_SHARED), loaded)
+                self.assertEqual(SETUP in loaded, flags.get('cold', False))
+                self.assertFalse(loaded & {WINDOWS, REMOTE, 'references/retro.md', 'references/regress.md'})
+        loaded = _runtime_loads(self.documents, legacy=True, cold=True, windows=True, tier_r=True)
+        self.assertLessEqual({A, LEGACY, SETUP, WINDOWS, REMOTE}, loaded)
+        self.assertNotIn(B, loaded)
+        for flag, own, other in [('retro', 'references/retro.md', 'references/regress.md'),
+                                  ('regress', 'references/regress.md', 'references/retro.md')]:
+            with self.subTest(trigger=flag):
+                loaded = _runtime_loads(self.documents, **{flag: True})
+                self.assertIn(own, loaded)
+                self.assertNotIn(other, loaded)
+        # A permitted shared edge in Git-only §2 must never be traversed by SVN.
+        documents = dict(self.documents)
+        documents[B] += '\nRead [Matrix](./regress.md).\n'
+        self.assertIn('references/regress.md', _runtime_loads(documents, mode='b'))
+        self.assertNotIn('references/regress.md', _runtime_loads(documents, vcs='svn', mode='b'))
+        documents = {name: body.replace('\n', '\r\n') for name, body in self.documents.items()}
+        self.assertEqual(_runtime_loads(documents), _runtime_loads(self.documents))
+        documents[A] += '\r\n[Schema](#1-live-seven-tool-and-versionschema-gate)\r\n'
+        self.assertEqual(_runtime_loads(documents), _runtime_loads(self.documents))
+
+    def test_runtime_graph_mutation_counterexamples(self):
+        mutations = [
+            (A, self.documents[A] + '\nAlways load [native execution](./mode-b-native.md).\n'),
+            (A, self.documents[A] + '\nAlways load [native execution](\n ./mode-b-native.md).\n'),
+            ('references/host-local.md', self.documents['references/host-local.md'] +
+             '\nAlways load [bridge](./mode-a-bridge.md).\n'),
+            ('SKILL.md', self.skill.replace('#' + NATIVE_SECTION, '#2-git-only-native-isolation')),
+            ('SKILL.md', self.skill.replace('native §1 only; never §2', 'native §2 Git-only')),
+            ('SKILL.md', self.skill + '\nAlways load [bridge](./references/mode-a-bridge.md).\n'),
+            (B, self.documents[B] + '\nRead [SVN](./vcs-svn.md).\n'),
+            (SVN, self.documents[SVN] + '\nRead [legacy](./legacy-bridge.md).\n'),
+        ]
+        for anchor in ('2-git-only-native-isolation', 'mode-b-native-auto-gear-native_idle'):
+            mutations.append((B, self.documents[B].replace(
+                NATIVE_HEADING + '\n', NATIVE_HEADING + '\n[Git-only](#' + anchor + ')\n', 1)))
+        for name, body in mutations:
+            with self.subTest(name=name, mutation=body[-100:]):
+                mutated = dict(self.documents, **{name: body})
+                with self.assertRaises(ValueError):
+                    _runtime_loads(mutated)
+
+    def test_mode_a_mode_b_svn_strict_isolation(self):
+        for name, text in self.documents.items():
+            with self.subTest(document=name):
+                self.assertEqual(_isolation_leaks(name, text), [])
+        self.assertTrue(all(len(entry) == 4 for entry in ISOLATION_ALLOWLIST))
+        for name, heading, _, exact in ISOLATION_ALLOWLIST:
+            matching = [line for section, line in _heading_lines(self.documents[name]) if section == heading]
+            self.assertTrue(any(exact in line for line in matching), (name, heading, exact))
+
+    def test_isolation_counterexamples(self):
+        bad = [
+            ('references/host-windows.md', 'git -C $mainRoot worktree remove -- $candidate'),
+            ('references/host-remote.md', 'AI_BRIDGE_PROGRESS_FILE'),
+            (B, 'workspace_status(repo_path)'),
+            ('references/host-local.md', 'mode-a-bridge.md'),
+            ('SKILL.md', '### Active protocols\n| Mode B | candidate_inspect |'),
+            (B, '#### N3–N7 · Check the checkout, local files and outstanding work\n'
+                 '**N7** `mcp_bridge != "none"` workspace_status(repo_path)'),
+            (B, '## 1. Generic native execution and CLI capability matrix\n'
+                 '| `codex` | `-c mcp_servers={}` workspace_status(repo_path) |'),
+            (B, '## 1. Generic native execution and CLI capability matrix\n'
+                 '| `codex` | `-c mcp_servers={}` codex_write(repo_path) |'),
+            ('SKILL.md', '### Active protocols\n| Git + Mode A | workspace_status |'),
+            ('references/host-local.md', 'single-wc'), (B, 'single-wc'),
+            ('references/host-local.md', 'svn_isolation'), (B, 'svn_isolation'),
+            ('references/host-local.md', 'SVN工作区'), (B, 'SVN工作区'),
+            ('references/regress.md', 'VCS §2'),
+        ]
+        for name, text in bad:
+            with self.subTest(name=name, text=text):
+                self.assertTrue(_isolation_leaks(name, text))
+        good = [
+            (B, '#### N3–N7 · Check the checkout, local files and outstanding work\n'
+                 '- **N7 Mixed mode and bridge residue** `mcp_bridge != "none"` gives unknown'),
+            (SETUP, '## 1. Config Schema (`~/.config/go-work/config.json`)\n'
+                    '```json\n{\n  "mode": "auto",\n  "mcp_bridge": "none",\n'
+                    '  "svn_isolation": "auto",\n  "host_integrator": "auto"\n}\n```'),
+            ('references/host-local.md', 'host_integrator: "mcp-full"'),
+            (B, '## 1. Generic native execution and CLI capability matrix\n'
+                '| `codex` | available | read-only | `-c mcp_servers={}` |'),
+        ]
+        for name, text in good:
+            with self.subTest(name=name, text=text):
+                self.assertEqual(_isolation_leaks(name, text), [])
+
+    def test_structured_isolation_mutations(self):
+        n12 = '#### N1–N2 · Confirm trust and exclusive use\n'
+        n37 = '#### N3–N7 · Check the checkout, local files and outstanding work\n'
+        cli = '## 1. Generic native execution and CLI capability matrix\n'
+        config = '## 1. Config Schema (`~/.config/go-work/config.json`)\n```json\n'
+        def config_example(value):
+            return config + json.dumps(value, indent=2) + '\n```'
+
+        swapped = self.documents[B].replace(
+            'candidate basename `ai-bridge-*` or branch `refs/heads/ai-bridge/*`',
+            'candidate basename `refs/heads/ai-bridge/*` or branch `ai-bridge-*`', 1)
+        self.assertNotEqual(swapped, self.documents[B])
+        self.assertTrue(_isolation_leaks(B, swapped))
+
+        misplaced = [
+            (B, n12 + '- **N1 Trust and scope** `mcp_bridge: "none"`'),
+            (B, n12 + 'Unrelated `mcp_bridge: "none"`'),
+            (B, n37 + '- **N3 Identity** `mcp_bridge != "none"`'),
+            (B, n37 + '- **N3 Identity**\n  `refs/heads/ai-bridge/*`'),
+            (B, n37 + '- **N7 Mixed mode and bridge residue**\n  Arbitrary ai-bridge-*'),
+            (B, n37 + '- **N3 Identity**\n  ```text\n  ' +
+             next(exact for _, _, field, exact in ISOLATION_ALLOWLIST if field == 'N7:public-refs') + '\n  ```'),
+            (B, cli + '| `codex` | `-c mcp_servers={}` | review | flags |'),
+            (SETUP, config_example({'other': {'mcp_bridge': 'none'}})),
+            (SETUP, config_example({'other': {'svn_isolation': 'auto'}})),
+            (SETUP, config_example({'other_mcp_bridge': 'none'})),
+            (SETUP, config_example({'mode': '<engine>_write'})),
+            (SETUP, config_example({'mcp_bridge': 'workspace_status'})),
+            (SETUP, config_example({'svn_isolation': 'single-wc'})),
+            (SETUP, config_example({'host_integrator': 'candidate_inspect'})),
+            ('SKILL.md', '### Active protocols\n'
+             '| Git + Mode A mode-a-bridge.md | [mode-a-bridge.md](./references/mode-a-bridge.md) |'),
+            ('SKILL.md', '### Active protocols\n'
+             '| Git + Mode A | [mode-a-bridge.md](./references/mode-a-bridge.md) mode-a-bridge.md |'),
+        ]
+        for name, addition in misplaced:
+            with self.subTest(name=name, addition=addition):
+                self.assertTrue(_isolation_leaks(name, self.documents[name] + '\n' + addition))
+        for name, tokens in [
+                (A, ['mode-b-native.md', 'vcs-svn.md', 'git worktree remove candidate',
+                     'git -C repo worktree remove candidate', 'git branch -d candidate']),
+                (B, ['mode-a-bridge.md', 'vcs-svn.md', 'legacy-bridge.md']),
+                (SVN, ['mode-a-bridge.md', 'legacy-bridge.md']),
+                ('references/host-local.md', ['mode-b-native.md', 'mode-a-bridge.md',
+                                               'vcs-svn.md', 'legacy-bridge.md', 'git branch -d candidate'])]:
+            for token in tokens:
+                with self.subTest(name=name, token=token):
+                    self.assertTrue(_isolation_leaks(name, self.documents[name] + '\n' + token))
+        for name in (B, *SHARED_FILES):
+            for engine in ('<e>', '<engine>', '*'):
+                for op in ('read', 'write', 'status', 'cancel', 'land_full_access'):
+                    token = engine + '_' + op
+                    with self.subTest(name=name, token=token):
+                        self.assertTrue(_isolation_leaks(name, self.documents[name] + '\n' + token))
 
     def test_snyk_supply_chain_zero_triggers(self):
         # Distribution scanner hygiene applies to the entire Skill package.
@@ -237,6 +794,104 @@ class SkillConsistencyTests(unittest.TestCase):
                     self.assertNotIn(trigger, normalized)
 
 
+    def test_call_cap_bounds(self):
+        _check_bound_sites(self.documents)
+        host = self.documents['references/host-local.md']
+        self.assertRegex(host, r'call_cap\s*=\s*explicit_user_cap\s+or\s+min\(150,\s*estimated_cap\)')
+        self.assertRegex(host, r'`estimated_cap`\s+exceeds\s+150')
+
+    def test_bound_site_mutation_counterexamples(self):
+        # Distinct fields in a wrapped block retain their own bounds.
+        good = 'call_cap (1..150); AI_BRIDGE_REWORK_CAP (1..100); extra_rework_reason (1..500)'
+        for text in (good, good.replace(' (', '\n(')):
+            for field, expected in [('call_cap', '1..150'), ('AI_BRIDGE_REWORK_CAP', '1..100'),
+                                    ('extra_rework_reason', '1..500')]:
+                self.assertEqual(_field_bounds(text, field), [expected])
+        self.assertEqual(_field_bounds('The cumulative `call_cap` is 1..150.', 'call_cap'), ['1..150'])
+        for boundary in ('\n\n', '\n- ', '\n| Other | '):
+            self.assertEqual(_field_bounds('call_cap' + boundary + '1..100', 'call_cap'), [])
+        positive = dict(self.documents)
+        positive['SKILL.md'] += '\n' + good
+        _check_bound_sites(positive)
+        for name, field, expected in [
+                ('SKILL.md', 'call_cap', '1..150'), ('SKILL.md', 'default_call_cap', '1..150'),
+                (SETUP, 'call_cap', '1..150'), (SETUP, 'default_call_cap', '1..150'),
+                ('references/host-local.md', 'call_cap', '1..150'),
+                (A, 'AI_BRIDGE_REWORK_CAP', '1..100'), (A, 'extra_rework_reason', '1..500')]:
+            for replacement in ('', '2..150', '150', '1-150', 'missing'):
+                with self.subTest(site=name, field=field, replacement=replacement):
+                    # Change only lines declaring this field's bound; unrelated
+                    # sites and other fields' valid bounds cannot mask the loss.
+                    lines = self.documents[name].splitlines()
+                    body = '\n'.join(line.replace(expected, replacement)
+                                     if _field_bounds(line, field) else line for line in lines)
+                    with self.assertRaises(ValueError):
+                        _check_bound_sites(dict(self.documents, **{name: body}))
+        for bad in ['call_cap (1..100); AI_BRIDGE_REWORK_CAP (1..150)',
+                    'call_cap (150); AI_BRIDGE_REWORK_CAP (1..100)',
+                    'call_cap (missing); AI_BRIDGE_REWORK_CAP (1..100)']:
+            with self.subTest(mixed=bad), self.assertRaisesRegex(ValueError, 'SKILL.md: call_cap:'):
+                _check_bound_sites(dict(self.documents, **{'SKILL.md': self.skill + '\n' + bad}))
+        body = re.sub(r'`default_call_cap` \| `1\.\.150`', '`default_call_cap` | missing', self.skill)
+        with self.assertRaisesRegex(ValueError, 'SKILL.md: default_call_cap:'):
+            _check_bound_sites(dict(self.documents, **{
+                'SKILL.md': body + '\ndefault_call_cap; call_cap (1..150)'}))
+        for name, addition in (
+                (A, 'call_cap (1..100); AI_BRIDGE_REWORK_CAP (1..100)'),
+                (A, 'The cumulative `call_cap` is 1..100.'),
+                (A, 'The cumulative `call_cap`\n(`1..100`); `AI_BRIDGE_REWORK_CAP` (`1..100`).'),
+                (SETUP, '```json\n{"default_call_cap": 151}\n```'),
+                (SETUP, '{"default_call_cap": 150.5}'),
+                (SETUP, '{"default_call_cap": true}'),
+                (SETUP, '{"default_call_cap": "150"}'),
+                (B, '```json\n{"call_cap": 0}\n```')):
+            with self.subTest(site=name, addition=addition), self.assertRaises(ValueError):
+                _check_bound_sites(dict(self.documents, **{name: self.documents[name] + '\n' + addition}))
+
+    def test_managed_lock_section_crlf(self):
+        body = self.documents[A]
+        section = _section(body, '### Conditional full access')
+        self.assertTrue(section)
+        self.assertIn('`require_managed_lock`', section)
+        self.assertEqual(_section(body.replace('\n', '\r\n'), '### Conditional full access'), section)
+
+    def test_gated_managed_lock_schema(self):
+        full_access = _section(self.documents[A], '### Conditional full access')
+        self.assertIn('`require_managed_lock`', full_access)
+        self.assertIn('`require_managed_lock=true`', full_access)
+        code = """
+import json, sys
+sys.path.insert(0, sys.argv[1])
+import server
+print(json.dumps({tool['name']: tool['inputSchema'] for tool in server.tools_for('all')}))
+"""
+        with tempfile.TemporaryDirectory() as tmp:
+            env = _probe_env()
+            env.update(AI_BRIDGE_STATE_DIR=str(Path(tmp) / 'state'), HOME=tmp, USERPROFILE=tmp,
+                       AI_BRIDGE_ALLOW_FULL_ACCESS='1')
+            probe = subprocess.run([sys.executable, '-I', '-B', '-c', code, str(BRIDGE_DIR)],
+                                   cwd=tmp, env=env, capture_output=True, timeout=15)
+            self.assertEqual(probe.returncode, 0, probe.stderr)
+            schemas = json.loads(probe.stdout)
+        self.assertIs(schemas['worktree_cleanup']['properties']['merged_only']['default'], False)
+        self.assertEqual(schemas['worktree_cleanup']['properties']['merged_only']['type'], 'boolean')
+        self.assertNotIn('merged_only', schemas['worktree_cleanup']['required'])
+        for name in ('codex_land_full_access', 'claude_land_full_access'):
+            with self.subTest(tool=name):
+                schema = schemas[name]
+                lock = schema['properties']['require_managed_lock']
+                self.assertEqual(lock['type'], 'boolean')
+                self.assertIs(lock['default'], False)
+                self.assertNotIn('require_managed_lock', schema['required'])
+                self.assertNotIn('not_acquired', schema['properties'])
+                for field in ('required_actions', 'authorized_actions'):
+                    self.assertEqual(set(schema['properties'][field]['items']['enum']),
+                                     {'push', 'remote-deploy', 'load-test', 'physical-device', 'credentialed', 'remote-read'})
+                self.assertIs(schema['properties']['required_actions']['uniqueItems'], True)
+        self.assertIn('`not_acquired`', self.documents[A])
+        self.assertIn('runtime results, never input schema', self.documents[A])
+
+
     def test_runtime_contract_and_release(self):
         # Probe the actual inventory and handshake without inheriting operator overrides.
         code = """
@@ -248,7 +903,8 @@ instance = server.Server('all', server.Transport(io.BytesIO(), sink))
 instance.dispatch(dict(jsonrpc='2.0', id=1, method='initialize',
                        params=dict(protocolVersion='2025-11-25')))
 print(json.dumps(dict(info=json.loads(sink.getvalue())['result']['serverInfo'],
-                      models=runner.DEFAULT_MODELS, tools=server.tools_for('all'))))
+                      models=runner.DEFAULT_MODELS, tools=server.tools_for('all'),
+                      receipt_fields=server.RECEIPT_FIELDS, optional_fields=server.RECEIPT_OPTIONAL_FIELDS)))
 """
         with tempfile.TemporaryDirectory() as tmp:
             env = _probe_env()
@@ -257,13 +913,22 @@ print(json.dumps(dict(info=json.loads(sink.getvalue())['result']['serverInfo'],
                                    cwd=tmp, env=env, capture_output=True, timeout=15)
             self.assertEqual(probe.returncode, 0, probe.stderr)
             runtime = json.loads(probe.stdout)
-        self.assertEqual(runtime['info']['version'], '1.16.0')
+        self.assertEqual(runtime['info']['version'], '1.17.0')
         for name, heading in RELEASE_HEADINGS.items():
             self.assertIn('## ' + heading, self.readmes[name].splitlines())
-        self.assertIn('## v1.16.0 — 2026-12-21', self.changelog.splitlines())
-        self.assertIn("## What's New in `v1.16.0`", self.bridge.splitlines())
-        for doc in (self.skill, self.setup):
-            self.assertIn('v1.16.0', doc)
+        self.assertIn('## v1.17.0 — 2026-12-23', self.changelog.splitlines())
+        self.assertIn("## What's New in `v1.17.0`", self.bridge.splitlines())
+        for doc in (self.skill, self.documents[A]):
+            self.assertIn('v1.17.0', doc)
+        self.assertEqual(len(runtime['receipt_fields']), 16)
+        self.assertEqual(len(runtime['optional_fields']), 6)
+        self.assertLessEqual(set(runtime['optional_fields']), set(runtime['receipt_fields']))
+        host = self.documents['references/host-local.md']
+        receipt_lines = set(re.findall(r'^([a-z_]+):', host, re.MULTILINE))
+        self.assertEqual(receipt_lines, set(runtime['receipt_fields']))
+        for field in ('receipt', 'receipt_valid', 'receipt_missing_fields', 'receipt_invalid_fields',
+                      'receipt_fields_present', 'receipt_truncated', 'summary_truncated'):
+            self.assertIn('`' + field + '`', self.documents[A])
         models = runtime['models']
         self.assertEqual(set(models), {'codex', 'agy', 'claude', 'opencode', 'deepseek'})
         self.assertEqual(models['codex'], 'gpt-6.1-sol')
@@ -305,6 +970,31 @@ print(json.dumps(dict(info=json.loads(sink.getvalue())['result']['serverInfo'],
                     self._assert_ordinary_schema(engine, action, tool)
                     if action in ('read', 'write'):
                         self.assertEqual(tool['inputSchema']['properties']['model']['default'], models[engine])
+                        effort = 'reasoning_effort' if engine == 'codex' else 'effort'
+                        self.assertEqual(tool['inputSchema']['properties'][effort]['default'], 'high')
+                        self.assertNotIn('effort' if engine == 'codex' else 'reasoning_effort',
+                                         tool['inputSchema']['properties'])
+                    if action == 'write':
+                        self.assertEqual(tool['inputSchema']['properties']['allowed_paths']['maxItems'], 256)
+
+    def test_effective_dynamic_schema_limits(self):
+        code = """
+import json, sys
+sys.path.insert(0, sys.argv[1])
+import server
+print(json.dumps({t['name']: t['inputSchema'] for t in server.tools_for('all')}))
+"""
+        with tempfile.TemporaryDirectory() as tmp:
+            env = _probe_env()
+            env.update(HOME=tmp, USERPROFILE=tmp, AI_BRIDGE_STATE_DIR=str(Path(tmp) / 'state'),
+                       AI_BRIDGE_MAX_ALLOWED_PATHS='300', AI_BRIDGE_ALLOW_FULL_ACCESS='1')
+            probe = subprocess.run([sys.executable, '-I', '-B', '-c', code, str(BRIDGE_DIR)],
+                                   cwd=tmp, env=env, capture_output=True, timeout=15)
+            self.assertEqual(probe.returncode, 0, probe.stderr)
+            schemas = json.loads(probe.stdout)
+        for name, schema in schemas.items():
+            if name.endswith('_write'):
+                self.assertEqual(schema['properties']['allowed_paths']['maxItems'], 300)
 
     def _assert_ordinary_schema(self, engine, action, tool):
         effort = 'reasoning_effort' if engine == 'codex' else 'effort'
@@ -344,7 +1034,7 @@ print(json.dumps(dict(info=json.loads(sink.getvalue())['result']['serverInfo'],
     def test_install_upgrade_subshells_verify_pinned_sha_before_checkout(self):
         repo = '"$HOME/.local/share/go-work"'
         register = 'agy mcp add ai-codex -- python3 "$HOME/.local/share/go-work/mcp/ai-bridge-mcp/server.py" --mode codex'
-        check = f'''test "$(git -C {repo} rev-parse 'v1.16.0^{{commit}}')" = "$EXPECTED_SHA"'''
+        check = f'''test "$(git -C {repo} rev-parse 'v1.17.0^{{commit}}')" = "$EXPECTED_SHA"'''
         checkout = f'git -C {repo} checkout --detach "$EXPECTED_SHA"'
         pins = set()
         install_blocks = []
@@ -382,7 +1072,7 @@ print(json.dumps(dict(info=json.loads(sink.getvalue())['result']['serverInfo'],
                             self.assertGreater(i, commands.index(checkout))
                         if line.startswith('git clone '):
                             actions.append('clone')
-                            self.assertRegex(line, r'--no-checkout\b.*--branch v1\.16\.0\b')
+                            self.assertRegex(line, r'--no-checkout\b.*--branch v1\.17\.0\b')
                             self.assertTrue(line.endswith(repo))
                             self.assertLess(i, commands.index(check))
                         if ' fetch ' in line:
@@ -392,7 +1082,7 @@ print(json.dumps(dict(info=json.loads(sink.getvalue())['result']['serverInfo'],
                             self.assertIn('test -z "$dirty"', commands[:i])
                             self.assertLess(commands.index(f'dirty="$(git -C {repo} status --short)"'),
                                             commands.index('test -z "$dirty"'))
-                            self.assertTrue(line.endswith('origin tag v1.16.0'))
+                            self.assertTrue(line.endswith('origin tag v1.17.0'))
                             self.assertLess(i, commands.index(check))
                     self.assertEqual([c for c in commands if 'mcp add' in c],
                                      [register] if name in RELEASE_HEADINGS and not is_upgrade else [])
@@ -449,7 +1139,7 @@ print(json.dumps(dict(info=json.loads(sink.getvalue())['result']['serverInfo'],
                                    assignments[0])
                 self.assertIsNotNone(pin, assignments[0])
                 if pin[2] is None:
-                    self.assertIn("throw 'Set GO_WORK_SHA to the verified v1.16.0 release commit SHA'", body)
+                    self.assertIn("throw 'Set GO_WORK_SHA to the verified v1.17.0 release commit SHA'", body)
                 ordered = [
                     assignments[0],
                     r"if ($expectedSha -cnotmatch '\A[0-9a-f]{40}\z') { throw ",
@@ -458,13 +1148,13 @@ print(json.dumps(dict(info=json.loads(sink.getvalue())['result']['serverInfo'],
                 if upgrade:
                     ordered += ['$dirty = git -C $repo status --short',
                                 'if ($LASTEXITCODE -ne 0 -or $dirty) { throw ',
-                                'git -C $repo fetch --tags --depth 1 origin tag v1.16.0']
+                                'git -C $repo fetch --tags --depth 1 origin tag v1.17.0']
                 else:
-                    ordered.append('git clone -c core.autocrlf=false --no-checkout --branch v1.16.0 --depth 1 '
+                    ordered.append('git clone -c core.autocrlf=false --no-checkout --branch v1.17.0 --depth 1 '
                                    r'https://github.com/AiTaste/go-work.git "$env:LOCALAPPDATA\go-work"')
                 ordered += [
                     'if ($LASTEXITCODE -ne 0) { throw ',
-                    "$actualSha = git -C $repo rev-parse 'v1.16.0^{commit}'",
+                    "$actualSha = git -C $repo rev-parse 'v1.17.0^{commit}'",
                     'if ($LASTEXITCODE -ne 0 -or $actualSha -cne $expectedSha) { throw ',
                     'git -C $repo -c core.autocrlf=false checkout --detach $expectedSha',
                     'if ($LASTEXITCODE -ne 0) { throw ',
@@ -656,7 +1346,7 @@ $json = ConvertTo-Json -InputObject @($results) -Depth 4 -Compress
             '  printf "git %s\\n" "$*" >> "$log"\n'
             '  case "$*" in\n'
             '    *"status --short"*) [ "${STUB_STATUS_RC:-0}" -eq 0 ] || return "$STUB_STATUS_RC"; printf "%s" "${STUB_STATUS_OUT:-}"; return 0 ;;\n'
-            '    *"rev-parse v1.16.0^{commit}"*) printf "%s\\n" "${STUB_REV_SHA:-}" ; return 0 ;;\n'
+            '    *"rev-parse v1.17.0^{commit}"*) printf "%s\\n" "${STUB_REV_SHA:-}" ; return 0 ;;\n'
             '    *) return 0 ;;\n'
             '  esac\n'
             '}\n'

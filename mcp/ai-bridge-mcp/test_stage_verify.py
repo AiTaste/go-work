@@ -25,6 +25,7 @@ import platform_compat as pc
 import runner
 import server
 import test_bridge
+import wait
 import watch
 import worktree
 
@@ -84,6 +85,35 @@ class _Fixture(unittest.TestCase):
 
 
 class WorkspaceStatusTests(_Fixture):
+    def test_optional_convergence_receipt_fields(self):
+        job = dict(status='done', resumed=True, resume_count=3)
+        legacy = dict(ok=True, resumed=True, resume_count=3, terminal_status='done')
+        valid = dict(legacy, consecutive_same_file_resumes=3, consecutive_same_file_resumes_capped=False,
+                     previous_delta_files_count=2, rework_hotspot_files=['one'],
+                     rework_hotspot_files_truncated=False, rework_pingpong_warning='Repeated changes')
+        for result in (legacy, valid, jobs.compact_result(valid), dict(legacy, previous_delta_files_count=0)):
+            self.assertTrue(jobs._result_self_consistent(result))
+            self.assertTrue(jobs._receipt_pair_valid(job, result))
+        for change in (dict(previous_delta_files_count=True), dict(previous_delta_files_count=-1),
+                       dict(consecutive_same_file_resumes=3.0), dict(consecutive_same_file_resumes=4),
+                       dict(consecutive_same_file_resumes_capped=0), dict(rework_hotspot_files_truncated=1),
+                       dict(rework_hotspot_files=[None]), dict(rework_hotspot_files='one'),
+                       dict(rework_hotspot_files=['a'] * 21), dict(rework_pingpong_warning='x' * 501),
+                       dict(rework_pingpong_warning='bad\n'), dict(rework_pingpong_warning=1),
+                       dict(consecutive_same_file_resumes=2)):
+            with self.subTest(change=change):
+                malformed = dict(valid, **change)
+                self.assertFalse(jobs._result_self_consistent(malformed))
+                self.assertFalse(jobs._receipt_pair_valid(job, malformed))
+        self.assertFalse(jobs._receipt_pair_valid(job, dict(legacy, consecutive_same_file_resumes=1,
+                                                            consecutive_same_file_resumes_capped=True)))
+        with mock.patch.object(jobs, 'MAX_RESULT_BYTES', 512):
+            small = jobs.compact_result(dict(valid, rework_hotspot_files=['x' * 800]))
+            self.assertEqual(small['rework_hotspot_files'], [])
+            self.assertTrue(small['rework_hotspot_files_truncated'])
+            self.assertLessEqual(len(json.dumps(small).encode()), 512)
+            self.assertTrue(jobs._receipt_pair_valid(job, small))
+
     def status(self, repo):
         return server.execute('workspace_status', dict(repo_path=str(repo)))
 
@@ -194,6 +224,321 @@ class WorkspaceStatusTests(_Fixture):
         test_bridge.file_link(path, self.root / 'old')
         self.assertEqual(self.status(repo)['state'], 'unknown')
         self.assertTrue(path.is_symlink())
+
+
+class ManagedLockTests(_Fixture):
+    def test_detached_supervisor_self_releases_before_wait_completion(self):
+        repo, _ = self.repo()
+        script = test_bridge.codex_fixture(self.root / 'engine', 'verified', """
+owner, = Path('local/locks').glob('landing-*.lock/owner')
+assert b'Bridge-managed landing lock is active' in prompt.splitlines()[0]
+assert 'managed_by=ai-bridge-mcp' in owner.read_text()
+Path('seen').touch()
+""")
+        os.environ['AI_BRIDGE_CODEX_BIN'] = str(script)
+        exited = threading.Event()
+
+        def wait_only(proc, jid):
+            proc.wait()
+            exited.set()
+
+        with contextlib.ExitStack() as stack:
+            # Sandbox ps may be unavailable. The child, Git, fixture CLI and lock I/O are real.
+            if not pc.IS_WINDOWS and not jobs.identity(os.getpid()):
+                stack.enter_context(mock.patch.object(jobs, 'identity', return_value='fixture'))
+            stack.enter_context(mock.patch.object(jobs, '_reap_host', side_effect=wait_only))
+            row = server.execute('codex_land_full_access', dict(repo_path=str(repo), prompt='check',
+                                 run_kind='verify', require_managed_lock=True))
+            jid = row['job_id']
+            result = wait.wait(wait.parse_args(['--job-id', jid, '--timeout-sec', '30']))
+            self.assertTrue(exited.wait(10))
+        final = jobs.status(jid)
+        self.assertEqual(result['statuses'][jid], 'done', final)
+        self.assertTrue((repo / 'seen').exists())
+        self.assertEqual(final['landing_lock_state'], 'released')
+        self.assertFalse(list((repo / 'local/locks').iterdir()))
+
+    def test_preflight_policy_linked_main_and_malformed(self):
+        repo, git = self.repo()
+        linked = self.root / 'linked'
+        git('worktree', 'add', '-b', 'other', str(linked))
+        args = dict(repo_path=str(linked), prompt='check', run_kind='verify', require_managed_lock=True)
+        with mock.patch.object(jobs, '_launch_worker') as launch:
+            def start(**fields):
+                return jobs.start_land('codex', dict(args, **fields), server.VERIFY_CONTRACT)
+            start()
+            _, data, payload, _ = launch.call_args.args
+            self.assertEqual(data['landing_lock_main_root'], str(repo))
+            self.assertEqual(data['landing_lock_name'], jobs._landing_name('other'))
+            stripped = runner._strip_contract_spans(payload['prompt'], contracts=runner._bridge_contracts(payload['prompt']))
+            self.assertNotIn('Bridge-managed', stripped)
+            self.assertFalse((repo / 'local').exists())
+            (repo / '.gitignore').write_text('')
+            with self.assertRaisesRegex(runner.BridgeError, 'local_not_ignored'):
+                start()
+            self.assertFalse(start(require_managed_lock=False)['landing_lock_managed'])
+            self.assertIn('(local_not_ignored)', launch.call_args.args[2]['prompt'].splitlines()[0])
+            lock = repo / 'local/locks' / jobs._landing_name('other')
+            lock.parent.mkdir(parents=True)
+            lock.touch()
+            status = jobs.workspace_status(args)
+            self.assertEqual((status['state'], status['landing_lock_kind'], status['landing_lock_owner_state']),
+                             ('unknown', 'file', 'malformed'))
+            self.assertIn('malformed_landing_lock', status['reasons'])
+            with self.assertRaisesRegex(runner.BridgeError, 'kind=file, owner_valid=False'):
+                start(require_managed_lock=False)
+            lock.rename(repo / 'local/tracked')
+            git('add', '-f', 'local/tracked')
+            with self.assertRaisesRegex(runner.BridgeError, 'tracked local'):
+                start(require_managed_lock=False)
+            worktree.git(linked, 'checkout', '--detach')
+            with self.assertRaisesRegex(runner.BridgeError, 'tracked local'):
+                start(require_managed_lock=False)
+            self.assertEqual(launch.call_count, 2)
+
+    def test_detached_linked_verify_without_tracked_local(self):
+        repo, git = self.repo()
+        linked = self.root / 'linked'
+        git('worktree', 'add', '--detach', str(linked))
+        args = dict(repo_path=str(linked), prompt='check', run_kind='verify')
+        with mock.patch.object(jobs, '_launch_worker') as launch:
+            with self.assertRaisesRegex(runner.BridgeError, 'detached_head'):
+                jobs.start_land('codex', dict(args, require_managed_lock=True), server.VERIFY_CONTRACT)
+            jobs.start_land('codex', args, server.VERIFY_CONTRACT)
+            self.assertIsNone(launch.call_args.args[1]['expected_branch'])
+            self.assertIn('(detached_head)', launch.call_args.args[2]['prompt'].splitlines()[0])
+            launch.assert_called_once()
+            self.assertFalse((repo / 'local').exists())
+
+    def test_managed_verify_pre_spawn_failures_release_lock(self):
+        repo, _ = self.repo()
+        args = dict(repo_path=str(repo), prompt='check', run_kind='verify', require_managed_lock=True)
+        run_engine = runner.run_engine
+
+        def fail_launch(*args, **kwargs):
+            if case == 'popen':
+                with mock.patch.object(subprocess, 'Popen', side_effect=OSError('fixture')):
+                    return run_engine(*args, **kwargs)
+            if case == 'pid_publication':
+                kwargs['on_spawn'](12345)
+            raise runner.BridgeError('spawn failed')
+
+        for case in ('missing', 'bridge_error', 'popen', 'pid_publication'):
+            with self.subTest(case=case), mock.patch.object(jobs, '_launch_worker') as launch:
+                jobs.start_land('codex', args, '')
+                jid, data, payload, _ = launch.call_args.args
+                jobs.atomic(jobs.job_path(jid), dict(data, worker_pid=12345, worker_identity='fixture'))
+                binary = str(self.root / 'missing') if case == 'missing' else sys.executable
+                with mock.patch.dict(os.environ, AI_BRIDGE_CODEX_BIN=binary), \
+                        mock.patch.object(jobs, '_set_launch_pending', wraps=jobs._set_launch_pending) as gate, \
+                        mock.patch.object(jobs, '_publish_cli_pid', side_effect=runner.BridgeError('PID error')), \
+                        mock.patch.object(runner, 'run_engine', side_effect=fail_launch):
+                    jobs.land_worker(jid, payload, threading.Event())
+                row = jobs.status(jid)
+                lock = repo / 'local/locks' / data['landing_lock_name']
+                if case == 'pid_publication':
+                    self.assertEqual((row['status'], row['landing_lock_state']), ('unsettled', 'held'))
+                    self.assertTrue(jobs.load(jid)['launch_pending'])
+                    self.assertTrue(lock.exists())
+                    continue
+                self.assertEqual((row['status'], row['landing_lock_state']), ('failed', 'released'))
+                self.assertEqual(gate.call_count, 0 if case == 'missing' else 1)
+                self.assertFalse(lock.exists())
+
+    @unittest.skipIf(pc.IS_WINDOWS, 'POSIX nice helper')
+    def test_managed_verify_nice_helper_launch_failure(self):
+        script = self.root / 'engine'
+        script.write_text(f'#!{self.root}/missing-interpreter\n')
+        script.chmod(0o700)
+        os.environ.update(AI_BRIDGE_NICE='1', AI_BRIDGE_CODEX_BIN=str(script))
+        # Sandboxes may deny nice even for a positive adjustment. Exercise the real exec handshake.
+        helper = 'import os\nos.nice = lambda adjustment: 0\n' + pc._NICE_EXEC
+        for timeout in (False, True):
+            with self.subTest(timeout=timeout), mock.patch.object(jobs, '_launch_worker') as launch:
+                repo, _ = self.repo('timeout' if timeout else 'exec-error')
+                args = dict(repo_path=str(repo), prompt='check', run_kind='verify', require_managed_lock=True)
+                jobs.start_land('codex', args, '')
+                jid, data, payload, _ = launch.call_args.args
+                jobs.atomic(jobs.job_path(jid), dict(data, worker_pid=12345, worker_identity='fixture'))
+                with mock.patch.object(pc, '_NICE_EXEC', helper), \
+                        mock.patch.object(pc, '_spawn_nice_posix', wraps=pc._spawn_nice_posix) as spawn, \
+                        contextlib.ExitStack() as stack:
+                    if timeout:
+                        # Let the helper report readiness, then time out before seeing exec status.
+                        poller = mock.Mock(wraps=pc.select.poll())
+                        poller.poll.side_effect = [mock.DEFAULT, []]
+                        select = stack.enter_context(mock.patch.object(pc, 'select', POLLIN=pc.select.POLLIN))
+                        select.poll.return_value = poller
+                    jobs.land_worker(jid, payload, threading.Event())
+                spawn.assert_called_once()
+                row = jobs.status(jid)
+                expected = ('unsettled', 'held') if timeout else ('failed', 'released')
+                self.assertEqual((row['status'], row['landing_lock_state']), expected)
+                self.assertIs(jobs.load(jid)['launch_pending'], timeout)
+                lock = repo / 'local/locks' / data['landing_lock_name']
+                if timeout:
+                    self.assertEqual(poller.poll.call_count, 2)
+                    self.assertTrue(lock.is_dir())
+                else:
+                    self.assertFalse(lock.exists())
+
+    def test_held_crash_exclusion_and_authorized_recovery(self):
+        repo, git = self.repo()
+        linked = self.root / 'linked'
+        git('worktree', 'add', '-b', 'other', str(linked))
+        token, name = 'a' * 64, jobs._landing_name('main')
+        temp = '.owner-' + token[:16]
+        raw = f'owner_token={token}\nmanaged_by=ai-bridge-mcp\njob_id={self.jid}\n'.encode()
+        lock_id = pc.acquire_landing_lock(repo, name, raw, temp)
+        lock = repo / 'local/locks' / name
+        def state(root=repo):
+            return jobs.workspace_status(dict(repo_path=str(root)))
+        self.assertEqual(state()['landing_lock_owner_state'], 'uncorrelated_bridge_claim')
+        self.receipt(repo_path=str(repo), worktree_path=str(repo), git_common_dir=str(jobs._git_common_dir(repo)),
+                     landing_lock_token=token, landing_lock_state='held', landing_lock_managed=True,
+                     landing_lock_name=name, landing_lock_identity=lock_id, landing_lock_origin='held',
+                     landing_lock_main_root=str(repo), landing_lock_temp=temp)
+        self.assertEqual(state()['landing_lock_owner_state'], 'active_bridge_job')
+        with mock.patch.object(jobs, 'worker_state', return_value='dead'), \
+                mock.patch.object(jobs, 'worker_group_state', return_value='dead'), \
+                mock.patch.object(jobs, 'cli_group_state', return_value='dead'):
+            row = jobs.status(self.jid, 10)
+            self.assertIn('codex_cancel', row['recovery_hint'])
+            self.assertNotIn(token, json.dumps(row))
+            self.assertEqual(state()['landing_lock_owner_state'], 'pending_release')
+            sibling = state(linked)
+            self.assertEqual(sibling['state'], 'busy')
+            self.assertIn('pending_host_recovery', sibling['reasons'])
+            with self.assertRaisesRegex(runner.BridgeError, 'pending host recovery'):
+                jobs.start('codex', dict(repo_path=str(linked), prompt='resume', resume_worktree=str(linked),
+                                         expected_digest='sha256:' + 'a' * 64), '')
+            self.assertEqual(jobs.running_count(), 0)
+            self.assertEqual((lock / 'owner').read_bytes(), raw)
+            with mock.patch.object(jobs, 'worker_group_state', return_value='unknown'):
+                self.assertTrue(jobs.cancel(self.jid)['landing_lock_release_pending'])
+            self.assertEqual(jobs.cancel(self.jid)['landing_lock_state'], 'released')
+            self.assertFalse(lock.exists())
+
+    def test_status_waits_for_release_and_filters_merged_result(self):
+        data = self.receipt(status='done', landing_lock_state='release_pending', landing_lock_release_pending=True,
+                            landing_lock_managed=True)
+        private = dict(landing_lock_token='private', landing_lock_main_root='private', landing_lock_temp='private',
+                       landing_lock_identity=[1, 2], landing_lock_origin='held')
+        jobs.atomic(jobs.job_path(self.jid).with_suffix('.result.json'), dict(private, ok=True, terminal_status='done'))
+
+        def finish(delay):
+            jobs.atomic(jobs.job_path(self.jid), dict(data, landing_lock_release_pending=False,
+                                                      landing_lock_state='released'))
+
+        with mock.patch.object(jobs, 'worker_state', return_value='alive'), \
+                mock.patch.object(time, 'sleep', side_effect=finish), mock.patch.object(pc, 'release_landing_lock') as release:
+            view = jobs.status(self.jid, wait_sec=2)
+            release.assert_not_called()
+        self.assertEqual(view['landing_lock_state'], 'released')
+        self.assertTrue(private.keys().isdisjoint(view))
+
+    def test_handoff_crash_and_sticky_uncertainty(self):
+        for stage in ('reserving', 'spawning'):
+            self.receipt(mode='land', run_kind='landing', launch_stage=stage, worker_pid=None,
+                         launcher_pid=12345, launcher_identity='fixture')
+            with mock.patch.object(jobs, 'worker_state', return_value='alive'):
+                self.assertEqual(jobs.reconcile(self.jid)['status'], 'running')
+            with mock.patch.object(jobs, 'worker_state', return_value='dead'):
+                data = jobs.reconcile(self.jid, _rollback=False)
+                if stage == 'reserving':
+                    self.assertEqual(data['status'], 'failed')
+                    self.assertTrue(data['approval_release_pending'])
+                else:
+                    self.assertEqual(data['unsettled_reason'], 'spawning_handoff_interrupted')
+                    self.assertEqual(jobs.reconcile(self.jid)['status'], 'unsettled')
+                    self.assertEqual(jobs.cancel(self.jid)['status'], 'unsettled')
+
+    def test_publication_precedes_indexes_and_reaper_settles_acquiring_crash(self):
+        data = dict(job_id=self.jid, engine='codex', mode='land', status='running', recent_events=[],
+                    repo_path=str(self.root), worktree_path=str(self.root), branch_name='main')
+        events = []
+
+        def reserve(*args, **kwargs):
+            events.append(jobs.load(self.jid)['launch_stage'])
+
+        def spawn(*args, **kwargs):
+            events.append(jobs.load(self.jid)['launch_stage'])
+            return mock.Mock(pid=12345)
+
+        def index(jid):
+            events.append(jobs.load(jid)['launch_stage'])
+            raise OSError
+
+        with mock.patch.object(jobs, 'identity', return_value='test'), \
+                mock.patch.object(jobs, '_transition_approvals', side_effect=reserve), \
+                mock.patch.object(jobs, 'worker_env', return_value={}), \
+                mock.patch.object(subprocess, 'Popen', side_effect=spawn), \
+                mock.patch.object(jobs, 'record_recent', side_effect=index), \
+                mock.patch.object(threading.Thread, 'start', side_effect=lambda: events.append('reaper')), \
+                mock.patch.object(jobs, '_release_reservations', side_effect=AssertionError):
+            with self.assertRaisesRegex(runner.BridgeError, self.jid):
+                jobs._launch_worker(self.jid, data, {}, 'codex', snapshots=[])
+        self.assertEqual(events, ['reserving', 'spawning', 'reaper', 'spawned'])
+        name, token = jobs._landing_name('main'), 'b' * 64
+        temp = '.owner-' + token[:16]
+        pc.acquire_landing_lock(self.root, name, f'owner_token={token}\n'.encode(), temp)
+        jobs.update(self.jid, landing_lock_state='acquiring', landing_lock_origin='acquiring',
+                    landing_lock_managed=True, landing_lock_main_root=str(self.root), landing_lock_name=name,
+                    landing_lock_token=token, landing_lock_temp=temp, landing_lock_identity=None)
+        with mock.patch.object(jobs, 'worker_state', return_value='dead'), \
+                mock.patch.object(jobs, 'worker_group_state', return_value='dead'), \
+                mock.patch.object(jobs, 'cli_group_state', side_effect=['owned', 'dead', 'dead']), \
+                mock.patch.object(jobs, '_release_reservations', return_value=True) as release:
+            jobs._reap_host(mock.Mock(), self.jid)
+            release.assert_called_once()
+        final = jobs.load(self.jid)
+        self.assertEqual((final['status'], final['landing_lock_state']), ('failed', 'released'))
+        self.assertTrue(final['landing_lock_owner_unlinked'])
+        self.assertIsNotNone(final['landing_lock_identity'])
+
+    def test_verify_drift_and_tamper_precedence(self):
+        for case in ('drift', 'done', 'cancelled', 'unsettled'):
+            repo, git = self.repo(case)
+            with mock.patch.object(jobs, '_launch_worker') as launch:
+                jobs.start_land('codex', dict(repo_path=str(repo), prompt='check', run_kind='verify'), '')
+            jid, data, payload, _ = launch.call_args.args
+            jobs.atomic(jobs.job_path(jid), dict(data, worker_pid=12345, worker_identity='fixture'))
+            if case == 'drift':
+                git('checkout', '-b', 'drift')
+            stop = threading.Event()
+
+            def tamper(*args, **kw):
+                self.assertEqual(jobs.load(jid)['landing_lock_state'], 'held')
+                (repo / 'local/locks' / data['landing_lock_name'] / 'extra').touch()
+                if case in ('cancelled', 'unsettled'):
+                    jobs.update(jid, cancel_requested=True)
+                    stop.set()
+                return dict(ok=True, answer='verified')
+
+            with mock.patch.object(jobs, 'worker_state', return_value='alive'), \
+                    mock.patch.object(jobs, 'cli_group_state', return_value='owned' if case == 'unsettled' else 'dead'), \
+                    mock.patch.object(runner, 'run_engine', side_effect=tamper) as engine:
+                jobs.land_worker(jid, payload, stop)
+                row = jobs.view(jobs.load(jid))
+            if case == 'drift':
+                engine.assert_not_called()
+                self.assertEqual((row['status'], row['landing_lock_state']), ('failed', 'released'))
+                continue
+            self.assertEqual(row['status'], 'failed' if case == 'done' else case)
+            self.assertEqual(row['landing_lock_state'], 'held' if case == 'unsettled' else 'release_pending')
+            for item in (row, jobs.load(jid), json.loads(Path(row['log_path']).read_bytes()),
+                         json.loads(jobs.job_path(jid).with_suffix('.result.json').read_bytes())):
+                self.assertTrue(item['landing_lock_tampered'])
+                self.assertFalse(item['ok'])
+            self.assertNotIn(data['landing_lock_token'], json.dumps(row))
+            if case == 'unsettled':
+                with mock.patch.object(jobs, 'worker_state', return_value='dead'), \
+                        mock.patch.object(jobs, 'worker_group_state', return_value='dead'), \
+                        mock.patch.object(jobs, 'cli_group_state', return_value='dead'):
+                    settled = jobs.status(jid)
+                self.assertEqual(settled['status'], 'cancelled')
+                self.assertTrue(settled['landing_lock_tampered'])
+                self.assertTrue(settled['landing_lock_release_pending'])
 
 
 class StageVerifyTests(_Fixture):
@@ -353,7 +698,10 @@ class StageVerifyTests(_Fixture):
         b = worktree.create(str(repo))
         payloads = {}
 
-        def publish(jid, data, payload, engine):
+        def publish(jid, data, payload, engine, *, snapshots=None):
+            if snapshots:
+                with mock.patch.object(jobs, 'identity', return_value='fixture'):
+                    jobs._reserve_host(data, snapshots)
             jobs.atomic(jobs.job_path(jid), dict(data, worker_pid=12345, worker_identity='fixture'))
             payloads[jid] = payload
 
@@ -375,12 +723,16 @@ class StageVerifyTests(_Fixture):
                 with self.assertRaisesRegex(runner.BridgeError, 'required background process'):
                     jobs.start_land('codex', request, '')
                 self.assertEqual(worktree.read_state_json(ap)['state'], 'available')
-            for reason in ('cancel', 'crash', 'missing process'):
+            for reason in ('cancel', 'crash', 'missing process', 'contention'):
                 jid = jobs.start_land('codex', request, '')['job_id']
                 self.assertEqual(worktree.read_state_json(ap)['reserved_by'], jid)
                 if reason == 'cancel':
                     jobs.update(jid, cancel_requested=True)
                     jobs.land_worker(jid, payloads[jid], threading.Event())
+                elif reason == 'contention':
+                    with mock.patch.object(pc, 'acquire_landing_lock', side_effect=pc.LandingLockContended):
+                        jobs.land_worker(jid, payloads[jid], threading.Event())
+                    self.assertEqual(jobs.load(jid)['landing_lock_state'], 'not_acquired')
                 elif reason == 'missing process':
                     with mock.patch.dict(os.environ, AI_BRIDGE_REQUIRED_PROCESS='fixture'), \
                             mock.patch.object(pc, 'process_name_running', return_value=False):
@@ -507,6 +859,23 @@ class StageVerifyTests(_Fixture):
                 jobs.reconcile(jid)
             self.assertNotEqual(worktree.read_state_json(ap)['state'], 'available')
 
+    def test_status_releases_dead_launcher_reservation(self):
+        repo, _ = self.repo()
+        request = self.landing_fixture(repo)()
+        approval = jobs._approval_path(request['candidate_worktrees'][0])
+        with mock.patch.object(jobs, '_launch_worker') as launch, \
+                mock.patch.object(jobs, 'identity', return_value='fixture'):
+            jid = jobs.start_land('codex', request, '')['job_id']
+            jobs._reserve_host(launch.call_args.args[1], launch.call_args.kwargs['snapshots'])
+        self.assertEqual(worktree.read_state_json(approval)['reserved_by'], jid)
+        with mock.patch.object(jobs, 'worker_state', return_value='dead'), \
+                mock.patch.object(pc, 'release_landing_lock') as release:
+            row = jobs.status(jid)
+            release.assert_not_called()
+        self.assertEqual(row['status'], 'failed')
+        self.assertFalse(row.get('approval_release_pending'))
+        self.assertEqual(worktree.read_state_json(approval)['state'], 'available')
+
     def test_resume_drains_stale_landing_reservation(self):
         repo, _ = self.repo()
         request = self.landing_fixture(repo)()
@@ -514,6 +883,8 @@ class StageVerifyTests(_Fixture):
         with mock.patch.object(jobs, '_launch_worker') as launch:
             jid = jobs.start_land('codex', request, '')['job_id']
             data = launch.call_args.args[1]
+            with mock.patch.object(jobs, 'identity', return_value='fixture'):
+                jobs._reserve_host(data, launch.call_args.kwargs['snapshots'])
             jobs.atomic(jobs.job_path(jid), dict(data, status='failed', approval_release_pending=True))
             # A retained snapshot changes the generation without changing either digest.
             worktree.prepare_resume(str(repo), path, digest)

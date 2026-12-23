@@ -1,5 +1,6 @@
 """Owned Git worktrees: private manifests, UID-owned roots, no push or main-tree writes."""
 import contextlib
+import contextvars
 import functools
 import hashlib
 import json
@@ -32,6 +33,8 @@ MAX_CLEANUP_DEPTH = 32
 MAX_CLEANUP_ENTRIES = 250000
 MAX_CLEANUP_JUNCTIONS = 256
 MAX_REPORTED_FILES = 200
+MAX_CONVERGENCE_SEGMENTS = 5
+MAX_HOTSPOT_FILES = 20
 MAX_IGNORED_REPORTED = 20
 DEFAULT_REWORK_CAP = 1
 HARD_REWORK_CAP = 2
@@ -181,12 +184,21 @@ def git_config_args(repo=None):
     return args
 
 
+_convergence_config = contextvars.ContextVar('convergence_config', default=None)
+
+
+def _read_config_args(repo):
+    # Only the bounded, read-only convergence scan shares a probe, scoped to this repository and call.
+    cached = _convergence_config.get()
+    return cached[1] if cached and cached[0] == str(repo) else git_config_args(repo)
+
+
 class _RemovalLockError(BridgeError):
     """Git reported a filesystem failure during worktree deletion."""
 
 
 def git(repo, *args):
-    result = subprocess.run([_git_binary(), *git_config_args(repo), '-C', str(repo)] + list(args),
+    result = subprocess.run([_git_binary(), *_read_config_args(repo), '-C', str(repo)] + list(args),
                             text=True, encoding='utf-8' if pc.IS_WINDOWS else None,
                             stdin=subprocess.DEVNULL, stdout=subprocess.PIPE, stderr=subprocess.PIPE,
                             env=safe_git_env(), timeout=30)
@@ -574,6 +586,46 @@ def hold_ancestor_leases(path, exclusive=True, nonblocking=True, readonly=False,
             yield
 
 
+def main_worktree_root(repo):
+    """Parse the complete inventory, including the main checkout for a linked target."""
+    version = re.fullmatch(r'git version (\d+)\.(\d+)\b[^\r\n]*', git(repo, 'version'))
+    if not version:
+        raise BridgeError('unknown Git version')
+    nul = tuple(map(int, version.groups())) >= (2, 36)
+    args = ['worktree', 'list', '--porcelain'] + (['-z'] if nul else [])
+    text = _git_bytes(repo, args).decode('utf-8')
+    sep = '\0' if nul else '\n'
+    if not text.endswith(sep * 2) or (not nul and ('\r' in text or '\0' in text)):
+        raise BridgeError('ambiguous worktree inventory')
+    roots = {}
+    for block in text[:-2].split(sep * 2):
+        fields = block.split(sep)
+        if (len(fields) < 3 or not fields[0].startswith('worktree ')
+                or not re.fullmatch(r'HEAD (?:[0-9a-f]{40}|[0-9a-f]{64})', fields[1])
+                or not re.fullmatch(r'detached|branch refs/heads/[^\s]+', fields[2])):
+            raise BridgeError('malformed or bare worktree inventory')
+        attrs = fields[3:]
+        for key in ('locked', 'prunable'):
+            if attrs and re.fullmatch(key + r'( .+)?', attrs[0], re.S):
+                attrs.pop(0)
+        path = Path(fields[0][len('worktree '):])
+        key = pc.normalize_path_key(path)
+        if attrs or not pc.is_abs_path(path) or '..' in path.parts or key in roots:
+            raise BridgeError('ambiguous worktree inventory')
+        roots[key] = path
+    main = next(iter(roots.values()))
+    if pc.normalize_path_key(repo) not in roots:
+        raise BridgeError('target missing from worktree inventory')
+    _reject_symlink_components(main)
+    with pc.open_pinned_dir(main, allow_top_level_alias=False, state_base=True):
+        repository(str(main))
+        common = (main / git(main, 'rev-parse', '--git-common-dir')).resolve()
+        if (not pc.paths_equal(common, (Path(repo) / git(repo, 'rev-parse', '--git-common-dir')).resolve())
+                or not pc.paths_equal(common, Path(git(main, 'rev-parse', '--absolute-git-dir')).resolve())):
+            raise BridgeError('main worktree identity mismatch')
+    return main
+
+
 def registered_worktrees(repo):
     """Index porcelain records by filesystem identity, keeping ref names case sensitive."""
     entries = {}
@@ -840,7 +892,7 @@ def path_in_allowed(rel_path, allowed_paths):
 
 
 def _git_bytes(repo, args, timeout=30, env=None):
-    result = subprocess.run([_git_binary(), *git_config_args(repo), '-C', str(repo)] + list(args),
+    result = subprocess.run([_git_binary(), *_read_config_args(repo), '-C', str(repo)] + list(args),
                             stdin=subprocess.DEVNULL, stdout=subprocess.PIPE, stderr=subprocess.PIPE,
                             env=env if env is not None else safe_git_env(), timeout=timeout)
     if result.returncode:
@@ -1751,7 +1803,7 @@ def validate_snapshot_ref(value):
 
 def _assert_not_symbolic_ref(repo_root, ref):
     # symbolic-ref also detects dangling symrefs omitted by for-each-ref.
-    proc = subprocess.run([_git_binary(), *git_config_args(repo_root), '-C', str(repo_root),
+    proc = subprocess.run([_git_binary(), *_read_config_args(repo_root), '-C', str(repo_root),
                            'symbolic-ref', '--quiet', ref], env=safe_git_env(),
                           stdin=subprocess.DEVNULL, stdout=subprocess.PIPE, stderr=subprocess.PIPE, timeout=30)
     if proc.returncode == 0:
@@ -2621,15 +2673,23 @@ def _scope_delta(repo, changed, working_changed, sha_a, idx_a, head_a, idx_b, he
     return changed - promotions
 
 
-def delta_between_snapshots_bytes(repo_or_wt, sha_a, head_a, sha_b, head_b, *, scope_only=False):
+def _snapshot_state(repo, oid, cache):
+    if cache is not None and oid in cache:
+        return cache[oid]
+    state = (_snapshot_index_parent(repo, oid), *_snapshot_raw_state(repo, oid))
+    if cache is not None:
+        cache[oid] = state
+    return state
+
+
+def delta_between_snapshots_bytes(repo_or_wt, sha_a, head_a, sha_b, head_b, *, scope_only=False,
+                                  snapshot_cache=None):
     """Exact changed path bytes between two snapshots across Git trees, index, HEAD, and raw working bytes."""
-    idx_a = _snapshot_index_parent(repo_or_wt, sha_a)
-    idx_b = _snapshot_index_parent(repo_or_wt, sha_b)
+    idx_a, raw_a, _ = _snapshot_state(repo_or_wt, sha_a, snapshot_cache)
+    idx_b, raw_b, _ = _snapshot_state(repo_or_wt, sha_b, snapshot_cache)
     work_raw = _committed_delta_bytes(repo_or_wt, sha_a, sha_b)
     idx_raw = _committed_delta_bytes(repo_or_wt, idx_a, idx_b)
     head_raw = _committed_delta_bytes(repo_or_wt, head_a, head_b)
-    raw_a, _ = _snapshot_raw_state(repo_or_wt, sha_a)
-    raw_b, _ = _snapshot_raw_state(repo_or_wt, sha_b)
     working_changed = _diff_raw_manifests(raw_a, raw_b)
     working_changed.update(p for p in work_raw.split(b'\0') if p)
     changed = working_changed | {p for p in (idx_raw + head_raw).split(b'\0') if p}
@@ -2639,7 +2699,8 @@ def delta_between_snapshots_bytes(repo_or_wt, sha_a, head_a, sha_b, head_b, *, s
     return sorted(changed)
 
 
-def _live_delta_bytes(worktree_path, snapshot_ref, expected_oid=None, pre_head=None, *, check_scope=False):
+def _live_delta_bytes(worktree_path, snapshot_ref, expected_oid=None, pre_head=None, *, check_scope=False,
+                      snapshot_cache=None):
     """Compute reporting and scope deltas from the same live scan."""
     validate_snapshot_ref(snapshot_ref)
     _assert_not_symbolic_ref(worktree_path, snapshot_ref)
@@ -2649,9 +2710,8 @@ def _live_delta_bytes(worktree_path, snapshot_ref, expected_oid=None, pre_head=N
         raise BridgeError('snapshot ref changed')
     if git(worktree_path, 'cat-file', '-t', sha) != 'commit':
         raise BridgeError('snapshot ref does not point directly to a commit')
-    idx_parent = _snapshot_index_parent(worktree_path, sha)
+    idx_parent, raw_a, bound_head = _snapshot_state(worktree_path, sha, snapshot_cache)
     idx_raw = _git_bytes(worktree_path, ['diff-index', '--cached', '--no-renames', '--name-only', '-z', idx_parent, '--'])
-    raw_a, bound_head = _snapshot_raw_state(worktree_path, sha)
     if check_scope:
         if not re.fullmatch('[0-9a-f]{40}', bound_head or '') or pre_head not in (None, bound_head):
             raise BridgeError('snapshot HEAD binding mismatch')
@@ -2667,9 +2727,60 @@ def _live_delta_bytes(worktree_path, snapshot_ref, expected_oid=None, pre_head=N
     return sha, sorted(names), scope_names
 
 
+def rework_convergence(worktree_path, record, *, meta=None, latest_raw_delta=None,
+                       max_segments=MAX_CONVERGENCE_SEGMENTS, max_hotspots=MAX_HOTSPOT_FILES):
+    """Intersect consecutive reporting deltas, newest first, independently of scope or display limits."""
+    if len(meta['refs'] if meta is not None else record.get('snapshot_refs', [])) < 2:
+        return {}
+    token = _convergence_config.set((str(worktree_path), git_config_args(worktree_path)))
+    try:
+        if meta is None:
+            meta = verify_snapshot_history(worktree_path, record)
+        refs, oids, heads = meta['refs'], meta['oids'], meta['heads']
+        cache = {}
+        if latest_raw_delta is None:
+            last = refs[-1]
+            _, latest_raw_delta, _ = _live_delta_bytes(
+                worktree_path, last, oids[last], heads[last], snapshot_cache=cache)
+        overlap = set(latest_raw_delta)
+        streak = int(bool(overlap))
+        window = min(len(refs), MAX_CONVERGENCE_SEGMENTS, max(2, max_segments))
+        for distance in range(1, window):
+            older, newer = refs[-distance - 1], refs[-distance]
+            segment = delta_between_snapshots_bytes(
+                worktree_path, oids[older], heads[older], oids[newer], heads[newer], snapshot_cache=cache)
+            if distance == 1:
+                previous_count = len(segment)
+            common = overlap.intersection(segment)
+            if not common:
+                break
+            overlap = common
+            streak += 1
+    finally:
+        _convergence_config.reset(token)
+
+    capped = streak == window and window < len(refs)
+    hotspots = sorted(overlap) if streak >= 2 else []
+    limit = min(MAX_HOTSPOT_FILES, max(0, max_hotspots))
+    result = dict(consecutive_same_file_resumes=streak, consecutive_same_file_resumes_capped=capped,
+                  previous_delta_files_count=previous_count,
+                  rework_hotspot_files=[encode_path_json(p) for p in hotspots[:limit]])
+    if len(hotspots) > limit:
+        result['rework_hotspot_files_truncated'] = True
+    if streak >= 3:
+        count = len(hotspots)
+        result['rework_pingpong_warning'] = (
+            f'{count} hotspot file(s) changed in {streak}{"+" if capped else ""} consecutive resumes.')
+    return result
+
+
 def delta_files(worktree_path, snapshot_ref, limit=200, allowed_paths=None, expected_oid=None, pre_head=None, offset=0):
     sha, names, scope_names = _live_delta_bytes(worktree_path, snapshot_ref, expected_oid, pre_head,
                                                check_scope=allowed_paths is not None)
+    return _delta_report(sha, names, scope_names, allowed_paths, offset, limit)
+
+
+def _delta_report(sha, names, scope_names, allowed_paths, offset=0, limit=MAX_REPORTED_FILES):
     files = [encode_path_json(p) for p in names]
     file_page = files[offset:offset + limit]
     result = dict(delta_files=file_page, delta_files_count=len(files), snapshot_sha=sha)
@@ -3170,8 +3281,10 @@ def cleanup(repo_path, worktree_path, branch_name, allow_active_job=False, exclu
         # Keep host publication serialized with removal, even for disjoint siblings.
         stack.enter_context(jobs_mod.dispatch_locked())
         stack.enter_context(hold_ancestor_leases(path, missing_target=missing))
-        host_id, _ = jobs_mod.active_host_job_for_repo(repo, exclude_job_id=None if missing else exclude_job_id)
+        host_id, host = jobs_mod.active_host_job_for_repo(repo, exclude_job_id=None if missing else exclude_job_id)
         if host_id:
+            if host['status'] in jobs_mod.TERMINAL:
+                raise BridgeError('pending host recovery for job ' + host_id + ' blocks cleanup')
             raise BridgeError('repository has active or unsettled host job ' + host_id +
                               '; wait for landing/verify to settle before cleanup')
         _reject_symlink_components(raw)

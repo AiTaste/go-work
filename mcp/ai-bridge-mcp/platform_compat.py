@@ -36,6 +36,18 @@ _ESSENTIAL = frozenset("""
 """.split())
 
 
+def current_posix_username() -> str | None:
+    """Resolve the real UID without trusting login environment variables."""
+    if IS_WINDOWS or not callable(getattr(os, 'getuid', None)):
+        return None
+    try:
+        import pwd
+        name = pwd.getpwuid(os.getuid()).pw_name
+    except (ImportError, AttributeError, KeyError, OSError):
+        return None
+    return name if isinstance(name, str) and name and name.isprintable() else None
+
+
 def windows_essential_env(source_env: Mapping[str, str] | None = None) -> dict[str, str]:
     if not IS_WINDOWS:
         return {}
@@ -962,6 +974,225 @@ def open_regular_readonly(base, name: str, *, max_bytes: int) -> bytes:
         return pin.read_regular_file(name, max_bytes=max_bytes)
 
 
+class LandingLockContended(OSError):
+    """Only a collision at lock directory creation denotes contention."""
+
+
+def _landing_mkdir(parent, name):
+    if not IS_WINDOWS:
+        os.mkdir(name, 0o700, dir_fd=parent.fd)
+        return
+    with _private_attributes() as sa:
+        parent._verify_parent()
+        _check(_kernel.CreateDirectoryW(ntpath.join(parent.final_path, name), ct.byref(sa)))
+
+
+@contextmanager
+def _landing_dir(parent, name, *, private=False, newly_created=False):
+    if IS_WINDOWS:
+        parent._verify_parent()
+        if is_reparse_point(ntpath.join(parent.final_path, name)):
+            raise PermissionError('reparse point refused')
+        handle, info, path = parent._open_child(name, 1 | _ATTR | _READ_CONTROL, True)
+        with PinnedDir(handle=handle, identity=info.identity, final_path=path) as pin:
+            _verify_handle(handle, True, state_base=True)
+            yield pin
+    else:
+        with parent.open_subdir(name) as pin:
+            verify_owner(pin.fd, is_dir=True, allow_group_read=not private)
+            if newly_created:
+                # A setgid parent can propagate its special bit despite mkdir(0700).
+                os.fchmod(pin.fd, 0o700)
+            st = os.fstat(pin.fd)
+            if private and stat.S_IMODE(st.st_mode) != 0o700:
+                raise PermissionError('unsafe landing lock mode')
+            pin.identity = (st.st_dev, st.st_ino)
+            yield pin
+
+
+@contextmanager
+def landing_lock_parent(main_root, *, create=False):
+    """Validate each existing parent even when the next component is missing."""
+    with ExitStack() as stack:
+        parent = stack.enter_context(open_pinned_dir(main_root, state_base=True))
+        for name in ('local', 'locks'):
+            if create:
+                try:
+                    _landing_mkdir(parent, name)
+                except FileExistsError:
+                    pass
+            try:
+                parent = stack.enter_context(_landing_dir(parent, name))
+            except FileNotFoundError:
+                if create:
+                    raise
+                yield None
+                return
+        yield parent
+
+
+def acquire_landing_lock(main_root, lock_name, owner_bytes, temp_name):
+    name, temp = _component(lock_name), _component(temp_name)
+    if temp.lower() == 'owner' or not owner_bytes or len(owner_bytes) > 4096:
+        raise ValueError('invalid landing owner')
+    with landing_lock_parent(main_root, create=True) as locks:
+        try:
+            _landing_mkdir(locks, name)
+        except FileExistsError as exc:
+            raise LandingLockContended('landing lock already exists') from exc
+        with _landing_dir(locks, name, private=True, newly_created=True) as pin:
+            if IS_WINDOWS:
+                path = ntpath.join(pin.final_path, temp)
+                pin._verify_parent()
+                with _private_attributes() as sa:
+                    h = _create_file(path, _WRITE | _READ_CONTROL | _ATTR, share=0,
+                                     disposition=_CREATE_NEW, sa=ct.byref(sa))
+                fd = _to_fd(h, os.O_WRONLY)
+            else:
+                flags = os.O_WRONLY | os.O_CREAT | os.O_EXCL | os.O_NOFOLLOW | os.O_CLOEXEC
+                fd = os.open(temp, flags, 0o600, dir_fd=pin.fd)
+            try:
+                if IS_WINDOWS:
+                    _verify_handle(h, False, state_base=True)
+                    pin._verify_parent()
+                else:
+                    os.fchmod(fd, 0o600)
+                with os.fdopen(fd, 'wb', closefd=False) as stream:
+                    stream.write(owner_bytes)
+                    stream.flush()
+                    os.fsync(fd)
+            finally:
+                os.close(fd)
+            if IS_WINDOWS:
+                pin._verify_parent()
+                os.rename(path, ntpath.join(pin.final_path, 'owner'))
+                pin._verify_parent()
+            else:
+                os.link(temp, 'owner', src_dir_fd=pin.fd, dst_dir_fd=pin.fd, follow_symlinks=False)
+                os.unlink(temp, dir_fd=pin.fd)
+                os.fsync(pin.fd)
+                os.fsync(locks.fd)
+            return list(pin.identity)
+
+
+def _landing_file(pin, name, token, links):
+    if IS_WINDOWS:
+        h, info, _ = pin._open_child(name, _READ | _READ_CONTROL, False)
+        with _owned(h):
+            _verify_handle(h, False, state_base=True)
+            if info.links != links:
+                raise PermissionError('unexpected owner links')
+            raw = _read_windows(h, 4096)
+            identity = info.identity
+    else:
+        fd = os.open(name, os.O_RDONLY | os.O_NONBLOCK | os.O_CLOEXEC | os.O_NOFOLLOW, dir_fd=pin.fd)
+        try:
+            st = os.fstat(fd)
+            verify_owner(fd, is_dir=False)
+            if st.st_nlink != links or stat.S_IMODE(st.st_mode) != 0o600 or st.st_size > 4096:
+                raise PermissionError('unsafe owner file')
+            with os.fdopen(fd, 'rb', closefd=False) as stream:
+                raw = stream.read(4097)
+            identity = (st.st_dev, st.st_ino)
+        finally:
+            os.close(fd)
+    lines = raw.decode('utf-8').replace('\r\n', '\n').split('\n')
+    if (len(raw) > 4096 or not isinstance(token, str) or not token or any('\r' in line for line in lines)
+            or [line for line in lines if line.startswith('owner_token=')] != ['owner_token=' + token]):
+        raise PermissionError('landing lock owner mismatch')
+    return identity
+
+
+def _landing_entries(pin, expected_identity, token, temp=None):
+    if expected_identity is not None:
+        if not isinstance(expected_identity, (list, tuple)) or len(expected_identity) != 2:
+            raise ValueError('invalid landing lock identity')
+        try:
+            expected = tuple(map(int, expected_identity))
+        except (TypeError, OverflowError) as exc:
+            raise ValueError('invalid landing lock identity') from exc
+        if pin.identity != expected:
+            raise PermissionError('landing lock replaced')
+    names = set(pin.listdir(max_entries=2))
+    if not names:
+        return {}
+    if not names <= ({'owner', temp} if temp else {'owner'}):
+        raise PermissionError('unexpected landing lock contents')
+    entries = {name: _landing_file(pin, name, token, len(names)) for name in sorted(names)}
+    if len(set(entries.values())) != 1:
+        raise PermissionError('landing owner files differ')
+    return entries
+
+
+def verify_landing_lock(main_root, lock_name, expected_identity, expected_token):
+    with landing_lock_parent(main_root) as locks:
+        if locks is None or expected_identity is None:
+            raise PermissionError('missing landing lock or identity')
+        with _landing_dir(locks, _component(lock_name), private=True) as pin:
+            if not _landing_entries(pin, expected_identity, expected_token):
+                raise PermissionError('missing landing lock owner')
+
+
+def _remove_landing_entry(parent, name, identity, directory):
+    """Remove exactly one verified entry. Never descend into a directory."""
+    if not IS_WINDOWS:
+        st = parent.lstat(name)
+        if (st.st_dev, st.st_ino) != identity:
+            raise PermissionError('landing entry replaced')
+        (os.rmdir if directory else os.unlink)(name, dir_fd=parent.fd)
+        os.fsync(parent.fd)
+        return
+    for attempt in range(6):
+        try:
+            h, info, path = parent._open_child(name, _DELETE | _ATTR | _READ_CONTROL, directory)
+            with _owned(h):
+                _verify_handle(h, directory, state_base=True)
+                parent._verify_parent()
+                if info.identity != identity or not paths_equal(_final_path(h), path):
+                    raise PermissionError('landing entry replaced')
+                _check(_kernel.SetFileInformationByHandle(h, 4, ct.byref(_BOOL(1)), ct.sizeof(_BOOL)))
+                return
+        except OSError as exc:
+            if getattr(exc, 'winerror', None) not in (5, 32, 145) or attempt == 5:
+                raise
+            time.sleep(0.02 * 2 ** attempt)
+
+
+def release_landing_lock(main_root, lock_name, expected_identity, expected_token, *, origin='held',
+                         temp_name=None, owner_unlinked=False, on_before_unlink=None):
+    name = _component(lock_name)
+    if origin not in ('held', 'acquiring'):
+        raise ValueError('invalid landing lock provenance')
+    temp = _component(temp_name) if origin == 'acquiring' and temp_name else None
+    with landing_lock_parent(main_root) as locks, ExitStack() as stack:
+        try:
+            if locks is None:
+                raise FileNotFoundError
+            pin = stack.enter_context(_landing_dir(locks, name, private=True))
+        except FileNotFoundError:
+            if owner_unlinked is True or (origin == 'acquiring' and expected_identity is None):
+                return
+            raise
+        if origin == 'held' and expected_identity is None:
+            raise ValueError('missing held landing lock identity')
+        entries = _landing_entries(pin, expected_identity, expected_token, temp)
+        if entries:
+            if on_before_unlink:
+                on_before_unlink(list(pin.identity))
+            # The durable marker write may have taken time. Recheck the name as
+            # well as the pinned contents before removing either publication link.
+            with _landing_dir(locks, name, private=True) as current:
+                if _landing_entries(current, pin.identity, expected_token, temp) != entries:
+                    raise PermissionError('landing owner changed')
+            for leaf, identity in entries.items():
+                _remove_landing_entry(pin, leaf, identity, False)
+        elif owner_unlinked is not True or expected_identity is None:
+            raise PermissionError('unproven empty landing lock')
+        if pin.listdir(max_entries=1):
+            raise PermissionError('landing lock not empty')
+        _remove_landing_entry(locks, name, pin.identity, True)
+
+
 def find_executable(binary: str, path_str: str) -> str | None:
     """Never search cwd, relative PATH entries, or user-supplied executable extensions."""
     path = ntpath if IS_WINDOWS else os.path
@@ -1245,16 +1476,30 @@ except BaseException:
 """
 
 
+def _isolated_popen(*args, **kwargs):
+    """Distinguish constructor failures from later process setup or I/O failures."""
+    try:
+        return subprocess.Popen(*args, **kwargs)
+    except OSError as exc:
+        exc.isolated_popen_failed = True
+        raise
+
+
 def _spawn_nice_posix(argv, kwargs, nice, timeout):
     """Don't publish the helper as a CLI until its private exec pipe closes."""
     deadline = time.monotonic() + timeout
-    reader, writer = os.pipe()
+    try:
+        reader, writer = os.pipe()
+    except OSError as exc:
+        exc.isolated_popen_failed = True
+        raise
     proc = None
+    proven_pre_exec = False
     try:
         try:
             kwargs['pass_fds'] = (*kwargs.get('pass_fds', ()), writer)
-            proc = subprocess.Popen([sys.executable, '-I', '-S', '-c', _NICE_EXEC,
-                                     str(writer), str(nice), *argv], **kwargs)
+            proc = _isolated_popen([sys.executable, '-I', '-S', '-c', _NICE_EXEC,
+                                    str(writer), str(nice), *argv], **kwargs)
         finally:
             os.close(writer)
         poll = select.poll()
@@ -1268,12 +1513,17 @@ def _spawn_nice_posix(argv, kwargs, nice, timeout):
         # Require readiness *and* close-on-exec EOF. EOF alone also happens
         # when interpreter startup fails. A real engine's exit code is irrelevant.
         first = read_status()
-        if first == b'D':
-            raise PermissionError('unable to lower engine scheduling priority')
-        if first != b'R' or read_status() != b'':
+        if first != b'R':
+            proven_pre_exec = True
+            if first == b'D':
+                raise PermissionError('unable to lower engine scheduling priority')
+            raise OSError('priority helper failed to execute engine')
+        second = read_status()
+        if second != b'':
+            proven_pre_exec = second == b'E'
             raise OSError('priority helper failed to execute engine')
         return proc
-    except BaseException:
+    except BaseException as exc:
         if proc is not None:
             # The new session leader is still our unreaped child. Kill its
             # group before wait so its PGID cannot have been recycled.
@@ -1288,6 +1538,9 @@ def _spawn_nice_posix(argv, kwargs, nice, timeout):
                     proc.kill()
                 finally:
                     proc.wait(timeout=2)
+                # A timeout or read error leaves exec ambiguous even after a successful reap.
+                if proven_pre_exec and isinstance(exc, OSError):
+                    exc.isolated_popen_failed = True
             finally:
                 for stream in (proc.stdin, proc.stdout, proc.stderr):
                     if stream is not None:
@@ -1311,7 +1564,7 @@ def spawn_isolated_popen(argv, *, cwd, env, stdin, stdout, stderr, job_name: str
             if not os.path.isabs(sys.executable) or not os.path.isabs(argv[0]):
                 raise ValueError('priority adjustment requires absolute executable paths')
             return _spawn_nice_posix(argv, kwargs, nice, startup_timeout), None
-        return subprocess.Popen(argv, **kwargs), None
+        return _isolated_popen(argv, **kwargs), None
     # Resolve once so PATH changes cannot substitute a batch file after validation.
     binary = _resolve_windows(os.fsdecode(argv[0]), _win_env(env))
     command, executable = prepare_windows_command([binary, *argv[1:]], env)
@@ -1324,19 +1577,27 @@ def spawn_isolated_popen(argv, *, cwd, env, stdin, stdout, stderr, job_name: str
         parent = _check(_kernel.GetPriorityClass(_kernel.GetCurrentProcess()))
         kwargs['creationflags'] |= (subprocess.IDLE_PRIORITY_CLASS if parent == subprocess.IDLE_PRIORITY_CLASS
                                     else subprocess.BELOW_NORMAL_PRIORITY_CLASS)
-    job = create_job_object(job_name, kill_on_close=kill_on_close)
-    proc = None
     try:
-        proc = subprocess.Popen(command, executable=executable, **kwargs)
+        job = create_job_object(job_name, kill_on_close=kill_on_close)
+    except OSError as exc:
+        exc.isolated_popen_failed = True
+        raise
+    proc = None
+    resuming = False
+    try:
+        proc = _isolated_popen(command, executable=executable, **kwargs)
         assign_process_to_job(job, proc)
+        resuming = True
         _resume_primary_thread(proc.pid)
         return proc, job
-    except BaseException:
+    except BaseException as exc:
         try:
             if proc is not None:
                 try:
                     proc.kill()
                     proc.wait(timeout=2)
+                    if not resuming and isinstance(exc, OSError):
+                        exc.isolated_popen_failed = True
                 finally:
                     for pipe in (proc.stdin, proc.stdout, proc.stderr):
                         if pipe is not None:

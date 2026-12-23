@@ -42,6 +42,13 @@ class ApiTests(unittest.TestCase):
                         expected |= {'candidate_approve'} | {e + '_land_full_access' for e in host}
                     specs = server.tools_for(mode)
                     self.assertCountEqual([t['name'] for t in specs], expected)
+                    for tool in specs:
+                        option = tool['inputSchema']['properties'].get('require_managed_lock')
+                        if tool['name'].endswith('_land_full_access'):
+                            self.assertEqual((option['type'], option['default']), ('boolean', False))
+                            self.assertNotIn('require_managed_lock', tool['inputSchema']['required'])
+                        else:
+                            self.assertIsNone(option)
         for engine in runner.ENGINES:
             effort = 'reasoning_effort' if engine == 'codex' else 'effort'
             options = {'title', 'timeout_sec', 'model', effort}

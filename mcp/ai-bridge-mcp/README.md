@@ -1,14 +1,14 @@
 # ai-bridge-mcp
 
-**v1.16.0 retains the v1.11.0 four-tool interface and `v1.11` state format.** Read the [upgrade procedure](#register-as-an-mcp-server) before replacing an existing installation.
+[![Release](https://img.shields.io/badge/release-v1.17.0-blue)](../../CHANGELOG.md)
 
-## What's New in `v1.16.0`
+**v1.17.0 retains the v1.11.0 four-tool interface and `v1.11` state format.** Read the [upgrade procedure](#register-as-an-mcp-server) before replacing an existing installation.
 
-- **Host receipts** accept a bounded subset of YAML and Markdown. If either digest changes during review, the review fails. Optional `invalidated_review` text helps diagnose drift and never counts as GO evidence.
-- **Local verification and landing** share rules for disposable fixtures, ephemeral loopback and explicitly targeted local app, IPC and PTY/UI tests. The bridge checks output limits before worktree creation or resume. Cancel returns the recovered job state.
-- **Planning and landing** use a complexity estimate and keep both `soft_target` and a Verify repair reserve inside one hard `call_cap`. Justify each `depends_on` edge, land ready batches as jobs settle and package verified immutable refs alongside unrelated work when isolated.
-- **Review and verification** can use separate flagship models for initial and delta reviews. Stage 2 runs isolated shards in parallel when capacity permits. Reviewers check that defensive changes preserve foreground interaction. Block 1 separates local, contract and live protocol evidence. Auto Mode requires explicit grants this turn for remote read probes.
-- **Handoffs and hotfixes** keep active context near 20 KB by archiving older evidence. An Urgent Isolated Hotfix takes three calls on a clean pass — Worker, independent reviewer and Host.
+## What's New in `v1.17.0`
+
+- **Managed landing locks.** The bridge can hold the branch lock through settlement on macOS, Linux and Windows. `/go-work` requires it for `mcp-full` runs on named branches. Linked checkouts share Host exclusion, and `workspace_status` reports lock diagnostics without writes.
+- **Host execution.** The first prompt line carries the lock notice. Echo filtering (`_strip_contract_spans`) strips echoed Host preambles while preserving genuine authentication and timeout diagnostics. POSIX children derive `USER` and `LOGNAME` from the OS UID when available. Hosts keep custom keys outside the final receipt.
+- **Rework diagnostics.** Candidate inspection and terminal task results can flag repeated changes to the same files over the last five deltas. Use failure fingerprints to decide when to revisit the Design Brief.
 
 This zero-dependency stdio JSON-RPC 2.0 MCP server connects **5 mainstream CLI coding agents** to isolated Git worktrees. It supports detached workers, process-tree cleanup, cross-model review and a live terminal dashboard. It runs on macOS, Linux (POSIX), and native Windows (no WSL2) using only the Python 3.9+ standard library, including `ctypes` for Win32 calls.
 
@@ -33,6 +33,8 @@ This zero-dependency stdio JSON-RPC 2.0 MCP server connects **5 mainstream CLI c
 
 OpenCode read-only permissions enforce `external_directory: 'deny'` fail closed; never relax this boundary by default. For cross-repo reviews, embed non-sensitive excerpts/hashes inside `cwd` or delegate to an authorized reviewer/Leader, and log unverified external refs.
 
+Routine execution recommends at least `gpt-6.1-sol medium`; qualified medium needs no warning, while built-in default remains `gpt-6.1-sol high`. Primary/Delta/Milestone Final Independent Reviewers strictly require flagship high/xhigh with no downgrade.
+
 **Strong-model recommendation** — For the Leader and Final or Independent Reviewers, use a flagship reasoning model such as `gpt-6.1-sol` at `high` or `xhigh` effort. The [Skill's model checks](../../skills/go-work/references/setup.md#strong-model-requirement--weak-model-warning) warn about weak models and low effort before dispatch.
 
 ## Quick Setup
@@ -44,9 +46,9 @@ OpenCode read-only permissions enforce `external_directory: 'deny'` fail closed;
 
 ### Register as an MCP Server
 
-Step 1 — The commands below pin the `v1.16.0` release commit `591b6021e7ddc6ecd2fbfdd0d5063f3f7d209449`. Only the unpinned instructions in the tag require `GO_WORK_SHA` in Bash or `$env:GO_WORK_SHA` in PowerShell from an independent trusted source. Choose the fresh install or upgrade block for [POSIX](#macos-and-linux-posix) or [Windows](#windows-powershell-install-upgrade-shims--registration). A missing value or tag mismatch stops the block before checkout.
+Step 1 — Obtain the verified `v1.17.0` release commit SHA from an independent trusted source. Export it as `GO_WORK_SHA` in Bash or zsh, or set `$env:GO_WORK_SHA` in PowerShell. Choose the fresh install or upgrade block for [POSIX](#macos-and-linux-posix) or [Windows](#windows-powershell-install-upgrade-shims--registration). A missing value or tag mismatch stops the block before checkout.
 
-**From v1.11.0–v1.15.0 to v1.16.0**, drain jobs and restart all components together. Keep the same state base. Windows interactive watch and ignored-junction cleanup require `>= 1.13.0`. Concurrent landing with nested worktrees, active-landing base pinning and Host cleanup serialization require `>= 1.14.0`. The fresh-base requirement below applies to migrations from before v1.11.
+**Before upgrading or downgrading**, stop dispatch and use the running version to drain and settle all in-flight jobs and child processes. Include terminal Host jobs with pending managed lock release. Confirm release before switching versions. **From v1.11.0–v1.16.0 to v1.17.0**, keep the `v1.11` state base and restart all components together. Windows interactive watch and ignored-junction cleanup require `>= 1.13.0`. Concurrent landing with nested worktrees, active-landing base pinning and Host cleanup serialization require `>= 1.14.0`. The fresh-base requirement below applies to migrations from before v1.11.
 
 **Upgrade prerequisite for v1.11.0 (breaking).** Stop new dispatch and drain all tasks, questions, reviews, landings and verification jobs with the running version. Confirm terminal settlement, including child processes. Resolve or safely land outstanding candidates under that version. If anything remains active, unsettled or unknown, stop the upgrade. Preserve unresolved candidates, branches, snapshot refs, receipts and private history. Never force cleanup to pass an upgrade check.
 
@@ -62,11 +64,11 @@ Run the fresh install in `bash` or interactive `zsh`.
 
 ```bash
 ( set -euo pipefail
-  EXPECTED_SHA="591b6021e7ddc6ecd2fbfdd0d5063f3f7d209449"
+  EXPECTED_SHA="${GO_WORK_SHA:?Set GO_WORK_SHA to the verified v1.17.0 release commit SHA}"
   test "${#EXPECTED_SHA}" -eq 40
   test -z "${EXPECTED_SHA//[0123456789abcdef]/}"
-  git clone --no-checkout --branch v1.16.0 --depth 1 https://github.com/AiTaste/go-work.git "$HOME/.local/share/go-work"
-  test "$(git -C "$HOME/.local/share/go-work" rev-parse 'v1.16.0^{commit}')" = "$EXPECTED_SHA"
+  git clone --no-checkout --branch v1.17.0 --depth 1 https://github.com/AiTaste/go-work.git "$HOME/.local/share/go-work"
+  test "$(git -C "$HOME/.local/share/go-work" rev-parse 'v1.17.0^{commit}')" = "$EXPECTED_SHA"
   git -C "$HOME/.local/share/go-work" checkout --detach "$EXPECTED_SHA"
   mkdir -p "$HOME/.local/bin"
   chmod +x "$HOME/.local/share/go-work/mcp/ai-bridge-mcp/watch.py" "$HOME/.local/share/go-work/mcp/ai-bridge-mcp/wait.py"
@@ -75,17 +77,17 @@ Run the fresh install in `bash` or interactive `zsh`.
 )
 ```
 
-To upgrade an existing clean checkout to `v1.16.0`, run the following block instead.
+To upgrade an existing clean checkout to `v1.17.0`, run the following block instead.
 
 ```bash
 ( set -euo pipefail
-  EXPECTED_SHA="591b6021e7ddc6ecd2fbfdd0d5063f3f7d209449"
+  EXPECTED_SHA="${GO_WORK_SHA:?Set GO_WORK_SHA to the verified v1.17.0 release commit SHA}"
   test "${#EXPECTED_SHA}" -eq 40
   test -z "${EXPECTED_SHA//[0123456789abcdef]/}"
   dirty="$(git -C "$HOME/.local/share/go-work" status --short)"
   test -z "$dirty"
-  git -C "$HOME/.local/share/go-work" fetch --tags --depth 1 origin tag v1.16.0
-  test "$(git -C "$HOME/.local/share/go-work" rev-parse 'v1.16.0^{commit}')" = "$EXPECTED_SHA"
+  git -C "$HOME/.local/share/go-work" fetch --tags --depth 1 origin tag v1.17.0
+  test "$(git -C "$HOME/.local/share/go-work" rev-parse 'v1.17.0^{commit}')" = "$EXPECTED_SHA"
   git -C "$HOME/.local/share/go-work" checkout --detach "$EXPECTED_SHA"
   mkdir -p "$HOME/.local/bin"
   chmod +x "$HOME/.local/share/go-work/mcp/ai-bridge-mcp/watch.py" "$HOME/.local/share/go-work/mcp/ai-bridge-mcp/wait.py"
@@ -151,13 +153,13 @@ python3 "$HOME/.local/share/go-work/mcp/ai-bridge-mcp/server.py" --mode all
 ```powershell
 & {
     $ErrorActionPreference = 'Stop'
-    $expectedSha = '591b6021e7ddc6ecd2fbfdd0d5063f3f7d209449'
-    if ($expectedSha -cnotmatch '\A[0-9a-f]{40}\z') { throw 'Invalid pinned v1.16.0 release commit SHA' }
+    $expectedSha = [string]$env:GO_WORK_SHA
+    if ($expectedSha -cnotmatch '\A[0-9a-f]{40}\z') { throw 'Set GO_WORK_SHA to the verified v1.17.0 release commit SHA' }
     if (-not $env:LOCALAPPDATA) { throw 'LOCALAPPDATA is required' }
     $repo = "$env:LOCALAPPDATA\go-work"
-    git clone -c core.autocrlf=false --no-checkout --branch v1.16.0 --depth 1 https://github.com/AiTaste/go-work.git "$env:LOCALAPPDATA\go-work"
+    git clone -c core.autocrlf=false --no-checkout --branch v1.17.0 --depth 1 https://github.com/AiTaste/go-work.git "$env:LOCALAPPDATA\go-work"
     if ($LASTEXITCODE -ne 0) { throw 'Clone failed' }
-    $actualSha = git -C $repo rev-parse 'v1.16.0^{commit}'
+    $actualSha = git -C $repo rev-parse 'v1.17.0^{commit}'
     if ($LASTEXITCODE -ne 0 -or $actualSha -cne $expectedSha) { throw 'Release SHA mismatch' }
     git -C $repo -c core.autocrlf=false checkout --detach $expectedSha
     if ($LASTEXITCODE -ne 0) { throw 'Checkout failed' }
@@ -180,16 +182,16 @@ python3 "$HOME/.local/share/go-work/mcp/ai-bridge-mcp/server.py" --mode all
 ```powershell
 & {
     $ErrorActionPreference = 'Stop'
-    $expectedSha = '591b6021e7ddc6ecd2fbfdd0d5063f3f7d209449'
-    if ($expectedSha -cnotmatch '\A[0-9a-f]{40}\z') { throw 'Invalid pinned v1.16.0 release commit SHA' }
+    $expectedSha = [string]$env:GO_WORK_SHA
+    if ($expectedSha -cnotmatch '\A[0-9a-f]{40}\z') { throw 'Set GO_WORK_SHA to the verified v1.17.0 release commit SHA' }
     if (-not $env:LOCALAPPDATA) { throw 'LOCALAPPDATA is required' }
     $repo = "$env:LOCALAPPDATA\go-work"
     if (-not (Test-Path -LiteralPath "$repo\.git" -PathType Container)) { throw 'Missing go-work checkout' }
     $dirty = git -C $repo status --short
     if ($LASTEXITCODE -ne 0 -or $dirty) { throw 'A clean checkout is required' }
-    git -C $repo fetch --tags --depth 1 origin tag v1.16.0
+    git -C $repo fetch --tags --depth 1 origin tag v1.17.0
     if ($LASTEXITCODE -ne 0) { throw 'Fetch failed' }
-    $actualSha = git -C $repo rev-parse 'v1.16.0^{commit}'
+    $actualSha = git -C $repo rev-parse 'v1.17.0^{commit}'
     if ($LASTEXITCODE -ne 0 -or $actualSha -cne $expectedSha) { throw 'Release SHA mismatch' }
     git -C $repo -c core.autocrlf=false checkout --detach $expectedSha
     if ($LASTEXITCODE -ne 0) { throw 'Checkout failed' }
@@ -232,13 +234,17 @@ The four-tool schema floor is `serverInfo.version >= 1.11.0` when exposed. If th
 - `serverInfo.version >= 1.14.0` permits concurrent landing with nested Workers only after A-01 proves isolation of sibling workspaces and mutable artifacts. Otherwise serialize landing. Prefer a validated external `AI_BRIDGE_WORKTREE_ROOT` for rolling concurrency.
 - `serverInfo.version >= 1.15.0` supports approval reservations, structured receipts, separate RPC pools and per-repository isolation. Without proof, treat approvals as consumed before launch and require strict 16-field unfenced receipts.
 - `serverInfo.version >= 1.16.0` adds bounded YAML/Markdown Host receipt parsing, non-authoritative `invalidated_review` diagnostics and aligned local-only Host rules for verify and landing.
+- `serverInfo.version >= 1.17.0` adds managed landing locks, cross-checkout Host exclusion through release, zero-write lock diagnostics, UID-derived POSIX identity, echo-safe Host prompts and bounded rework convergence diagnostics.
+  - If live `tools/list` exposes `require_managed_lock` on `<engine>_land_full_access`, the bridge automatically locks eligible named branches even when the flag is omitted or `false`. Never instruct the Host to acquire or release the lock. Require proof of `serverInfo.version >= 1.17.0` before dispatch. On named branches `/go-work` passes `require_managed_lock=true` for both `landing` and `verify` and confirms `landing_lock_managed=true` on the launch receipt. Only for detached `verify`, omit the flag or pass `false` and confirm `landing_lock_managed=false`.
+  - Only a confirmed `serverInfo.version < 1.17.0` and a complete live schema omitting `require_managed_lock` permit manual Host locking on named branches per [host-local.md](../../skills/go-work/references/host-local.md#1-local-landing-discipline) §1.2. Omit the flag and expect no rework convergence telemetry.
+  - Stop before `mcp-full` dispatch if the version is hidden or unavailable, required schema fields are hidden or invalid, or version and schema disagree. Never assume manual Host ownership.
 
 Inspect the live `tools/list` schemas for all 7 tools even if the host hides that metadata. Require `<engine>_read`, `<engine>_write`, `<engine>_status`, `<engine>_cancel`, `workspace_status`, `candidate_inspect` and `worktree_cleanup`. Confirm `worktree_cleanup.merged_only`, `workspace_status.lock_owner_token`, `candidate_inspect.since_snapshot` and `<engine>_write.allow_extra_rework`. A version string alone is insufficient.
 
 - `<engine>_read` requires `kind` (both `ask` and `review` must be available) and `cwd`. Check `prompt` for ask and `instructions`, `expected_digest`, `uncommitted`, `base`, `commit` and `since_snapshot` for review.
 - `<engine>_write` requires `prompt` and `repo_path`. Check `base_ref`, `branch_name`, `worktree_root`, `keep_worktree`, `allowed_paths`, `resume_worktree`, `expected_digest`, `allow_extra_rework` and `extra_rework_reason`. Both start tools support `model`, `reasoning_effort` (Codex) or `effort` (other engines), `title` and `timeout_sec`.
 - `<engine>_status` requires `job_id` and accepts `wait_sec`. `<engine>_cancel` requires `job_id` and accepts `graceful` and `drain_sec`.
-- Only for `mcp-full`, require `AI_BRIDGE_ALLOW_FULL_ACCESS=1` and check the enabled `codex_land_full_access` or `claude_land_full_access` schema for `repo_path`, `prompt`, `run_kind`, `candidate_worktrees`, `expected_digests`, `required_actions` and `authorized_actions`. Check both action arrays for the same required action names, including `remote-read` and `credentialed` for authenticated reads. Declare every need, pass `[]` for local-only work and require explicit user grants this turn for external actions. Landing also requires `candidate_approve` with `repo_path`, `worktree_path`, `expected_digest` and `note`. Verify uses no approvals or candidates.
+- Only for `mcp-full`, require `AI_BRIDGE_ALLOW_FULL_ACCESS=1` and check the enabled `codex_land_full_access` or `claude_land_full_access` schema for `repo_path`, `prompt`, `run_kind`, `candidate_worktrees`, `expected_digests`, `required_actions` and `authorized_actions`. For `>= 1.17.0` verify the optional boolean `require_managed_lock` defaults to `false`. Check both action arrays for the same required action names, including `remote-read` and `credentialed` for authenticated reads. Declare every need, pass `[]` for local-only work and require explicit user grants this turn for external actions. Landing also requires `candidate_approve` with `repo_path`, `worktree_path`, `expected_digest` and `note`. Verify uses no approvals or candidates.
 
 Reject mismatches in both directions (new caller with old server or old caller with new server). If any required schema is missing or incompatible, stop before dispatch. No aliases, field stripping or silent fallback.
 
@@ -254,8 +260,10 @@ Every model call is detached. A successful start returns `{ok:true, job_id, engi
 
 #### Shared tools and gated operations
 
-- **Workspace check** — `workspace_status(repo_path, lock_owner_token=...)` returns a structured object whose `state` field is `"idle"`, `"busy"`, or `"unknown"` (alongside `branch`, `active_jobs`, `owned_worktrees`, `landing_lock_present`, optional `landing_lock_owned`, and `reasons`) without starting an engine or creating bridge state directories. It observes active and unsettled jobs (including reviews until their child process group exits), owned worktrees, and filesystem aliases (via device/inode identity). Only `state == "idle"` permits further direct-edit checks; fail closed on `busy`, `unknown`, missing, or error results. Before editing, verify target ownership and absence of pending candidates/jobs/Host mutex, acquire the landing lock with an atomic `owner` file containing `owner_token=<token>` (with optional metadata lines, or a single bare `<token>` line, using LF or CRLF line endings with stray CR rejected; `<token>` must match `[A-Za-z0-9._:@/+-]{1,256}` with no `=` or surrounding whitespace), and recheck under lock via `workspace_status(repo_path, lock_owner_token=<token>).state == "idle"`. Supplying `lock_owner_token` requires the landing lock to exist and match `<token>` byte-for-byte (failing closed to `busy` if the lock is missing, malformed, or mismatched) while continuing to enforce every other busy/unknown guard.
+- **Workspace check** — `workspace_status(repo_path, lock_owner_token=...)` returns a structured object whose `state` field is `"idle"`, `"busy"`, or `"unknown"` (alongside `branch`, `active_jobs`, `owned_worktrees`, `landing_lock_present`, optional `landing_lock_owned`, and `reasons`) without starting an engine or creating bridge state directories. It observes active and unsettled jobs (including reviews until their child process group exits), owned worktrees, and filesystem aliases (via device/inode identity). Only `state == "idle"` permits further direct-edit checks; fail closed on `busy`, `unknown`, missing, or error results. Before editing, verify target ownership and absence of pending candidates/jobs/Host mutex, acquire the landing lock with an atomic `owner` file containing `owner_token=<token>` (with optional metadata lines, or a single bare `<token>` line, using LF or CRLF line endings with stray CR rejected; `<token>` must match `[A-Za-z0-9._:@/+-]{1,256}` with no `=` or surrounding whitespace), and recheck under lock via `workspace_status(repo_path, lock_owner_token=<token>).state == "idle"`. Supplying `lock_owner_token` requires the landing lock to exist and match `<token>` byte-for-byte (missing/mismatched token yields top-level `state="busy"` only when no other check error takes precedence) while continuing to enforce every other busy/unknown guard.
 
+  - When a lock is observed, `landing_lock_kind` describes the filesystem entry, `landing_lock_owner_valid` reports whether the owner token parses, and `landing_lock_owner_state` distinguishes `active_bridge_job`, `pending_release`, `external_valid`, `uncorrelated_bridge_claim`, `invalid_owner` and `malformed`. These observations grant no authority to release or remove a lock.
+  - Invalid owner inside a lock directory gives `landing_lock_owner_state="invalid_owner"` and top-level `state="busy"`. A non-directory lock entry gives top-level `state="unknown"` with `malformed_landing_lock`. Other check errors take precedence as `state="unknown"`; every non-`idle` state blocks direct edits.
   - When `state == "unknown"`, `workspace_status` returns sanitized `blocking_items` (max 20, `blocking_items_truncated: true` when truncated, no secrets or raw exception text). Resolve the blockers before trying direct edits.
   - `candidate_inspect` and `workspace_status` ignore provably disjoint terminal job history from other repos (skipping `.result.json` validation for those disjoint terminal jobs, including missing or malformed results). Overlapping, unprovable or corrupt `<job_id>.json` records remain fail-closed. New jobs carry a validated `repo_hash` derived from the normalized repository path (read jobs use `cwd`). The bounded `by-repo` index is advisory. Flat receipts remain authoritative for ownership, and the detached-job quota is global.
   - **Same-repo siblings.** Only read-only `candidate_inspect` may skip a missing, unreadable or inconsistent result for a settled task or review when valid job metadata proves that only the repository root overlaps. A settled landing also qualifies when `worktree_path` is the matching `repo_path` placeholder and the job lists explicit, disjoint candidates. When present, `run_kind` and `full_access` must be `landing` and `true` respectively.
@@ -298,7 +306,7 @@ For an orphaned `state='active'` manifest, check ownership and all five disappea
 
 If any proof is missing or uncertain, preserve the record for investigation. With all five proofs, explicit `worktree_cleanup` with `merged_only=false` reconciles the vanished candidate's manifest to `removed` and removes its `.checkout` sidecar. With `merged_only=true`, cleanup fails closed when the branch is absent because merged ancestry cannot be verified. Never edit private bridge state by hand.
 
-### Tool Parameters & v1.16.0 Micro-Rework
+### Tool Parameters & v1.17.0 Micro-Rework
 
 All tools reject unknown arguments. Input directories `repo_path`, `cwd`, `worktree_path`, and `resume_worktree` must already exist and be absolute (except `worktree_cleanup` when reconciling an orphaned vanished `state='active'` manifest). `worktree_root` must be absolute but is created privately (`0700` on POSIX) if absent, subject to the existing ownership/placement checks. POSIX paths use lossless JSON-safe serialization (`non-utf8:hex:...` for non-UTF-8 paths); `allowed_paths` scope matching uses strict raw bytes, never lossy replacement decoding. Detached receipts never slice inside an individual path entry; when bounded by producer item caps (200 paths / 20 ignored) or the aggregate serialized-byte budget, whole entries are omitted with explicit `<field>_truncated: true` indicators while preserving exact `*_count` totals (including `allowed_paths_count` / `resume_allowed_paths_count` when scope lists exceed byte limits), and `candidate_inspect(..., since_snapshot=..., list_offset=..., list_limit=...)` provides complete lossless pagination over every current candidate inventory (plus `delta_files` from an owned `since_snapshot` to the current worktree state; it does not reconstruct earlier historical receipts after subsequent resumes). Engine calls accept `model` and `reasoning_effort` (Codex) or `effort` (other engines), using the configured engine defaults above; effort values are `low`/`medium`/`high`/`xhigh`. Timeout values below are positive seconds. The table shows shipped limits. Check live schemas and the [operator limits](#operator-limits) before dispatch.
 
@@ -313,7 +321,7 @@ All tools reject unknown arguments. Input directories `repo_path`, `cwd`, `workt
 | `candidate_inspect` | `repo_path`, `worktree_path` | `since_snapshot`, `list_offset` (0-based; explicit `0` defaults to 200 entries), `list_limit` (1..1000) |
 | `worktree_cleanup` | `repo_path`, `worktree_path`, `branch_name` | `merged_only=false`; see [merged worktree cleanup](#merged-worktree-cleanup) for `true` |
 | `candidate_approve` | `repo_path`, `worktree_path`, `expected_digest`, `note` | Full-access opt-in only; note 1..1000 characters |
-| `<e>_land_full_access` | `prompt`, `repo_path` | `model`, effort key; `run_kind="landing"`, `candidate_worktrees`, `expected_digests`, `authorized_actions=[]`, `required_actions` (pass `[]` for local-only work), `title`, `timeout_sec=3600` (max 7200); Codex/Claude + full-access opt-in only |
+| `<e>_land_full_access` | `prompt`, `repo_path` | `model`, effort key; `run_kind="landing"`, `require_managed_lock=false`, `candidate_worktrees`, `expected_digests`, `authorized_actions=[]`, `required_actions` (pass `[]` for local-only work), `title`, `timeout_sec=3600` (max 7200); Codex/Claude + full-access opt-in only |
 
 `prompt` is 1..131072 characters; review `instructions` at most 131072; `title` is 1..200. `expected_digest` is `sha256:` plus 64 lowercase hex digits. `job_id` is a 32-character lowercase hex identifier. The workflow explicitly passes its configured Worker timeout (default 3600s, matching `<e>_write`'s 3600s default).
 
@@ -321,7 +329,7 @@ All tools reject unknown arguments. Input directories `repo_path`, `cwd`, `workt
 
 **Ask results.** A non-Git directory is valid for read-only ask. Review requires a Git checkout. Successful terminal status includes `answer`, `answer_full_chars` (original character count) and `answer_truncated`. Clipping keeps the head and tail within 65536 characters and a separate serialized byte cap. Check the flag even for shorter answers. Ask returns no candidate or review fields and can never count as GO evidence. Blank output fails both ask and review even on CLI exit 0. Failure or cancellation clears the answer.
 
-**Concurrent landing (since v1.14.0).** A running job in a registered, bridge-owned nested worktree can overlap landing only when the bridge can verify its targets are isolated from the landing candidates. Apply the [A-01 isolation gate](../../skills/go-work/references/vcs-and-mode-b.md#rolling-dag-dispatch-and-long-tail-backfill) too. Prove that Host builds, tests, lint, packaging, inventory and cleanup exclude every sibling workspace and its mutable artifacts. Otherwise serialize the work.
+**Concurrent landing (since v1.14.0).** A running job in a registered, bridge-owned nested worktree can overlap landing only when the bridge can verify its targets are isolated from the landing candidates. Apply the [A-01 isolation gate](../../skills/go-work/references/mode-a-bridge.md#rolling-dag-dispatch-and-long-tail-backfill) too. Prove that Host builds, tests, lint, packaging, inventory and cleanup exclude every sibling workspace and its mutable artifacts. Otherwise serialize the work.
 
 During active landing, fresh `<e>_write` calls must provide the exact 40-hex `base_ref` matching the Host's pre-landing `base_sha`. Omitted values, `HEAD`, branches, abbreviated hashes and interim merge commits fail. Wait for unsettled landings to resolve. The bridge records `git_common_dir` so linked checkouts share the same landing and verify exclusion even if the original Host checkout disappears. For legacy records with unverifiable repository identity, reconcile or cancel the named job first.
 
@@ -330,6 +338,13 @@ During active landing, fresh `<e>_write` calls must provide the exact 40-hex `ba
 Pass `resume_worktree` and `expected_digest` together to `<e>_write`. Resume requires an owned, idle candidate on its registered branch, an exact current digest, and no active/unsettled job; it takes an exclusive lease. Omit `base_ref`, `branch_name`, and `worktree_root`; `keep_worktree` must remain true. Omitted `allowed_paths` inherits the manifest; explicit scope cannot widen an existing restriction. A narrower `allowed_paths` enforces `resume_allowed_paths` only on incremental `delta_files` (working tree, index, and committed HEAD since pre-resume HEAD), reporting `delta_out_of_scope_files` / `delta_out_of_scope_count` and `resume_scope_ok`. Check `resume_scope_ok` for the incremental rework boundary. Under narrowed `resume_allowed_paths`, promoting unchanged pre-existing edits to the index or `HEAD` stays in scope even after a full-access landing rolls back, while actual out-of-scope edits (including reverted commits) still fail `resume_scope_ok`, and non-ancestor `HEAD` rewrites forfeit the commit-promotion exemption so any rewritten, amended or dropped commit touching paths outside `resume_allowed_paths` blocks approval. Unresolved narrowed-scope violations persist across subsequent resumes (narrowed or unrestricted) until offending bytes are restored; a passing full-scope check or a follow-up resume alone cannot clear a narrowed-scope violation. The immutable candidate-level `allowed_paths` remains authoritative for full `base_sha..worktree` inspection/approval, so valid initial-round edits outside the narrowed rework slice remain in scope. Resume preserves HEAD and the real index, capturing pre-resume working bytes via a disposable index into `refs/ai-bridge-snap/<key>/<sequence>` alongside `snapshot_oids` and `snapshot_heads`. Snapshot creation rejects symbolic refs (including dangling ones), uses `update-ref --no-deref` and a zero-OID expected-old guard to refuse overwrites; removal also checks symbolic refs and uses `--no-deref` with expected-OID verification.
 
 Save returned `resumed`, `prior_digest`, `prior_content_digest`, `snapshot_ref`, `snapshot_sha` and `resume_count` (`candidate_inspect` always returns `resume_count`, defaulting to `0` on fresh candidates, while fresh task receipts omit `resume_count` and resumed task receipts return `resume_count >= 1`).
+
+**Rework convergence.** From the second resume, `candidate_inspect` and terminal task results may report the following diagnostics. The bridge compares raw path bytes across at most five consecutive deltas, newest first.
+
+- `previous_delta_files_count` counts paths in the preceding delta. `consecutive_same_file_resumes` measures how many recent deltas share at least one path. If `consecutive_same_file_resumes_capped` is true, the streak may extend beyond the window.
+- `rework_hotspot_files` lists up to 20 shared paths for streaks of at least two. Check `rework_hotspot_files_truncated` for omissions under item or byte limits. At three or more, `rework_pingpong_warning` gives counts without filenames.
+
+A failed scan can omit these fields on either path. Compare failure fingerprints and closed findings before deciding to resume. The diagnostics leave scope, approval and operator limits unchanged.
 
 By default (`AI_BRIDGE_REWORK_CAP` unset or zero), `resume_count >= 2` produces an advisory `rework_cap_warning`. A positive cap warns at the limit and rejects further resumes before snapshot creation. An explicitly approved exception requires `allow_extra_rework=true` and a printable nonblank `extra_rework_reason` (1..500 characters, validated only). The override returns `extra_rework_override: true` and a warning.
 
@@ -430,6 +445,8 @@ When either setting is positive, the engine also receives `GIT_TERMINAL_PROMPT=0
 `AI_BRIDGE_STATE_DIR` relocates bridge state, logs, manifests, and runtime files; it does **not** relocate `HOME`, CLI auth/config stores, or CLI session history. Children retain the real `HOME` for CLI authentication. Use a dedicated OS account or an independently configured CLI home for that separate boundary; changing the bridge state directory alone does not isolate credentials.
 
 `minimal_env` forwards the selected engine's entries below (13 distinct engine variables across the table), plus `HOME`, sanitized absolute-only `PATH`, `LANG` (inherited or `en_US.UTF-8`), fixed `TERM=dumb`, and bridge recursion/job markers. It forwards these eight proxy names when present (Windows folds case, so each pair shares one value) — `HTTP_PROXY`, `HTTPS_PROXY`, `ALL_PROXY`, `NO_PROXY`, `http_proxy`, `https_proxy`, `all_proxy`, `no_proxy`. `NO_COLOR` controls dashboard color in the parent environment and is not forwarded to engine children. Unrelated secrets are stripped; full-access runs have the explicit extra forwarding described above.
+
+On POSIX, `minimal_env` sets `USER` and `LOGNAME` from the OS UID when resolvable. Default optional variables before `set -u`. Keep the Host's real `HOME` intact. Canonical scripts may isolate it for test children or read-only checks. If a disposable wrapper fails before any remote side effect, preserve the first failure log, fix only the wrapper and rerun the canonical gate.
 
 On Windows, `minimal_env` also forwards these Win32 runtime variables when present — `SYSTEMROOT`, `WINDIR`, `SYSTEMDRIVE`, `COMSPEC`, `PATHEXT`, `OS`, `PROCESSOR_ARCHITECTURE`, `NUMBER_OF_PROCESSORS`, `USERPROFILE`, `HOMEDRIVE`, `HOMEPATH`, `LOCALAPPDATA`, `APPDATA`, `PROGRAMDATA`, `PROGRAMFILES`, `PROGRAMFILES(X86)`, `COMMONPROGRAMFILES`, `TEMP`, `TMP`, `USERNAME` and `USERDOMAIN`.
 
@@ -536,6 +553,8 @@ The `<e>_read`, `<e>_write` and `<e>_land_full_access` descriptions and successf
 
 Output is compact single-line JSON: `ok`, `timed_out`, `mode`, `completed_job_ids`, `running_job_ids`, `statuses`, `elapsed_sec`. Every status other than `running` satisfies completion for that ID: `done`, `failed`, `timed_out`, `cancelled`, `unsettled`, `corrupt`, or `needs_reconcile`. **Exit 0 means the wait condition was met, not job success**; exit `124` is timeout; exit `2` reports allowlisted invalid-input/missing-or-unreadable-receipt errors as JSON on stderr. Signals exit `128 + signum` (SIGINT 130, SIGTERM 143). In particular, `needs_reconcile` requires the status call above; never clean up an unsettled or unknown job.
 
+While a terminal Host has `landing_lock_release_pending=true` and its supervisor may still be alive, `wait.py` reports `running` and `<e>_status(job_id, wait_sec=...)` waits up to its deadline. A dead supervisor yields `needs_reconcile` in wait. Check status and follow [managed lock recovery](#managed-landing-locks) if release remains pending.
+
 `wait.py` is strictly read-only: it neither initializes state nor reconciles receipts, creates locks, or sends signals. On POSIX it pins the jobs directory inode by walking components with `O_NOFOLLOW` and `dir_fd` (resolving only the OS top-level alias, e.g. `/tmp` on macOS), then opens bounded regular receipts relative to that pinned directory with `O_RDONLY | O_NOFOLLOW | O_NONBLOCK | O_CLOEXEC` (1MiB maximum). On Windows, the reader pins the jobs directory and verifies its identity before and after opening each receipt. It checks that the opened handle refers to a regular file and that its final parent path matches the pinned directory before reading up to 1 MiB. Both platforms reject symlinks in the path and at the receipt itself. All descriptors close on completion/interruption.
 
 `ai-bridge-watch --read-only` is strictly zero-write: no directory creation and no `jobs.reconcile()`; it prints one snapshot of existing receipts and exits, even without `--once`.
@@ -558,9 +577,9 @@ For long unattended runs, a Leader can delegate post-review landing (native test
 
 **Local-only landing and verify.** Pass `[]` for both action arrays and honor explicit prohibitions. Both Host contracts allow owned disposable fixtures, including bare Git repos pointing only to temporary paths, and ephemeral loopback endpoints in a clean child environment. Close fixtures and sockets before returning. Verify keeps fixtures outside the repository and preserves HEAD, the index and tracked files.
 
-Observe explicitly targeted app, loopback or IPC state read-only after confirming it is local. Use local PTY/UI test subjects only when explicitly requested. No external access, real repository remotes, credentials, delegated AI work or recursive bridge calls. The six `LAND_ACTIONS` are unchanged.
+Observe explicitly targeted app, loopback or IPC state read-only after confirming it is local. Use local PTY/UI test subjects only when explicitly requested. No external access, real repository remotes, credentials, delegated AI work or recursive bridge calls. The six `LAND_ACTIONS` are unchanged. None authorizes LAN multicast, mDNS or link-local discovery. Report these checks as `skipped_env` in local-only runs.
 
-For each v1.16.0 `mcp-full` run, inspect the loaded tool schema for both arrays and the action names you need. If the bridge lacks a required capability, stop the affected operation. Do not strip fields to make a request fit an older bridge.
+For each v1.17.0 `mcp-full` run, inspect the loaded tool schema for both arrays and the action names you need. If the bridge lacks a required capability, stop the affected operation. Do not strip fields to make a request fit an older bridge.
 
 - `required_actions` lists the job's needs. Use `[]` for local-only checks. Although optional on the wire, always pass this array in the workflow. Omission does not declare local-only work. Require `required_actions` to be a subset of `authorized_actions` before dispatch. Duplicate requirements are invalid.
 - `authorized_actions` lists only external actions explicitly authorized by the user this turn. Declaring a need cannot grant permission. The bridge deduplicates repeated grants. Each list accepts at most six entries before deduplication.
@@ -580,6 +599,14 @@ The Leader should pause that check before dispatch. If submitted with otherwise 
 
 **Candidate identity.** The bridge checks both digests before execution. Its Host prompt lists each worktree path, branch, base and HEAD. The Host verifies this identity and ancestry with native Git. Never reconstruct internal bridge digests manually. Keep the Leader's approval and digest records for inspection.
 
+### Managed landing locks
+
+On a named branch `/go-work` passes `require_managed_lock=true` for `mcp-full` landing and verify. The bridge checks that `local/` in the main checkout is ignored and untracked. With the default `false`, the bridge still manages the lock when possible but permits an unmanaged run if `local/` is untracked and unignored. A pre-existing branch lock or tracked files under `local/` block dispatch even with `false`. For detached verify, omit the flag or pass `false`. Landing requires a named branch.
+
+Check `landing_lock_managed` and the first-line lock notice. When managed, the bridge alone acquires and releases the nonrecursive lock. Leave lock operations out of the Host prompt. Verify rechecks its dispatch baseline before execution. Final lock tampering sets `landing_lock_tampered=true` and overrides success. Unmanaged runs retain repository exclusion only and must defer merged cleanup.
+
+The supervisor releases the lock after settlement. If it crashes, the reaper can finish recovery. If `landing_lock_release_pending=true` persists after the supervisor dies, call the owning `<engine>_cancel(job_id)` and recheck status. Read-only tools never release the repository lock. Require `landing_lock_state == 'released'` after a managed run before the depth-0 Leader reacquires the lock for [merged worktree cleanup](#merged-worktree-cleanup). Host exclusion covers linked checkouts, conflicting resumes and cleanup through pending release.
+
 ### Host execution
 
 **Timeout sizing** — Allow enough time for heavy suites within the configured limits (default 3600s, default maximum 7200s).
@@ -590,7 +617,7 @@ Enable it only on a machine and repositories you trust, by registering the MCP s
 agy mcp add --env AI_BRIDGE_ALLOW_FULL_ACCESS=1 ai-codex -- python3 "$HOME/.local/share/go-work/mcp/ai-bridge-mcp/server.py" --mode codex
 ```
 
-**Structured Host results** — Inspect `receipt`, `receipt_valid`, `receipt_missing_fields`, `receipt_invalid_fields` and `receipt_fields_present` for both run kinds. Use one block of known `field: value` lines within 80 physical lines and 16 KiB of UTF-8. Fences are optional. The parser accepts a bounded subset of YAML and Markdown.
+**Structured Host results** — Inspect `receipt`, `receipt_valid`, `receipt_missing_fields`, `receipt_invalid_fields` and `receipt_fields_present` for both run kinds. Use one block of known `field: value` lines within 80 physical lines and 16 KiB of UTF-8. Keep custom keys such as `pre_verify_head` outside the block. They can split the receipt or invalidate it. Fences are optional. The parser accepts a bounded subset of YAML and Markdown.
 
 - Values may have matching outer single quotes, double quotes or backticks. Keys may use bold or inline-code wrappers and a leading `-` or `*` bullet. Blank lines, full-line `#` comments and standalone `---` or `...` markers are skipped within the span.
 - Indent descriptive continuations and list items by at least two spaces or a tab. Continuations fold with spaces and list items with semicolons. Enums and `new_base_sha` require a single value on the field line. Empty fields and conflicting duplicates invalidate the block.
@@ -614,7 +641,7 @@ The [Host receipt](../../skills/go-work/references/host-local.md#4-receipt) requ
 
 - **Verify / diagnose (`run_kind="verify"`)** uses 0 candidates and 0 `candidate_approve` calls: omit `candidate_worktrees`/`expected_digests` or pass `[]` for both. Nonempty arrays are rejected. Runs detached in the repository root with `mode="verify"`; repository-root concurrency protection and full-access opt-in still apply. Automatic before/after `tracked_tree_snapshot` checks HEAD, branch, index identity/flags, and tracked staged/working changes with executable-bit detection, external diff/textconv disabled, and submodules included. Untracked artifacts (including `local/`) are excluded. `assume-unchanged`/`skip-worktree`, unmerged/special index entries, or an unsafe snapshot fail closed; a post-run mutation sets `ok=False`, `verify_mutation_detected=True` (including snapshot failure), with `head_mutated`, `tracked_tree_mutated`, `pre_verify_head`, `post_verify_head`. The verify contract forbids merge/commit/branch/index/tracked edits and cleanup of unmerged, unowned, or active worktrees. Inside `mcp-full` verify, ownership-checked cleanup under the landing lock is restricted to idle, already-merged non-bridge worktrees. For bridge worktrees follow [merged worktree cleanup](#merged-worktree-cleanup). Preserve all required evidence. Tracked docs/harness commits remain separate landing/local commits, never verify exceptions. Detection does not prevent mutation or roll it back, and before/after checks cannot prove no transient mutation occurred. Read status via the wait ladder above, including stage/cancel fields.
 
-  For `run_kind="verify"`, the child environment defaults to `PYTHONDONTWRITEBYTECODE=1` to prevent `.pyc` and `__pycache__` drift. To override it, explicitly list `PYTHONDONTWRITEBYTECODE` in `AI_BRIDGE_FULL_ACCESS_PASS_ENV` and set the desired value in the parent. `run_kind="landing"` and `minimal_env` are unchanged.
+  For `run_kind="verify"`, the child environment defaults to `PYTHONDONTWRITEBYTECODE=1` to prevent `.pyc` and `__pycache__` drift. To override it, explicitly list `PYTHONDONTWRITEBYTECODE` in `AI_BRIDGE_FULL_ACCESS_PASS_ENV` and set the desired value in the parent. This bytecode default applies only to verify.
 
 **What it does not enforce**
 - The GO receipt proves the Leader explicitly approved this exact snapshot; it cannot judge whether the Leader's review was thorough.
