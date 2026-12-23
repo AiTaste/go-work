@@ -46,7 +46,7 @@ Routine execution recommends at least `gpt-6.1-sol medium`; qualified medium nee
 
 ### Register as an MCP Server
 
-Step 1 — Obtain the verified `v1.17.0` release commit SHA from an independent trusted source. Export it as `GO_WORK_SHA` in Bash or zsh, or set `$env:GO_WORK_SHA` in PowerShell. Choose the fresh install or upgrade block for [POSIX](#macos-and-linux-posix) or [Windows](#windows-powershell-install-upgrade-shims--registration). A missing value or tag mismatch stops the block before checkout.
+Step 1 — The commands below pin the `v1.17.0` release commit `aae868a1932a8beb40ce0d522b955051c4ade0a9`. Only the unpinned instructions in the tag require exporting `GO_WORK_SHA` in Bash or zsh, or setting `$env:GO_WORK_SHA` in PowerShell, from an independent trusted source. Choose the fresh install or upgrade block for [POSIX](#macos-and-linux-posix) or [Windows](#windows-powershell-install-upgrade-shims--registration). A missing value or tag mismatch stops the block before checkout.
 
 **Before upgrading or downgrading**, stop dispatch and use the running version to drain and settle all in-flight jobs and child processes. Include terminal Host jobs with pending managed lock release. Confirm release before switching versions. **From v1.11.0–v1.16.0 to v1.17.0**, keep the `v1.11` state base and restart all components together. Windows interactive watch and ignored-junction cleanup require `>= 1.13.0`. Concurrent landing with nested worktrees, active-landing base pinning and Host cleanup serialization require `>= 1.14.0`. The fresh-base requirement below applies to migrations from before v1.11.
 
@@ -64,7 +64,7 @@ Run the fresh install in `bash` or interactive `zsh`.
 
 ```bash
 ( set -euo pipefail
-  EXPECTED_SHA="${GO_WORK_SHA:?Set GO_WORK_SHA to the verified v1.17.0 release commit SHA}"
+  EXPECTED_SHA="aae868a1932a8beb40ce0d522b955051c4ade0a9"
   test "${#EXPECTED_SHA}" -eq 40
   test -z "${EXPECTED_SHA//[0123456789abcdef]/}"
   git clone --no-checkout --branch v1.17.0 --depth 1 https://github.com/AiTaste/go-work.git "$HOME/.local/share/go-work"
@@ -81,7 +81,7 @@ To upgrade an existing clean checkout to `v1.17.0`, run the following block inst
 
 ```bash
 ( set -euo pipefail
-  EXPECTED_SHA="${GO_WORK_SHA:?Set GO_WORK_SHA to the verified v1.17.0 release commit SHA}"
+  EXPECTED_SHA="aae868a1932a8beb40ce0d522b955051c4ade0a9"
   test "${#EXPECTED_SHA}" -eq 40
   test -z "${EXPECTED_SHA//[0123456789abcdef]/}"
   dirty="$(git -C "$HOME/.local/share/go-work" status --short)"
@@ -153,8 +153,8 @@ python3 "$HOME/.local/share/go-work/mcp/ai-bridge-mcp/server.py" --mode all
 ```powershell
 & {
     $ErrorActionPreference = 'Stop'
-    $expectedSha = [string]$env:GO_WORK_SHA
-    if ($expectedSha -cnotmatch '\A[0-9a-f]{40}\z') { throw 'Set GO_WORK_SHA to the verified v1.17.0 release commit SHA' }
+    $expectedSha = 'aae868a1932a8beb40ce0d522b955051c4ade0a9'
+    if ($expectedSha -cnotmatch '\A[0-9a-f]{40}\z') { throw 'Invalid pinned v1.17.0 release commit SHA' }
     if (-not $env:LOCALAPPDATA) { throw 'LOCALAPPDATA is required' }
     $repo = "$env:LOCALAPPDATA\go-work"
     git clone -c core.autocrlf=false --no-checkout --branch v1.17.0 --depth 1 https://github.com/AiTaste/go-work.git "$env:LOCALAPPDATA\go-work"
@@ -182,8 +182,8 @@ python3 "$HOME/.local/share/go-work/mcp/ai-bridge-mcp/server.py" --mode all
 ```powershell
 & {
     $ErrorActionPreference = 'Stop'
-    $expectedSha = [string]$env:GO_WORK_SHA
-    if ($expectedSha -cnotmatch '\A[0-9a-f]{40}\z') { throw 'Set GO_WORK_SHA to the verified v1.17.0 release commit SHA' }
+    $expectedSha = 'aae868a1932a8beb40ce0d522b955051c4ade0a9'
+    if ($expectedSha -cnotmatch '\A[0-9a-f]{40}\z') { throw 'Invalid pinned v1.17.0 release commit SHA' }
     if (-not $env:LOCALAPPDATA) { throw 'LOCALAPPDATA is required' }
     $repo = "$env:LOCALAPPDATA\go-work"
     if (-not (Test-Path -LiteralPath "$repo\.git" -PathType Container)) { throw 'Missing go-work checkout' }
