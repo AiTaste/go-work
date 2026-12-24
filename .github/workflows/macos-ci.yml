@@ -1,0 +1,66 @@
+name: macOS Bridge CI
+
+on:
+  workflow_dispatch:
+  schedule:
+    # Off-peak UTC nightly run to avoid blocking push/PR Bridge CI when hosted macOS pools are capacity-constrained.
+    - cron: '17 3 * * *'
+
+permissions:
+  contents: read
+
+jobs:
+  test:
+    name: test (macos-15, 3.11)
+    runs-on: macos-15
+    env:
+      PYTHONDONTWRITEBYTECODE: "1"
+    defaults:
+      run:
+        shell: bash
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.11"
+      - name: Compile sources without writing bytecode
+        id: compile
+        shell: python
+        run: |
+          from pathlib import Path
+          for path in sorted(Path("mcp/ai-bridge-mcp").glob("*.py")):
+              compile(path.read_text(encoding="utf-8"), str(path), "exec")
+      - name: Discover all suites with a clean environment
+        id: discovery
+        timeout-minutes: 60
+        run: |
+          unset AI_BRIDGE_PROGRESS_FILE AI_BRIDGE_PAUSE_FILE
+          set -o pipefail
+          {
+            python -m unittest discover -s mcp/ai-bridge-mcp -p "test_*.py"
+          } 2>&1 | tee "$RUNNER_TEMP/bridge-discovery.log"
+      - name: Report failing tests
+        if: failure()
+        shell: python
+        run: |
+          import os, re
+          from pathlib import Path
+          log = Path(os.environ["RUNNER_TEMP"]) / "bridge-discovery.log"
+          if log.is_file():
+              text = log.read_text(encoding="utf-8", errors="replace")
+              for block in re.split(r"(?m)^={20,}\r?$", text):
+                  match = re.match(r"\n(FAIL|ERROR): (test_\w+) \((test_\w+)\.([\w.]+)\)", block)
+                  if match:
+                      kind, method, module, cls = match.groups()
+                      frames = re.findall(r'File "[^"]*[/\\](test_\w+\.py)", line (\d+)', block)
+                      file, line = frames[-1] if frames else (module + ".py", "1")
+                      print(f"::error file=mcp/ai-bridge-mcp/{file},line={line}::{kind} {module}.{cls} {method}")
+      - name: Check with synthetic heartbeat and pause paths
+        id: synthetic
+        timeout-minutes: 60
+        env:
+          AI_BRIDGE_PROGRESS_FILE: ${{ runner.temp }}/dummy.p
+          AI_BRIDGE_PAUSE_FILE: ${{ runner.temp }}/dummy.q
+        run: python -m unittest discover -s mcp/ai-bridge-mcp -p "test_*.py" -k progress -k pause -k graceful -k environment -k _env_ -k test_wait.

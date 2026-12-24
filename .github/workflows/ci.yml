@@ -40,12 +40,12 @@ jobs:
     runs-on: ${{ matrix.os }}
     strategy:
       fail-fast: false
-      # Use macos-15 (Apple Silicon) because macos-15-intel frequently fails to acquire a hosted runner.
+      # Hosted macOS checks run in .github/workflows/macos-ci.yml (manual + nightly)
+      # because GitHub hosted macOS pools frequently cancel after 15m queue timeouts.
       # Keep one JSON object per entry so ci_scope.py can verify the matrix with the stdlib.
       matrix:
         include:
           - {"os": "ubuntu-latest", "python": "3.11"}
-          - {"os": "macos-15", "python": "3.11"}
           - {"os": "windows-latest", "python": "3.11"}
           - {"os": "ubuntu-24.04", "python": "3.9"}
           - {"os": "windows-latest", "python": "3.9"}
