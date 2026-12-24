@@ -18,6 +18,7 @@ import jobs
 import platform_compat as pc
 import runner
 import server
+import state_inspect
 import watch
 import worktree
 
@@ -168,6 +169,9 @@ class BridgeTests(unittest.TestCase):
         state = pc.default_state_dir()
         self.patches = [mock.patch.object(runner, 'STATE', state),
                         mock.patch.object(worktree, 'STATE', state)]
+        if state_inspect.local_execution_scope() is None:
+            scope = dict(platform='darwin', machine_scope='a' * 64, boot_scope='b' * 64)
+            self.patches.append(mock.patch.object(state_inspect, 'local_execution_scope', return_value=scope))
         for patch in self.patches:
             patch.start()
 
@@ -204,9 +208,225 @@ class BridgeTests(unittest.TestCase):
         for version in ('2025-11-25', '2025-06-18'):
             s, sink = self.handshake(version=version)
             self.assertEqual(json.loads(sink.getvalue())['result']['protocolVersion'], version)
-            self.assertEqual(json.loads(sink.getvalue())['result']['serverInfo']['version'], '1.17.1')
+            self.assertEqual(json.loads(sink.getvalue())['result']['serverInfo']['version'], '1.17.2')
             self.assertTrue(s.ready)
 
+
+    def test_preflight_aggregates_errors_without_consuming_handshake(self):
+        repo, _ = self.repo()
+        bridge, sink = self.handshake()
+        handshake = bridge._pending_handshake
+        state = runner.private_dir(runner.STATE)
+        # Wrong object types fail on all platforms, even for an otherwise private state root.
+        bad = [state / 'logs', state / 'runtime', state / 'jobs' / 'by-repo', repo / 'ignored']
+        runner.private_dir(state / 'jobs')
+        for path in bad:
+            path.touch()
+        args = dict(repo_path=str(repo), worktree_root=str(repo / 'ignored'), prompt='task')
+        before = set(self.root.rglob('*'))
+        with mock.patch.object(runner, 'metadata') as metadata, mock.patch.object(worktree, 'create') as create:
+            bridge.call(2, 'codex_write', args, threading.Event())
+            metadata.assert_not_called()
+            create.assert_not_called()
+            other, failure = self.handshake()
+        self.assertFalse(other.initialized)
+        diagnostic = json.loads(failure.getvalue())['error']
+        self.assertEqual(diagnostic['code'], -32000)
+        self.assertIn('doctor.py --check-env', diagnostic['message'])
+        reply = json.loads(sink.getvalue().splitlines()[-1])['result']
+        data = json.loads(reply['content'][0]['text'])
+        self.assertEqual((data['ok'], data['job_started'], data['error_code']), (False, False, 'state_preflight_failed'))
+        for path in bad:
+            self.assertIn(path.resolve(), {Path(r['path']).resolve() for r in data['invalid_dirs']})
+        self.assertIs(bridge._pending_handshake, handshake)
+        self.assertEqual(set(self.root.rglob('*')), before)
+
+    @unittest.skipIf(pc.IS_WINDOWS, 'POSIX sticky temporary directory')
+    def test_first_write_under_shared_tmp_requires_sticky_parent(self):
+        repo, _ = self.repo()
+        parent = self.root.resolve() / 'shared'
+        parent.mkdir()
+        tmp_root = parent / 'uid-root'
+        args = dict(repo_path=str(repo), prompt='task')
+        with mock.patch.object(worktree, 'uid_tmp_root', return_value=tmp_root), \
+                mock.patch.object(jobs, '_launch_worker') as launch:
+            parent.chmod(0o777)
+            with self.assertRaises(runner.StatePreflightError) as failed:
+                jobs.start('codex', args, '')
+            self.assertIn(str(parent), {row['path'] for row in failed.exception.invalid_dirs})
+            self.assertFalse(tmp_root.exists())
+            self.assertFalse(runner.STATE.exists())
+            parent.chmod(0o1777)
+            nested = parent / 'other-uid-root' / 'a' / 'b'
+            with mock.patch.object(worktree, 'uid_tmp_root', return_value=nested.parents[1]):
+                jobs.start('codex', dict(args, worktree_root=str(nested)), '')
+                self.assertEqual(nested.stat().st_mode & 0o7777, 0o700)
+                nested.parent.chmod(0o755)
+                with self.assertRaises(runner.StatePreflightError):
+                    jobs.start('codex', dict(args, worktree_root=str(nested)), '')
+            started = jobs.start('codex', args, '')
+            self.assertEqual(Path(started['worktree_path']).parent, tmp_root)
+            self.assertEqual(tmp_root.stat().st_mode & 0o7777, 0o700)
+            tmp_root.chmod(0o755)
+            with self.assertRaises(runner.StatePreflightError):
+                jobs.start('codex', args, '')
+            self.assertEqual(launch.call_count, 2)
+
+    @unittest.skipIf(pc.IS_WINDOWS, 'POSIX directory permissions')
+    def test_operator_root_preflight_preserves_state_and_handshake(self):
+        repo, _ = self.repo()
+        bridge, sink = self.handshake()
+        pending = bridge._pending_handshake
+        root = self.root.resolve() / 'operator'
+        root.mkdir()
+        args = dict(repo_path=str(repo), prompt='task')
+        with mock.patch.object(runner, 'metadata') as metadata, \
+                mock.patch.object(jobs, 'dispatch_locked', side_effect=AssertionError) as dispatch:
+            for mode in (0o775, 0o777):
+                root.chmod(mode)
+                bad = {root}
+                if mode == 0o777:
+                    logs = runner.private_dir(runner.STATE) / 'logs'
+                    logs.touch()
+                    bad.add(logs.resolve())
+                before = set(self.root.rglob('*'))
+                with mock.patch.dict(os.environ, AI_BRIDGE_WORKTREE_ROOT=str(root)):
+                    bridge.call(2, 'codex_write', args, threading.Event())
+                reply = json.loads(sink.getvalue().splitlines()[-1])['result']
+                data = json.loads(reply['content'][0]['text'])
+                self.assertEqual((data['ok'], data.get('job_started'), data.get('error_code')),
+                                 (False, False, 'state_preflight_failed'))
+                self.assertEqual(bad, {Path(row['path']).resolve() for row in data['invalid_dirs']})
+                self.assertEqual(set(self.root.rglob('*')), before)
+            bridge.call(3, 'codex_write', dict(args, worktree_root='relative'), threading.Event())
+            reply = json.loads(sink.getvalue().splitlines()[-1])['result']
+            self.assertIn('absolute', json.loads(reply['content'][0]['text'])['error'])
+            dispatch.assert_not_called()
+            metadata.assert_not_called()
+            self.assertIs(bridge._pending_handshake, pending)
+
+    def test_read_only_root_planning_and_failed_preparation(self):
+        repo, _ = self.repo()
+        with mock.patch.object(worktree, '_private_dir', side_effect=AssertionError), \
+                mock.patch.object(tempfile, 'gettempdir', side_effect=AssertionError), \
+                mock.patch.object(tempfile, 'tempdir', None), \
+                mock.patch.dict(os.environ, TMPDIR=str(self.root)):
+            plan = worktree.plan_worktree_roots(str(repo))
+            self.assertIn(plan.root, plan.private_dirs)
+            self.assertFalse(plan.root.exists())
+        args = dict(repo_path=str(repo), prompt='task', worktree_root=str(repo / 'ignored'))
+        with mock.patch.object(runner, '_execute', return_value=(dict(ok=False, error='prep failed'), {})), \
+                mock.patch.object(runner, 'run_engine', side_effect=AssertionError), \
+                mock.patch.object(jobs, 'cli_group_state', return_value='dead'):
+            row = run_job('codex_write', args)
+        self.assertEqual(row['status'], 'failed')
+        self.assertIs(row['model_launch_entered'], False)
+        result = worktree.read_state_json(jobs.job_path(row['job_id']).with_suffix('.result.json'))
+        self.assertIs(result['model_launch_entered'], False)
+        self.assertFalse(jobs._result_self_consistent(dict(result, model_launch_entered=1)))
+
+    def test_fresh_launch_failure_boundaries(self):
+        repo, git = self.repo()
+        args = dict(repo_path=str(repo), prompt='task', worktree_root=str(repo / 'ignored'))
+        inventory = git('worktree', 'list', '--porcelain')
+        real_popen = subprocess.Popen
+        for boundary, stage in [('prompt', 'pre_publish'), ('receipt', 'pre_publish'),
+                                ('env', 'spawn_failed_settled'), ('spawn', 'spawn_failed_settled'),
+                                ('index', 'ambiguous_or_published')]:
+            failure = OSError('fixture')
+            def spawn(argv, *a, **kw):
+                if '--worker' not in argv:
+                    return real_popen(argv, *a, **kw)
+                if boundary == 'spawn':
+                    raise failure
+                return mock.Mock(pid=999999)
+            with self.subTest(boundary=boundary), contextlib.ExitStack() as stack:
+                stack.enter_context(mock.patch.object(subprocess, 'Popen', side_effect=spawn))
+                stack.enter_context(mock.patch.object(jobs, 'identity', return_value='fixture'))
+                if boundary != 'spawn':
+                    target = dict(prompt='_write_prompt', receipt='atomic', env='worker_env', index='record_recent')
+                    stack.enter_context(mock.patch.object(jobs, target[boundary], side_effect=failure))
+                with self.assertRaises(runner.BridgeError) as raised:
+                    jobs.start('codex', args, '')
+                self.assertEqual(raised.exception.launch_stage, stage)
+                self.assertIs(raised.exception.origin_error, failure)
+                self.assertIs(raised.exception.__cause__, failure)
+                if boundary != 'index':
+                    self.assertEqual(git('worktree', 'list', '--porcelain'), inventory)
+                    self.assertFalse(git('branch', '--list', 'ai-bridge/*'))
+                else:
+                    self.assertNotEqual(git('worktree', 'list', '--porcelain'), inventory)
+                    receipts = [jobs.load(p.stem) for p in jobs.directory().glob('*.json')]
+                    self.assertEqual([r['status'] for r in receipts].count('running'), 1)
+                    self.assertTrue(all(r['model_launch_entered'] is False for r in receipts))
+
+    def test_failed_settlement_preserves_unconfirmed_receipt_and_worktree(self):
+        repo, _ = self.repo()
+        args = dict(repo_path=str(repo), prompt='task', worktree_root=str(repo / 'ignored'))
+        with mock.patch.object(jobs, 'worker_env', side_effect=OSError('environment')), \
+                mock.patch.object(jobs, '_settle_launch_failure', side_effect=OSError('settlement')), \
+                self.assertRaises(runner.BridgeError) as failed:
+            jobs.start('codex', args, '')
+        self.assertEqual(failed.exception.launch_stage, 'ambiguous_or_published')
+        receipt, = jobs.directory().glob('*.json')
+        row = jobs.load(receipt.stem)
+        self.assertTrue(Path(row['worktree_path']).is_dir())
+        self.assertEqual(worktree._read_manifest_file(worktree.manifest_path(row['worktree_path']))['state'], 'active')
+
+    def test_unused_rollback_preserves_git_only_changes(self):
+        repo, git = self.repo()
+        for kind in ('ref', 'index'):
+            with self.subTest(kind=kind), jobs.dispatch_locked():
+                record = worktree.create(str(repo), worktree_root=str(repo / 'ignored'), checkout=False)
+                path = Path(record['worktree_path'])
+                if kind == 'ref':
+                    ref = worktree.SNAPSHOT_REF_PREFIX + record['run_id'] + '/1'
+                    git('update-ref', ref, 'HEAD')
+                else:
+                    blob = git('rev-parse', 'HEAD:original.txt')
+                    worktree.git(path, 'update-index', '--add', '--cacheinfo', '100644', blob, 'staged')
+                self.assertEqual([p.name for p in path.iterdir()], ['.git'])
+                with self.assertRaises(runner.BridgeError):
+                    worktree._rollback_unused_allocation_locked(str(repo.resolve()), record)
+                self.assertEqual(worktree._read_manifest_file(worktree.manifest_path(path)), record)
+                self.assertEqual(worktree.git(path, 'rev-parse', ref if kind == 'ref' else ':staged'),
+                                 record['base_sha'] if kind == 'ref' else blob)
+
+    def test_creation_rollback_and_interrupted_removal(self):
+        repo, git = self.repo()
+        root = str(repo / 'ignored')
+        replace = worktree._atomic_replace_manifest
+        def fail_publish(mp, record):
+            if record['state'] == 'active' and not record.get('allocation_unused_rollback_pending'):
+                raise OSError('publish')
+            replace(mp, record)
+        with mock.patch.object(worktree, '_atomic_replace_manifest', side_effect=fail_publish):
+            with self.assertRaisesRegex(OSError, 'publish'):
+                worktree.create(str(repo), worktree_root=root)
+        self.assertFalse(git('branch', '--list', 'ai-bridge/*'))
+        with jobs.dispatch_locked(), mock.patch.object(worktree, '_atomic_replace_manifest', side_effect=fail_publish):
+            with self.assertRaisesRegex(OSError, 'publish'):
+                worktree.create(str(repo), worktree_root=root, checkout=False, active_host_present=True)
+        path, = Path(root).glob('ai-bridge-*')
+        mp = worktree.manifest_path(path.resolve())
+        rec = worktree._read_manifest_file(mp)
+        self.assertEqual((rec['state'], rec['status']), ('active', 'idle'))
+        self.assertTrue(rec['allocation_unused_rollback_pending'])
+        cleanup = (str(repo), str(path), rec['branch_name'])
+        unexpected = path / 'keep'
+        unexpected.write_bytes(b'changed')
+        with self.assertRaisesRegex(runner.BridgeError, 'unexpected files'):
+            worktree.cleanup(*cleanup)
+        self.assertEqual(unexpected.read_bytes(), b'changed')
+        unexpected.rename(self.root / 'saved')
+        with mock.patch.object(worktree, '_delete_cleanup_branch', side_effect=OSError('interrupted')):
+            with self.assertRaisesRegex(OSError, 'interrupted'):
+                worktree.cleanup(*cleanup)
+        self.assertFalse(path.exists())
+        self.assertEqual(worktree._read_manifest_file(mp)['state'], 'removing')
+        self.assertTrue(worktree.cleanup(*cleanup)['cleaned'])
+        self.assertFalse(git('branch', '--list', rec['branch_name']))
+        self.assertNotIn('allocation_unused_rollback_pending', worktree._read_manifest_file(mp))
 
     def test_progress_and_pause_markers_are_forwarded_in_both_environments(self):
         markers = {'AI_BRIDGE_PROGRESS_FILE': '/tmp/fixture.progress',
@@ -246,7 +466,7 @@ class BridgeTests(unittest.TestCase):
                 with self.subTest(ref=ref), self.assertRaisesRegex(runner.BridgeError, 'explicit 40-char base_ref'):
                     jobs.start('codex', args if ref is None else dict(args, base_ref=ref), '')
             with self.assertRaisesRegex(runner.BridgeError, 'explicit 40-char base_ref'):
-                jobs.start('codex', dict(args, repo_path=linked), '')
+                jobs.start('codex', dict(args, repo_path=linked, worktree_root=str(Path(linked) / 'ignored')), '')
             for kind in ('landing', 'verify'):
                 with self.subTest(kind=kind), self.assertRaisesRegex(runner.BridgeError, 'host job ' + jid):
                     jobs.start_land('codex', dict(repo_path=linked, prompt='host', run_kind=kind), '')
@@ -442,8 +662,13 @@ class BridgeTests(unittest.TestCase):
         repo, _ = self.repo()
         real_dir = repo / 'ignored' / 'real'
         real_dir.mkdir(parents=True)
+        if not pc.IS_WINDOWS:
+            real_dir.chmod(0o700)
         link = repo / 'ignored' / 'midlink'
         directory_link(link, real_dir)
+        with self.assertRaises(runner.StatePreflightError):
+            jobs.start('codex', dict(repo_path=str(repo), prompt='task', worktree_root=str(link / 'nested')), '')
+        self.assertFalse(runner.STATE.exists())
         with self.assertRaises(runner.BridgeError):
             worktree.create(str(repo), worktree_root=str(link / 'nested'))
         with self.assertRaises(runner.BridgeError):

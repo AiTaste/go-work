@@ -84,6 +84,15 @@ def is_abs_path(raw: str) -> bool:
     return bool(re.match(r'^[a-zA-Z]:\\|^\\\\(?![.?]\\|\.\.\\)[^\\]+\\(?!\.\.?(?:\\|$))[^\\]+(?:\\|$)', raw))
 
 
+def is_local_absolute_path(path) -> bool:
+    """Reject network roots and parent traversal before any filesystem lookup."""
+    raw = os.fsdecode(path)
+    if IS_WINDOWS:
+        raw = raw.replace('/', '\\')
+        return not raw.startswith('\\\\') and '..' not in raw.split('\\') and is_abs_path(raw)
+    return not raw.startswith(('//', '\\\\')) and '..' not in raw.split('/') and is_abs_path(raw)
+
+
 def normalize_path_key(path) -> str:
     raw = os.fsdecode(path)
     return ntpath.normcase(ntpath.normpath(raw)) if IS_WINDOWS else raw
@@ -182,6 +191,8 @@ _kernel = _security = None
 if IS_WINDOWS:
     _kernel = _bind('kernel32', {
         'GetCurrentProcess': (_PTR,),
+        'GetCurrentProcessId': (_DWORD,),
+        'ProcessIdToSessionId': (_BOOL, _DWORD, ct.POINTER(_DWORD)),
         'GetPriorityClass': (_DWORD, _PTR),
         'CloseHandle': (_BOOL, _PTR),
         'LocalFree': (_PTR, _PTR),
@@ -222,6 +233,8 @@ if IS_WINDOWS:
     _security = _bind('advapi32', {
         'OpenProcessToken': (_BOOL, _PTR, _DWORD, _PTR),
         'GetTokenInformation': (_BOOL, _PTR, _DWORD, _PTR, _DWORD, _PTR),
+        'GetSidSubAuthorityCount': (ct.POINTER(ct.c_ubyte), _PTR),
+        'GetSidSubAuthority': (ct.POINTER(_DWORD), _PTR, _DWORD),
         'ConvertSidToStringSidW': (_BOOL, _PTR, _PTR),
         'ConvertStringSidToSidW': (_BOOL, _WSTR, _PTR),
         'ConvertStringSecurityDescriptorToSecurityDescriptorW': (_BOOL, _WSTR, _DWORD, _PTR, _PTR),
@@ -272,26 +285,74 @@ def _token(process, access=8):
         yield token
 
 
+def _token_info(token, kind):
+    size = _DWORD()
+    _security.GetTokenInformation(token, kind, None, 0, ct.byref(size))
+    if _error() != 122 or size.value < ct.sizeof(_PTR):
+        raise OSError('cannot size token information')
+    data = ct.create_string_buffer(size.value)
+    _check(_security.GetTokenInformation(token, kind, data, size, ct.byref(size)))
+    return data
+
+
 @contextmanager
 def _user_sid(process):
     with _token(process) as token:
-        size = _DWORD()
-        _security.GetTokenInformation(token, 1, None, 0, ct.byref(size))
-        if _error() != 122 or size.value < ct.sizeof(_PTR):
-            raise OSError('cannot size TokenUser')
-        data = ct.create_string_buffer(size.value)
-        _check(_security.GetTokenInformation(token, 1, data, size, ct.byref(size)))
+        data = _token_info(token, 1)
         yield _check(_PTR.from_buffer(data).value)
+
+
+def _sid_text(sid):
+    result = _PTR()
+    _check(_security.ConvertSidToStringSidW(sid, ct.byref(result)))
+    try:
+        return ct.wstring_at(_check(result.value))
+    finally:
+        _kernel.LocalFree(result)
 
 
 def _sid_string(process) -> str:
     with _user_sid(process) as sid:
-        result = _PTR()
-        _check(_security.ConvertSidToStringSidW(sid, ct.byref(result)))
+        return _sid_text(sid)
+
+
+def format_owner_sid(sid: str | None, current_sid: str | None = None) -> str:
+    if sid == 'S-1-5-32-544':
+        return r'BUILTIN\Administrators'
+    if sid == 'S-1-5-18':
+        return r'NT AUTHORITY\SYSTEM'
+    if sid and sid == current_sid:
+        return f'CURRENT_USER ({sid})'
+    return sid or 'unknown'
+
+
+def windows_process_context() -> dict:
+    if not IS_WINDOWS:
+        return dict(platform='posix', uid=os.getuid(), elevated=False, admin_owner_risk=False)
+    with _token(_kernel.GetCurrentProcess()) as token:
+        # Keep each backing buffer alive while dereferencing its embedded SID.
+        user, owner = _token_info(token, 1), _token_info(token, 4)
+        user_sid = _sid_text(_check(_PTR.from_buffer(user).value))
+        owner_sid = _sid_text(_check(_PTR.from_buffer(owner).value))
+        elevation, size = _DWORD(), _DWORD()
+        _check(_security.GetTokenInformation(token, 20, ct.byref(elevation), 4, ct.byref(size)))
+        elevated = bool(elevation.value)
+        rid = None
         try:
-            return ct.wstring_at(_check(result.value))
-        finally:
-            _kernel.LocalFree(result)
+            label = _token_info(token, 25)
+            sid = _check(_PTR.from_buffer(label).value)
+            count = _check(_security.GetSidSubAuthorityCount(sid))[0]
+            if count:
+                rid = _check(_security.GetSidSubAuthority(sid, count - 1))[0]
+        except OSError:
+            pass
+    session = _DWORD()
+    known = _kernel.ProcessIdToSessionId(_kernel.GetCurrentProcessId(), ct.byref(session))
+    levels = {0x1000: 'Low', 0x2000: 'Medium', 0x3000: 'High', 0x4000: 'System'}
+    risk = elevated or (rid is not None and rid >= 0x3000) or owner_sid == 'S-1-5-32-544'
+    return dict(platform='windows', elevated=elevated, integrity_level=levels.get(rid, 'Unknown'),
+                integrity_rid=rid, token_user_sid=user_sid, token_owner_sid=owner_sid,
+                win_session_id=session.value if known else None, admin_owner_risk=risk)
 
 
 def current_user_id() -> str:
@@ -454,6 +515,42 @@ def open_lock_file(path, *, readonly: bool = False, create: bool = True) -> int:
     return _to_fd(h, flags)
 
 
+def open_persistent_lock_file(path) -> int:
+    """Open a recovery sentinel without repairing or truncating an existing file."""
+    if IS_WINDOWS:
+        with _private_attributes() as sa:
+            handle = _create_file(path, _READ | _WRITE | _READ_CONTROL, flags=_NOFOLLOW,
+                                  disposition=_OPEN_ALWAYS, sa=ct.byref(sa))
+        try:
+            _verify_handle(handle, False, state_base=True)
+            info = _file_info(handle, False)
+            if info.links != 1 or info.size_high or info.size_low:
+                raise PermissionError('unsafe persistent lock file')
+        except BaseException:
+            close_handle(handle)
+            raise
+        return _to_fd(handle, os.O_RDWR)
+    flags = os.O_RDWR | os.O_NOFOLLOW | os.O_CLOEXEC
+    try:
+        fd = os.open(path, flags | os.O_CREAT | os.O_EXCL, 0o600)
+        created = True
+    except FileExistsError:
+        fd = os.open(path, flags)
+        created = False
+    try:
+        if created:
+            os.fchmod(fd, 0o600)
+        verify_owner(fd, is_dir=False)
+        st = os.fstat(fd)
+        if (not stat.S_ISREG(st.st_mode) or st.st_nlink != 1 or st.st_size
+                or stat.S_IMODE(st.st_mode) != 0o600):
+            raise PermissionError('unsafe persistent lock file')
+        return fd
+    except BaseException:
+        os.close(fd)
+        raise
+
+
 def _stream_handle(stream):
     return msvcrt.get_osfhandle(stream if isinstance(stream, int) else stream.fileno())
 
@@ -491,8 +588,9 @@ def _posix_path(path, allow_alias):
 def _walk_posix(path, create=False):
     flags = os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW | os.O_CLOEXEC
     fd = os.open('/', flags)
+    created = False
     try:
-        for part in path.parts[1:]:
+        for index, part in enumerate(path.parts[1:], 1):
             try:
                 child = os.open(part, flags, dir_fd=fd)
             except FileNotFoundError:
@@ -500,12 +598,13 @@ def _walk_posix(path, create=False):
                     raise
                 try:
                     os.mkdir(part, 0o700, dir_fd=fd)
+                    created = index == len(path.parts) - 1
                 except FileExistsError:
                     pass
                 child = os.open(part, flags, dir_fd=fd)
             old, fd = fd, child
             os.close(old)
-        return fd
+        return fd, created
     except BaseException:
         os.close(fd)
         raise
@@ -525,8 +624,8 @@ def _component(name):
 
 
 def _windows_path(path):
-    if not is_abs_path(path):
-        raise ValueError('expected absolute directory')
+    if not is_local_absolute_path(path):
+        raise ValueError('expected local absolute directory without traversal')
     path = PureWindowsPath(path)
     for part in path.parts[1:]:
         _component(part)
@@ -538,14 +637,13 @@ def ensure_private_dir(path: Path) -> Path:
         path = _posix_path(path, True)
         if len(path.parts) < 2:
             raise ValueError('private directory cannot be root')
-        fd = _walk_posix(path, create=True)
+        fd, created = _walk_posix(path, create=True)
         try:
-            st = os.fstat(fd)
-            if st.st_uid != os.getuid():
-                raise PermissionError('unexpected directory owner')
-            if st.st_mode & 0o077:
+            if created:
                 os.fchmod(fd, 0o700)
-            verify_owner(fd, is_dir=True)
+            st = os.fstat(fd)
+            if st.st_uid != os.getuid() or stat.S_IMODE(st.st_mode) != 0o700:
+                raise PermissionError('unsafe owner or permissions')
         finally:
             os.close(fd)
         return path
@@ -799,7 +897,17 @@ class PinnedDir:
 
     def listdir(self, *, max_entries=None) -> list[str]:
         self._ensure_open()
-        return _win_directory_names(self.handle, max_entries) if IS_WINDOWS else os.listdir(self.fd)
+        if IS_WINDOWS:
+            return _win_directory_names(self.handle, max_entries)
+        if max_entries is None:
+            return os.listdir(self.fd)
+        names = []
+        with os.scandir(self.fd) as entries:
+            for entry in entries:
+                if len(names) >= max_entries:
+                    raise OSError('cleanup entry limit exceeded')
+                names.append(entry.name)
+        return names
 
     def lstat(self, name: str) -> os.stat_result:
         self._ensure_open()
@@ -928,10 +1036,12 @@ def open_pinned_dir(path: Path, *, allow_top_level_alias: bool = True,
                     verify_owner_check: bool = False, state_base: bool = False) -> PinnedDir:
     verify_owner_check = verify_owner_check or state_base
     if not IS_WINDOWS:
-        fd = _walk_posix(_posix_path(path, allow_top_level_alias))
+        fd, _ = _walk_posix(_posix_path(path, allow_top_level_alias))
         try:
             if verify_owner_check:
                 verify_owner(fd, is_dir=True, allow_group_read=True)
+            if state_base and os.fstat(fd).st_mode & 0o700 != 0o700:
+                raise PermissionError('unsafe owner or permissions')
             return PinnedDir(fd=fd)
         except BaseException:
             os.close(fd)
@@ -1097,7 +1207,7 @@ def acquire_landing_lock(main_root, lock_name, owner_bytes, temp_name, *, hold=N
         raise
 
 
-def _landing_file(pin, name, token, links):
+def _landing_file(pin, name, token, links, expected_managed_job_id: str | None = None):
     if IS_WINDOWS:
         h, info, _ = pin._open_child(name, _READ | _READ_CONTROL, False)
         with _owned(h):
@@ -1122,10 +1232,14 @@ def _landing_file(pin, name, token, links):
     if (len(raw) > 4096 or not isinstance(token, str) or not token or any('\r' in line for line in lines)
             or [line for line in lines if line.startswith('owner_token=')] != ['owner_token=' + token]):
         raise PermissionError('landing lock owner mismatch')
+    if expected_managed_job_id is not None and (
+            [line for line in lines if line.startswith('managed_by=')] != ['managed_by=ai-bridge-mcp'] or
+            [line for line in lines if line.startswith('job_id=')] != ['job_id=' + expected_managed_job_id]):
+        raise PermissionError('landing lock managed claim mismatch')
     return identity
 
 
-def _landing_entries(pin, expected_identity, token, temp=None):
+def _landing_entries(pin, expected_identity, token, temp=None, expected_managed_job_id: str | None = None):
     if expected_identity is not None:
         if not isinstance(expected_identity, (list, tuple)) or len(expected_identity) != 2:
             raise ValueError('invalid landing lock identity')
@@ -1140,18 +1254,21 @@ def _landing_entries(pin, expected_identity, token, temp=None):
         return {}
     if not names <= ({'owner', temp} if temp else {'owner'}):
         raise PermissionError('unexpected landing lock contents')
-    entries = {name: _landing_file(pin, name, token, len(names)) for name in sorted(names)}
+    entries = {name: _landing_file(pin, name, token, len(names), expected_managed_job_id)
+               for name in sorted(names)}
     if len(set(entries.values())) != 1:
         raise PermissionError('landing owner files differ')
     return entries
 
 
-def verify_landing_lock(main_root, lock_name, expected_identity, expected_token):
+def verify_landing_lock(main_root, lock_name, expected_identity, expected_token,
+                        expected_managed_job_id: str | None = None):
     with landing_lock_parent(main_root) as locks:
         if locks is None or expected_identity is None:
             raise PermissionError('missing landing lock or identity')
         with _landing_dir(locks, _component(lock_name), private=True) as pin:
-            if not _landing_entries(pin, expected_identity, expected_token):
+            if not _landing_entries(pin, expected_identity, expected_token,
+                                    expected_managed_job_id=expected_managed_job_id):
                 raise PermissionError('missing landing lock owner')
 
 
@@ -1181,7 +1298,8 @@ def _remove_landing_entry(parent, name, identity, directory):
 
 
 def release_landing_lock(main_root, lock_name, expected_identity, expected_token, *, origin='held',
-                         temp_name=None, owner_unlinked=False, on_before_unlink=None):
+                         temp_name=None, owner_unlinked=False, on_before_unlink=None,
+                         expected_managed_job_id: str | None = None):
     name = _component(lock_name)
     if origin not in ('held', 'acquiring'):
         raise ValueError('invalid landing lock provenance')
@@ -1197,14 +1315,14 @@ def release_landing_lock(main_root, lock_name, expected_identity, expected_token
             raise
         if origin == 'held' and expected_identity is None:
             raise ValueError('missing held landing lock identity')
-        entries = _landing_entries(pin, expected_identity, expected_token, temp)
+        entries = _landing_entries(pin, expected_identity, expected_token, temp, expected_managed_job_id)
         if entries:
             if on_before_unlink:
                 on_before_unlink(list(pin.identity))
             # The durable marker write may have taken time. Recheck the name as
             # well as the pinned contents before removing either publication link.
             with _landing_dir(locks, name, private=True) as current:
-                if _landing_entries(current, pin.identity, expected_token, temp) != entries:
+                if _landing_entries(current, pin.identity, expected_token, temp, expected_managed_job_id) != entries:
                     raise PermissionError('landing owner changed')
             for leaf, identity in entries.items():
                 _remove_landing_entry(pin, leaf, identity, False)

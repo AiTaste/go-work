@@ -4,6 +4,17 @@ All notable changes to `go-work` (`skills/go-work/` and `mcp/ai-bridge-mcp/`) ar
 
 ---
 
+## v1.17.2 — 2026-12-24
+
+- **A — Launch safety.** A read-only state-tree preflight reports all invalid directories with `state_preflight_failed` and `job_started=false`. Pre-spawn failure rolls back unused fresh allocations or defers cleanup during active Host backfill. Receipts distinguish failures before engine launch.
+- **B.1 — Managed locks.** Authorized Host dispatch automatically reaps verified dead locks in the same `execution_scope` and drains pending approval recovery independently. `landing_lock_tampered` vetoes every release path. Read-only workspace status reports lock liveness.
+- **B.2 — Native Git locks.** Mode B's `native.py` uses a Windows Named Job Object and an exec gate for `native-v2`. Verified dead locks can be reclaimed automatically on clean checkouts. Dirty checkouts require explicitly authorized `unlock-stale`.
+- **C — Diagnostics and Skill size.** `doctor.py --check-env` checks Windows elevation, ownership and ACLs across workspace, scratch and user tool state. The 12-file Skill package shrinks from 157,938 bytes to a ceiling of 156,500 bytes.
+
+`serverInfo.version` is `1.17.2`. The seven standard tool schemas retain the `v1.17.0` compatibility floor and state stays in `v1.11`. Drain jobs and pending releases before upgrading. Pre-tag instructions require a verified `GO_WORK_SHA`.
+
+---
+
 ## v1.17.1 — 2026-12-24
 
 ### Bridge (`ai-bridge-mcp`)

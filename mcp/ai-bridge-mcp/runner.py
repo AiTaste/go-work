@@ -27,6 +27,7 @@ import time
 import uuid
 
 import platform_compat as pc
+import state_inspect
 
 HOME = Path.home()
 
@@ -93,6 +94,49 @@ ENGINE_ENV_ALLOWLIST = {
 
 class BridgeError(ValueError):
     pass
+
+
+class WorktreePlacementError(BridgeError):
+    """A rejected root must not trigger dispatch or server metadata writes."""
+
+
+class StatePreflightError(BridgeError):
+    def __init__(self, *, invalid_dirs, message):
+        super().__init__(message)
+        self.invalid_dirs = invalid_dirs
+
+
+def _inspect_tmp_parent(parent):
+    row = state_inspect.inspect_path(parent, policy='state_base_parent')
+    # Only the final directory may use the POSIX sticky-directory exception.
+    # inspect_path has already walked the ancestors without following links.
+    if row['outcome'] == 'missing':
+        row.update(outcome='access_denied', reason='missing_tmp_parent')
+    elif (row['outcome'] in ('ok', 'owner_mismatch', 'unsafe_permissions')
+          and 'failed_component' not in row):
+        if not os.access(parent, os.W_OK | os.X_OK):
+            row.update(outcome='access_denied', reason='access_denied')
+        elif int(row['mode'], 8) & stat.S_ISVTX:
+            row.update(outcome='ok', reason=None)
+    return row
+
+
+def preflight_state_tree(*, extra_dirs=(), relevant_files=(), include_by_repo=False, tmp_root=None):
+    tmp_parent = None
+    if tmp_root is not None and not pc.IS_WINDOWS and not os.path.lexists(str(tmp_root)):
+        tmp_parent = _inspect_tmp_parent(tmp_root.parent)
+        extra_dirs = [d for d in extra_dirs if not Path(d).is_relative_to(tmp_root)]
+    rows = state_inspect.inspect_state_tree(STATE, extra_dirs=extra_dirs, relevant_files=relevant_files,
+                                            include_by_repo=include_by_repo)
+    if tmp_parent is not None:
+        rows.append(tmp_parent)
+    fields = ('path', 'policy', 'outcome', 'reason', 'actual_owner', 'expected_owner')
+    invalid = [{key: row.get(key) for key in fields} for row in rows if row['outcome'] not in ('ok', 'missing')]
+    if invalid:
+        details = '; '.join(f"{row['path']} ({row['reason']}, owner={row['actual_owner']}, "
+                            f"expected={row['expected_owner']})" for row in invalid)
+        raise StatePreflightError(invalid_dirs=invalid, message='Unsafe bridge state: ' + details
+                                  + '. Run doctor.py --check-env before retrying.')
 
 
 def full_access_enabled():

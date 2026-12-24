@@ -97,6 +97,116 @@ class DoctorTests(unittest.TestCase):
             jobs._workspace_jobs(state, str(self.repo), owned, set(), errors, orphans=orphans)
             return errors
 
+    def environment(self, *args):
+        probe = subprocess.run([sys.executable, '-c',
+                                "import doctor,sys; status=doctor.main(sys.argv[1:]); "
+                                "assert not set(('runner','worktree','jobs')).intersection(sys.modules); "
+                                "sys.exit(status)", '--check-env', *args],
+                               cwd=SCRIPT.parent, env=self.env, capture_output=True, text=True, timeout=10)
+        self.assertEqual(probe.returncode, 0, probe.stderr)
+        self.assertNotIn(PRIVATE, probe.stdout + probe.stderr)
+        return json.loads(probe.stdout)
+
+    @unittest.skipIf(pc.IS_WINDOWS, 'POSIX permissions')
+    def test_unsafe_bootstrap_and_redaction(self):
+        self.state.parent.mkdir()
+        for mode in (0o775, 0o500, 0):
+            self.state.parent.chmod(mode)
+            with self.subTest(mode=mode):
+                report = self.environment()
+                self.assertEqual(report['state_tree'][0]['outcome'], 'unsafe_permissions')
+                self.assertTrue(report['remediation']['targets'])
+                self.assertEqual(self.cli(code=1), dict(ok=False, error='state_directory_unsafe',
+                                                       hint='Run doctor.py --check-env'))
+                self.assertEqual(self.state.parent.stat().st_mode & 0o777, mode)
+        self.state.parent.chmod(0o700)
+        self.assertFalse(self.state.exists())
+
+    def test_check_env_arguments_and_preview_digest(self):
+        for args in (('--check-env', '--user-authorized'), ('--scratch-root', 'x'),
+                     ('--worktree-root', 'x'), ('--check-env', '--recover', 'x'),
+                     ('--check-env', '--apply', 'x')):
+            self.cli(*args, code=2)
+        data = dict(version=1, state='fixture', leases=[], job_ids=[])
+        self.assertEqual(doctor.token(data), '53f78886e12388c2e1f01a371b75d7943688c3e98ce1d4274de4859f8b7e1fe8')
+
+    def test_profile_and_bounded_read_only_scratch(self):
+        local = self.repo / 'local'
+        local.mkdir(mode=0o700)
+        scratch = pc.ensure_private_dir(self.base / 'scratch')
+        work = pc.ensure_private_dir(self.base / 'work')
+        (scratch / 'diag-demo').mkdir()
+        (scratch / 'sample-gocache').mkdir()
+        (scratch / 'runs').mkdir()
+        (scratch / 'runs' / 'data').write_bytes(PRIVATE.encode())
+        profile = local / 'go-work.json'
+        pc.atomic_write_bytes(profile, json.dumps(dict(host_profile=dict(
+            cache_and_temp_root=str(scratch), worktree_root=str(work)))).encode())
+        report = self.environment('--repo', str(self.repo))
+        domain = report['worktree_and_scratch']
+        self.assertEqual(domain['suspected_flat_residue'], ['diag-demo', 'sample-gocache'])
+        self.assertEqual(domain['runs_inventory']['file_count'], 1)
+        self.assertEqual(domain['runs_inventory']['bytes'], len(PRIVATE))
+        self.assertEqual(domain['worktree_root']['path'], str(work))
+        self.assertFalse(self.state.exists())
+        self.assertFalse((local / 'locks').exists())
+        pc.atomic_write_bytes(profile, b'{"host_profile":{}, "host_profile":{}}')
+        report = self.environment('--repo', str(self.repo))
+        self.assertIn('config_error', report['worktree_and_scratch'])
+        self.assertEqual(report['coverage'], 'partial')
+        with mock.patch.object(doctor, 'MAX_PER_DIR', 1), mock.patch.dict(os.environ, self.env):
+            report = doctor.check_env(scratch_root=str(scratch))
+        self.assertTrue(report['truncated'])
+        self.assertEqual(report['coverage'], 'partial')
+
+    def test_windows_profile_and_override_roots_are_local(self):
+        with mock.patch.object(pc, 'IS_WINDOWS', True), mock.patch.object(pc, '_create_file', side_effect=AssertionError):
+            for path in (r'/\server\share', r'\/server/share', r'D:\work/..\scratch'):
+                with self.subTest(path=path):
+                    domain = doctor._roots(None, path, path, doctor._Scan())
+                    for key in ('worktree_root', 'scratch_root'):
+                        self.assertEqual(domain[key]['outcome'], 'unsafe_component')
+                    scan = doctor._Scan()
+                    config = doctor.encode(dict(host_profile=dict(cache_and_temp_root=path)))
+                    with mock.patch.object(scan, 'check', return_value=dict(outcome='ok')), \
+                            mock.patch.object(pc, 'open_pinned_dir'), \
+                            mock.patch.object(doctor.si, 'read_pinned_file', return_value=config):
+                        self.assertEqual(doctor._profile(self.repo, scan, domain), {})
+                        self.assertIn('config_error', domain)
+
+    def test_oversized_siblings_share_inventory_budget(self):
+        scratch = pc.ensure_private_dir(self.base / 'scratch')
+        for name in ('one', 'two', 'three'):
+            folder = scratch / 'runs' / name
+            folder.mkdir(parents=True)
+            for index in range(4):
+                (folder / str(index)).touch()
+        scan = doctor._Scan()
+        with mock.patch.dict(os.environ, self.env, clear=True), \
+                mock.patch.object(doctor.si, 'inspect_state_tree', return_value=[]), \
+                mock.patch.object(doctor, '_Scan', return_value=scan), \
+                mock.patch.object(doctor, 'MAX_ENTRIES', 10), mock.patch.object(doctor, 'MAX_PER_DIR', 3), \
+                mock.patch.object(pc.PinnedDir, 'listdir', autospec=True, side_effect=pc.PinnedDir.listdir) as ls:
+            report = doctor.check_env(scratch_root=str(scratch))
+            self.assertEqual([call.kwargs['max_entries'] for call in ls.call_args_list], [3, 3, 3, 2])
+            self.assertEqual(scan.entries, doctor.MAX_ENTRIES)
+            self.assertFalse(scan.available(reserved=True))
+        self.assertTrue(report['truncated'])
+        self.assertEqual(report['coverage'], 'partial')
+
+    def test_deadline_and_windows_tool_inventory(self):
+        with mock.patch.object(doctor.time, 'monotonic', side_effect=[1] + [4] * 10), \
+                mock.patch.object(pc, 'windows_process_context', side_effect=AssertionError):
+            report = doctor.check_env(repo=str(self.repo))
+            self.assertTrue(report['truncated'])
+            self.assertEqual(report['coverage'], 'partial')
+        env = dict(GOPATH=os.pathsep.join(('first', 'second')), GOMODCACHE='modules')
+        with mock.patch.dict(os.environ, env):
+            paths = {path.name: kind for path, kind in doctor._tool_paths()}
+        self.assertEqual(paths['.gitconfig'], 'file')
+        for name in ('first', 'second', 'modules', 'go-work', 'antigravity-cli', 'mcp', 'media_cas'):
+            self.assertEqual(paths[name], 'dir')
+
     def test_read_only_default_and_authorization(self):
         self.assertIsNone(self.cli()['token'])
         self.assertFalse(self.state.exists())

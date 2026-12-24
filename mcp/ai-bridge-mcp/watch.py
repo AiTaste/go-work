@@ -384,7 +384,9 @@ def render(color=False, limit=DEFAULT_LIMIT, brief=False, once=False,
         elapsed = max(0, row.get('finished_epoch', time.time()) - row['started_epoch'])
         read = row.get('mode') in ('ask', 'review')
         extra = heartbeat(row) if not brief or row['status'] == 'running' else ''
-        if row.get('landing_lock_release_pending'):
+        if row.get('landing_lock_tampered'):
+            extra += '  [landing lock tampered]'
+        elif row.get('landing_lock_release_pending'):
             extra += '  [landing lock recovery pending]'
         if row.get('approval_release_pending'):
             extra += '  [approval recovery pending]'

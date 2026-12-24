@@ -483,6 +483,9 @@ class LiveReconcileTests(unittest.TestCase):
         with mock.patch.object(watch.jobs, '_finish_reconcile_rollback', side_effect=AssertionError), \
                 mock.patch.object(pc, 'release_landing_lock', side_effect=AssertionError):
             self.assertIn('landing lock recovery pending', watch.render(once=True))
+            data.update(landing_lock_tampered=True, landing_lock_state='held', landing_lock_release_pending=False)
+            self.receipt.write_text(json.dumps(data))
+            self.assertIn('landing lock tampered', watch.render(once=True))
 
     def test_busy_lock_keeps_receipt_and_retries(self):
         original = self.receipt.read_bytes()

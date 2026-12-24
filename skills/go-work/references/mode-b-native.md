@@ -25,27 +25,51 @@ Native A-01: prove every in-repo candidate/artifact excluded by ALL Host operati
 or serialize; external copies still isolate caches/resources and lock shared files.
 
 
-- **Path & ownership sidecar**: create worktrees at `local/worktrees.native/<session-id>/<track>` on branch `go-work/<session-id>/<track>` (or `go-work/<topic>/<session-id>/<track>`). Never reuse another session's path or branch. Write a sibling sidecar `local/worktrees.native/<session-id>/<track>.owner.json` outside its source tree before dispatch:
+- **Path & ownership sidecar** — Use `local/worktrees.native/<session-id>/<track>`
+  on `go-work/<session-id>/<track>` or `go-work/<topic>/<session-id>/<track>`.
+  Never reuse another session's path/branch. Before dispatch write sibling
+  `local/worktrees.native/<session-id>/<track>.owner.json` outside source.
   ```json
   { "session_id": "<id>", "track": "<track>", "branch": "go-work/<id>/<track>", "base_sha": "<sha>", "created_at": "<ISO-8601 UTC>" }
   ```
-  Record path, sidecar, branch, and base in the handoff. Cross-check sidecar against `git worktree list --porcelain`, checked-out branch, and base ancestry before mutating; mismatch/missing owner → stop, preserve workspace, ask owner/human.
-- **Separate local state**: except for the repo-wide Regression Matrix, use topic-keyed `local/` files ([handoff-and-tables.md](./handoff-and-tables.md) §1); include `<session-id>` in `<topic>` if concurrent sessions share a topic.
-- **Native discard cleanup** — Require a terminal track, carry over edits/logs/receipts and verify `.owner.json` and worktree identity first. Keep unmerged GO candidates for Host. Never run parallel cleanup during landing.
-  - On Windows, before removing a native worktree, unbind each ignored NTFS junction (such as shared `node_modules`) with `cmd /c rmdir "<junction>"` first (quote paths with spaces). Compare each junction’s path, type and target against the owned inventory BEFORE unlinking; afterward verify the link is gone AND the shared target remains intact. Any uncertainty/failure preserves the candidate and `.owner.json` sidecar; never proceed to recursive cleanup.
-  - Run `git worktree remove <path> && git branch -D <branch>` for discard (no `--force` on dirty work, preserve/resolve first), then remove the matching sidecar. For merged candidates use `git branch -d <branch>` after the same checks.
+  Log path, sidecar, branch and base in handoff. Before mutation verify sidecar
+  against `git worktree list --porcelain`, branch and base ancestry. Missing owner
+  or mismatch → stop, preserve, ask owner/human.
+- **Separate local state** — Except repo Regression Matrix, key `local/` files by
+  topic ([handoff-and-tables.md](./handoff-and-tables.md) §1). Concurrent sessions
+  sharing topics include `<session-id>` in `<topic>`.
+- **Native discard cleanup** — Require terminal track, edits/logs/receipts carried
+  over and verified `.owner.json` and worktree identity. Keep unmerged GO candidates
+  for Host. No parallel cleanup during landing.
+  - Before Windows removal, verify each ignored NTFS junction's path/type/target against
+    owned inventory. Unlink via `cmd /c rmdir "<junction>"` (quote spaces).
+    Prove link gone and shared target intact. On doubt/failure preserve candidate
+    and sidecar, never recurse.
+  - Resolve/preserve dirty work first, no `--force`. Run
+    `git worktree remove <path> && git branch -D <branch>`, then remove matching
+    sidecar. For merged work use `git branch -d <branch>` after identical checks.
 
 ### Mode B Native Auto-Gear (native_idle)
 
 Apply kernel Auto-Gear risk/coverage; ALL guards including N2, counts only impact hints.
 
-Public Git cannot detect zero-footprint synchronous reviews. native_idle=idle needs positive exclusive-use premise AND N1–N8 passing; known activity/residue=busy, missing/conflicting/incomplete evidence or unsupported command=unknown. Both fail closed to pipeline.
+Public Git misses zero-footprint synchronous reviews. `native_idle=idle` requires
+positive proof of exclusive use AND N1–N8 passing. Activity/residue means busy, missing/conflicting/incomplete
+evidence or unsupported commands mean unknown. Both require pipeline.
 
-Never read bridge-private state directories or manifests. Never scan OS processes, never infer liveness from file `mtime` and never automatically remove stale sidecars or locks.
+Never read bridge-private state or manifests, scan OS processes or infer liveness
+from `mtime`. Never auto-remove sidecars or manual locks. Sole stale-lock exception:
+the optional `native.py` helper (`go-work-native`) may recover only its own
+`native-v2` lock after verifying the process tree is dead. A clean checkout allows
+auto-reap via persistent `recover-<hash>.lock`. A dirty checkout after a crash
+requires explicit user approval and `unlock-stale --token <hex64> --user-authorized`.
 
-Optional external go-work-native doctor/preflight/with-lock handles mechanics only. Retain manual N1–N8, trust/exclusivity/handoff/both passes/post-verification. No helper grants authority/idleness. Missing helper uses manual checks; conflicting evidence stops.
+Helper commands `doctor`, `preflight` and `with-lock` grant no authority or idleness. Keep
+manual N1–N8, trust/exclusivity, handoff and post-verification even with helper.
+If absent proceed manually. Conflicts stop.
 
-Run N1–N7 pre-lock and under lock. N8 governs both passes and the entire edit. Pre-lock `idle` permits only the lock attempt. Only under-lock `idle` permits editing.
+Run N1–N7 before and under lock. N8 spans both passes and edit. Pre-lock `idle`
+permits only locking, under-lock `idle` permits editing.
 
 #### N1–N2 · Confirm trust and exclusive use
 
@@ -77,12 +101,20 @@ Run N1–N7 pre-lock and under lock. N8 governs both passes and the entire edit.
 
 #### N8 · Lock, repeat the checks and verify the edit
 
-- **N8 Landing lock and recheck** — Require no Host mutex pre-lock. After passing N1–N7, atomically acquire `<main-repo-root>/local/locks/landing-<target-branch-slug>.lock` with unique `owner_token=<token>` per the shared lock protocol and the shared Host lock protocol. Confirm own token matches `owner` and re-run N1–N7 under lock excluding only this lock. Recheck all Auto-Gear guards against the same baseline before editing.
+- **N8 Landing lock and recheck** — Require no Host mutex pre-lock. After N1–N7
+  pass, atomically acquire `<main-repo-root>/local/locks/landing-<target-branch-slug>.lock`
+  with unique `owner_token=<token>` per shared Host protocol. Match token to
+  `owner`, repeat N1–N7 excluding only this lock. Recheck ALL Auto-Gear guards
+  against same baseline before edits.
 
-  Hold through edit, full-surface diff, targeted checks and any user-authorized local commit. Verify the same HEAD, branch, index and initial untracked baseline. Review the entire diff including new files for scope, behavior, reversibility, contract and security impact and adequate test coverage and recheck after tests before staging.
+  Hold through edit, full diff, targeted checks and any user-authorized local commit.
+  Verify HEAD/branch/index and initial untracked baseline. Review full diff including
+  new files for scope, behavior, reversibility, contract/security impact and test
+  coverage. Recheck after tests before staging.
 
-  Stage only reviewed paths, never `git add -A`. Verify owner token before releasing. On any unexpected post-edit drift or write, stop, preserve state and report. Never silently retry in another worktree.
-
+  Stage only reviewed paths, never `git add -A`. Verify token before release.
+  Unexpected post-edit drift/write → stop, preserve and report. Never silently
+  retry elsewhere.
 
 ### Rolling landing and Windows cleanup
 

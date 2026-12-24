@@ -27,6 +27,7 @@ import uuid
 
 import platform_compat as pc
 import runner
+import state_inspect
 import worktree
 
 TERMINAL = {'done', 'failed', 'timed_out', 'cancelled'}
@@ -609,6 +610,18 @@ def worker_group_state(data):
     return 'unknown'
 
 
+def _execution_scope(data):
+    if data.get('mode') not in ('land', 'verify') and 'execution_scope' not in data:
+        return 'legacy'
+    return state_inspect.execution_scope_matches(data.get('execution_scope'), state_inspect.local_execution_scope())
+
+
+def _scope_blocked(data, scope):
+    if data.get('mode') in ('land', 'verify'):
+        return scope not in ('match', 'rebooted')
+    return scope == 'mismatch'
+
+
 def _launcher_handoff(data):
     return (data.get('mode') in ('land', 'verify') and not data.get('worker_pid')
             and data.get('launch_stage') in ('reserving', 'spawning'))
@@ -1010,7 +1023,7 @@ def _settle_launch_failure(job_id, proc, worker_ident=''):
         except subprocess.TimeoutExpired:
             pass
     if not job_path(job_id).exists():
-        return
+        return False
     with locked(job_id):
         current = load(job_id)
         if proc is not None:
@@ -1047,6 +1060,7 @@ def _settle_launch_failure(job_id, proc, worker_ident=''):
         atomic(job_path(job_id), current)
     if current.get('resumed') and current['status'] == 'failed' and not current.get('cli_pid') and not current.get('launch_pending'):
         _rollback_unused_resume(current)
+    return current['status'] == 'failed'
 
 
 def _snapshot_review_candidate(cwd, ref, exclude_job_id=None):
@@ -1310,6 +1324,21 @@ def _read_leases(leases, cwd, mode, job_id=None, expected=None):
     return owned
 
 
+def _preflight_paths(paths=(), *, extra_dirs=(), launching=True, tmp_root=None):
+    # Hash paths directly. The normal manifest/approval helpers create private directories.
+    files = {}
+    for raw in paths:
+        if not isinstance(raw, str) or not pc.is_local_absolute_path(raw) or '\x00' in raw:
+            raise runner.BridgeError('worktree_path must be absolute without parent traversal')
+        worktree._reject_symlink_components(raw)
+        target = Path(raw).resolve()
+        for ancestor in (target, *target.parents):
+            files[Path('worktrees') / worktree.state_filename(ancestor)] = None
+        files[Path('approvals-v1.11') / worktree.state_filename(target)] = None
+    runner.preflight_state_tree(extra_dirs=extra_dirs, relevant_files=list(files), include_by_repo=launching,
+                                tmp_root=tmp_root)
+
+
 def _start_read(mode, engine, args, contract):
     runner.depth()
     runner.validate_limits()
@@ -1326,6 +1355,7 @@ def _start_read(mode, engine, args, contract):
         context = dict(engine=engine, cwd=cwd, prompt=args['prompt'], model=model, effort=effort,
                        timeout_sec=timeout_for(args, 300, max_ask_timeout()))
         runner.preflight_engine(engine, _read_prompt(context, contract))
+    _preflight_paths([cwd] if mode == 'review' else ())
     job_id = uuid.uuid4().hex
     now = time.time()
     with dispatch_locked(), contextlib.ExitStack() as leases:
@@ -1345,6 +1375,7 @@ def _start_read(mode, engine, args, contract):
         data['owned_worktrees'] = [str(w) for w in owned]
         if owned:
             data['owned_worktree'] = str(owned[-1])
+        data['execution_scope'] = state_inspect.local_execution_scope()
         data['repo_hash'] = _repo_hash(cwd)
         _launch_worker(job_id, data, dict(mode=mode, context=context, contract=contract), engine)
     return _started(data, 'cwd', 'worktree_path', 'branch_name', 'changed_files_count')
@@ -1514,6 +1545,18 @@ def start(engine, arguments, contract):
     # Enforce opt-in / profile guards BEFORE creating worktrees or spawning background workers.
     runner.preflight_engine(engine, contract + '\n' + arguments['prompt'], write=True)
     worktree.validate_resume_args(arguments)
+    repo = worktree.repository(arguments['repo_path'])
+    if 'resume_worktree' in arguments:
+        _preflight_paths([arguments['resume_worktree']])
+    else:
+        try:
+            plan = worktree.plan_worktree_roots(repo, arguments.get('worktree_root'))
+        except runner.BridgeError as exc:
+            if isinstance(exc, worktree.UnsafeRootComponent):
+                _preflight_paths(extra_dirs=[exc.path])
+            raise runner.WorktreePlacementError(str(exc)) from exc
+        root = plan.root
+        _preflight_paths([str(root)], extra_dirs=plan.private_dirs, tmp_root=plan.tmp_root)
     preview = engine == 'deepseek' and pc.IS_WINDOWS
     if preview:
         allowed = worktree.normalize_allowed_paths(arguments.get('allowed_paths'))
@@ -1521,9 +1564,6 @@ def start(engine, arguments, contract):
             path = arguments['resume_worktree']
         else:
             # create() appends a 16-hex run ID. Recheck the actual payload below.
-            root = arguments.get('worktree_root')
-            if root is None:
-                root = worktree.default_worktree_root(worktree.repository(arguments['repo_path']))
             path = str(Path(root).resolve() / ('ai-bridge-' + '0' * 16))
         runner.preflight_engine(engine, _write_prompt(contract, arguments['prompt'], path, allowed), write=True)
     job_id = uuid.uuid4().hex
@@ -1531,7 +1571,6 @@ def start(engine, arguments, contract):
         active_now = running_count()
         if active_now >= max_concurrent_jobs():
             raise runner.BridgeError('max concurrent jobs reached; wait or cancel active jobs first')
-        repo = worktree.repository(arguments['repo_path'])
         host_id, host_data = active_host_job_for_repo(repo, modes=('land', 'verify'))
         if host_id is not None and host_data['status'] in TERMINAL:
             raise runner.BridgeError('pending host recovery for job ' + host_id + ' blocks writes')
@@ -1567,9 +1606,10 @@ def start(engine, arguments, contract):
                 if (not isinstance(base, str) or not re.fullmatch('[0-9a-fA-F]{40}', base)
                         or base.lower() != str(host_data.get('base_sha', '')).lower()):
                     raise runner.BridgeError('active landing requires explicit 40-char base_ref matching pre-landing base_sha')
-            record = worktree.create(repo, arguments.get('base_ref', 'HEAD'),
-                                     arguments.get('branch_name'), arguments.get('worktree_root'),
-                                     checkout=False, allowed_paths=arguments.get('allowed_paths'))
+            record = worktree.create(repo, arguments.get('base_ref', 'HEAD'), arguments.get('branch_name'),
+                                     str(root), checkout=False, allowed_paths=arguments.get('allowed_paths'),
+                                     active_host_present=host_id is not None)
+        launching = False
         try:
             now = time.time()
             data = dict(job_id=job_id, active_jobs=active_now + 1, engine=engine, mode='task', status='running', phase='preparing',
@@ -1578,6 +1618,7 @@ def start(engine, arguments, contract):
                         recent_events=[], changed_files_count=0, timeout_sec=timeout,
                         title=task_title(arguments.get('title'), engine=engine, job_id=job_id),
                         **{key: record[key] for key in ('repo_path', 'worktree_path', 'branch_name', 'base_sha')})
+            data.update(model_launch_entered=False, execution_scope=state_inspect.local_execution_scope())
             owned = worktree.owned_worktree_paths(record['worktree_path'])
             if owned:
                 data['owned_worktrees'] = [str(w) for w in owned]
@@ -1590,14 +1631,29 @@ def start(engine, arguments, contract):
             runner.preflight_engine(engine, payload['prompt'], write=True)
             data.update({key: record[key] for key in RESUME_FIELDS + RESUME_OPTIONAL_FIELDS if key in record})
             data['repo_hash'] = _repo_hash(repo)
+            launching = True
             _launch_worker(job_id, data, payload, engine)
-        except Exception:
+        except Exception as exc:
+            if not launching:
+                message = str(exc) if isinstance(exc, runner.BridgeError) else 'task preparation failed before publication'
+                failure = _launch_error(message, 'pre_publish', exc)
+            else:
+                failure = exc
             if record.get('resumed'):
                 current = load(job_id) if job_path(job_id).exists() else {}
                 if not current or (current.get('status') in TERMINAL and not current.get('cli_pid')):
                     mp = worktree.manifest_path(record['worktree_path'])
                     if mp.exists() and record['snapshot_ref'] in json.loads(mp.read_text(encoding='utf-8')).get('snapshot_refs', []):
                         _rollback_unused_resume(record)
+            elif getattr(failure, 'launch_stage', None) in ('pre_publish', 'spawn_failed_settled'):
+                try:
+                    worktree._rollback_unused_allocation_locked(repo, record, active_host_present=host_id is not None)
+                except Exception as rollback:
+                    raise _launch_error('launch failed and unused allocation rollback incomplete; '
+                                        'check ownership before cleanup', failure.launch_stage,
+                                        failure.origin_error) from rollback
+            if failure is not exc:
+                raise failure from exc
             raise
     ret = _started(data, 'worktree_path', 'branch_name', 'base_sha')
     if data.get('allowed_paths'):
@@ -1616,10 +1672,18 @@ def _reserve_host(data, snapshots):
         _transition_approvals(data['repo_path'], snapshots, jid, consume=False)
 
 
+def _launch_error(message, stage, origin):
+    error = runner.BridgeError(message)
+    error.launch_stage = stage
+    error.origin_error = origin
+    return error
+
+
 def _launch_worker(job_id, data, payload, engine, *, snapshots=None):
     """Persist job receipt and spawn the detached supervisor (caller holds dispatch lock)."""
     host = data.get('mode') in ('land', 'verify')
     published = False
+    receipt_written = spawn_attempted = False
     proc = None
     try:
         with contextlib.ExitStack() as handoff, locked(job_id):
@@ -1630,6 +1694,7 @@ def _launch_worker(job_id, data, payload, engine, *, snapshots=None):
                 handoff.callback(os.close, stdin)
             if not host:
                 atomic(job_path(job_id), data)
+                receipt_written = True
             options = (dict(creationflags=subprocess.CREATE_NEW_PROCESS_GROUP | subprocess.CREATE_NO_WINDOW)
                        if pc.IS_WINDOWS else dict(start_new_session=True))
             env = worker_env(engine, job_id=job_id, active_jobs=data.get('active_jobs'))
@@ -1641,6 +1706,7 @@ def _launch_worker(job_id, data, payload, engine, *, snapshots=None):
                 atomic(job_path(job_id), data)
             try:
                 # Only the CLI tree belongs to a Job Object. The supervisor survives server EOF.
+                spawn_attempted = True
                 proc = subprocess.Popen([sys.executable, str(Path(__file__).resolve()),
                     '--review-worker' if data.get('mode') in READ_MODES else '--worker', job_id, str(runner.STATE)],
                     stdin=stdin, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL,
@@ -1667,17 +1733,31 @@ def _launch_worker(job_id, data, payload, engine, *, snapshots=None):
         record_recent(job_id)
         if data.get('repo_hash'):
             _record_repo_job(job_id, data['repo_hash'])
-    except Exception:
-        if host and published:
-            raise runner.BridgeError('Host job published; check status before retrying: ' + job_id) from None
-        _settle_launch_failure(job_id, proc, worker_ident=data.get('worker_identity', ''))
+    except Exception as exc:
         if host:
+            if published:
+                raise runner.BridgeError('Host job published; check status before retrying: ' + job_id) from None
+            _settle_launch_failure(job_id, proc, worker_ident=data.get('worker_identity', ''))
             if job_path(job_id).exists():
                 _finish_reconcile_rollback(job_id, load(job_id), leased=True)
             raise runner.BridgeError('Host launch failed; check job ' + job_id) from None
-        if data.get('mode') in READ_MODES:
-            raise runner.BridgeError('background read launch failed; check job ' + job_id + ' before retrying') from None
-        raise runner.BridgeError('background launch failed; owned worktree retained for recovery') from None
+        stage = 'ambiguous_or_published'
+        if not receipt_written:
+            stage = 'pre_publish'
+        elif not published:
+            # A successful Popen can already have handed the checkout to a worker.
+            # Settlement is still necessary but never authorizes rollback in that case.
+            try:
+                dead = _settle_launch_failure(job_id, proc, worker_ident=data.get('worker_identity', ''))
+            except Exception:
+                dead = False
+            if proc is None and (not spawn_attempted or isinstance(exc, OSError)) and dead is True:
+                stage = 'spawn_failed_settled'
+        kind = 'background read' if data.get('mode') in READ_MODES else 'background'
+        message = kind + ' launch failed'
+        if receipt_written:
+            message += '; check job ' + job_id + ' before retrying'
+        raise _launch_error(message, stage, exc) from exc
 
 
 _STATE_ERRORS = (OSError, ValueError, TypeError, RecursionError, OverflowError, runner.BridgeError,
@@ -2035,7 +2115,7 @@ _BOOL_RECEIPT_MARKERS = ('launch_pending', 'settled_from_unsettled', 'reconciled
                          'timed_out', 'unsettled', 'ok', 'extra_rework_override',
                          'resume_rollback_pending', 'manifest_release_pending', 'approval_release_pending',
                          'landing_lock_managed', 'landing_lock_release_pending', 'landing_lock_owner_unlinked',
-                         'landing_lock_tampered')
+                         'landing_lock_tampered', 'model_launch_entered')
 
 
 def _rework_fields_valid(obj):
@@ -2128,7 +2208,8 @@ def _result_self_consistent(result_data):
     rok = result_data.get('ok')
     if type(rok) is not bool:
         return False
-    for key in ('launch_pending', 'settled_from_unsettled', 'reconciled_crash', 'extra_rework_override'):
+    for key in ('launch_pending', 'settled_from_unsettled', 'reconciled_crash', 'extra_rework_override',
+                'model_launch_entered', 'landing_lock_tampered'):
         if key in result_data and type(result_data[key]) is not bool:
             return False
     if not _rework_fields_valid(result_data) or not _convergence_fields_valid(result_data):
@@ -2180,7 +2261,7 @@ def _receipt_pair_valid(job_data, result_data):
                 or job_data.get('timed_out') or job_data.get('unsettled')):
             return False
     if any(key in result_data and result_data[key] != job_data.get(key)
-           for key in ('job_id', 'engine', 'mode', 'timeout_sec')):
+           for key in ('job_id', 'engine', 'mode', 'timeout_sec', 'model_launch_entered')):
         return False
     if st == 'done' and job_data.get('mode') in READ_MODES:
         text = result_data.get('answer' if job_data['mode'] == 'ask' else 'review')
@@ -2542,7 +2623,8 @@ def _workspace_jobs(state_fd, repo, owned, reasons, errors, *, candidate_only=Fa
                 active.append(jid)
                 if orphans:
                     active_paths.update(_orphan_job_targets(data))
-                if status == 'running' and not pid_alive(data.get('worker_pid') or data.get('launcher_pid')):
+                if (status == 'running' and not _scope_blocked(data, _execution_scope(data))
+                        and not pid_alive(data.get('worker_pid') or data.get('launcher_pid'))):
                     reasons.add('needs_reconcile')
         except _STATE_ERRORS:
             if inspect_causes is not None:
@@ -2644,6 +2726,24 @@ def _lock_observation(lock):
     return kind, token, details
 
 
+def _lock_liveness(data):
+    if (_execution_scope(data) not in ('match', 'rebooted') or data.get('launch_pending')
+            or data.get('unsettled_reason') == 'spawning_handoff_interrupted'):
+        return 'unknown'
+    if _launcher_handoff(data):
+        launcher = dict(worker_pid=data['launcher_pid'], worker_identity=data['launcher_identity'])
+        leader = worker_state(launcher)
+        if leader == 'dead' and data['launch_stage'] == 'reserving':
+            return 'dead_reapable'
+        return 'alive' if leader == 'alive' else 'unknown'
+    leader = worker_state(data)
+    if leader == 'alive':
+        return 'alive'
+    if leader == 'dead' and worker_group_state(data) == 'dead' and cli_group_state(data) == 'dead':
+        return 'dead_reapable'
+    return 'unknown'
+
+
 def _claim_state(repo, branch, token, details):
     if token is None:
         return 'invalid_owner'
@@ -2672,9 +2772,20 @@ def _claim_state(repo, branch, token, details):
                 or not pc.paths_equal(row['git_common_dir'], _git_common_dir(repo))):
             return unknown
         state = row.get('landing_lock_state')
-        if state in ('held', 'release_pending') and row.get('landing_lock_identity') != details['identity']:
+        tampered = _is_landing_lock_tampered(jid, row)
+        if (not tampered and state in ('held', 'release_pending')
+                and row.get('landing_lock_identity') != details['identity']):
             return unknown
+        details['landing_lock_job_id'] = jid
+        if row.get('engine') in runner.FULL_ACCESS_ENGINES:
+            details['landing_lock_engine'] = row['engine']
+        if tampered:
+            details['landing_lock_liveness'] = 'tampered'
+            return 'tampered'
+        details['landing_lock_liveness'] = _lock_liveness(row)
         if state == 'release_pending' and row['status'] in TERMINAL and row.get('landing_lock_release_pending') is True:
+            return 'pending_release'
+        if state in ('acquiring', 'held') and row['status'] in TERMINAL:
             return 'pending_release'
         if state in ('acquiring', 'held') and row['status'] in ACTIVE_OR_UNSETTLED:
             return 'active_bridge_job'
@@ -2693,7 +2804,9 @@ def _landing_lock_status(repo, branch, owner_token=None, *, diagnostics=None):
     if diagnostics is not None:
         state = _claim_state(repo, branch, token, details) if kind == 'dir' else 'malformed'
         diagnostics.update(landing_lock_kind=kind, landing_lock_owner_valid=token is not None,
-                           landing_lock_owner_state=state)
+                           landing_lock_owner_state=state, landing_lock_job_id=details.get('landing_lock_job_id'),
+                           landing_lock_engine=details.get('landing_lock_engine'),
+                           landing_lock_liveness=details.get('landing_lock_liveness', 'unknown'))
     return True, token is not None and token == owner_token
 
 
@@ -2819,6 +2932,8 @@ def workspace_status(arguments):
         result['recovery_hint'] = 'Call the owning engine status tool for active_jobs and retry workspace_status.'
     if 'pending_host_recovery' in reasons and not errors:
         result['recovery_hint'] = 'Call the owning engine cancel tool for the pending Host job to complete recovery.'
+    if lock_info.get('landing_lock_liveness') == 'tampered':
+        result['recovery_hint'] = 'Landing lock tampered. Inspect ownership manually before recovery.'
     if owner_token is not None:
         result['landing_lock_owned'] = lock_owned
     return result
@@ -2826,7 +2941,7 @@ def workspace_status(arguments):
 
 def _approval_path(worktree_path):
     root = runner.private_dir(runner.STATE / 'approvals-v1.11')
-    return root / (hashlib.sha256(pc.normalize_path_key(worktree_path).encode()).hexdigest() + '.json')
+    return root / worktree.state_filename(worktree_path)
 
 
 def _readonly_active_job_for_worktree(worktree_path, *, candidate_only=True, repo_path=None, inspect_repo=None):
@@ -3074,6 +3189,7 @@ def approve_candidate(arguments):
     repo = worktree.repository(arguments['repo_path'])
     worktree._reject_symlink_components(arguments['worktree_path'])
     path = runner.cwd_path(arguments['worktree_path'])
+    _preflight_paths([path], launching=False)
     with dispatch_locked(), worktree.hold_ancestor_leases(path):
         path, record = _load_owned_candidate(repo, path)
         digest = _candidate_snapshot(path, record)
@@ -3516,6 +3632,71 @@ def _preflight_landing(data, prompt):
         raise runner.BridgeError('target repository HEAD changed before landing execution')
 
 
+def _reap_dead_managed_host_jobs(repo):
+    """Dispatch is locked. Never acquire a worktree lease or re-enter a job lock while holding it."""
+    common = _git_common_dir(repo)
+    approvals = []
+    for path in sorted((runner.STATE / 'jobs').glob('*.json')):
+        jid = path.stem
+        if not JOB_ID.fullmatch(jid):
+            continue
+        drain = False
+        with locked(jid):
+            data = load(jid)
+            if (data.get('mode') not in ('land', 'verify') or not _job_meta_valid(data)
+                    or not isinstance(data.get('git_common_dir'), str)
+                    or not pc.paths_equal(common, data['git_common_dir'])):
+                continue
+            if (data.get('landing_lock_managed') is True and _host_exclusion_active(data)
+                    and not data.get('launch_pending')
+                    and data.get('unsettled_reason') != 'spawning_handoff_interrupted'
+                    and not _is_landing_lock_tampered(jid, data)
+                    and _execution_scope(data) in ('match', 'rebooted')):
+                data = _reconcile_locked(jid)
+                if (data['status'] in TERMINAL and not _is_landing_lock_tampered(jid, data)
+                        and worker_state(data) == 'dead' and worker_group_state(data) == 'dead'
+                        and cli_group_state(data) == 'dead'):
+                    if data.get('landing_lock_state') in ('acquiring', 'held'):
+                        _queue_landing_release(data)
+                        atomic(job_path(jid), data)
+                    drain = data.get('landing_lock_release_pending') is True
+        if drain:
+            data = _drain_landing_lock_release(jid, from_supervisor=False)
+        if (data['status'] in TERMINAL and data.get('approval_release_pending') is True
+                and _execution_scope(data) == 'match'):
+            approvals.append((jid, data))
+
+    # A failed launcher can leave just a reservation, without a managed lock.
+    for jid, data in approvals:
+        _finish_reconcile_rollback(jid, data, leased=False)
+
+
+def _drain_unused_allocations(repo, requested):
+    checked_host = refused = False
+    for mp in sorted((runner.STATE / 'worktrees').glob('*.json')):
+        try:
+            record = worktree._read_manifest_file(mp)
+        except runner.BridgeError:
+            # A failed inventory read is never authority to remove a checkout.
+            # Targeted ownership checks below still fail closed for requested candidates.
+            continue
+        if (not record or record.get('allocation_unused_rollback_pending') is not True
+                or record.get('repo_path') != repo):
+            continue
+        if not checked_host:
+            if active_host_job_for_repo(repo)[0] is not None:
+                return
+            checked_host = True
+        path = record['worktree_path']
+        if mp.name != worktree.state_filename(path):
+            raise runner.BridgeError('failed allocation manifest path mismatch')
+        worktree._rollback_unused_allocation_locked(repo, record, expected_state=record['state'],
+                                                   active_host_present=False)
+        refused |= any(pc.paths_equal(path, Path(raw).resolve()) for raw in requested)
+    if refused:
+        raise runner.BridgeError('failed worktree allocation required cleanup; cannot land it')
+
+
 def start_land(engine, arguments, contract):
     """Start a detached NO-SANDBOX host landing job (operator opt-in only)."""
     runner.depth()
@@ -3543,8 +3724,16 @@ def start_land(engine, arguments, contract):
     timeout = timeout_for(arguments, 3600, max_task_timeout())
     worktree._reject_symlink_components(arguments['repo_path'])
     repo = worktree.repository(arguments['repo_path'])
+    if (worktrees or digests) and not isinstance(worktrees, list):
+        raise runner.BridgeError('candidate_worktrees must be a list')
+    _preflight_paths([repo, *(worktrees or [])])
+    scope = state_inspect.local_execution_scope()
+    if scope is None:
+        raise runner.BridgeError('cannot launch full-access Host job without verifiable local execution scope')
     job_id = uuid.uuid4().hex
     with dispatch_locked():
+        _reap_dead_managed_host_jobs(repo)
+        _drain_unused_allocations(repo, worktrees or [])
         active_now = running_count()
         if active_now >= max_concurrent_jobs():
             raise runner.BridgeError('max concurrent jobs reached; wait or cancel active jobs first')
@@ -3579,6 +3768,7 @@ def start_land(engine, arguments, contract):
                 data['owned_worktrees'] = [str(w) for w in sorted(owned)]
             if verify:
                 data.update(pre_verify_snapshot=before, expected_branch=expected_branch)
+            data['execution_scope'] = scope
             data['landing_lock_managed'] = reason is None
             if reason is None:
                 token = secrets.token_hex(32)
@@ -4199,7 +4389,8 @@ def compact_result(result):
     limits = {'diff_stat': 4000, 'status_short': 4000}
     str_caps = {'error': 1000, 'cleanup_error': 1000, 'log_path': 1024, 'rework_cap_warning': 500,
                 'rework_pingpong_warning': 500}
-    output = {key: result[key] for key in ('head_sha', 'log_path', 'log_warning', 'stats_warning', 'cleaned', 'cleanup_error',
+    output = {key: result[key] for key in ('model_launch_entered', 'head_sha', 'log_path', 'log_warning',
+              'stats_warning', 'cleaned', 'cleanup_error',
               'error', 'error_kind', 'exit_code', 'timed_out', 'unsettled', 'unsettled_pgid', 'landing_lock_tampered',
               'candidate_digest', 'content_digest', 'changed_files_count', 'ignored_new_count',
               'out_of_scope_count', 'delta_out_of_scope_count', 'scope_ok', 'resume_scope_ok', 'ok', 'terminal_status',
@@ -4414,12 +4605,14 @@ def worker(job_id, payload, stop):
                         update(job_id, launch_pending=False)
                         result.update(ok=False, error='task cancelled before execution')
                     else:
+                        update(job_id, model_launch_entered=True)
                         result = runner.run_engine(
                             data['engine'], payload['prompt'], record['worktree_path'], remaining,
                             model=data.get('model'), effort=data['reasoning_effort'], write=True,
                             cancel=stop, progress=Progress(emit, lambda **fields: update(job_id, **fields))
                             if data['engine'] == 'codex' else None,
                             on_spawn=record_cli_pid, **_job_options(job_id))
+                        result['model_launch_entered'] = True
                         result['summary'] = result.pop('answer', '')
             if result.get('unsettled'):
                 terminal = 'unsettled'
@@ -4498,17 +4691,57 @@ def worker(job_id, payload, stop):
         _finish(job_id, result, terminal, stop)
 
 
+def _is_landing_lock_tampered(job_id, data):
+    """The result is published first. Its evidence survives a lost terminal metadata write."""
+    if data.get('landing_lock_tampered') is True:
+        return True
+    try:
+        with _workspace_state() as state:
+            if state is None:
+                return True
+            with state.open_subdir('jobs') as folder:
+                _check_state_dir(folder)
+                name = job_id + '.result.json'
+                try:
+                    folder.lstat(name)
+                except FileNotFoundError:
+                    return False
+                # Reuse the pinned, private, duplicate-key-rejecting diagnostic reader.
+                receipt = state_inspect._receipt(folder, name, deadline=None)
+        return (not _result_self_consistent(receipt) or receipt.get('job_id', job_id) != job_id
+                or (data.get('status') in TERMINAL and not _receipt_pair_valid(data, receipt))
+                or receipt.get('landing_lock_tampered') is True)
+    except _STATE_ERRORS:
+        return True
+
+
+def _retain_tampered_lock(data):
+    data.update(landing_lock_tampered=True, landing_lock_release_pending=False)
+    if data.get('landing_lock_state') == 'release_pending':
+        data['landing_lock_state'] = 'held'
+
+
 def _queue_landing_release(data):
     """Called in the terminal write after the CLI group has settled."""
     if (data.get('mode') in ('land', 'verify') and data['status'] in TERMINAL
             and not data.get('launch_pending') and data.get('landing_lock_state') in ('acquiring', 'held')):
-        data.update(landing_lock_release_pending=True, landing_lock_state='release_pending')
+        if _is_landing_lock_tampered(data['job_id'], data):
+            _retain_tampered_lock(data)
+        else:
+            data.update(landing_lock_release_pending=True, landing_lock_state='release_pending')
 
 
 def _drain_landing_lock_release(job_id, *, from_supervisor=False):
     with locked(job_id):
         data = load(job_id)
+        if data.get('landing_lock_managed') and _is_landing_lock_tampered(job_id, data):
+            _retain_tampered_lock(data)
+            atomic(job_path(job_id), data)
+            return data
+        if not from_supervisor and _execution_scope(data) not in ('match', 'rebooted'):
+            return data
         if (data['status'] not in TERMINAL or data.get('launch_pending')
+                or data.get('unsettled_reason') == 'spawning_handoff_interrupted'
                 or data.get('landing_lock_release_pending') is not True
                 or data.get('landing_lock_state') != 'release_pending'
                 or data.get('landing_lock_managed') is not True or not _job_meta_valid(data)
@@ -4530,7 +4763,8 @@ def _drain_landing_lock_release(job_id, *, from_supervisor=False):
             pc.release_landing_lock(data['landing_lock_main_root'], data['landing_lock_name'],
                                     data['landing_lock_identity'], token, origin=data['landing_lock_origin'],
                                     temp_name=data['landing_lock_temp'], on_before_unlink=before_unlink,
-                                    owner_unlinked=data.get('landing_lock_owner_unlinked', False))
+                                    owner_unlinked=data.get('landing_lock_owner_unlinked', False),
+                                    expected_managed_job_id=job_id if data['landing_lock_origin'] == 'held' else None)
         except (KeyError, *_STATE_ERRORS):
             return load(job_id)  # Keep the durable recovery marker on every ambiguous outcome.
         data.update(landing_lock_release_pending=False, landing_lock_state='released')
@@ -4562,7 +4796,8 @@ def _reap_host(proc, job_id):
 
 def _verify_host_lock(data):
     pc.verify_landing_lock(data['landing_lock_main_root'], data['landing_lock_name'],
-                           data['landing_lock_identity'], data['landing_lock_token'])
+                           data['landing_lock_identity'], data['landing_lock_token'],
+                           expected_managed_job_id=data['job_id'] if data['landing_lock_origin'] == 'held' else None)
 
 
 def _finish(job_id, result, terminal, stop):
@@ -4605,6 +4840,8 @@ def _finish(job_id, result, terminal, stop):
             current['graceful_drained'] = (terminal in ('done', 'failed') and
                                            not current.get('cancel_requested') and not stop.is_set())
             result.update({key: current[key] for key in GRACEFUL_FIELDS})
+        if mode == 'task':
+            result['model_launch_entered'] = current.setdefault('model_launch_entered', False)
         result['terminal_status'] = terminal
         atomic(job_path(job_id).with_suffix('.result.json'), compact_result(result))
         patch = dict(status=terminal, phase=terminal, updated_at=time.time(),
@@ -4986,7 +5223,7 @@ def _finish_reconcile_rollback(job_id, data, *, leased=False):
         return data
     if data.get('mode') == 'land':
         if (data['status'] in ('failed', 'cancelled', 'timed_out') and data.get('approval_release_pending')
-                and _release_reservations(data, leased=leased)):
+                and _execution_scope(data) == 'match' and _release_reservations(data, leased=leased)):
             with locked(job_id):
                 current = load(job_id)
                 if current.get('approval_release_pending') and current['status'] in TERMINAL:
@@ -5079,6 +5316,20 @@ def reconcile(job_id, engine=None, _locked=False, _rollback=True):
 
 def _reconcile_locked(job_id, engine=None):
     data = load(job_id, engine)
+    active = data['status'] in ACTIVE_OR_UNSETTLED
+    host = data.get('mode') in ('land', 'verify')
+    scope = _execution_scope(data) if active else None
+    if active and _scope_blocked(data, scope):
+        return data
+    managed = host and data.get('landing_lock_managed') is True
+    tampered = (managed or (host and scope == 'rebooted')) and _is_landing_lock_tampered(job_id, data)
+    if host and scope == 'rebooted' and (data.get('launch_pending') or tampered
+                                         or data.get('unsettled_reason') == 'spawning_handoff_interrupted'):
+        return data
+    if tampered and (not data.get('landing_lock_tampered') or data.get('landing_lock_release_pending')
+                     or data.get('landing_lock_state') == 'release_pending'):
+        _retain_tampered_lock(data)
+        atomic(job_path(job_id), data)
     if data['status'] in ACTIVE_OR_UNSETTLED and not _has_active_ownership(data):
         raise runner.BridgeError('incomplete or corrupt active job receipt (' + job_id +
                                  '); manual reconciliation required')
@@ -5239,12 +5490,15 @@ def view(data):
         if data.get('landing_lock_state') in ('pending', 'acquiring', 'not_acquired', 'held', 'release_pending', 'released'):
             result['landing_lock_state'] = data['landing_lock_state']
         if data.get('landing_lock_tampered') is True or receipt.get('landing_lock_tampered') is True:
-            result.update(landing_lock_tampered=True, ok=False)
-        if data.get('landing_lock_release_pending') is True:
+            result.update(landing_lock_tampered=True, landing_lock_release_pending=False, ok=False,
+                          recovery_hint='Landing lock tampered. Inspect ownership manually before recovery.')
+        elif data.get('landing_lock_release_pending') is True:
             result['landing_lock_release_pending'] = True
-            if worker_state(data) == 'dead':
+            if not _scope_blocked(data, _execution_scope(data)) and worker_state(data) == 'dead':
                 result['recovery_hint'] = ('Call ' + data['engine'] + '_cancel(job_id) to complete pending '
                                            'landing-lock recovery.')
+    if mode == 'task' and 'model_launch_entered' in data:
+        result['model_launch_entered'] = data['model_launch_entered']
     result.update({key: data[key] for key in JOB_FIELDS if key in data}, mode=mode)
     return result
 
@@ -5257,7 +5511,7 @@ def status(job_id, wait_sec=0, engine=None, request_cancel=None):
         with locked(job_id):
             data = reconcile(job_id, engine, _locked=True)
             releasing = (data['status'] in TERMINAL and data.get('landing_lock_release_pending') is True
-                         and worker_state(data) != 'dead')
+                         and not _scope_blocked(data, _execution_scope(data)) and worker_state(data) != 'dead')
             if ((data['status'] != 'running' and not releasing) or time.monotonic() >= deadline
                     or (request_cancel and request_cancel.is_set())):
                 res = view(data)
@@ -5438,12 +5692,24 @@ def cancel(job_id, engine=None, graceful=False, drain_sec=30):
         raise runner.BridgeError('drain_sec outside allowed range')
     with locked(job_id):
         current = load(job_id, engine)
+        terminal_host_recovery = (current['status'] in TERMINAL and current.get('mode') in ('land', 'verify')
+                                  and _pending_recovery(current))
+        if current['status'] in ACTIVE_OR_UNSETTLED or terminal_host_recovery:
+            scope = _execution_scope(current)
+            if _scope_blocked(current, scope) or (terminal_host_recovery and scope != 'match'):
+                raise runner.BridgeError('cannot cancel Host job from a different or unverifiable execution scope')
+            if scope == 'rebooted' and current.get('mode') in ('land', 'verify'):
+                # A previous boot cannot own a live PID here. Only reconcile, never signal it.
+                current = _reconcile_locked(job_id, engine)
+                if current['status'] not in TERMINAL:
+                    return view(current)
         if current['status'] in ACTIVE_OR_UNSETTLED and _launcher_handoff(current):
             current = _reconcile_locked(job_id, engine)
             if current['status'] not in TERMINAL:
                 return view(current)
     result = _graceful_cancel(job_id, engine, drain_sec) if graceful else _hard_cancel(job_id, engine)
-    if result.get('landing_lock_release_pending') or result.get('approval_release_pending'):
+    if (current.get('landing_lock_release_pending') or result.get('landing_lock_release_pending')
+            or result.get('approval_release_pending')):
         return view(_finish_reconcile_rollback(job_id, _drain_landing_lock_release(job_id)))
     return result
 

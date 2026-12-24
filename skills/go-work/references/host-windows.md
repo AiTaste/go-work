@@ -4,9 +4,15 @@ Load only on Windows hosts. Keep machine paths in ignored `local/go-work.json`.
 
 ## 1. PowerShell 5.1 & UTF-8 Presets
 
-Windows PowerShell 5.1 forbids `&&` and `||`. PowerShell 7 supports them, but use separate commands for portability. Check `$LASTEXITCODE` immediately after every native command. Use terminating errors for cmdlets. On 5.1, `-Encoding UTF8` adds a BOM. For BOM-free UTF-8 use `[IO.File]::WriteAllText($absolutePath, $text, [Text.UTF8Encoding]::new($false))` or PowerShell 7 `-Encoding utf8NoBOM`. Keep encoding process-local. Never edit user or machine profiles.
+Use separate commands (no `&&`/`||` in 5.1, supported in 7). Check `$LASTEXITCODE`
+immediately per native command. Make cmdlet errors terminating. 5.1 `-Encoding UTF8`
+adds BOM. For BOM-free UTF-8 use PowerShell 7 `-Encoding utf8NoBOM` or
+`[IO.File]::WriteAllText($absolutePath, $text, [Text.UTF8Encoding]::new($false))`.
+Keep encoding process-local. Never edit user/machine profiles.
 
-Apply the kernel shared-main-root anti-leak check too on linked checkouts. Run the Git Pre-Flight baseline and `local/` anti-leak check from the repo root in a dedicated process. For other repositories use the active VCS protocol with the same exit checks.
+Run Git Pre-Flight and `local/` anti-leak checks at repo root in a dedicated process.
+Linked checkouts also check shared main root per kernel. Other VCS protocols
+require the same exit checks.
 
 ```powershell
 $ErrorActionPreference = 'Stop'
@@ -25,14 +31,13 @@ $tracked = @(git ls-files local/)
 if ($LASTEXITCODE -ne 0 -or $tracked.Count -ne 0) { throw 'local/ unsafe' }
 ```
 
-Release the lock in `finally` only after verifying the exact owner token for this acquisition. Remove only the verified owner file with `Remove-Item -LiteralPath $ownerFile -ErrorAction Stop`, then the empty lock directory with `[IO.Directory]::Delete($lockDir, $false)`. Stop on uncertainty. Never recurse.
+In `finally` verify exact acquisition token. Remove only verified owner via
+`Remove-Item -LiteralPath $ownerFile -ErrorAction Stop`, then empty lock via
+`[IO.Directory]::Delete($lockDir, $false)`. Never recurse. Stop if unsure.
 
-At Windows Pre-Flight check process integrity/elevation: `High Mandatory Level`
-or `TokenOwner == BUILTIN\Administrators` indicates elevated ownership risk versus
-`Medium Mandatory Level`. Routine development started elevated MUST emit a cold-start
-warning: new files/dirs can be owned by `BUILTIN\Administrators`, causing owner-SID
-and Go `privatefile` failures after returning to a normal terminal. Advise against
-mixing elevated/non-elevated sessions; record facts in `host_profile` and handoff.
+Pre-Flight checks integrity/elevation against `Medium Mandatory Level`. Record facts in `host_profile` and handoff.
+- Cold start at `High Mandatory Level` or `TokenOwner == BUILTIN\Administrators` MUST warn to switch immediately to a normal non-elevated terminal before work. Do not mix sessions. Admin-owned files can break owner-SID checks and Go `privatefile`.
+- On return from an elevated terminal or any owner/ACL refusal, check ownership and ACLs once across the repo, worktree root, scratch root, user tool state/cache trees and config files. Repair all affected paths together, never piecemeal.
 
 ## 2. Subprocess Pipe-Hang Prevention & Host Fixture Cleanup
 
@@ -46,11 +51,14 @@ stderr logs. Drain/stop gracefully; verify exit via recorded handles, no unrelat
 
 ## 3. Worktrees, NTFS Junctions, Long Paths & Line Endings
 
-At Pre-Flight check effective `core.longpaths` and prefer a short external workspace root on a local drive. Other tools can have shorter limits than Git. At cold start define line endings in `.gitattributes` and use repo-local `core.autocrlf=false` where authorized and consistent with repo policy. Avoid incidental renormalization.
+Pre-Flight checks effective `core.longpaths`. Prefer short external local-drive roots
+as tools may limit paths more than Git. At cold start define endings in
+`.gitattributes` and set repo-local `core.autocrlf=false` where authorized by user
+and repo policy. Avoid incidental renormalization.
 
-Use the active mode protocol for junction eligibility and owned cleanup. Never recurse into a junction target.
-
-Reject path traversal via `..`, symlinks, unexpected reparse points or unverified junctions. Preserve private state ownership checks and Windows DACL restrictions including `OWNER RIGHTS`. Never relax permissions to work around a failed check.
+Follow active junction eligibility/owned cleanup rules. Never recurse into targets.
+Reject traversal via `..`, symlinks, unexpected reparse points or unverified junctions.
+Preserve private ownership checks and DACLs including `OWNER RIGHTS`. Never loosen permissions.
 
 ## 4. Dual-Drive Caches & Consumer-Appropriate Path Passing
 
@@ -73,22 +81,25 @@ settlement/confirmed lock release/recorded receipts and criteria remove job dirs
 including `retired/`; at human sign-off execute Milestone Scratch GC with file/MB
 metrics per Handoff. Apply HL ownership checks and artifact baseline.
 
-Never trust `icacls ... /C` `$LASTEXITCODE == 0` alone: files may still report
-`Access is denied`. Parse output for `Failed processing 0 files` as well. On
-non-elevated cleanup of un-reownable junk, first delete deletable owned contents,
-then recreate/rotate via parent permissions; track any retained old dir for GC.
-If permissions still block GC, record blocker; do not claim clean closeout or
-immediately burden the user with manual admin commands.
+With `icacls ... /C` require BOTH `$LASTEXITCODE == 0` and `Failed processing 0 files`.
+Parse output even on success (`Access is denied` may persist). If non-elevated
+cleanup cannot reclaim ownership, delete deletable owned contents first, recreate/rotate
+via parent permissions and track retained dirs for GC. Record remaining blockers.
+No clean closeout or immediate user admin requests.
 
 Set process-local `TEMP`/`TMP` to short owned run paths; Step 0 checks expanded DB/PG
 paths only for active gates. Keep `readonly_dep_dirs`/`python_envs` read-only across
 drives: never rebuild, install into or clean them.
 
-Give each Stage 2 shard distinct short `TEMP`/`TMP` and PG17 data and socket directories. Validate expanded path and socket lengths before launch, including generated file names.
+Each Stage 2 shard needs distinct short `TEMP`/`TMP` and PG17 data/socket dirs.
+Check expanded path/socket lengths including generated names before launch.
 
 ## 5. Windows Native Diagnostics
 
-Treat both signatures as diagnostic evidence only. Never skip tests, suppress failures or weaken assertions.
+Evidence only. Never skip tests, suppress failures or weaken assertions.
 
-- For `WinError 10054` on loopback, capture TCP reset (RST) evidence with timestamps, endpoint pair, peer logs and shutdown order. Reproduce with one owned client and server.
-- For `0xC0000005` (`-1073741819` / `3221225477`), preserve the native crash log, runtime and extension versions, and exit code. Rerun the smallest failing case in isolation with Python `-X faulthandler` and retain the original failure.
+- Loopback `WinError 10054` — capture TCP RST, timestamps, endpoints, peer logs
+  and shutdown order. Reproduce with one owned client/server pair.
+- `0xC0000005` (`-1073741819` / `3221225477`) — save native crash log, runtime/
+  extension versions and exit code. Isolate minimal repro with Python
+  `-X faulthandler` and retain the original failure.

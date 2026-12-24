@@ -139,6 +139,8 @@ def classify(row, job_id):
             or not isinstance(row.get('status'), str)):
         return 'corrupt'
     status = row['status']
+    if status in jobs.TERMINAL and row.get('landing_lock_tampered') is True:
+        return status
     if status in jobs.TERMINAL and row.get('landing_lock_release_pending') is True:
         try:
             return 'needs_reconcile' if jobs.worker_state(row) == 'dead' else 'running'

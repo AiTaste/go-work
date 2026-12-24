@@ -13,7 +13,7 @@ Load on triggers; Pre-Flight resolves protocols.
 
 | Condition | Load |
 |---|---|
-| Git + Mode A | [mode-a-bridge.md](./references/mode-a-bridge.md): active mode v1.17.1 |
+| Git + Mode A | [mode-a-bridge.md](./references/mode-a-bridge.md): active mode v1.17.2 |
 | Mode B | [mode-b-native.md](./references/mode-b-native.md#1-generic-native-execution-and-cli-capability-matrix): §1 generic; Git only: §2 |
 | SVN only | [vcs-svn.md](./references/vcs-svn.md): active VCS, native §1 only; never §2 |
 

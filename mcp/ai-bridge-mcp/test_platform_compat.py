@@ -96,6 +96,82 @@ class NativeFiles(unittest.TestCase):
         self.root = Path(tmp.name).resolve()
 
 
+    @unittest.skipIf(pc.IS_WINDOWS, 'POSIX mode bits')
+    def test_private_leaf_creation_and_state_base(self):
+        self.root.chmod(0o2755)
+        leaf = self.root / 'leaf'
+        with mock.patch.object(os, 'fchmod', wraps=os.fchmod) as change:
+            pc.ensure_private_dir(leaf)
+            change.assert_called_once_with(mock.ANY, 0o700)
+            self.assertEqual(stat.S_IMODE(leaf.stat().st_mode), 0o700)
+            pc.ensure_private_dir(leaf)
+            for mode in (0o500, 0o755):
+                leaf.chmod(mode)
+                with self.assertRaisesRegex(PermissionError, 'unsafe owner or permissions'):
+                    pc.ensure_private_dir(leaf)
+                self.assertEqual(stat.S_IMODE(leaf.stat().st_mode), mode)
+            # Some macOS volumes clear setgid even on an explicit chmod.
+            inherited = mock.Mock(st_mode=stat.S_IFDIR | 0o2700, st_uid=os.getuid())
+            with mock.patch.object(os, 'fstat', return_value=inherited), self.assertRaises(PermissionError):
+                pc.ensure_private_dir(leaf)
+            self.assertEqual(change.call_count, 1)
+        leaf.chmod(0o500)
+        with self.assertRaises(PermissionError):
+            pc.open_pinned_dir(leaf, state_base=True)
+        leaf.chmod(0o755)
+        with pc.open_pinned_dir(leaf, state_base=True):
+            pass
+
+    def test_bounded_listdir_keeps_pin_open(self):
+        for name in ('one', 'two'):
+            (self.root / name).touch()
+        with pc.open_pinned_dir(self.root) as pin:
+            with self.assertRaisesRegex(OSError, 'cleanup entry limit exceeded'):
+                pin.listdir(max_entries=1)
+            self.assertEqual(sorted(pin.listdir(max_entries=2)), ['one', 'two'])
+
+    def test_persistent_lock_checked_without_repair(self):
+        path = self.root / 'recovery'
+        os.close(pc.open_persistent_lock_file(path))
+        os.close(pc.open_persistent_lock_file(path))
+        if not pc.IS_WINDOWS:
+            self.assertEqual(stat.S_IMODE(path.stat().st_mode), 0o600)
+            path.chmod(0o640)
+            with self.assertRaises(PermissionError):
+                pc.open_persistent_lock_file(path)
+            self.assertEqual(stat.S_IMODE(path.stat().st_mode), 0o640)
+            path.chmod(0o600)
+        path.write_bytes(b'occupied')
+        with self.assertRaises(PermissionError):
+            pc.open_persistent_lock_file(path)
+        self.assertEqual(path.read_bytes(), b'occupied')
+        path.write_bytes(b'')
+        os.link(path, self.root / 'alias')
+        with self.assertRaises(PermissionError):
+            pc.open_persistent_lock_file(path)
+
+    def test_managed_claim_checked_again_after_release_marker(self):
+        jid = 'a' * 32
+        raw = f'owner_token=abc\nmanaged_by=ai-bridge-mcp\njob_id={jid}\n'.encode()
+        identity = pc.acquire_landing_lock(self.root, 'lock', raw, '.tmp')
+        args = self.root, 'lock', identity, 'abc'
+        owner = self.root / 'local/locks/lock/owner'
+        pc.verify_landing_lock(*args, expected_managed_job_id=jid)
+        for changed in (raw.replace(b'managed_by=', b'other='), raw + b'job_id=extra\n',
+                        raw + b'managed_by=ai-bridge-mcp\n', raw + b'managed_by=other\n',
+                        raw.replace(jid.encode(), b'other')):
+            owner.write_bytes(changed)
+            pc.verify_landing_lock(*args)
+            for operation in (pc.verify_landing_lock, pc.release_landing_lock):
+                with self.assertRaises(PermissionError):
+                    operation(*args, expected_managed_job_id=jid)
+        owner.write_bytes(raw)
+        with self.assertRaises(PermissionError):
+            pc.release_landing_lock(*args, expected_managed_job_id=jid,
+                                    on_before_unlink=lambda _: owner.write_bytes(b'owner_token=abc\n'))
+        self.assertTrue(owner.exists())
+        pc.release_landing_lock(*args)
+
     def test_landing_lock_identity_contention_and_nonrecursive_release(self):
         name, temp = 'landing-fixture.lock', '.owner-test'
         raw = b'owner_token=abc\n'
@@ -305,6 +381,45 @@ class WindowsLogic(unittest.TestCase):
             return len(expanded) + 1
         buf.value = expanded
         return len(expanded)
+
+    def test_context_and_offline_sids(self):
+        user, admin = 'S-1-5-21-42', 'S-1-5-32-544'
+        self.assertEqual(pc.format_owner_sid(admin), r'BUILTIN\Administrators')
+        self.assertEqual(pc.format_owner_sid('S-1-5-18'), r'NT AUTHORITY\SYSTEM')
+        self.assertEqual(pc.format_owner_sid(user, user), f'CURRENT_USER ({user})')
+        self.assertEqual(pc.format_owner_sid(user), user)
+        self.assertEqual(pc.format_owner_sid(None), 'unknown')
+
+        def information(handle, kind, buf, size, returned):
+            returned._obj.value = ct.sizeof(pc._PTR)
+            if buf is None:
+                return 0
+            if kind == 20:
+                buf._obj.value = elevated
+            else:
+                pc._PTR.from_buffer(buf).value = kind
+            return 1
+
+        def session(pid, output):
+            output._obj.value = 7
+            return 1
+
+        self.error.return_value = 122
+        self.kernel.ProcessIdToSessionId.side_effect = session
+        self.security.GetTokenInformation.side_effect = information
+        self.security.GetSidSubAuthorityCount.return_value = ct.pointer(ct.c_ubyte(1))
+        for rid, level, elevated, owner, risk in (
+                (0x2000, 'Medium', 0, user, False), (0x3000, 'High', 0, user, True),
+                (0x1000, 'Low', 1, user, True), (0x4000, 'System', 1, user, True),
+                (0x2100, 'Unknown', 0, admin, True)):
+            self.security.GetSidSubAuthority.return_value = ct.pointer(pc._DWORD(rid))
+            with mock.patch.object(pc, '_token', return_value=nullcontext(8)), \
+                    mock.patch.object(pc, '_sid_text', side_effect={1: user, 4: owner}.__getitem__):
+                result = pc.windows_process_context()
+            self.assertEqual(result, dict(platform='windows', integrity_level=level, integrity_rid=rid,
+                                          token_user_sid=user, token_owner_sid=owner, elevated=bool(elevated),
+                                          admin_owner_risk=risk, win_session_id=7))
+            self.security.GetSidSubAuthority.assert_called_with(25, 0)
 
     def test_environment(self):
         home = Path('profile')

@@ -41,6 +41,19 @@ class Fixture(unittest.TestCase):
 
 
 class ResumeScopeTests(Fixture):
+    def test_resume_preflight_checks_target_ancestors_and_approval(self):
+        repo, _, rec, path = self.candidate()
+        ancestor = worktree.manifest_path(path.parent)
+        approval = jobs._approval_path(path)
+        for unsafe in (ancestor, approval):
+            unsafe.mkdir()
+        args = dict(repo_path=str(repo), resume_worktree=str(path), expected_digest=self.digest(rec), prompt='resume')
+        with mock.patch.object(jobs, 'dispatch_locked', side_effect=AssertionError):
+            with self.assertRaises(runner.StatePreflightError) as error:
+                jobs.start('codex', args, '')
+        self.assertEqual({Path(row['path']).resolve() for row in error.exception.invalid_dirs},
+                         {ancestor.resolve(), approval.resolve()})
+
     def test_convergence_reporting_and_pagination(self):
         repo, _, rec, path = self.candidate()
         args = dict(repo_path=str(repo), worktree_path=str(path))
@@ -463,6 +476,10 @@ class ResumeScopeTests(Fixture):
             row = test_bridge.run_job('codex_write', dict(args, expected_digest=self.digest(rec)))
             count.assert_not_called()
         self.assertEqual(row['status'], 'done')
+        self.assertIs(row['model_launch_entered'], True)
+        self.assertIs(jobs.load(row['job_id'])['model_launch_entered'], True)
+        final = worktree.read_state_json(jobs.job_path(row['job_id']).with_suffix('.result.json'))
+        self.assertIs(final['model_launch_entered'], True)
         self.assertIn('stats_warning', row)
         self.assertEqual(row['changed_files_count'], 1)
         self.assertIn('rework_cap_warning', row)

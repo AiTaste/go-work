@@ -10,9 +10,11 @@ import re
 import shutil
 import stat
 import subprocess
+import sys
 import tempfile
 import threading
 import time
+from typing import NamedTuple, Optional
 import uuid
 
 import platform_compat as pc
@@ -258,6 +260,8 @@ def _existing_worktrees_dir():
                     pass
             else:
                 pc.verify_owner(path, is_dir=True)
+                if stat.S_IMODE(path.lstat().st_mode) != 0o700:
+                    raise PermissionError('expected mode 0700')
         except FileNotFoundError:
             return None
         except (OSError, ValueError) as exc:
@@ -272,7 +276,11 @@ def manifest_path(path, *, create=True):
         root = _existing_worktrees_dir()
         if root is None:
             return None
-    return root / (hashlib.sha256(pc.normalize_path_key(path).encode()).hexdigest() + '.json')
+    return root / state_filename(path)
+
+
+def state_filename(path):
+    return hashlib.sha256(pc.normalize_path_key(path).encode()).hexdigest() + '.json'
 
 
 MAX_STATE_BYTES = 1024 * 1024
@@ -661,12 +669,40 @@ def verify_registered_branch(repo, path, name):
         raise BridgeError('candidate worktree branch changed; re-review required')
 
 
-def uid_tmp_root():
-    """UID-scoped external root verified against symlink redirection and foreign ownership."""
-    base = Path(tempfile.gettempdir())
+def _temp_base():
+    # tempfile.gettempdir() probes by creating a file on the first call.
+    if tempfile.tempdir is not None:
+        return Path(os.fsdecode(tempfile.tempdir))
+    candidates = [os.environ.get(key) for key in ('TMPDIR', 'TEMP', 'TMP')]
     if not pc.IS_WINDOWS:
-        base = base.resolve()
-    return _private_dir(pc.default_worktree_base(base))
+        candidates.extend(('/tmp', '/var/tmp', '/usr/tmp'))
+    for value in candidates:
+        if (value and pc.is_local_absolute_path(value) and os.path.isdir(value)
+                and os.access(value, os.W_OK | os.X_OK)):
+            return Path(value)
+    raise BridgeError('no usable local temporary directory')
+
+
+class UnsafeRootComponent(BridgeError):
+    def __init__(self, path, message):
+        super().__init__(message)
+        self.path = path
+
+
+def _resolve_worktree_root(raw):
+    if not pc.is_local_absolute_path(raw):
+        raise BridgeError('worktree root must be local and absolute without ..')
+    try:
+        _reject_symlink_components(raw, worktree_root=True)
+    except BridgeError as exc:
+        # Keep the original spelling for a no-follow inspection alongside STATE.
+        raise UnsafeRootComponent(raw, str(exc)) from exc
+    return Path(raw).resolve()
+
+
+def uid_tmp_root():
+    """Plan the UID-scoped root. Only create() may materialize it."""
+    return pc.default_worktree_base(_resolve_worktree_root(_temp_base()))
 
 
 def _is_same_or_under(child, parent):
@@ -708,14 +744,13 @@ def _operator_worktree_root():
         return None
     if not pc.is_abs_path(env_root):
         raise BridgeError('AI_BRIDGE_WORKTREE_ROOT must be absolute')
-    _reject_symlink_components(env_root)
-    resolved = Path(env_root).resolve()
+    resolved = _resolve_worktree_root(env_root)
     if resolved == resolved.parent or len(resolved.parts) < 2:
         raise BridgeError('AI_BRIDGE_WORKTREE_ROOT cannot be a filesystem root')
     if any(part.lower() == '.git' for part in resolved.parts):
         raise BridgeError('AI_BRIDGE_WORKTREE_ROOT must not be inside a .git directory')
     exact_forbidden = []
-    temp_candidates = [tempfile.gettempdir()]
+    temp_candidates = [tempfile.tempdir]
     for key in ('TMPDIR', 'TEMP', 'TMP'):
         val = os.environ.get(key, '').strip()
         if val and pc.is_abs_path(val):
@@ -760,16 +795,6 @@ def _operator_worktree_root():
     for forbidden in exact_forbidden:
         if pc.paths_equal(resolved, forbidden):
             raise BridgeError('AI_BRIDGE_WORKTREE_ROOT must be a dedicated subdirectory, not a system/profile/temp root')
-    if not pc.IS_WINDOWS:
-        try:
-            st = os.lstat(str(resolved))
-        except FileNotFoundError:
-            st = None
-        if st is not None:
-            if not stat.S_ISDIR(st.st_mode):
-                raise BridgeError('AI_BRIDGE_WORKTREE_ROOT must be a directory')
-            if st.st_mode & (stat.S_ISVTX | stat.S_IWOTH):
-                raise BridgeError('AI_BRIDGE_WORKTREE_ROOT must not be a shared or world-writable directory')
     return resolved
 
 
@@ -787,7 +812,7 @@ def default_worktree_root(repo):
     return uid_tmp_root()
 
 
-def _reject_symlink_components(raw_path):
+def _reject_symlink_components(raw_path, *, worktree_root=False):
     """Reject '..' and any user-level symlink along raw_path before resolving (allow only top-level OS links like /var, /tmp)."""
     raw_path = Path(raw_path)
     if pc.IS_WINDOWS and not pc.is_abs_path(raw_path):
@@ -800,7 +825,8 @@ def _reject_symlink_components(raw_path):
     for part in raw_path.parts[1:]:
         cur = cur / part
         if _is_link(cur):
-            if pc.IS_WINDOWS or len(cur.parts) > 2:
+            if (pc.IS_WINDOWS or len(cur.parts) > 2
+                    or (worktree_root and (sys.platform != 'darwin' or cur.name not in ('tmp', 'var')))):
                 raise BridgeError('worktree root must not traverse symlinks or junctions')
             cur = Path(os.path.realpath(str(cur)))
     return cur
@@ -2395,6 +2421,8 @@ def owned_manifest(repo, raw_path, *, create=True):
         raise BridgeError('candidate ownership manifest mismatch')
     if not isinstance(record.get('base_sha'), str) or not re.fullmatch('[0-9a-f]{40}', record['base_sha']):
         raise BridgeError('missing or invalid base_sha in ownership manifest')
+    if record.get('allocation_unused_rollback_pending'):
+        raise BridgeError('failed worktree allocation requires cleanup before reuse')
     if record.get('state') != 'active' or record.get('status', 'idle') != 'idle':
         raise BridgeError('candidate worktree is not idle')
     verify_registered_branch(repo, path, branch(record.get('branch_name')))
@@ -2809,7 +2837,63 @@ def _ensure_min_git_version():
         raise BridgeError('git >= 2.20 is required; found ' + (found or 'unknown version') + '; upgrade Git')
 
 
-def create(repo_path, base_ref='HEAD', branch_name=None, worktree_root=None, checkout=True, allowed_paths=None):
+class WorktreePlan(NamedTuple):
+    root: Path
+    private_dirs: list
+    tmp_root: Optional[Path]
+
+
+def plan_worktree_roots(repo_path, worktree_root=None):
+    """Validate placement and enumerate private directories without creating any."""
+    repo = str(Path(repo_path).resolve())
+    if worktree_root is None:
+        raw_root = default_worktree_root(repo)
+    else:
+        if not isinstance(worktree_root, str) or not pc.is_abs_path(worktree_root):
+            raise BridgeError('worktree_root must be absolute')
+        raw_root = Path(worktree_root)
+    root = _resolve_worktree_root(raw_root)
+    path = root / ('ai-bridge-' + '0' * 16)
+    # Roots inside a repository must be ignored and symlink-free.
+    # External roots must stay under the UID-owned tmp root or a validated operator AI_BRIDGE_WORKTREE_ROOT.
+    private_dirs = []
+    tmp_root = None
+    if _is_same_or_under(path, Path(repo)):
+        _reject_symlink_suffix(Path(repo), root)
+        ignored = subprocess.run([_git_binary(), *SAFE_GIT_CONFIG, '-C', repo, 'check-ignore', '-q', '--', str(path)],
+                                 stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL,
+                                 env=safe_git_env(), timeout=10).returncode == 0
+        if not ignored:
+            raise BridgeError('worktree target inside repo must be ignored')
+    else:
+        op_root = _operator_worktree_root()
+        under_op = op_root is not None and _is_same_or_under(root, op_root)
+        if not under_op:
+            tmp_root = _resolve_worktree_root(uid_tmp_root())
+            if not _is_same_or_under(root, tmp_root):
+                suffix = ' or AI_BRIDGE_WORKTREE_ROOT' if op_root is not None else ''
+                raise BridgeError('external worktrees must be under ' + str(tmp_root) + suffix)
+            base = tmp_root
+        else:
+            if _is_same_or_under(Path(repo), op_root):
+                raise BridgeError('AI_BRIDGE_WORKTREE_ROOT must not contain the target repository')
+            if any(part.lower() == '.git' for part in root.parts):
+                raise BridgeError('external worktree root must not be inside a .git directory')
+            for anc in (root, *root.parents):
+                if _has_git_dir_marker(anc):
+                    raise BridgeError('external worktree root must not be inside a git repository')
+            base = op_root
+        _reject_symlink_suffix(base, root)
+        private_dirs.append(base)
+        for part in root.relative_to(base).parts:
+            private_dirs.append(private_dirs[-1] / part)
+    if root not in private_dirs:
+        private_dirs.append(root)
+    return WorktreePlan(root, private_dirs, tmp_root)
+
+
+def create(repo_path, base_ref='HEAD', branch_name=None, worktree_root=None, checkout=True, allowed_paths=None,
+           *, active_host_present=None):
     depth()
     _ensure_min_git_version()
     repo = repository(repo_path)
@@ -2819,64 +2903,12 @@ def create(repo_path, base_ref='HEAD', branch_name=None, worktree_root=None, che
     if not isinstance(base_ref, str) or not base_ref or base_ref.startswith('-') or '\x00' in base_ref:
         raise BridgeError('invalid base_ref')
     base_sha = git(repo, 'rev-parse', '--verify', '--end-of-options', base_ref + '^{commit}')
-    if worktree_root is None:
-        raw_root = default_worktree_root(repo)
-    else:
-        if not isinstance(worktree_root, str) or not pc.is_abs_path(worktree_root):
-            raise BridgeError('worktree_root must be absolute')
-        raw_root = Path(worktree_root)
-    _reject_symlink_components(raw_root)
-    root = raw_root.resolve()
-    tmp_root = uid_tmp_root()
-    if pc.IS_WINDOWS:
-        tmp_root = tmp_root.resolve()
+    plan = plan_worktree_roots(repo, worktree_root)
+    root = plan.root
     path = root / ('ai-bridge-' + run_id)
-    # Roots inside a repository must be ignored and symlink-free.
-    # External roots must stay under the UID-owned tmp root or a validated operator AI_BRIDGE_WORKTREE_ROOT.
-    under_op = False
-    op_root = None
-    op_dirs_to_harden = []
     if _is_same_or_under(path, Path(repo)):
-        _reject_symlink_suffix(Path(repo), root)
-        ignored = subprocess.run([_git_binary(), *SAFE_GIT_CONFIG, '-C', repo, 'check-ignore', '-q', '--', str(path)],
-                                 stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL,
-                                 env=safe_git_env(), timeout=10).returncode == 0
-        if not ignored:
-            raise BridgeError('worktree target inside repo must be ignored')
-    else:
-        under_tmp = _is_same_or_under(root, tmp_root)
-        op_root = _operator_worktree_root()
-        under_op = op_root is not None and _is_same_or_under(root, op_root)
-        if not under_tmp and not under_op:
-            suffix = ' or AI_BRIDGE_WORKTREE_ROOT' if op_root is not None else ''
-            raise BridgeError('external worktrees must be under ' + str(tmp_root) + suffix)
-        if under_tmp:
-            _reject_symlink_suffix(tmp_root, root)
-        if under_op:
-            if _is_same_or_under(Path(repo), op_root):
-                raise BridgeError('AI_BRIDGE_WORKTREE_ROOT must not contain the target repository')
-            if any(part.lower() == '.git' for part in root.parts):
-                raise BridgeError('external worktree root must not be inside a .git directory')
-            for anc in (root, *root.parents):
-                if _has_git_dir_marker(anc):
-                    raise BridgeError('external worktree root must not be inside a git repository')
-            _reject_symlink_suffix(op_root, root)
-            op_dirs_to_harden.append(op_root)
-            if not pc.paths_equal(root, op_root):
-                cur = op_root
-                for part in root.relative_to(op_root).parts:
-                    cur = cur / part
-                    op_dirs_to_harden.append(cur)
-            if not pc.IS_WINDOWS:
-                for candidate_dir in op_dirs_to_harden:
-                    try:
-                        st = os.lstat(str(candidate_dir))
-                    except FileNotFoundError:
-                        continue
-                    if not stat.S_ISDIR(st.st_mode):
-                        raise BridgeError('external worktree root path must be a directory')
-                    if st.st_mode & (stat.S_ISVTX | stat.S_IWOTH):
-                        raise BridgeError('external worktree root must not be a shared or world-writable directory')
+        # A negated ignore rule can apply only to the actual generated name.
+        git(repo, 'check-ignore', '-q', '--', str(path))
     if os.path.lexists(str(path)):
         raise BridgeError('worktree already exists')
     for anc in (path, root, *root.parents):
@@ -2892,11 +2924,10 @@ def create(repo_path, base_ref='HEAD', branch_name=None, worktree_root=None, che
                 raise BridgeError('nested owned worktree layout is forbidden')
     if _nested_owned_worktree(path):
         raise BridgeError('nested owned worktree layout is forbidden')
-    for d in op_dirs_to_harden:
+    for d in plan.private_dirs:
         _private_dir(d)
-    _private_dir(root)
     record = {'repo_path': repo, 'worktree_path': str(path), 'branch_name': name,
-              'base_sha': base_sha, 'run_id': run_id, 'state': 'creating', 'status': 'idle'}
+              'base_sha': base_sha, 'run_id': run_id, 'checkout': checkout, 'state': 'creating', 'status': 'idle'}
     if allowed is not None:
         record['allowed_paths'] = allowed
     mp = manifest_path(path)
@@ -2919,6 +2950,10 @@ def create(repo_path, base_ref='HEAD', branch_name=None, worktree_root=None, che
             captured = _base_tree_raw_drifts(path, base_sha, capture_digests=True)
             if captured:
                 _write_checkout_sidecar(mp, base_sha, captured)
+        else:
+            # --no-checkout leaves the index absent, which Git interprets as staged
+            # deletions. Seed just the index so rollback can prove it still matches HEAD.
+            git(path, 'read-tree', base_sha)
         record['state'] = 'active'
         _atomic_replace_manifest(mp, record)
     except Exception:
@@ -2928,11 +2963,17 @@ def create(repo_path, base_ref='HEAD', branch_name=None, worktree_root=None, che
                 # we cannot claim it or its branch for destructive rollback.
                 if not _worktree_missing(path) or pc.normalize_path_key(path) in registered_worktrees(repo):
                     raise BridgeError('incomplete worktree add')
-            with hold_lease(path, exclusive=True) if worktree_added else contextlib.nullcontext():
-                if worktree_added:
-                    _rollback_checkout(repo, path, name, mp, record)
+            if worktree_added:
+                import jobs
+                # Dispatch callers already hold the lock and supply their Host observation.
+                with jobs.dispatch_locked() if active_host_present is None else contextlib.nullcontext():
+                    if active_host_present is None:
+                        active_host_present = jobs.active_host_job_for_repo(repo)[0] is not None
+                    _rollback_unused_allocation_locked(repo, dict(record, state='creating'),
+                                                       expected_state='creating',
+                                                       active_host_present=active_host_present)
+            else:
                 _atomic_replace_manifest(mp, dict(record, state='create_failed', status='idle'))
-                _unlink_checkout_sidecar(mp)
         except Exception as rollback:
             raise BridgeError('worktree creation failed and rollback incomplete; '
                               'reconcile ownership manifest before reuse') from rollback
@@ -2940,20 +2981,91 @@ def create(repo_path, base_ref='HEAD', branch_name=None, worktree_root=None, che
     return record
 
 
-def _rollback_checkout(repo, path, name, mp, record):
-    # Leave the last durable state and sidecar intact if rollback cannot finish.
-    if _read_manifest_file(mp) != dict(record, state='creating'):
-        raise BridgeError('ownership manifest changed during creation')
-    verify_registered_branch(repo, path, name)
-    base_sha = record['base_sha']
-    if git(path, 'rev-parse', '--verify', 'HEAD') != base_sha or _nested_owned_worktree(path):
-        raise BridgeError('checkout changed during creation')
-    identity, junctions = _cleanup_inventory(path, record, False)
-    _atomic_replace_manifest(mp, dict(record, state='removing', status='removing',
-                                      cleanup_merged_only=False, cleanup_head=base_sha))
-    _unbind_junctions(path, identity, junctions)
-    _remove_worktree(repo, path, name, False, identity)
-    _delete_cleanup_branch(repo, name, False, base_sha)
+def _verify_unused_checkout(repo, path, record):
+    verify_registered_branch(repo, path, record['branch_name'])
+    base = record['base_sha']
+    if git(path, 'rev-parse', '--verify', 'HEAD') != base:
+        raise BridgeError('allocation HEAD changed; rollback refused')
+    git(path, 'diff', '--no-ext-diff', '--cached', '--quiet')
+    with pc.open_pinned_dir(path) as pin:
+        marker = pin.lstat('.git')
+        if not stat.S_ISREG(marker.st_mode) or getattr(marker, 'st_file_attributes', 0) & pc._REPARSE:
+            raise BridgeError('invalid allocation Git marker')
+        if not record['checkout']:
+            if pin.listdir(max_entries=2) != ['.git']:
+                raise BridgeError('unused allocation contains unexpected files')
+            return
+    _assert_clean_index_flags(path)
+    if (git(path, 'status', '--porcelain', '--untracked-files=all', '--ignored', '--ignore-submodules=none')
+            or _base_tree_raw_drifts(path, base, baseline_digests={})):
+        raise BridgeError('checkout changed; rollback refused')
+
+
+def _rollback_unused_allocation_locked(repo, record, *, expected_state='active',
+                                       active_host_present=False, already_leased=False):
+    """Caller holds dispatch. Take leases before inspecting job receipts or removing anything."""
+    import jobs
+    path = Path(record['worktree_path'])
+    name = branch(record['branch_name'])
+    base = record['base_sha']
+    _reject_symlink_components(path)
+    if (expected_state not in ('creating', 'active', 'removing') or record.get('state') != expected_state
+            or not pc.is_abs_path(path) or str(path.resolve()) != record['worktree_path']
+            or record['repo_path'] != str(repo) or pc.paths_equal(path, repo)
+            or not re.fullmatch('[a-f0-9]{16}', record.get('run_id', ''))
+            or path.name != 'ai-bridge-' + record['run_id'] or not re.fullmatch('[a-f0-9]{40}', base)
+            or record.get('status') != 'idle' or type(record.get('checkout')) is not bool
+            or type(record.get('resume_count', 0)) is not int or record.get('resume_count', 0) != 0
+            or record.get('snapshot_refs', []) != [] or record.get('snapshot_oids')
+            or (expected_state == 'removing' and record.get('allocation_unused_rollback_pending') is not True)):
+        raise BridgeError('not an unused worktree allocation')
+    mp = manifest_path(path, create=False)
+
+    def validate():
+        if mp is None or _read_manifest_file(mp) != record:
+            raise BridgeError('allocation ownership changed')
+        try:
+            _checkout_sidecar_path(mp).lstat()
+        except FileNotFoundError:
+            return
+        else:
+            raise BridgeError('allocation has a checkout baseline')
+
+    with contextlib.ExitStack() as leases:
+        if not already_leased:
+            if expected_state == 'creating':
+                validate()
+                leases.enter_context(hold_ancestor_leases(path.parent))
+                leases.enter_context(hold_lease(path, exclusive=True, nonblocking=True))
+            else:
+                leases.enter_context(hold_ancestor_leases(path))
+        validate()
+        if _nested_owned_worktree(path) or jobs._readonly_active_job_for_worktree(str(path)):
+            raise BridgeError('allocation contains nested worktrees or has active jobs')
+        if _owned_snapshot_refs_in_git(repo, _snapshot_key(record)):
+            raise BridgeError('allocation has snapshot refs; rollback refused')
+        present = not _worktree_missing(path)
+        if present:
+            identity = path.lstat()
+            _verify_unused_checkout(repo, path, record)
+            if pc.IS_WINDOWS and _cleanup_inventory(path, record, False)[1]:
+                raise BridgeError('unused allocation contains junctions')
+            _verify_cleanup_root(path, identity)
+        elif expected_state != 'removing' or pc.normalize_path_key(path) in registered_worktrees(repo):
+            raise BridgeError('unexpected missing or still registered worktree')
+        validate()
+        if active_host_present:
+            if expected_state != 'removing':
+                _write_manifest(mp, dict(record, state='active', allocation_unused_rollback_pending=True))
+            return
+        if present:
+            _write_manifest(mp, dict(record, state='removing', allocation_unused_rollback_pending=True))
+            _verify_cleanup_root(path, identity)
+            _remove_worktree(repo, path, name, False, identity)
+        _delete_cleanup_branch(repo, name, False, base)
+        removed = dict(record, state='removed', status='removed')
+        removed.pop('allocation_unused_rollback_pending', None)
+        _write_manifest(mp, removed)
 
 
 def stats(record, list_offset=None, list_limit=None):
@@ -3289,6 +3401,11 @@ def cleanup(repo_path, worktree_path, branch_name, allow_active_job=False, exclu
                               '; wait for landing/verify to settle before cleanup')
         _reject_symlink_components(raw)
         record = read_owned()
+        if record.get('allocation_unused_rollback_pending'):
+            if merged_only:
+                raise BridgeError('failed allocation requires cleanup with merged_only=false')
+            _rollback_unused_allocation_locked(repo, record, expected_state=record['state'], already_leased=True)
+            return dict(ok=True, cleaned=True, worktree_path=str(path), branch_name=name)
         recovering = record.get('state') in ('unsettled', 'in_use')
         if recovering:
             _assert_run_exited(record)

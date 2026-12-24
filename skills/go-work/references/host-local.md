@@ -27,20 +27,21 @@ drift via `git -C <repo_root> log --oneline <base_sha>..<target_ref>`. Other VCS
 
 | Operation (choose exactly one row) | Owner and duties |
 |---|---|
-| 1. Confirmed managed named-branch Landing/Verify | Managed executor owns acquisition through release. Never manual lock/unlock or manual stale-lock release |
-| 2. Detached Verify or run explicitly holding no active target lock, including Native/Human Detached Verify | No active target lock. Never perform merged cleanup; repository exclusion alone is insufficient |
-| 3. Named-branch/target Landing and non-detached Verify requiring manual lock: Native Host, Block 2 human, confirmed legacy manual-lock Host; excludes rows 2, 4, 5 | Executing Host holds manual lock |
-| 4. ALL eligible Direct Edits, regardless of execution mode | Leader holds manual lock, rechecks every precondition under lock, holds through verification |
-| 5. Merged candidate cleanup | Already-lock-holding owner with cleanup privileges (e.g. Depth-0 Native/Human Host), OR Leader reacquiring after settlement and confirmed release |
+| 1. Confirmed managed named-branch Landing/Verify | Managed executor alone acquires and releases |
+| 2. Detached Verify (including Native/Human) or explicitly unlocked run | No target lock. Repo exclusion alone never permits merged cleanup |
+| 3. Manual target Landing/non-detached Verify (Native Host, Block 2 human, confirmed legacy manual Host) outside rows 2, 4, 5 | Executing Host holds manual lock |
+| 4. Eligible Direct Edits in any mode | Leader holds manual lock, rechecks ALL conditions under lock and holds through verification |
+| 5. Merged cleanup | Authorized target-lock holder (e.g. Depth-0 Native/Human Host) or Leader reacquiring after settlement and confirmed release |
 
-Prove ownership via active protocol; missing flags/uncertainty STOP. Even idle merged
-cleanup needs target lock. Resolve shared root with `git worktree list --porcelain`;
-verify ignored/untracked `local/`, clean owned target branch/HEAD and candidates.
+Prove ownership per protocol. Stop on missing flags or uncertainty. Even idle
+merged cleanup needs target lock. Resolve shared root via `git worktree list --porcelain`.
+Verify ignored/untracked `local/`, clean owned target branch/HEAD and candidates.
 Never switch/reset another session's checkout. Hold through checks, ledger/docs and owned cleanup.
 
 ### Lock protocol for both modes
 
-Manual locks only; NEVER manually stale-unlock managed locks.
+Manual protocol below. Only the active protocol may recover managed/helper locks
+after verifying a dead process tree. Never unlock them manually.
 
 1. Resolve canonical shared main root; anti-leak before `local/locks/` creation.
 2. Target slug: SHA-256 exact bare branch UTF-8, lowercase 64-hex. Preserve bare names
@@ -57,8 +58,9 @@ Manual locks only; NEVER manually stale-unlock managed locks.
 6. Verify token, checkout/base/drift, ALL preconditions under lock. Handoff/criteria/
    counters/shared-doc writers lock, re-read, preserve other rows byte-for-byte,
    safely modify and atomically replace. Skip unnecessary file locks otherwise.
-7. Contention: wait/pause or blocked/env. Manual stale removal requires inactivity
-   proof or human confirmation. Never clear uncertain/managed locks by age.
+7. Never steal live locks or infer death from age. For stale manual locks,
+   proof of inactivity suffices. If uncertain require explicit human confirmation.
+   On unresolved contention wait/pause or report blocked/env.
 8. Trap/finally releases only matching acquisition token: verified owner then empty
    dir, never recursively. Preserve state on mismatch/failure.
 
@@ -90,19 +92,17 @@ uses active protocol.
 
 ### 1.4 Clean-tree inventory
 
-Carry unexpected ignored output inventories forward; they are outside reviewed
-content evidence. When required by active gate inspect `git clean -ndX`; clear only
-identified stale outputs within authority, preserving dependencies,
-`local/`, pre-existing `artifacts/`, locks, ledgers and ALL sibling workspaces/artifacts. Apply
-A-01 exclusions before inventory/cleanup or serialize if uncertain. Never clean
-custom ignored workspaces as outputs.
+Carry unexpected ignored inventories outside review evidence. When required,
+inspect `git clean -ndX`. Clear only authorized known stale outputs. Preserve
+dependencies, `local/`, pre-existing `artifacts/`, locks, ledgers and ALL sibling
+workspaces/artifacts. Prove A-01 exclusions before inventory/cleanup or serialize.
+Never clean custom ignored workspaces as outputs.
 
-At Step 1 Bootstrap record a pre-existing baseline manifest of repo `artifacts/`
-and known `<subdir>/artifacts/` in handoff. Prefer process-local `TMPDIR`/`TEMP`/`TMP`
-or project test-artifact env vars targeting run scratch, avoiding repo outputs.
-At each Landing/Verify/diag and sign-off prune ONLY new milestone-owned entries
-against baseline; preserve user assets/uncertain ownership. Record exact roots in
-`owned_scratch_roots`; never strand early-milestone outputs.
+Step 1 Bootstrap records a baseline manifest of existing repo `artifacts/` and known
+`<subdir>/artifacts/` in handoff. Prefer process-local `TMPDIR`/`TEMP`/`TMP` or test
+artifact variables pointing to run scratch. At each Landing/Verify/diag and sign-off
+prune ONLY new milestone-owned outputs against baseline, including early runs.
+Preserve user/uncertain assets. Log exact roots in `owned_scratch_roots`.
 
 ### 1.5 Step 0 and lightweight probe
 
@@ -221,7 +221,10 @@ After GO/required independent review, land each Worker once or compatible go_rea
 batch. Reconcile each settlement; prioritize queued dependencies during sibling
 work within A-01/Host/budget/CPU. External workspaces still share handoff locks.
 
-Checkpoint per [handoff-and-tables.md](./handoff-and-tables.md); obtain origin-specific approval immediately before batching. Landing verifies GO candidates natively before merge. Undrifted base + passing Step 4 evidence may skip duplicate pre-merge full suites; post-merge joint verification remains mandatory.
+Checkpoint per [handoff-and-tables.md](./handoff-and-tables.md). Obtain origin
+approval just before batching. Verify GO candidates natively before merge.
+Only unchanged base + passing Step 4 evidence may skip duplicate pre-merge full suites.
+Always verify jointly after merge.
 
 Advance baseline ONLY with all five: terminal settlement, valid §4
 `landing_status: landed` receipt, confirmed batch, target `HEAD == new_base_sha`
@@ -270,20 +273,33 @@ Record outcomes in handoff/criteria; maintain Matrix only on regress triggers, e
   ambiguity, run full affected lightweight UI/DOM suite, browser/GUI serial Stage 3.
   Else choose routine L2 cadence by accumulated impact/dependencies/freshness, record
   last run. L3 full regress stays opt-in. Use canonical command or smallest equivalent.
-- **Baseline and flake checks** — Apply full [baseline/flake contract](./handoff-and-tables.md#baseline-and-flake-evidence) from active ledger only: identical conditions, effective pre-landing SHA, complete inventory/signatures, zero new failures. Block mismatches/missing tests/uncertainty. Matching known failure is still failure. Only declared same-signature flake retries (<=2), all attempts retained; never waive gates or product/safety assertions.
+- **Baseline and flake checks** — Apply [baseline/flake contract](./handoff-and-tables.md#baseline-and-flake-evidence)
+  from active ledger only. Require identical conditions, effective pre-landing SHA,
+  complete inventory/signatures, zero new failures. Block mismatch/gaps/uncertainty.
+  Known failures still fail. Only declared same-signature flake retries (<=2).
+  Retain all attempts. Never waive gates or product/safety assertions.
 - Fast Landing requires full diff proving low risk, reversible isolated well-tested
   impact. Run focused joint checks, relevant scripts/docs/links/contracts, preserving
   required gates. Unclear/security/contract impact broadens checks. NEVER hand-write
   unittest stdout regex parsers; use exit code/native final summary. Authoritative
   repo release playbook/layout wins; use native/Block 2 if generic Host cannot comply.
-- **Tier-R** — For remote, multi-host, load, deploy or physical-device operations, also follow [host-remote.md](./host-remote.md) §§1–4. Verify the merged build before authorized packaging, installation or deployment.
+- **Tier-R** — Apply [host-remote.md](./host-remote.md) §§1–4 for remote,
+  multi-host, load, deploy or physical-device work. Verify merged build before
+  authorized packaging, install or deploy.
 
 ## 3. Verify / diagnose (4.5b)
 
-- `run_kind: verify` works without prior landing. Budget **1 call, 0 landing cycles, 0 candidates, 0 approvals**. Apply §1.2 lock ownership and retain the audit log and current authorized scope. Apply §1.6 to local observations and each authorized read-only probe. A read proves only the protocol operations exercised.
-- Merged cleanup requires active target lock and the owner/privileges in §1.2; never remove active/unmerged work.
-- Permit diagnostics and retesting. Keep the Regression Matrix unchanged in either placement. No merge, commit, branch change, package, install, tracked edit or remote write. Keep disposable temporary test fixtures outside the target repository (§1.6). Keep ignored verification reports in `local/` after the anti-leak check. Tracked harness and doc edits require separate landing or local commits.
-- Record pre/post HEAD/revision, branch, index entries/flags (including assume-unchanged/skip-worktree), tracked bytes and full status/diff. Unsafe snapshots or any mutation fail closed. Apply active VCS equivalents.
+- `run_kind: verify` needs no prior landing. Budget **1 call, 0 landing cycles, 0 candidates, 0 approvals**.
+  Apply §1.2 locks. Retain audit log and authorized scope. Apply §1.6 to local
+  observations and authorized reads. Reads prove only operations exercised.
+- Merged cleanup requires §1.2 target lock and privileges. Never remove active/unmerged work.
+- Diagnose/retest without changing the Regression Matrix in either location. No merge, commit,
+  branch change, package, install, tracked edit or remote write. Disposable fixtures
+  outside repo (§1.6), ignored reports in `local/` after anti-leak. Tracked harness/
+  doc edits need separate landing or local commits.
+- Record pre/post HEAD/revision, branch, index entries/flags (including
+  assume-unchanged/skip-worktree), tracked bytes and full status/diff per VCS.
+  Unsafe snapshots or mutations fail closed.
 - Zero-business-diff fast path: harness-only with zero runtime diff vs healthy
   deployed build and reusable baseline tests may skip rebuild/redeploy/duplicate
   heavy suites. Record deployed fingerprint, zero-diff proof, baseline and targeted
@@ -294,7 +310,8 @@ Record outcomes in handoff/criteria; maintain Matrix only on regress triggers, e
   extra calls), otherwise one call, zero cycles/candidates/approvals. No new tool/step/
   schema or broader authority. All unchanged-state/read-only restrictions remain.
 
-  **Phase 1** — Give a fresh verifier only the left column. The Leader must also strip claims embedded in criterion text. Include all applicable safety limits in the allowed instructions.
+  **Phase 1** — Give fresh verifier only left column. Leader strips claims even
+  from criteria. Include all applicable safety limits in allowed instructions.
 
   | Objective Runtime & Architecture Facts (Allowed) | Withheld Claims (Strictly Excluded until scenarios freeze) |
   |---|---|
@@ -310,15 +327,18 @@ Record outcomes in handoff/criteria; maintain Matrix only on regress triggers, e
 
 #### Tiny-fix re-verification after Verify
 
-Tiny reversible localized low-risk defects (e.g. 1–3 line CSS/selector/copy fixes) use isolated slices, Step 4 review and controlled Landing. Never edit in `run_kind: verify`. Heavy-suite reuse requires ALL conditions plus mandatory reruns:
+Tiny reversible local low-risk fixes (e.g. 1–3 lines of CSS/selectors/copy)
+require isolated slices, Step 4 review and controlled Landing. Never edit during
+`run_kind: verify`. Heavy-suite reuse requires ALL six steps.
 
-1. Record exact previous verified/current integrated refs.
-2. Verify ancestry; inspect the entire intervening diff.
-3. Prove unchanged suite inputs/environment/toolchain/packaging/generated and embedded assets/artifact dependencies; path separation alone is insufficient.
-4. Record per-suite impact/reuse justification; rerun affected/uncertain suites.
-5. Run full affected layer/applicable cross-module smoke; fresh real-target evidence for affected criteria.
-6. Retain original evidence ref; never report historical passes as run on the new SHA.
-
+1. Log exact prior verified and current integrated refs.
+2. Prove ancestry and review full intervening diff.
+3. Prove unchanged suite inputs, environment, toolchain, packaging, generated/
+   embedded assets and artifact dependencies. Separate paths alone never suffice.
+4. Justify impact/reuse per suite. Rerun affected/uncertain suites.
+5. Run full affected layer and applicable cross-module smoke. Refresh real-target
+   evidence for affected criteria.
+6. Keep original evidence ref. Never attribute old runs to new SHA.
 
 ## 4. Receipt
 
@@ -363,7 +383,10 @@ blockers_or_anomalies: <none | exact blocker needing Leader or human decision>
 ## 5. Accounting
 
 
-In `round_metrics`, `calls_used = productive_calls + harness_env_retry_calls`. Charge every launch once, including cancellations/mixed outcomes. Dedicated harness/environment retries use `harness_env_retry_calls`; all others use `productive_calls`. Pre-launch rejection costs zero. Host prose never refunds; reconcile uncertain launches via owning public status before dispatch.
+In `round_metrics`, `calls_used = productive_calls + harness_env_retry_calls`.
+Charge each launch once, even cancelled/mixed. Only dedicated harness/env retries
+count as `harness_env_retry_calls`, all else productive. Pre-launch rejection free.
+No refunds from Host prose. Reconcile uncertainty via owning public status before dispatch.
 
 Each Host launch costs one cumulative `call_cap` (1..150) call. Only
 `run_kind: landing` + `landing_status: landed` consumes a cycle, regardless of verdict.

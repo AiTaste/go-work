@@ -132,6 +132,12 @@ class WaitTests(unittest.TestCase):
             self.assertEqual(self.status(), expected)
         self.assertEqual(path.read_bytes(), before)
 
+    def test_tampered_terminal_lock_does_not_wait_for_release(self):
+        self.receipt(status='failed', landing_lock_state='held', landing_lock_tampered=True,
+                     landing_lock_release_pending=False)
+        self.assertEqual(self.status(), 'failed')
+        self.worker.assert_not_called()
+
     def test_any_and_all_and_timeout_contract(self):
         self.receipt(status='done')
         self.receipt(OTHER)

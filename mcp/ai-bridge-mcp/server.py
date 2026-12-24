@@ -399,7 +399,7 @@ def execute(name, a, cancel=None):
     runner.depth()
     spec = next((t for t in TOOLS if t['name'] == name), None)
     if spec is None:
-        raise runner.BridgeError('unknown tool for bridge v1.17.1')
+        raise runner.BridgeError('unknown tool for bridge v1.17.2')
     validate(spec, a)
     if name == 'worktree_cleanup':
         return worktree.cleanup(**a)
@@ -522,14 +522,21 @@ class Server:
 
     def call(self, rid, name, arguments, event):
         started = time.monotonic()
+        log_call = name not in ('workspace_status', 'candidate_inspect')
         try:
             result = execute(name, arguments, event)
+        except runner.StatePreflightError as exc:
+            log_call = False
+            result = dict(ok=False, job_started=False, error_code='state_preflight_failed',
+                          invalid_dirs=exc.invalid_dirs, error=str(exc))
         except runner.BridgeError as exc:
+            if isinstance(exc, runner.WorktreePlacementError):
+                log_call = False
             result = {'ok': False, 'error': str(exc)}
         except Exception:
             result = {'ok': False, 'error': 'internal bridge error (details suppressed for credential safety)'}
         try:
-            if name not in ('workspace_status', 'candidate_inspect'):
+            if log_call:
                 with self.lock:
                     handshake = self._pending_handshake
                     self._pending_handshake = None
@@ -586,16 +593,19 @@ class Server:
                 return
             version = params['protocolVersion'] if params['protocolVersion'] in VERSIONS else VERSIONS[0]
             try:
+                runner.preflight_state_tree(include_by_repo=True)
                 with jobs._workspace_state():
                     pass
             except (runner.BridgeError, OSError, ValueError) as exc:
-                self.error(rid, -32000, 'bridge state directory error: ' + str(exc))
+                detail = str(exc) if isinstance(exc, runner.StatePreflightError) else (
+                    f'{runner.STATE}: {exc}. Run doctor.py --check-env before retrying.')
+                self.error(rid, -32000, 'bridge state directory error: ' + detail)
                 return
             self._pending_handshake = {'mode': self.mode, 'framing': self.transport.framing,
                                        'offered': params['protocolVersion'], 'negotiated': version}
             self.initialized = True
             self.reply(rid, {'protocolVersion': version, 'capabilities': {'tools': {'listChanged': False}},
-                             'serverInfo': {'name': 'ai-bridge-mcp', 'version': '1.17.1'},
+                             'serverInfo': {'name': 'ai-bridge-mcp', 'version': '1.17.2'},
                              'instructions': 'Local isolated multi-agent bridge. Never invoke recursively. '
                                              'Drain jobs before upgrading. Do not share state across versions.'})
         elif method == 'server/discover':
@@ -618,7 +628,7 @@ class Server:
                 self.error(rid, -32000, 'invalid bridge configuration: ' + str(exc))
                 return
             if name not in available:
-                self.error(rid, -32602, 'tool unavailable in this mode or bridge version (v1.17.1)')
+                self.error(rid, -32602, 'tool unavailable in this mode or bridge version (v1.17.2)')
                 return
             with self.lock:
                 control = name.endswith(('_status', '_cancel')) or name == 'candidate_inspect'

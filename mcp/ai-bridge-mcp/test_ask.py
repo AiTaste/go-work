@@ -207,6 +207,7 @@ class ReadJobs(unittest.TestCase):
         self.launch.side_effect = self.real_launch
         with mock.patch.object(jobs, 'running_count', return_value=3), \
                 mock.patch.object(jobs, 'identity', return_value='fixture'), \
+                mock.patch.object(jobs.state_inspect, 'local_execution_scope', return_value=None), \
                 mock.patch.object(os, 'cpu_count', return_value=16), \
                 mock.patch.object(subprocess, 'Popen', return_value=mock.Mock(pid=12345)) as popen:
             jid = self.ask()['job_id']
@@ -217,6 +218,13 @@ class ReadJobs(unittest.TestCase):
         self.assertEqual(data['timeout_sec'], 180)
         index = jobs.directory() / 'by-repo' / (data['repo_hash'] + '.json')
         self.assertEqual(worktree.read_state_json(index), [jid])
+
+    def test_non_git_ask_preflights_state_only(self):
+        with mock.patch.object(worktree, 'repository', side_effect=AssertionError), \
+                mock.patch.object(runner, 'preflight_state_tree', wraps=runner.preflight_state_tree) as preflight:
+            jid = self.ask()['job_id']
+        self.assertEqual(preflight.call_args.kwargs['relevant_files'], [])
+        self.assertIn('execution_scope', jobs.load(jid))
 
     def test_non_git_lifecycle_private_progress_and_public_identity(self):
         start = self.ask(reasoning_effort='medium')
