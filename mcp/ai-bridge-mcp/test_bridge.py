@@ -204,7 +204,7 @@ class BridgeTests(unittest.TestCase):
         for version in ('2025-11-25', '2025-06-18'):
             s, sink = self.handshake(version=version)
             self.assertEqual(json.loads(sink.getvalue())['result']['protocolVersion'], version)
-            self.assertEqual(json.loads(sink.getvalue())['result']['serverInfo']['version'], '1.17.0')
+            self.assertEqual(json.loads(sink.getvalue())['result']['serverInfo']['version'], '1.17.1')
             self.assertTrue(s.ready)
 
 

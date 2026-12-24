@@ -1,14 +1,16 @@
 # ai-bridge-mcp
 
-[![Release](https://img.shields.io/badge/release-v1.17.0-blue)](../../CHANGELOG.md)
+[![Release](https://img.shields.io/badge/release-v1.17.1-blue)](../../CHANGELOG.md)
 
-**v1.17.0 retains the v1.11.0 four-tool interface and `v1.11` state format.** Read the [upgrade procedure](#register-as-an-mcp-server) before replacing an existing installation.
+**v1.17.1 retains the v1.11.0 four-tool interface and `v1.11` state format.** Read the [upgrade procedure](#register-as-an-mcp-server) before replacing an existing installation.
 
-## What's New in `v1.17.0`
+## What's New in `v1.17.1`
 
-- **Managed landing locks.** The bridge can hold the branch lock through settlement on macOS, Linux and Windows. `/go-work` requires it for `mcp-full` runs on named branches. Linked checkouts share Host exclusion, and `workspace_status` reports lock diagnostics without writes.
-- **Host execution.** The first prompt line carries the lock notice. Echo filtering (`_strip_contract_spans`) strips echoed Host preambles while preserving genuine authentication and timeout diagnostics. POSIX children derive `USER` and `LOGNAME` from the OS UID when available. Hosts keep custom keys outside the final receipt.
-- **Rework diagnostics.** Candidate inspection and terminal task results can flag repeated changes to the same files over the last five deltas. Use failure fingerprints to decide when to revisit the Design Brief.
+- **B1 — Windows paths.** Separate repository-root resolution from private-state `state_base` checks so ordinary repo ACLs do not trigger private-state rejection. Keep private-state owner/DACL enforcement.
+- **B2 — Local test sockets.** Permit canonical unit/integration tests using ephemeral loopback or default in-process local sockets (e.g. WebRTC/ICE `QueryOnly` mDNS) without targeting external peers. External LAN probing/discovery/connection remains outside local-only; `remote-read` does not authorize discovery.
+- **Workflow S1–S5.** Two-tier scratch namespaces, three Depth-0 auto-GC points, Bootstrap artifact baseline, Windows elevation/private ACL/`icacls /C` guards, and an `owned_scratch_roots` closeout gate. Pair merged worktree cleanup with scratch GC: the bridge does not remove temp-root runs.
+
+Retains `v1.17.0` managed landing locks, cross-checkout exclusion through release, zero-write diagnostics, UID-derived POSIX identity, echo-safe receipts and bounded rework diagnostics. Schemas and managed lock contracts are identical to `v1.17.0`.
 
 This zero-dependency stdio JSON-RPC 2.0 MCP server connects **5 mainstream CLI coding agents** to isolated Git worktrees. It supports detached workers, process-tree cleanup, cross-model review and a live terminal dashboard. It runs on macOS, Linux (POSIX), and native Windows (no WSL2) using only the Python 3.9+ standard library, including `ctypes` for Win32 calls.
 
@@ -46,9 +48,9 @@ Routine execution recommends at least `gpt-6.1-sol medium`; qualified medium nee
 
 ### Register as an MCP Server
 
-Step 1 — The commands below pin the `v1.17.0` release commit `aae868a1932a8beb40ce0d522b955051c4ade0a9`. Only the unpinned instructions in the tag require exporting `GO_WORK_SHA` in Bash or zsh, or setting `$env:GO_WORK_SHA` in PowerShell, from an independent trusted source. Choose the fresh install or upgrade block for [POSIX](#macos-and-linux-posix) or [Windows](#windows-powershell-install-upgrade-shims--registration). A missing value or tag mismatch stops the block before checkout.
+Step 1 — These pre-tag commands require the verified `v1.17.1` release commit SHA from an independent trusted source: export `GO_WORK_SHA` in Bash/zsh or set `$env:GO_WORK_SHA` in PowerShell. Choose the fresh install or upgrade block for [POSIX](#macos-and-linux-posix) or [Windows](#windows-powershell-install-upgrade-shims--registration). A missing value or tag mismatch stops the block before checkout.
 
-**Before upgrading or downgrading**, stop dispatch and use the running version to drain and settle all in-flight jobs and child processes. Include terminal Host jobs with pending managed lock release. Confirm release before switching versions. **From v1.11.0–v1.16.0 to v1.17.0**, keep the `v1.11` state base and restart all components together. Windows interactive watch and ignored-junction cleanup require `>= 1.13.0`. Concurrent landing with nested worktrees, active-landing base pinning and Host cleanup serialization require `>= 1.14.0`. The fresh-base requirement below applies to migrations from before v1.11.
+**Before upgrading or downgrading**, stop dispatch and use the running version to drain and settle all in-flight jobs and child processes. Include terminal Host jobs with pending managed lock release. Confirm release before switching versions. **From v1.11.0–v1.17.0 to v1.17.1**, keep the `v1.11` state base and restart all components together. Windows interactive watch and ignored-junction cleanup require `>= 1.13.0`. Concurrent landing with nested worktrees, active-landing base pinning and Host cleanup serialization require `>= 1.14.0`. The fresh-base requirement below applies to migrations from before v1.11.
 
 **Upgrade prerequisite for v1.11.0 (breaking).** Stop new dispatch and drain all tasks, questions, reviews, landings and verification jobs with the running version. Confirm terminal settlement, including child processes. Resolve or safely land outstanding candidates under that version. If anything remains active, unsettled or unknown, stop the upgrade. Preserve unresolved candidates, branches, snapshot refs, receipts and private history. Never force cleanup to pass an upgrade check.
 
@@ -64,11 +66,11 @@ Run the fresh install in `bash` or interactive `zsh`.
 
 ```bash
 ( set -euo pipefail
-  EXPECTED_SHA="aae868a1932a8beb40ce0d522b955051c4ade0a9"
+  EXPECTED_SHA="${GO_WORK_SHA:?Set GO_WORK_SHA to the verified v1.17.1 release commit SHA}"
   test "${#EXPECTED_SHA}" -eq 40
   test -z "${EXPECTED_SHA//[0123456789abcdef]/}"
-  git clone --no-checkout --branch v1.17.0 --depth 1 https://github.com/AiTaste/go-work.git "$HOME/.local/share/go-work"
-  test "$(git -C "$HOME/.local/share/go-work" rev-parse 'v1.17.0^{commit}')" = "$EXPECTED_SHA"
+  git clone --no-checkout --branch v1.17.1 --depth 1 https://github.com/AiTaste/go-work.git "$HOME/.local/share/go-work"
+  test "$(git -C "$HOME/.local/share/go-work" rev-parse 'v1.17.1^{commit}')" = "$EXPECTED_SHA"
   git -C "$HOME/.local/share/go-work" checkout --detach "$EXPECTED_SHA"
   mkdir -p "$HOME/.local/bin"
   chmod +x "$HOME/.local/share/go-work/mcp/ai-bridge-mcp/watch.py" "$HOME/.local/share/go-work/mcp/ai-bridge-mcp/wait.py"
@@ -77,17 +79,17 @@ Run the fresh install in `bash` or interactive `zsh`.
 )
 ```
 
-To upgrade an existing clean checkout to `v1.17.0`, run the following block instead.
+To upgrade an existing clean checkout to `v1.17.1`, run the following block instead.
 
 ```bash
 ( set -euo pipefail
-  EXPECTED_SHA="aae868a1932a8beb40ce0d522b955051c4ade0a9"
+  EXPECTED_SHA="${GO_WORK_SHA:?Set GO_WORK_SHA to the verified v1.17.1 release commit SHA}"
   test "${#EXPECTED_SHA}" -eq 40
   test -z "${EXPECTED_SHA//[0123456789abcdef]/}"
   dirty="$(git -C "$HOME/.local/share/go-work" status --short)"
   test -z "$dirty"
-  git -C "$HOME/.local/share/go-work" fetch --tags --depth 1 origin tag v1.17.0
-  test "$(git -C "$HOME/.local/share/go-work" rev-parse 'v1.17.0^{commit}')" = "$EXPECTED_SHA"
+  git -C "$HOME/.local/share/go-work" fetch --tags --depth 1 origin tag v1.17.1
+  test "$(git -C "$HOME/.local/share/go-work" rev-parse 'v1.17.1^{commit}')" = "$EXPECTED_SHA"
   git -C "$HOME/.local/share/go-work" checkout --detach "$EXPECTED_SHA"
   mkdir -p "$HOME/.local/bin"
   chmod +x "$HOME/.local/share/go-work/mcp/ai-bridge-mcp/watch.py" "$HOME/.local/share/go-work/mcp/ai-bridge-mcp/wait.py"
@@ -153,13 +155,13 @@ python3 "$HOME/.local/share/go-work/mcp/ai-bridge-mcp/server.py" --mode all
 ```powershell
 & {
     $ErrorActionPreference = 'Stop'
-    $expectedSha = 'aae868a1932a8beb40ce0d522b955051c4ade0a9'
-    if ($expectedSha -cnotmatch '\A[0-9a-f]{40}\z') { throw 'Invalid pinned v1.17.0 release commit SHA' }
+    $expectedSha = [string]$env:GO_WORK_SHA
+    if ($expectedSha -cnotmatch '\A[0-9a-f]{40}\z') { throw 'Set GO_WORK_SHA to the verified v1.17.1 release commit SHA' }
     if (-not $env:LOCALAPPDATA) { throw 'LOCALAPPDATA is required' }
     $repo = "$env:LOCALAPPDATA\go-work"
-    git clone -c core.autocrlf=false --no-checkout --branch v1.17.0 --depth 1 https://github.com/AiTaste/go-work.git "$env:LOCALAPPDATA\go-work"
+    git clone -c core.autocrlf=false --no-checkout --branch v1.17.1 --depth 1 https://github.com/AiTaste/go-work.git "$env:LOCALAPPDATA\go-work"
     if ($LASTEXITCODE -ne 0) { throw 'Clone failed' }
-    $actualSha = git -C $repo rev-parse 'v1.17.0^{commit}'
+    $actualSha = git -C $repo rev-parse 'v1.17.1^{commit}'
     if ($LASTEXITCODE -ne 0 -or $actualSha -cne $expectedSha) { throw 'Release SHA mismatch' }
     git -C $repo -c core.autocrlf=false checkout --detach $expectedSha
     if ($LASTEXITCODE -ne 0) { throw 'Checkout failed' }
@@ -182,16 +184,16 @@ python3 "$HOME/.local/share/go-work/mcp/ai-bridge-mcp/server.py" --mode all
 ```powershell
 & {
     $ErrorActionPreference = 'Stop'
-    $expectedSha = 'aae868a1932a8beb40ce0d522b955051c4ade0a9'
-    if ($expectedSha -cnotmatch '\A[0-9a-f]{40}\z') { throw 'Invalid pinned v1.17.0 release commit SHA' }
+    $expectedSha = [string]$env:GO_WORK_SHA
+    if ($expectedSha -cnotmatch '\A[0-9a-f]{40}\z') { throw 'Set GO_WORK_SHA to the verified v1.17.1 release commit SHA' }
     if (-not $env:LOCALAPPDATA) { throw 'LOCALAPPDATA is required' }
     $repo = "$env:LOCALAPPDATA\go-work"
     if (-not (Test-Path -LiteralPath "$repo\.git" -PathType Container)) { throw 'Missing go-work checkout' }
     $dirty = git -C $repo status --short
     if ($LASTEXITCODE -ne 0 -or $dirty) { throw 'A clean checkout is required' }
-    git -C $repo fetch --tags --depth 1 origin tag v1.17.0
+    git -C $repo fetch --tags --depth 1 origin tag v1.17.1
     if ($LASTEXITCODE -ne 0) { throw 'Fetch failed' }
-    $actualSha = git -C $repo rev-parse 'v1.17.0^{commit}'
+    $actualSha = git -C $repo rev-parse 'v1.17.1^{commit}'
     if ($LASTEXITCODE -ne 0 -or $actualSha -cne $expectedSha) { throw 'Release SHA mismatch' }
     git -C $repo -c core.autocrlf=false checkout --detach $expectedSha
     if ($LASTEXITCODE -ne 0) { throw 'Checkout failed' }
@@ -306,7 +308,7 @@ For an orphaned `state='active'` manifest, check ownership and all five disappea
 
 If any proof is missing or uncertain, preserve the record for investigation. With all five proofs, explicit `worktree_cleanup` with `merged_only=false` reconciles the vanished candidate's manifest to `removed` and removes its `.checkout` sidecar. With `merged_only=true`, cleanup fails closed when the branch is absent because merged ancestry cannot be verified. Never edit private bridge state by hand.
 
-### Tool Parameters & v1.17.0 Micro-Rework
+### Tool Parameters & v1.17.1 Micro-Rework
 
 All tools reject unknown arguments. Input directories `repo_path`, `cwd`, `worktree_path`, and `resume_worktree` must already exist and be absolute (except `worktree_cleanup` when reconciling an orphaned vanished `state='active'` manifest). `worktree_root` must be absolute but is created privately (`0700` on POSIX) if absent, subject to the existing ownership/placement checks. POSIX paths use lossless JSON-safe serialization (`non-utf8:hex:...` for non-UTF-8 paths); `allowed_paths` scope matching uses strict raw bytes, never lossy replacement decoding. Detached receipts never slice inside an individual path entry; when bounded by producer item caps (200 paths / 20 ignored) or the aggregate serialized-byte budget, whole entries are omitted with explicit `<field>_truncated: true` indicators while preserving exact `*_count` totals (including `allowed_paths_count` / `resume_allowed_paths_count` when scope lists exceed byte limits), and `candidate_inspect(..., since_snapshot=..., list_offset=..., list_limit=...)` provides complete lossless pagination over every current candidate inventory (plus `delta_files` from an owned `since_snapshot` to the current worktree state; it does not reconstruct earlier historical receipts after subsequent resumes). Engine calls accept `model` and `reasoning_effort` (Codex) or `effort` (other engines), using the configured engine defaults above; effort values are `low`/`medium`/`high`/`xhigh`. Timeout values below are positive seconds. The table shows shipped limits. Check live schemas and the [operator limits](#operator-limits) before dispatch.
 
@@ -577,9 +579,9 @@ For long unattended runs, a Leader can delegate post-review landing (native test
 
 **Local-only landing and verify.** Pass `[]` for both action arrays and honor explicit prohibitions. Both Host contracts allow owned disposable fixtures, including bare Git repos pointing only to temporary paths, and ephemeral loopback endpoints in a clean child environment. Close fixtures and sockets before returning. Verify keeps fixtures outside the repository and preserves HEAD, the index and tracked files.
 
-Observe explicitly targeted app, loopback or IPC state read-only after confirming it is local. Use local PTY/UI test subjects only when explicitly requested. No external access, real repository remotes, credentials, delegated AI work or recursive bridge calls. The six `LAND_ACTIONS` are unchanged. None authorizes LAN multicast, mDNS or link-local discovery. Report these checks as `skipped_env` in local-only runs.
+Observe explicitly targeted app, loopback or IPC state read-only after confirming it is local. Use local PTY/UI test subjects only when explicitly requested. No external access, real repository remotes, credentials, delegated AI work or recursive bridge calls. The six `LAND_ACTIONS` are unchanged. None authorizes probing, discovering or connecting to external LAN devices via multicast, mDNS or link-local; `remote-read` does not authorize discovery. Canonical repository unit/integration tests using ephemeral loopback or default in-process local test sockets (e.g. WebRTC/ICE `QueryOnly` mDNS) without targeting external peers are permitted; close test sockets. For this boundary, only tests requiring real external LAN peers/devices are `skipped_env` in local-only runs.
 
-For each v1.17.0 `mcp-full` run, inspect the loaded tool schema for both arrays and the action names you need. If the bridge lacks a required capability, stop the affected operation. Do not strip fields to make a request fit an older bridge.
+For each v1.17.1 `mcp-full` run, inspect the loaded tool schema for both arrays and the action names you need. If the bridge lacks a required capability, stop the affected operation. Do not strip fields to make a request fit an older bridge.
 
 - `required_actions` lists the job's needs. Use `[]` for local-only checks. Although optional on the wire, always pass this array in the workflow. Omission does not declare local-only work. Require `required_actions` to be a subset of `authorized_actions` before dispatch. Duplicate requirements are invalid.
 - `authorized_actions` lists only external actions explicitly authorized by the user this turn. Declaring a need cannot grant permission. The bridge deduplicates repeated grants. Each list accepts at most six entries before deduplication.

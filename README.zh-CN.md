@@ -4,7 +4,7 @@
 
 [English](README.md) · 简体中文
 
-[![Release](https://img.shields.io/badge/release-v1.17.0-blue)](CHANGELOG.md)
+[![Release](https://img.shields.io/badge/release-v1.17.1-blue)](CHANGELOG.md)
 [![License: MIT](https://img.shields.io/badge/license-MIT-green)](LICENSE)
 [![Platforms](https://img.shields.io/badge/platforms-macOS%20%7C%20Linux%20%7C%20Windows-lightgrey)](mcp/ai-bridge-mcp/README.md)
 [![Python](https://img.shields.io/badge/MCP%20bridge-Python%203.9%2B%20%7C%20zero--deps-informational)](mcp/ai-bridge-mcp/README.md)
@@ -92,17 +92,17 @@ flowchart LR
 - **环境要求**：macOS、Linux（POSIX）或原生 Windows（免 WSL2）；Python >= 3.9（零第三方依赖）；已登录目标引擎 CLI；推荐 Git >= 2.30（核心 worktree 支持 >= 2.20；Windows 使用 Git for Windows 与 `py -3`）。
 - **如果你用 Claude Code、Codex CLI 或 OpenCode（而非 Antigravity `agy`）**：请把下方脚本里的 `agy mcp add ...` 那一行替换为紧随其后折叠块里对应的注册命令（否则 `set -e` 会在创建 `watch`/`wait` 链接前中断）。**已有旧版需要升级？** 先排空在途任务，再使用下方升级脚本。
 
-下方命令已锁定 `v1.17.0` 发布提交 `aae868a1932a8beb40ce0d522b955051c4ade0a9`。仅标签内未锁定版本需要从独立可信来源核实并在 Bash/zsh 中导出 `GO_WORK_SHA`（或在 PowerShell 中设置 `$env:GO_WORK_SHA`）。脚本会在检出前核对标签指向的提交与这 40 位小写十六进制值是否一致。
+下方为预打标签命令：请从独立可信来源核实 `v1.17.1` 发布提交 SHA，并在 Bash/zsh 中导出 `GO_WORK_SHA`（或在 PowerShell 中设置 `$env:GO_WORK_SHA`）。脚本会在检出前核对标签指向的提交与这 40 位小写十六进制值是否一致。
 
 **全新安装 · macOS / Linux（Bash / zsh）** —— 将 `~/.local/bin` 加入 `PATH`，安装完成后重启 AI 会话。
 
 ```bash
 ( set -euo pipefail
-  EXPECTED_SHA="aae868a1932a8beb40ce0d522b955051c4ade0a9"
+  EXPECTED_SHA="${GO_WORK_SHA:?Set GO_WORK_SHA to the verified v1.17.1 release commit SHA}"
   test "${#EXPECTED_SHA}" -eq 40
   test -z "${EXPECTED_SHA//[0123456789abcdef]/}"
-  git clone --no-checkout --branch v1.17.0 --depth 1 https://github.com/AiTaste/go-work.git "$HOME/.local/share/go-work"
-  test "$(git -C "$HOME/.local/share/go-work" rev-parse 'v1.17.0^{commit}')" = "$EXPECTED_SHA"
+  git clone --no-checkout --branch v1.17.1 --depth 1 https://github.com/AiTaste/go-work.git "$HOME/.local/share/go-work"
+  test "$(git -C "$HOME/.local/share/go-work" rev-parse 'v1.17.1^{commit}')" = "$EXPECTED_SHA"
   git -C "$HOME/.local/share/go-work" checkout --detach "$EXPECTED_SHA"
   agy mcp add ai-codex -- python3 "$HOME/.local/share/go-work/mcp/ai-bridge-mcp/server.py" --mode codex
   mkdir -p "$HOME/.local/bin"
@@ -145,13 +145,13 @@ opencode mcp add --global ai-codex -- python3 "$HOME/.local/share/go-work/mcp/ai
 ```powershell
 & {
     $ErrorActionPreference = 'Stop'
-    $expectedSha = 'aae868a1932a8beb40ce0d522b955051c4ade0a9'
-    if ($expectedSha -cnotmatch '\A[0-9a-f]{40}\z') { throw 'Invalid pinned v1.17.0 release commit SHA' }
+    $expectedSha = [string]$env:GO_WORK_SHA
+    if ($expectedSha -cnotmatch '\A[0-9a-f]{40}\z') { throw 'Set GO_WORK_SHA to the verified v1.17.1 release commit SHA' }
     if (-not $env:LOCALAPPDATA) { throw 'LOCALAPPDATA is required' }
     $repo = "$env:LOCALAPPDATA\go-work"
-    git clone -c core.autocrlf=false --no-checkout --branch v1.17.0 --depth 1 https://github.com/AiTaste/go-work.git "$env:LOCALAPPDATA\go-work"
+    git clone -c core.autocrlf=false --no-checkout --branch v1.17.1 --depth 1 https://github.com/AiTaste/go-work.git "$env:LOCALAPPDATA\go-work"
     if ($LASTEXITCODE -ne 0) { throw 'Clone failed' }
-    $actualSha = git -C $repo rev-parse 'v1.17.0^{commit}'
+    $actualSha = git -C $repo rev-parse 'v1.17.1^{commit}'
     if ($LASTEXITCODE -ne 0 -or $actualSha -cne $expectedSha) { throw 'Release SHA mismatch' }
     git -C $repo -c core.autocrlf=false checkout --detach $expectedSha
     if ($LASTEXITCODE -ne 0) { throw 'Checkout failed' }
@@ -176,19 +176,19 @@ opencode mcp add --global ai-codex -- python3 "$HOME/.local/share/go-work/mcp/ai
 <details>
 <summary><strong>升级已有安装（仅限干净的工作区）</strong></summary>
 
-**升级或降级前**，停止派发，用当前版本排空所有在途任务和子进程，包括仍在等待桥接服务释放托管锁的 Host 任务。确认所有任务均已结束、锁已释放，处理待合并的候选改动，再停止旧服务和辅助工具。保留状态和工作树。从 **v1.11.0–v1.16.0 升级到 v1.17.0** 时沿用 `v1.11` 状态目录。从 `v1.11.0` 之前的版本升级时，请设置全新的私有 `AI_BRIDGE_STATE_DIR` 并按[完整升级流程](mcp/ai-bridge-mcp/README.md#register-as-an-mcp-server)操作。下方升级脚本已锁定 `v1.17.0` 发布提交 `aae868a1932a8beb40ce0d522b955051c4ade0a9`。
+**升级或降级前**，停止派发，用当前版本排空所有在途任务和子进程，包括仍在等待桥接服务释放托管锁的 Host 任务。确认所有任务均已结束、锁已释放，处理待合并的候选改动，再停止旧服务和辅助工具。保留状态和工作树。从 **v1.11.0–v1.17.0 升级到 v1.17.1** 时沿用 `v1.11` 状态目录。从 `v1.11.0` 之前的版本升级时，请设置全新的私有 `AI_BRIDGE_STATE_DIR` 并按[完整升级流程](mcp/ai-bridge-mcp/README.md#register-as-an-mcp-server)操作。下方升级脚本需要同一经核实的 `v1.17.1` `GO_WORK_SHA`。
 
 **macOS / Linux (Bash / zsh)**
 
 ```bash
 ( set -euo pipefail
-  EXPECTED_SHA="aae868a1932a8beb40ce0d522b955051c4ade0a9"
+  EXPECTED_SHA="${GO_WORK_SHA:?Set GO_WORK_SHA to the verified v1.17.1 release commit SHA}"
   test "${#EXPECTED_SHA}" -eq 40
   test -z "${EXPECTED_SHA//[0123456789abcdef]/}"
   dirty="$(git -C "$HOME/.local/share/go-work" status --short)"
   test -z "$dirty"
-  git -C "$HOME/.local/share/go-work" fetch --tags --depth 1 origin tag v1.17.0
-  test "$(git -C "$HOME/.local/share/go-work" rev-parse 'v1.17.0^{commit}')" = "$EXPECTED_SHA"
+  git -C "$HOME/.local/share/go-work" fetch --tags --depth 1 origin tag v1.17.1
+  test "$(git -C "$HOME/.local/share/go-work" rev-parse 'v1.17.1^{commit}')" = "$EXPECTED_SHA"
   git -C "$HOME/.local/share/go-work" checkout --detach "$EXPECTED_SHA"
   mkdir -p "$HOME/.local/bin"
   chmod +x "$HOME/.local/share/go-work/mcp/ai-bridge-mcp/watch.py" "$HOME/.local/share/go-work/mcp/ai-bridge-mcp/wait.py"
@@ -202,16 +202,16 @@ opencode mcp add --global ai-codex -- python3 "$HOME/.local/share/go-work/mcp/ai
 ```powershell
 & {
     $ErrorActionPreference = 'Stop'
-    $expectedSha = 'aae868a1932a8beb40ce0d522b955051c4ade0a9'
-    if ($expectedSha -cnotmatch '\A[0-9a-f]{40}\z') { throw 'Invalid pinned v1.17.0 release commit SHA' }
+    $expectedSha = [string]$env:GO_WORK_SHA
+    if ($expectedSha -cnotmatch '\A[0-9a-f]{40}\z') { throw 'Set GO_WORK_SHA to the verified v1.17.1 release commit SHA' }
     if (-not $env:LOCALAPPDATA) { throw 'LOCALAPPDATA is required' }
     $repo = "$env:LOCALAPPDATA\go-work"
     if (-not (Test-Path -LiteralPath "$repo\.git" -PathType Container)) { throw 'Missing go-work checkout' }
     $dirty = git -C $repo status --short
     if ($LASTEXITCODE -ne 0 -or $dirty) { throw 'A clean checkout is required' }
-    git -C $repo fetch --tags --depth 1 origin tag v1.17.0
+    git -C $repo fetch --tags --depth 1 origin tag v1.17.1
     if ($LASTEXITCODE -ne 0) { throw 'Fetch failed' }
-    $actualSha = git -C $repo rev-parse 'v1.17.0^{commit}'
+    $actualSha = git -C $repo rev-parse 'v1.17.1^{commit}'
     if ($LASTEXITCODE -ne 0 -or $actualSha -cne $expectedSha) { throw 'Release SHA mismatch' }
     git -C $repo -c core.autocrlf=false checkout --detach $expectedSha
     if ($LASTEXITCODE -ne 0) { throw 'Checkout failed' }
@@ -336,17 +336,15 @@ agy mcp add \
 
 ---
 
-## `v1.17.0` 核心更新
+## `v1.17.1` 核心更新
 
-- **S6：文档物理隔离。** 12 文件按共享 / Mode A / Mode B / SVN / Legacy 拆分、去重瘦身；条件加载、恢复与模型门禁均保持。
+- **Windows 状态路径**：区分仓库根目录解析与私有状态的 `state_base` 归属检查，保持私有状态 ACL 门禁。
+- **Scratch 生命周期**：强制 `shared-cache/<tool>/` 与 `runs/<topic>/<id>/` 两层命名空间；每切片、结算及签收自动 GC。Bootstrap 记录产物基线，`owned_scratch_roots` 跨上下文保留清理归属，收尾报告文件数、回收 MB 与剩余占用。Windows 指南补齐提权、私有临时目录 ACL 和 `icacls /C` 陷阱。
+- **本地测试边界**：允许规范测试使用进程内或短时本地 mDNS socket；外部局域网设备发现仍需单独授权。
 
-- **桥接服务托管合入锁**。在具名分支上，`/go-work` 为 `mcp-full` 合入和验证设置 `require_managed_lock=true`。桥接服务在关联工作树之间统一执行互斥检查，可通过零写入的 `workspace_status` 查看锁归属。清理前须确认锁已释放。
-- **Host 执行环境与回执**。在 POSIX 系统上，桥接服务尽可能根据系统 UID 设置 `USER` 和 `LOGNAME`。单行前言兼容提示词回显过滤，并提醒 Host 将自定义字段写在回执块之外。
-- **返工收敛判断**。桥接服务检查最近最多五段变更，标出反复修改的文件。Leader 结合失败指纹判断修复是否有效，若问题反复出现且没有实质进展，则重写设计简报。
-- **评审与验证**。评审者在全仓搜索相关契约测试。盲验第一阶段不提供历史失败记录。验证后即使只做微小修复，也须重新验证受影响的行为。
-- **计划与交接**。第 2 步分析依赖图，找出可并行的工作。累计调用上限 `call_cap` 可设为 1–150 次，测试工具和环境问题引发的重试也计入预算。合入并清理后，若交接文档超过 25 KB，则检查并归档符合条件的历史记录。
+保留 `v1.17.0`：托管合入锁及释放检查、POSIX UID 身份、回显安全回执、有限返工诊断、全仓契约评审、盲验、DAG 调度、1–150 累计预算、交接压缩与 12 文件协议隔离。
 
-桥接四工具接口与 `v1.11` 状态目录保持不变（`serverInfo.version: 1.17.0`）。详细接口规范见 [Mode A 工具与 Schema 核对清单](mcp/ai-bridge-mcp/README.md#exposed-tools-per-enabled-engine-e)，完整版本记录见 **[CHANGELOG.md](CHANGELOG.md)**。
+桥接四工具接口与 `v1.11` 状态目录保持不变（`serverInfo.version: 1.17.1`）。详细接口规范见 [Mode A 工具与 Schema 核对清单](mcp/ai-bridge-mcp/README.md#exposed-tools-per-enabled-engine-e)，完整版本记录见 **[CHANGELOG.md](CHANGELOG.md)**。
 
 ---
 

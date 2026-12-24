@@ -141,6 +141,92 @@ class WorkspaceStatusTests(_Fixture):
             rec = worktree.create(str(repo), worktree_root=str(self.root / 'trees'))
         return repo, git, rec['worktree_path'], rec['branch_name']
 
+    def test_repo_root_is_not_private_state_and_managed_lock_lifecycle(self):
+        repo, _ = self.repo()
+        locks = repo / 'local/locks'
+        locks.mkdir(parents=True)
+        ordinary = (repo, locks.parent, locks)
+        open_dir = pc.open_pinned_dir
+        verify_handle = pc._verify_handle
+        strict_paths = []
+        explicit_state_bases = []
+
+        def open_repo(path, **kwargs):
+            if pc.paths_equal(path, repo):
+                self.assertFalse(kwargs.get('verify_owner_check', False))
+                if 'state_base' in kwargs:
+                    explicit_state_bases.append(kwargs['state_base'])
+                else:
+                    self.assertFalse(kwargs.get('state_base', False))
+            return open_dir(path, **kwargs)
+
+        def strict(handle, *args, **kwargs):
+            path = pc._final_path(handle)
+            if path.startswith('\\\\?\\UNC\\'):
+                path = '\\\\' + path[8:]
+            elif path.startswith('\\\\?\\'):
+                path = path[4:]
+            self.assertFalse(any(pc.paths_equal(path, parent) for parent in ordinary))
+            strict_paths.append((Path(path).name, kwargs.get('state_base')))
+            return verify_handle(handle, *args, **kwargs)
+
+        with mock.patch.object(pc, 'open_pinned_dir', side_effect=open_repo), \
+                mock.patch.object(pc, '_verify_handle', side_effect=strict):
+            self.assertEqual(worktree.main_worktree_root(str(repo)), repo)
+            self.assertEqual(self.status(repo)['state'], 'idle')
+            name = jobs._landing_name('main')
+            with contextlib.ExitStack() as hold:
+                identity = pc.acquire_landing_lock(repo, name, b'owner_token=abc\n', '.tmp', hold=hold)
+                pc.verify_landing_lock(repo, name, identity, 'abc')
+                self.assertEqual(self.status(repo)['state'], 'busy')
+            pc.release_landing_lock(repo, name, identity, 'abc')
+            status = self.status(repo)
+            self.assertEqual((status['state'], status['active_jobs'], status['owned_worktrees']), ('idle', [], []))
+        self.assertGreaterEqual(len(explicit_state_bases), 2)
+        self.assertTrue(all(value is (not pc.IS_WINDOWS) for value in explicit_state_bases))
+        if pc.IS_WINDOWS:
+            for leaf in (name, '.tmp', 'owner'):
+                self.assertIn((leaf, True), strict_paths)
+        self.assertFalse((locks / name).exists())
+
+    @unittest.skipIf(pc.IS_WINDOWS, 'POSIX permissions')
+    def test_group_writable_repo_without_lock_parents_keeps_status_unknown(self):
+        repo, _ = self.repo()
+        repo.chmod(0o775)
+        self.assertFalse((repo / 'local/locks').exists())
+        status = self.status(repo)
+        self.assertEqual(status['state'], 'unknown')
+        self.assertIn('unsafe_landing_lock', status['reasons'])
+        with self.assertRaises(PermissionError):
+            pc.acquire_landing_lock(repo, jobs._landing_name('main'), b'owner_token=abc\n', '.tmp')
+        self.assertFalse((repo / 'local').exists())
+
+    def test_reparse_repo_or_lock_parent_keeps_status_unknown(self):
+        repo, _ = self.repo()
+        locks = repo / 'local/locks'
+        locks.mkdir(parents=True)
+        is_reparse = pc.is_reparse_point
+        for bad in (repo, locks.parent, locks):
+            with self.subTest(path=bad), mock.patch.object(
+                    pc, 'is_reparse_point', side_effect=lambda path: pc.paths_equal(path, bad) or is_reparse(path)):
+                with self.assertRaises(runner.BridgeError):
+                    if bad == repo:
+                        worktree.main_worktree_root(str(repo))
+                    else:
+                        worktree._reject_symlink_components(locks)
+                status = self.status(repo)
+                self.assertEqual(status['state'], 'unknown')
+                self.assertTrue(status['landing_lock_present'])
+                if bad == repo and pc.IS_WINDOWS:
+                    self.assertEqual(status['reasons'], ['unsafe_repo'])
+                    self.assertEqual(status['recovery_hint'],
+                                     'Check repository access and local Git availability, then retry workspace_status.')
+                else:
+                    self.assertEqual(status['reasons'], ['landing_lock_present', 'unsafe_landing_lock'])
+                    self.assertEqual(status['recovery_hint'],
+                                     'Verify the landing lock owner and branch, and check the lock path for '
+                                     'symlink/reparse points or Windows ACL/owner failures before retrying workspace_status.')
+
 
     def test_under_lock_owner_token_and_ambiguous_bare_branch_hashing(self):
         repo, git = self.repo()
@@ -227,6 +313,68 @@ class WorkspaceStatusTests(_Fixture):
 
 
 class ManagedLockTests(_Fixture):
+    def test_host_holds_lock_through_settlement_and_post_verification(self):
+        repo, _ = self.repo()
+        acquire, verify_lock = pc.acquire_landing_lock, jobs._verify_host_lock
+        finish, release = jobs._finish, jobs._drain_landing_lock_release
+        args = dict(repo_path=str(repo), prompt='check', run_kind='verify', require_managed_lock=True)
+        for failure in (None, 'engine', 'post_verify'):
+            events = []
+
+            def acquire_held(*args, hold, **kwargs):
+                identity = acquire(*args, hold=hold, **kwargs)
+                events.append('acquire')
+                hold.callback(events.append, 'close')
+                return identity
+
+            def check_lock(data):
+                self.assertNotIn('close', events)
+                verify_lock(data)
+                if 'engine' in events:
+                    self.assertIn('settle', events)
+                    if failure == 'post_verify':
+                        raise PermissionError('post-run verification failed')
+                events.append('verify')
+
+            def engine(*args, **kwargs):
+                self.assertEqual(events, ['acquire', 'verify'])
+                events.append('engine')
+                if failure == 'engine':
+                    raise runner.BridgeError('fixture engine failed')
+                return dict(ok=False, answer='fixture')
+
+            def settle(data):
+                if 'engine' in events and 'finish' not in events:
+                    self.assertNotIn('close', events)
+                    events.append('settle')
+                return 'dead'
+
+            def finish_closed(*args, **kwargs):
+                self.assertEqual(events[-1], 'close')
+                events.append('finish')
+                return finish(*args, **kwargs)
+
+            def release_closed(*args, **kwargs):
+                self.assertEqual(events[-1], 'finish')
+                events.append('release')
+                return release(*args, **kwargs)
+
+            with self.subTest(failure=failure), mock.patch.object(jobs, '_launch_worker') as launch:
+                jobs.start_land('codex', args, '')
+                jid, data, payload, _ = launch.call_args.args
+                jobs.atomic(jobs.job_path(jid), dict(data, worker_pid=12345, worker_identity='fixture'))
+                with mock.patch.object(pc, 'acquire_landing_lock', side_effect=acquire_held), \
+                        mock.patch.object(jobs, '_verify_host_lock', side_effect=check_lock), \
+                        mock.patch.object(runner, 'run_engine', side_effect=engine), \
+                        mock.patch.object(jobs, 'cli_group_state', side_effect=settle), \
+                        mock.patch.object(jobs, '_finish', side_effect=finish_closed), \
+                        mock.patch.object(jobs, '_drain_landing_lock_release', side_effect=release_closed):
+                    jobs.land_worker(jid, payload, threading.Event())
+                self.assertEqual(events, ['acquire', 'verify', 'engine', 'settle']
+                                 + ([] if failure == 'post_verify' else ['verify'])
+                                 + ['close', 'finish', 'release'])
+                self.assertEqual(jobs.load(jid)['landing_lock_state'], 'released')
+
     def test_detached_supervisor_self_releases_before_wait_completion(self):
         repo, _ = self.repo()
         script = test_bridge.codex_fixture(self.root / 'engine', 'verified', """

@@ -7,13 +7,13 @@ description: /go-work coordinates isolated slices, review, integration and hando
 
 ## Routing
 
-Load only on triggers below; Pre-Flight resolves protocols.
+Load on triggers; Pre-Flight resolves protocols.
 
 ### Active protocols
 
 | Condition | Load |
 |---|---|
-| Git + Mode A | [mode-a-bridge.md](./references/mode-a-bridge.md): active mode v1.17.0 |
+| Git + Mode A | [mode-a-bridge.md](./references/mode-a-bridge.md): active mode v1.17.1 |
 | Mode B | [mode-b-native.md](./references/mode-b-native.md#1-generic-native-execution-and-cli-capability-matrix): §1 generic; Git only: §2 |
 | SVN only | [vcs-svn.md](./references/vcs-svn.md): active VCS, native §1 only; never §2 |
 
@@ -64,7 +64,8 @@ safe scope. Never auto-start retro at closeout.
 ## Pre-Flight
 
 **Before discovery/writes:** restore authority/read-only/trust/AGENTS; identify VCS
-locally read-only. Saved state grants nothing.
+locally read-only. Saved state grants nothing. Windows: load Windows notes for
+elevation/private-ACL Pre-Flight before creating scratch.
 
 | Condition | Result |
 |---|---|
@@ -113,10 +114,9 @@ STOP; numbers are JSON integers, never bool/float.
 | Delta Independent Reviewer | Flagship high/xhigh; faster only bounded stable-contract delta, reviewed unchanged base |
 | Milestone Final / pre-release Reviewer | Flagship high/xhigh, ZERO downgrade |
 
-Match tokens case-insensitively, never lexicographically; verify wrapper/cli-default
-model; OpenCode forbids cli-default. Exception `deepseek-flash-max high`.
-Low/weak warns. Leader risk acceptance/Host Verify never replace mandatory review.
-No qualified reviewer: preserve/hand off.
+Case-insensitive model tokens, never lexical ordering; verify wrapper/cli-default
+(OpenCode forbids latter). Exception: `deepseek-flash-max high`. Low/weak warns.
+Leader risk acceptance/Host Verify never replace mandatory review; unqualified→handoff.
 
 ### Compaction Recovery — seven steps
 
@@ -145,7 +145,8 @@ error fails closed; preserve drift. Verified direct edit skips landing, logs rec
 
 ## Step 1 — Bootstrap
 
-Scale Handoff ledgers; audits/direct edits create none. Reconcile Host evidence;
+Scale Handoff ledgers; audits/direct edits create none. Record pre-existing repo
+`artifacts/` baseline; redirect tests to owned run scratch (HL §1.4). Reconcile Host evidence;
 demote stale/regressed passes. Passing/waived needs human sign-off.
 New goal: offer (1) sign off/archive, (2) keep open/separate topic; Auto=(2).
 
@@ -158,7 +159,7 @@ Vertical slices: concrete dependencies, no wave barriers; >=3 list ready work/ed
 
 ### Dispatch and review
 
-1. Unique IDs/dependencies/allowed paths; reject missing/self/cyclic edges and concurrent equal/ancestor path overlap (`.`=repo). Disjoint paths ≠ independence.
+1. Unique IDs/dependencies/allowed paths; reject missing/self/cyclic edges, concurrent equal/ancestor overlaps (`.`=repo). Disjoint ≠ independent.
 2. Dispatch on verified landed dependencies only. Sequential tracks may revisit files.
 3. HL A-01 checks every sibling/artifact before overlap; no arbitrary quotas or splitting coupled rework.
 4. Dispatch/backfill within slots/CPU/scope/calls/Verify/reserve. Reserve explicit `max_landing_cycles` for in-flight landings; recheck after launches. Release only on non-consuming settlement (blocked/unlanded).
@@ -166,7 +167,7 @@ Vertical slices: concrete dependencies, no wave barriers; >=3 list ready work/ed
 6. Inline EVERY initial/rework/replacement brief: goal/base/scope, Worker Environment/sandbox gaps, frozen contracts/invariants/acceptance. Worker pauses/reports conflicts; never pointer-only.
 7. Worker warm full-diff/new-file self-audit, downstream contracts, L1a/L1b; preserve tests/builds/lockfiles, isolate fixtures/cache, defer slow Host suites.
 8. Leader diagnosis: bounded/read-only external disposable copy/authorized test host; no forbidden commit retry/known-missing dependency probes.
-9. Reuse settled owned idle unmerged same-goal candidate after identity/base/scope/evidence checks. New goal needs fresh scope; preserve GO/carry-over before discard, never widen/reset limits.
+9. Reuse owned settled idle unmerged same-goal candidate after identity/base/scope/evidence checks. New goal→fresh scope. Preserve GO/carry-over before discard; no widening/reset.
 10. Full/delta review covers repo-wide contracts/tests/consumers, ALL changed/new files. Static review ≠ Host/target acceptance.
 11. Rework unmet criteria/practical confirmed P0/P1 only; log P2 dismissals. Carry first failures/attempts/independent deltas/convergence across generations; never weaken gates.
 
@@ -236,7 +237,10 @@ replace review. After settlement/cleanup check handoff size/context.
 
 ## Step 5 — Closeout
 
-**Before closeout:** settle jobs/locks/receipts/spend/criteria; save state, NEVER grants.
+**Before closeout:** settle jobs/locks/receipts/spend/criteria; save state, no grants.
+Verify/report `owned_scratch_roots` GC: files/MB reclaimed, 0 orphan `runs/<topic>/`
+dirs. Human sign-off archival requires Milestone Scratch GC and footprint metrics
+(Handoff Rotation & termination); no clean closeout before that gate.
 Handoff blocks: 1 outcomes/evidence/risks/next; 2 privileged work + paste note;
 3 active unfinished handoff only. Omit 3 for no ledger, clean single-round/retro/
 completion, no work, external wait or sign-off alone. Human sign-off here; never

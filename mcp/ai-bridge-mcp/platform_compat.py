@@ -995,7 +995,10 @@ def _landing_dir(parent, name, *, private=False, newly_created=False):
             raise PermissionError('reparse point refused')
         handle, info, path = parent._open_child(name, 1 | _ATTR | _READ_CONTROL, True)
         with PinnedDir(handle=handle, identity=info.identity, final_path=path) as pin:
-            _verify_handle(handle, True, state_base=True)
+            # _open_child checks the pinned directory type, reparse flag and parent identity.
+            # Ordinary repository parents need not have a private state DACL or owner.
+            if private:
+                _verify_handle(handle, True, state_base=True)
             yield pin
     else:
         with parent.open_subdir(name) as pin:
@@ -1014,7 +1017,7 @@ def _landing_dir(parent, name, *, private=False, newly_created=False):
 def landing_lock_parent(main_root, *, create=False):
     """Validate each existing parent even when the next component is missing."""
     with ExitStack() as stack:
-        parent = stack.enter_context(open_pinned_dir(main_root, state_base=True))
+        parent = stack.enter_context(open_pinned_dir(main_root, state_base=not IS_WINDOWS))
         for name in ('local', 'locks'):
             if create:
                 try:
@@ -1031,48 +1034,67 @@ def landing_lock_parent(main_root, *, create=False):
         yield parent
 
 
-def acquire_landing_lock(main_root, lock_name, owner_bytes, temp_name):
+def acquire_landing_lock(main_root, lock_name, owner_bytes, temp_name, *, hold=None):
     name, temp = _component(lock_name), _component(temp_name)
     if temp.lower() == 'owner' or not owner_bytes or len(owner_bytes) > 4096:
         raise ValueError('invalid landing owner')
-    with landing_lock_parent(main_root, create=True) as locks:
-        try:
-            _landing_mkdir(locks, name)
-        except FileExistsError as exc:
-            raise LandingLockContended('landing lock already exists') from exc
-        with _landing_dir(locks, name, private=True, newly_created=True) as pin:
-            if IS_WINDOWS:
-                path = ntpath.join(pin.final_path, temp)
-                pin._verify_parent()
-                with _private_attributes() as sa:
-                    h = _create_file(path, _WRITE | _READ_CONTROL | _ATTR, share=0,
-                                     disposition=_CREATE_NEW, sa=ct.byref(sa))
-                fd = _to_fd(h, os.O_WRONLY)
-            else:
-                flags = os.O_WRONLY | os.O_CREAT | os.O_EXCL | os.O_NOFOLLOW | os.O_CLOEXEC
-                fd = os.open(temp, flags, 0o600, dir_fd=pin.fd)
+    hold_h = None
+    try:
+        with landing_lock_parent(main_root, create=True) as locks:
             try:
+                _landing_mkdir(locks, name)
+            except FileExistsError as exc:
+                raise LandingLockContended('landing lock already exists') from exc
+            with _landing_dir(locks, name, private=True, newly_created=True) as pin:
+                if IS_WINDOWS and hold is not None:
+                    # Deny delete sharing before owner publication and throughout host execution.
+                    hold_h = _create_file(pin.final_path, 1 | _ATTR | _READ_CONTROL,
+                                          share=3, flags=_BACKUP | _NOFOLLOW)
+                    _verify_handle(hold_h, True, state_base=True)
+                    if (_file_info(hold_h, True).identity != pin.identity
+                            or not paths_equal(_final_path(hold_h), pin.final_path)):
+                        raise PermissionError('landing lock replaced')
+                    locks._verify_parent()
                 if IS_WINDOWS:
-                    _verify_handle(h, False, state_base=True)
+                    path = ntpath.join(pin.final_path, temp)
+                    pin._verify_parent()
+                    with _private_attributes() as sa:
+                        h = _create_file(path, _WRITE | _READ_CONTROL | _ATTR, share=0,
+                                         disposition=_CREATE_NEW, sa=ct.byref(sa))
+                    fd = _to_fd(h, os.O_WRONLY)
+                else:
+                    flags = os.O_WRONLY | os.O_CREAT | os.O_EXCL | os.O_NOFOLLOW | os.O_CLOEXEC
+                    fd = os.open(temp, flags, 0o600, dir_fd=pin.fd)
+                try:
+                    if IS_WINDOWS:
+                        _verify_handle(h, False, state_base=True)
+                        pin._verify_parent()
+                    else:
+                        os.fchmod(fd, 0o600)
+                    with os.fdopen(fd, 'wb', closefd=False) as stream:
+                        stream.write(owner_bytes)
+                        stream.flush()
+                        os.fsync(fd)
+                finally:
+                    os.close(fd)
+                if IS_WINDOWS:
+                    pin._verify_parent()
+                    os.rename(path, ntpath.join(pin.final_path, 'owner'))
                     pin._verify_parent()
                 else:
-                    os.fchmod(fd, 0o600)
-                with os.fdopen(fd, 'wb', closefd=False) as stream:
-                    stream.write(owner_bytes)
-                    stream.flush()
-                    os.fsync(fd)
-            finally:
-                os.close(fd)
-            if IS_WINDOWS:
-                pin._verify_parent()
-                os.rename(path, ntpath.join(pin.final_path, 'owner'))
-                pin._verify_parent()
-            else:
-                os.link(temp, 'owner', src_dir_fd=pin.fd, dst_dir_fd=pin.fd, follow_symlinks=False)
-                os.unlink(temp, dir_fd=pin.fd)
-                os.fsync(pin.fd)
-                os.fsync(locks.fd)
-            return list(pin.identity)
+                    os.link(temp, 'owner', src_dir_fd=pin.fd, dst_dir_fd=pin.fd, follow_symlinks=False)
+                    os.unlink(temp, dir_fd=pin.fd)
+                    os.fsync(pin.fd)
+                    os.fsync(locks.fd)
+                identity = list(pin.identity)
+
+        if hold_h is not None:
+            hold.callback(close_handle, hold_h)
+        return identity
+    except BaseException:
+        if hold_h is not None:
+            close_handle(hold_h)
+        raise
 
 
 def _landing_file(pin, name, token, links):

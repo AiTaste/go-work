@@ -171,6 +171,14 @@ class RunnerPlatformTests(unittest.TestCase):
             self.assertTrue({'USER', 'LOGNAME'}.isdisjoint(runner.minimal_env(1)))
 
     def test_assembled_host_contract_echo(self):
+        self.assertIn('Do not probe, discover or connect to external LAN hosts or devices, including through '
+                      'multicast, mDNS or link-local discovery.', server.HOST_LOCAL_CONTRACT)
+        self.assertIn('Do not use remote-read to authorize external LAN device discovery.', server.HOST_LOCAL_CONTRACT)
+        self.assertIn('Permit canonical repository local unit/integration tests', server.HOST_LOCAL_CONTRACT)
+        self.assertIn('QueryOnly mDNS', server.HOST_LOCAL_CONTRACT)
+        self.assertIn('Mark only tests requiring real external LAN peers/devices skipped_env', server.HOST_LOCAL_CONTRACT)
+        self.assertEqual(server.jobs.LAND_ACTIONS,
+                         ('push', 'remote-deploy', 'load-test', 'physical-device', 'credentialed', 'remote-read'))
         forbidden = ('$' + '{', '}', '"', '\\', '\n')
         for contract in (server.HOST_LOCAL_CONTRACT, server.LAND_CONTRACT, server.VERIFY_CONTRACT,
                          server.RECEIPT_CONTRACT):

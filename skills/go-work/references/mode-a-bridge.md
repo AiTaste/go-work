@@ -1,13 +1,13 @@
-# Mode A — Bridge Protocol v1.17.0
+# Mode A — Bridge Protocol v1.17.1
 
-Git execution only. Kernel gates and shared Host core apply. Load legacy addendum
-only for the condition in the table; normal configured v1.17.0 runs never load it.
+Git only; kernel gates/shared Host core apply. Load legacy only for the table
+condition, never for normal configured v1.17.1 runs.
 
 ## 1. Live seven-tool and version/schema gate
 
-Inspect the SAME live `tools/list` for each enabled engine. A version string alone
-is insufficient. Require positive `serverInfo.version` evidence for capabilities
-beyond schema floor. Never mix aliases/interfaces or substitute synchronous calls.
+Inspect SAME live `tools/list` per enabled engine; version alone is insufficient.
+Beyond schema floor require positive `serverInfo.version` evidence. Never mix
+aliases/interfaces or substitute synchronous calls.
 
 | Evidence | Decision |
 |---|---|
@@ -18,7 +18,8 @@ beyond schema floor. Never mix aliases/interfaces or substitute synchronous call
 | Registered service disconnected/unavailable | Cold outage tree; session-only supported pivot, no config edits |
 | Upgrade/downgrade | Load legacy, drain before changing components/state |
 
-Validate field names, requiredness, types, bounds and enums against live schemas.
+v1.17.1 retains v1.17.0 schemas/managed lock contract and older-version gate above.
+Validate live names/requiredness/types/bounds/enums.
 Required ordinary tools: `<engine>_read`, `<engine>_write`, `<engine>_status`,
 `<engine>_cancel`; shared tools: `workspace_status`, `candidate_inspect`,
 `worktree_cleanup`. Seven tools per enabled engine, shared inventory deduplicated.
@@ -230,17 +231,15 @@ Any digest drift during review requires reinspection and valid new review.
 never GO, approval, coverage or delta ancestry. Concurrent read-only reviews may
 share idle candidate, but exclusive leases/write tasks block them.
 
-For rework first prove same base and valid independent coverage of unchanged
-content. Changed base/missing initial coverage needs fresh FULL independent review;
-changed contracts need FULL independent review; uncertain impact needs primary
-flagship over all affected contracts.
-Otherwise bounded stable-contract delta uses qualified delta/primary flagship with
-`since_snapshot=<snapshot_ref>`, new expected_digest. Review P0/P1 closure, unmet
-criteria and delta-induced regressions including fixtures/new files, never unrelated
-unchanged nitpicks. Retain old evidence only for unchanged content on same base.
-Low-risk Leader sign-off needs reversible localized delta, reliable passing tests,
-no sensitive impact and entire diff/scope/both digests checked. Medium/high-risk
-ALWAYS needs independent delta review regardless of size.
+Rework: same base AND valid independent coverage of unchanged bytes first. Changed
+base/contracts or missing initial coverage→fresh FULL independent review. Uncertain
+impact→primary flagship across affected contracts. Bounded stable-contract deltas
+otherwise use qualified delta/primary flagship, `since_snapshot=<snapshot_ref>`, new
+expected_digest. Cover P0/P1 closure/unmet criteria/delta regressions including new
+files/fixtures, not unchanged nitpicks. Retain old evidence ONLY for unchanged bytes
+on same base. Low-risk Leader sign-off: reversible localized delta, reliable passing
+tests, no sensitive impact, entire diff/scope/both digests checked. Medium/high risk
+ALWAYS needs independent delta review, regardless of size.
 
 ### Approval edges — no shortcuts around Resume
 
@@ -257,17 +256,16 @@ ALWAYS needs independent delta review regardless of size.
 
 ### Public diagnostics and sibling exception
 
-Public inspection/status ignore provably disjoint terminal other-repo history,
-including missing/malformed results; overlapping/unprovable/corrupt job metadata
-fails closed. Only read-only `candidate_inspect` may skip a settled task/review
-missing/unreadable/inconsistent result when valid metadata proves repository-root
-only overlap. Settled landing also qualifies ONLY with worktree_path equal matching
-repo_path placeholder, explicit disjoint candidates and, when present,
-`run_kind="landing"`, `full_access=true`. All actual worktree/cwd/ownership/candidate
-paths must be disjoint including aliases/ancestors. Conflicts, uncertain metadata,
-pending recovery, active/unsettled jobs and Verify NEVER qualify. Status, approval
-and cleanup retain stricter checks; inspection never proves idleness/cleanup rights.
-Never import history across versions.
+Public inspection/status ignore only proven-disjoint terminal other-repo history,
+even missing/malformed results; overlapping/unproven/corrupt metadata fails closed.
+ONLY read-only `candidate_inspect` may skip missing/unreadable/inconsistent settled
+task/review results when valid metadata proves root-only overlap. Settled landing:
+also require worktree_path == matching repo_path placeholder, explicit disjoint
+candidates, and if present run_kind="landing", full_access=true. ALL actual worktree/
+cwd/ownership/candidate paths must be disjoint including aliases/ancestors. Conflicts,
+uncertainty, pending recovery, active/unsettled jobs and Verify NEVER qualify.
+Status/approval/cleanup stay stricter; inspection never proves idleness/cleanup rights.
+Never import cross-version history.
 
 Orphan active manifest skipping requires ALL five disappearance proofs documented
 in bridge README, not age/mtime; cleanup also takes dispatch/candidate leases.
@@ -279,10 +277,10 @@ stdout; ignore ordinary structured text events so quoted errors don't misclassif
 
 ## 5. Full-access Host dispatch and settlement
 
-Run shared Step 0 under correct lock ownership on every landing/retry. Native Host
-landing a bridge candidate must retain inspected identity, original base/scope,
-reviewed digests, applicable narrowed scope, independent review and applicable
-per-candidate approval contracts. Never transfer unchecked/frozen candidates to native landing.
+Every landing/retry runs shared Step 0 under correct lock ownership. Native Host
+landing bridge candidates retains inspected identity, original base/scope, reviewed
+digests, applicable narrowed scope, independent review/per-candidate approval contracts.
+Never transfer unchecked/frozen candidates to native landing.
 Use bridge-supplied digests, NEVER manually reconstruct. Candidate staging/drift/
 three-way recovery follows HL §1.3; generation replacement requires fresh full review.
 
@@ -310,9 +308,9 @@ in addition to target lock. `require_managed_lock=true` must prove managed launc
 | `release_pending` | Release incomplete; block conflicting work and cleanup |
 | `released` | Confirmed managed release; eligible depth-0 owner may reacquire |
 
-Related fields: `landing_lock_release_pending`, `approval_release_pending`,
-`landing_lock_tampered`, `landing_lock_owner_state: pending_release`. Terminal job
-is NOT necessarily released. Inspect both lock/approval release. On dead supervisor
+Inspect `landing_lock_release_pending`, `approval_release_pending`,
+`landing_lock_tampered`, `landing_lock_owner_state: pending_release`; terminal does
+NOT prove lock/approval release. On dead supervisor
 use owning `*_cancel(job_id)` to drain/reconcile, then recheck; never read private
 job files or manually stale-unlock managed locks. Tampering blocks release/cleanup;
 a tamper result overrides success (`ok=false`), never grant permission to repair or
@@ -350,36 +348,62 @@ Shared local-only/LAN boundaries apply to landing and Verify.
 
 ### Machine receipt and audit outcomes
 
-Request shared 16-field receipt: 10 required plus six optional business fields.
-One final fenced/unfenced block, nonempty field:value per line, <=80 lines/16 KiB;
-unknown keys/commentary outside, extra diagnostics before final block. Conflicting
-duplicates/enums/run-kind/outcomes fail. No trailing receipt-like commentary.
-Seven parsed status fields: `receipt`, `receipt_valid`, `receipt_missing_fields`,
-`receipt_invalid_fields`, `receipt_fields_present`, `receipt_truncated`,
-`summary_truncated`. Structured receipt is independent of 8,000-character summary;
-check it separately. Unknown top-level keys such as pre_verify_head inside block
-can split/supersede/contaminate it. Receipt validity never proves business acceptance.
-Automatic Verify tracked_tree_snapshot covers HEAD, branch, index entries/flags,
-tracked bytes; unsafe/mutated snapshots fail. Inspect verify_mutation_detected,
-pre_verify_head/post_verify_head in status, never invent receipt keys.
+Request shared 16-field receipt: 10 required, six optional business fields; final
+fenced/unfenced nonempty field:value block <=80 lines/16 KiB. Unknown keys/comments/
+diagnostics outside and BEFORE final block; conflicts/enums/kind/outcomes fail.
+No trailing receipt-like commentary. Parsed status: `receipt`, `receipt_valid`,
+`receipt_missing_fields`, `receipt_invalid_fields`, `receipt_fields_present`,
+`receipt_truncated`, `summary_truncated`. Check structured receipt independently of
+8,000-character summary. Custom keys (e.g. pre_verify_head) can contaminate/supersede
+block. Validity never proves acceptance. Verify tracked_tree_snapshot covers HEAD/
+branch/index entries/flags/tracked bytes; unsafe/mutated fails. Inspect
+verify_mutation_detected, pre_verify_head/post_verify_head in status, not receipt keys.
 
-Start-log failure with `job_id` means job ALREADY launched: inspect status, do not
-redispatch. Final audit-log failure yields `ok=false`, `receipt_valid=false`, even
-after successful engine work; reconcile actual state before action.
+Start-log failure with job_id: ALREADY launched, inspect status, never redispatch.
+Final audit-log failure: `ok=false`, `receipt_valid=false` even after engine success;
+reconcile actual state.
 
 ### Depth-0 merged cleanup
 
-Managed settlement requires state released and no pending releases. Child at
-AI_BRIDGE_DEPTH=1 leaves merged bridge candidates intact, no recursive tools/private
-state. Native/Human depth-0 Host already holding target lock can call
+HL scratch ownership/baseline gates apply. `host_profile.cache_and_temp_root`:
+exactly two namespaces, no flat dumping:
+
+- `<cache_and_temp_root>/shared-cache/<tool>/`: bounded concurrency-safe warm cache;
+  ALL HL §1.8 cache separation/size/lifetime rules apply.
+- `<cache_and_temp_root>/runs/<topic>/<track-or-job-id>/`: isolated slice/Landing/
+  Verify/diag `GOTMPDIR`, `TEMP`/`TMP`, artifacts, `retired/`, `.test.exe`, logs.
+
+`worktree_cleanup` removes ONLY Git worktrees, branches and snapshot refs, NOT
+`cache_and_temp_root`. Depth-0 Leader MUST synchronously auto-GC, never defer to user:
+
+1. After EACH successful `worktree_cleanup(merged_only=True)`, immediately delete
+   `runs/<topic>/<track>/` and per-slice non-shared cache, even if Host cleaned Git.
+2. BEFORE deleting any run/`diag-*` dir, persist required evidence (first-failure
+   logs, failing signatures, key summaries) in durable `local/`; validate/update
+   surviving handoff/criteria/receipt references: no dangling required pointers.
+   Keep compact text/logs, never raw tens-of-MB/multi-GB fixtures. Log diagnosis
+   conclusions in handoff before deleting `runs/<topic>/diag-*`. Reclaim
+   `runs/<topic>/<job>/` (including approval-blocked moved `retired/` fixtures) only
+   after recorded receipts/criteria, confirmed terminal settlement AND:
+   managed runs: `landing_lock_state == "released"`, no pending releases;
+   explicitly unmanaged detached runs (e.g. Verify, `require_managed_lock=false`):
+   no pending activity. Detached runs NEVER clean merged worktrees;
+   merged cleanup requires target lock.
+3. Human sign-off archival: Handoff Milestone Scratch GC covers all topic runs,
+   baseline-owned repo outputs, bounded shared-cache policy, before/after/reclaimed/
+   remaining footprint (files & MB); incomplete GC blocks clean closeout.
+Track exact ownership in `owned_scratch_roots`.
+
+AI_BRIDGE_DEPTH=1 child leaves merged bridge candidates intact; no recursive tools/
+private state. Native/Human depth-0 Host holding target lock may call
 `worktree_cleanup(repo_path,worktree_path,branch_name,merged_only=True)`; record once.
-Otherwise depth-0 Leader after landed settlement and confirmed release reacquires
-manual target lock, verifies idle owner/clean tree/merged ancestry (including staged
-copy equivalence/reconciliation), calls cleanup immediately and records result.
-Only owned snapshot_refs matching snapshot_oids may go; preserve mismatches. No
-cleanup when no active target lock, active/unmerged work or unsettled state. If
-public cleanup unavailable preserve merged candidates untouched: never bypass
-leases, durable removal intent or manifest finalization with direct Git removal.
+Otherwise depth-0 Leader after landed settlement/confirmed release reacquires manual
+target lock, verifies idle owner/clean tree/merged ancestry (including staged copy
+equivalence/reconciliation), cleans immediately and records result.
+Remove only owned snapshot_refs matching snapshot_oids; preserve mismatches.
+No merged cleanup without active target lock, or with active/unmerged work or unsettled
+state. Unavailable public cleanup preserves merged candidates: never bypass leases,
+durable removal intent or manifest finalization with direct Git removal.
 Superseded discard also uses public cleanup after carry-over/ownership checks.
 
 ## 6. Platform, Tier-R and retro addenda

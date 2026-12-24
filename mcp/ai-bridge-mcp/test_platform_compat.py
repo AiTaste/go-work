@@ -1,6 +1,6 @@
 """Native bridge boundary tests plus Win32 API doubles usable on POSIX."""
 import ctypes as ct
-from contextlib import nullcontext
+from contextlib import ExitStack, nullcontext
 import errno
 import os
 from pathlib import Path
@@ -155,6 +155,18 @@ class NativeFiles(unittest.TestCase):
         self.assertFalse(lock.exists())
 
     @unittest.skipIf(pc.IS_WINDOWS, 'POSIX permissions')
+    def test_landing_accepts_readable_repo_parents_but_keeps_lock_private(self):
+        locks = self.root / 'local/locks'
+        locks.mkdir(parents=True)
+        for path in (self.root, locks.parent, locks):
+            path.chmod(0o755)
+        identity = pc.acquire_landing_lock(self.root, 'lock', b'owner_token=abc\n', '.tmp')
+        pc.verify_landing_lock(self.root, 'lock', identity, 'abc')
+        self.assertEqual(stat.S_IMODE((locks / 'lock').stat().st_mode), 0o700)
+        self.assertEqual(stat.S_IMODE((locks / 'lock/owner').stat().st_mode), 0o600)
+        pc.release_landing_lock(self.root, 'lock', identity, 'abc')
+
+    @unittest.skipIf(pc.IS_WINDOWS, 'POSIX permissions')
     def test_landing_rejects_unsafe_main_before_creating_local(self):
         self.root.chmod(0o775)
         with self.assertRaises(PermissionError):
@@ -209,6 +221,23 @@ class NativeFiles(unittest.TestCase):
             pin.unbind_directory_junction('junction')
         self.assertFalse(os.path.lexists(junction))
         self.assertEqual((target / 'outside').read_bytes(), b'intact')
+
+    @unittest.skipUnless(pc.IS_WINDOWS, 'Windows lock pin')
+    def test_native_landing_lock_hold_blocks_parent_renames(self):
+        repo = self.root / 'repo'
+        repo.mkdir()
+        name = 'landing-fixture.lock'
+        owner = 'abc'
+        with ExitStack() as hold:
+            identity = pc.acquire_landing_lock(repo, name, b'owner_token=abc\n', '.tmp', hold=hold)
+            locks = repo / 'local/locks'
+            pc.verify_landing_lock(repo, name, identity, owner)
+            for path in (repo, locks.parent, locks, locks / name):
+                with self.subTest(path=path), self.assertRaises(OSError):
+                    os.rename(path, path.with_name(path.name + '-moved'))
+            pc.verify_landing_lock(repo, name, identity, owner)
+        pc.release_landing_lock(repo, name, identity, owner)
+        self.assertFalse((locks / name).exists())
 
     @unittest.skipIf(pc.IS_WINDOWS, 'POSIX mode bits')
     def test_insecure_version_parent_blocks_even_read_only_startup(self):
@@ -377,6 +406,129 @@ class WindowsLogic(unittest.TestCase):
             disposition.assert_not_called()
             self.kernel.SetFileAttributesW.assert_not_called()
 
+
+    def test_landing_windows_repo_parents_are_not_private_state(self):
+        root = r'D:\workspace\demo-repo'
+        paths = {101: root, 102: root + r'\local', 103: root + r'\local\locks',
+                 104: root + r'\local\locks\landing-fixture.lock',
+                 105: root + r'\local\locks\landing-fixture.lock\owner'}
+        handles = {path: handle for handle, path in paths.items()}
+        self.kernel.GetFileType.return_value = 1
+
+        def file_info(handle, info):
+            info._obj.links = 1
+            return self._file_info(0 if handle == 105 else pc._DIRECTORY)(handle, info)
+
+        self.kernel.GetFileInformationByHandle.side_effect = file_info
+
+        def verify(handle, is_dir, *, state_base):
+            # Emulate an Administrators-owned repo with inherited Authenticated Users Modify.
+            if handle in (101, 102, 103):
+                raise PermissionError('ordinary repo ACL is not private state')
+            self.assertTrue(state_base)
+
+        with mock.patch.object(pc, '_create_file', side_effect=lambda path, *a, **kw: handles[str(path)]), \
+                mock.patch.object(pc, '_final_path', side_effect=paths.__getitem__), \
+                mock.patch.object(pc, 'is_reparse_point', return_value=False) as reparse, \
+                mock.patch.object(pc, '_verify_handle', side_effect=verify) as strict, \
+                mock.patch.object(pc, '_read_windows', return_value=b'owner_token=abc\n'):
+            with pc.landing_lock_parent(root) as parent:
+                self.assertEqual(parent.handle, 103)
+                strict.assert_not_called()
+                reparse.assert_any_call(paths[102])
+                reparse.assert_any_call(paths[103])
+                with pc._landing_dir(parent, 'landing-fixture.lock', private=True) as lock:
+                    strict.assert_called_once_with(104, True, state_base=True)
+                    self.assertEqual(pc._landing_file(lock, 'owner', 'abc', 1), (4, 21))
+                    strict.assert_called_with(105, False, state_base=True)
+                    strict.side_effect = PermissionError('unsafe managed owner ACL')
+                    with self.assertRaises(PermissionError):
+                        pc._landing_file(lock, 'owner', 'abc', 1)
+                    strict.assert_called_with(105, False, state_base=True)
+                with self.assertRaises(PermissionError):
+                    with pc._landing_dir(parent, 'landing-fixture.lock', private=True):
+                        self.fail('unsafe managed lock accepted')
+                strict.assert_called_with(104, True, state_base=True)
+            for bad in (root, paths[102], paths[103]):
+                with self.subTest(reparse=bad):
+                    reparse.side_effect = lambda path: str(path) == bad
+                    with self.assertRaises(PermissionError):
+                        with pc.landing_lock_parent(root):
+                            self.fail('reparse parent accepted')
+            reparse.side_effect = None
+            # A reparse introduced after the path check must still fail on the pinned handle.
+            self.kernel.GetFileInformationByHandle.side_effect = self._file_info(pc._DIRECTORY | pc._REPARSE)
+            with self.assertRaises(PermissionError):
+                with pc.landing_lock_parent(root):
+                    self.fail('reparse handle accepted')
+
+    def test_landing_lock_hold_acquired_before_owner_and_transferred_only_on_success(self):
+        root = r'D:\workspace\demo-repo'
+        lock_path = root + r'\local\locks\landing-fixture.lock'
+        pin = mock.Mock(final_path=lock_path, identity=(4, 21))
+        locks = mock.Mock()
+        for failure in (None, 'write', 'rename', 'verify', 'identity', 'path', 'parent_exit'):
+            with self.subTest(failure=failure), ExitStack() as patches:
+                self.kernel.reset_mock()
+                locks.reset_mock()
+                parent_context = mock.MagicMock()
+                parent_context.__enter__.return_value = locks
+                if failure == 'parent_exit':
+                    parent_context.__exit__.side_effect = OSError('parent exit failed')
+                patches.enter_context(mock.patch.object(pc, 'landing_lock_parent', return_value=parent_context))
+                patches.enter_context(mock.patch.object(pc, '_landing_mkdir'))
+                landing_dir = patches.enter_context(mock.patch.object(pc, '_landing_dir', return_value=nullcontext(pin)))
+                patches.enter_context(mock.patch.object(pc, '_private_attributes', return_value=nullcontext(ct.c_int())))
+                verify = patches.enter_context(mock.patch.object(pc, '_verify_handle'))
+                if failure == 'verify':
+                    verify.side_effect = PermissionError('unsafe ACL')
+                info = patches.enter_context(mock.patch.object(
+                    pc, '_file_info', return_value=mock.Mock(identity=(4, 22) if failure == 'identity' else pin.identity)))
+                final = patches.enter_context(mock.patch.object(
+                    pc, '_final_path', return_value=root if failure == 'path' else lock_path))
+                patches.enter_context(mock.patch.object(pc, '_to_fd', return_value=43))
+                stream = mock.mock_open()
+                patches.enter_context(mock.patch.object(os, 'fdopen', stream))
+                patches.enter_context(mock.patch.object(os, 'fsync'))
+                patches.enter_context(mock.patch.object(os, 'close'))
+                rename = patches.enter_context(mock.patch.object(os, 'rename'))
+                if failure == 'write':
+                    stream.return_value.write.side_effect = OSError('write failed')
+                if failure == 'rename':
+                    rename.side_effect = OSError('rename failed')
+
+                def create(path, access, share, sa, disposition, flags, template):
+                    if path == lock_path:
+                        return self.HANDLE
+                    # All hold validation must finish before even creating the owner temp file.
+                    verify.assert_called_once_with(self.HANDLE, True, state_base=True)
+                    info.assert_called_once_with(self.HANDLE, True)
+                    final.assert_called_once_with(self.HANDLE)
+                    locks._verify_parent.assert_called_once_with()
+                    self.kernel.CloseHandle.assert_not_called()
+                    return self.HANDLE + 1
+
+                self.kernel.CreateFileW.side_effect = create
+                with ExitStack() as hold:
+                    callback = patches.enter_context(mock.patch.object(hold, 'callback', wraps=hold.callback))
+                    if failure:
+                        with self.assertRaises(OSError):
+                            pc.acquire_landing_lock(root, 'landing-fixture.lock', b'owner_token=abc\n', '.tmp', hold=hold)
+                        callback.assert_not_called()
+                        self.assertFalse(hold._exit_callbacks)
+                        self.kernel.CloseHandle.assert_called_once_with(self.HANDLE)
+                    else:
+                        self.assertEqual(pc.acquire_landing_lock(
+                            root, 'landing-fixture.lock', b'owner_token=abc\n', '.tmp', hold=hold), [4, 21])
+                        callback.assert_called_once_with(pc.close_handle, self.HANDLE)
+                        self.kernel.CloseHandle.assert_not_called()
+                        stream.return_value.write.assert_called_once_with(b'owner_token=abc\n')
+                        rename.assert_called_once_with(lock_path + r'\.tmp', lock_path + r'\owner')
+                    landing_dir.assert_called_once_with(locks, 'landing-fixture.lock', private=True, newly_created=True)
+                    self.kernel.CreateFileW.assert_any_call(
+                        lock_path, 1 | pc._ATTR | pc._READ_CONTROL, 3, None, pc._OPEN_EXISTING,
+                        pc._BACKUP | pc._NOFOLLOW, None)
+                self.kernel.CloseHandle.assert_called_once_with(self.HANDLE)
 
     def test_landing_disposition_rechecks_identity_after_sharing_violation(self):
         parent = mock.Mock()

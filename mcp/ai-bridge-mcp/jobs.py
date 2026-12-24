@@ -2807,7 +2807,8 @@ def workspace_status(arguments):
             result['recovery_hint'] = ('Use the owning engine status tool for job IDs in blocking_items. '
                                        'Check unreadable or missing receipts manually before retrying.')
         elif 'unsafe_landing_lock' in result['reasons']:
-            result['recovery_hint'] = 'Verify the landing lock owner and branch before retrying workspace_status.'
+            result['recovery_hint'] = ('Verify the landing lock owner and branch, and check the lock path for '
+                                       'symlink/reparse points or Windows ACL/owner failures before retrying workspace_status.')
         else:
             result['recovery_hint'] = ('Check state directory access, ownership manifests and registered worktrees '
                                        'for blocking_items before retrying workspace_status.')
@@ -4646,6 +4647,7 @@ def land_worker(job_id, payload, stop):
     before = data.get('pre_verify_snapshot') if verify else None
 
     leases = contextlib.ExitStack()
+    lock_hold = contextlib.ExitStack()
     snapshots = []
     launch_entered = False
     spawn_observed = False
@@ -4688,7 +4690,7 @@ def land_worker(job_id, payload, stop):
             data = update(job_id, landing_lock_state='acquiring', landing_lock_origin='acquiring')
             try:
                 lock_id = pc.acquire_landing_lock(data['landing_lock_main_root'], data['landing_lock_name'],
-                                                  owner, data['landing_lock_temp'])
+                                                  owner, data['landing_lock_temp'], hold=lock_hold)
             except pc.LandingLockContended:
                 data = update(job_id, landing_lock_state='not_acquired')
                 raise runner.BridgeError('landing lock already exists') from None
@@ -4802,55 +4804,58 @@ def land_worker(job_id, payload, stop):
         terminal = 'unsettled' if result.get('unsettled') else ('cancelled' if stop.is_set() else 'failed')
     finally:
         try:
-            if not verify and not launch_entered:
-                if not _release_reservations(load(job_id), leased=candidates_leased):
-                    update(job_id, approval_release_pending=True)
-        finally:
-            leases.close()
-        monitor_stop.set()
-        if thread.ident:
-            thread.join(5)
-        try:
-            settled = load(job_id)
-            if cli_group_state(settled) != 'dead' or (settled.get('launch_pending') and data.get('landing_lock_managed')):
+            try:
+                if not verify and not launch_entered:
+                    if not _release_reservations(load(job_id), leased=candidates_leased):
+                        update(job_id, approval_release_pending=True)
+            finally:
+                leases.close()
+            monitor_stop.set()
+            if thread.ident:
+                thread.join(5)
+            try:
+                settled = load(job_id)
+                if cli_group_state(settled) != 'dead' or (settled.get('launch_pending') and data.get('landing_lock_managed')):
+                    terminal = 'unsettled'
+            except Exception:
                 terminal = 'unsettled'
-        except Exception:
-            terminal = 'unsettled'
-        if terminal == 'unsettled':
-            result.update(ok=False, unsettled=True)
-        update(job_id, phase='finishing')
-        try:
-            result['head_sha'] = worktree.git(repo, 'rev-parse', 'HEAD')
-        except Exception:
-            pass
-        if verify:
-            result.update(pre_verify_head=before.get('head_sha') if before else None,
-                          post_verify_head=result.get('head_sha'))
+            if terminal == 'unsettled':
+                result.update(ok=False, unsettled=True)
+            update(job_id, phase='finishing')
             try:
-                after = tracked_tree_snapshot(repo)
-                result['post_verify_head'] = after['head_sha']
-                result.update(head_mutated=not before or before['head_sha'] != after['head_sha'],
-                              tracked_tree_mutated=not before or before != after)
-                result['verify_mutation_detected'] = result['head_mutated'] or result['tracked_tree_mutated']
-            except runner.BridgeError:
-                # Index flag tampering must never erase the violation marker from the receipt.
-                result.update(verify_mutation_detected=True, tracked_tree_mutated=True,
-                              head_mutated=not before or before['head_sha'] != result.get('head_sha'),
-                              ok=False,
-                              error='verify-only run mutated target HEAD or tracked working tree; violation flagged')
-            if result['verify_mutation_detected']:
-                result['ok'] = False
-                if before or not result.get('error'):
-                    result['error'] = 'verify-only run mutated target HEAD or tracked working tree; violation flagged'
-                if terminal not in ('cancelled', 'unsettled'):
-                    terminal = 'failed'
-        if data.get('landing_lock_state') == 'held':
-            try:
-                _verify_host_lock(data)
-            except (OSError, ValueError):
-                result.update(landing_lock_tampered=True, ok=False, error='landing lock verification failed')
-                if terminal not in ('unsettled', 'cancelled'):
-                    terminal = 'failed'
+                result['head_sha'] = worktree.git(repo, 'rev-parse', 'HEAD')
+            except Exception:
+                pass
+            if verify:
+                result.update(pre_verify_head=before.get('head_sha') if before else None,
+                              post_verify_head=result.get('head_sha'))
+                try:
+                    after = tracked_tree_snapshot(repo)
+                    result['post_verify_head'] = after['head_sha']
+                    result.update(head_mutated=not before or before['head_sha'] != after['head_sha'],
+                                  tracked_tree_mutated=not before or before != after)
+                    result['verify_mutation_detected'] = result['head_mutated'] or result['tracked_tree_mutated']
+                except runner.BridgeError:
+                    # Index flag tampering must never erase the violation marker from the receipt.
+                    result.update(verify_mutation_detected=True, tracked_tree_mutated=True,
+                                  head_mutated=not before or before['head_sha'] != result.get('head_sha'),
+                                  ok=False,
+                                  error='verify-only run mutated target HEAD or tracked working tree; violation flagged')
+                if result['verify_mutation_detected']:
+                    result['ok'] = False
+                    if before or not result.get('error'):
+                        result['error'] = 'verify-only run mutated target HEAD or tracked working tree; violation flagged'
+                    if terminal not in ('cancelled', 'unsettled'):
+                        terminal = 'failed'
+            if data.get('landing_lock_state') == 'held':
+                try:
+                    _verify_host_lock(data)
+                except (OSError, ValueError):
+                    result.update(landing_lock_tampered=True, ok=False, error='landing lock verification failed')
+                    if terminal not in ('unsettled', 'cancelled'):
+                        terminal = 'failed'
+        finally:
+            lock_hold.close()
         raw_summary = result.get('summary', '')
         pub, _, start, end = _parse_host_receipt_detail(
             raw_summary, expected_run_kind='verify' if verify else 'landing')

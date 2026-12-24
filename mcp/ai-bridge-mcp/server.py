@@ -54,9 +54,13 @@ HOST_LOCAL_CONTRACT = (
     'repos targeting only temp paths) and ephemeral loopback endpoints (127.0.0.1 or ::1) in a clean child environment. Keep these '
     'outside the target repository for verify. Close fixtures and sockets before completion. Read-only observation '
     'of explicitly targeted local application, loopback or IPC state is allowed when demonstrably local. '
-    'Exclude LAN multicast, mDNS and link-local discovery. Mark these checks skipped_env in local-only mcp-full. '
-    'Do not use remote-read to authorize LAN discovery. Within the authorized boundary, never wrap canonical '
-    'local tests in ad-hoc network sandboxes such as sandbox-exec profiles that break permitted loopback. '
+    'Do not probe, discover or connect to external LAN hosts or devices, including through multicast, mDNS or '
+    'link-local discovery. Do not use remote-read to authorize external LAN device discovery. '
+    'Permit canonical repository local unit/integration tests whose libraries open ephemeral loopback or default '
+    'in-process local test sockets, such as WebRTC/ICE QueryOnly mDNS, without targeting external LAN peers or remote hosts. '
+    'Mark only tests requiring real external LAN peers/devices skipped_env in local-only mcp-full. '
+    'Within the authorized boundary, never wrap canonical local tests in ad-hoc network sandboxes such as '
+    'sandbox-exec profiles that break permitted local tests. '
     'Explicitly requested local PTY/UI test subjects are allowed only without external access, credentials '
     'or delegated AI work. Verify must leave HEAD, the index and tracked files unchanged. '
     'In all runs, never delegate coding, review or task work to other AI agents or invoke MCP bridges recursively '
@@ -395,7 +399,7 @@ def execute(name, a, cancel=None):
     runner.depth()
     spec = next((t for t in TOOLS if t['name'] == name), None)
     if spec is None:
-        raise runner.BridgeError('unknown tool for bridge v1.17.0')
+        raise runner.BridgeError('unknown tool for bridge v1.17.1')
     validate(spec, a)
     if name == 'worktree_cleanup':
         return worktree.cleanup(**a)
@@ -591,7 +595,7 @@ class Server:
                                        'offered': params['protocolVersion'], 'negotiated': version}
             self.initialized = True
             self.reply(rid, {'protocolVersion': version, 'capabilities': {'tools': {'listChanged': False}},
-                             'serverInfo': {'name': 'ai-bridge-mcp', 'version': '1.17.0'},
+                             'serverInfo': {'name': 'ai-bridge-mcp', 'version': '1.17.1'},
                              'instructions': 'Local isolated multi-agent bridge. Never invoke recursively. '
                                              'Drain jobs before upgrading. Do not share state across versions.'})
         elif method == 'server/discover':
@@ -614,7 +618,7 @@ class Server:
                 self.error(rid, -32000, 'invalid bridge configuration: ' + str(exc))
                 return
             if name not in available:
-                self.error(rid, -32602, 'tool unavailable in this mode or bridge version (v1.17.0)')
+                self.error(rid, -32602, 'tool unavailable in this mode or bridge version (v1.17.1)')
                 return
             with self.lock:
                 control = name.endswith(('_status', '_cancel')) or name == 'candidate_inspect'

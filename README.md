@@ -4,7 +4,7 @@
 
 English · [简体中文](README.zh-CN.md)
 
-[![Release](https://img.shields.io/badge/release-v1.17.0-blue)](CHANGELOG.md)
+[![Release](https://img.shields.io/badge/release-v1.17.1-blue)](CHANGELOG.md)
 [![License: MIT](https://img.shields.io/badge/license-MIT-green)](LICENSE)
 [![Platforms](https://img.shields.io/badge/platforms-macOS%20%7C%20Linux%20%7C%20Windows-lightgrey)](mcp/ai-bridge-mcp/README.md)
 [![Python](https://img.shields.io/badge/MCP%20bridge-Python%203.9%2B%20%7C%20zero--deps-informational)](mcp/ai-bridge-mcp/README.md)
@@ -92,17 +92,17 @@ Invoke `/go-work` in your AI coding session. On first run, it asks **at most 2 p
 - **Prerequisites**: macOS, Linux (POSIX), or native Windows (no WSL2); Python >= 3.9 (stdlib only); authenticated CLI(s) for enabled engines; Git >= 2.30 recommended (>= 2.20 supported; on Windows use Git for Windows + `py -3`).
 - **Using Claude Code, Codex CLI, or OpenCode instead of Antigravity (`agy`)?** Replace the `agy mcp add ...` line below with your host's command from the collapsible section right after it (otherwise `set -e` stops before creating the `watch`/`wait` links). **Upgrading an existing bridge?** Drain active jobs first and use the Upgrade block below.
 
-These commands pin the `v1.17.0` release commit `aae868a1932a8beb40ce0d522b955051c4ade0a9`. Only the unpinned instructions in the tag require exporting `GO_WORK_SHA` in Bash or zsh, or setting `$env:GO_WORK_SHA` in PowerShell, from an independent trusted source. The scripts check all 40 lowercase hex digits against the tag before checkout.
+These pre-tag commands require the verified `v1.17.1` release commit SHA from an independent trusted source: export `GO_WORK_SHA` in Bash/zsh or set `$env:GO_WORK_SHA` in PowerShell. The scripts check all 40 lowercase hex digits against the tag before checkout.
 
 **Fresh install · macOS and Linux (Bash / zsh)** — Put `~/.local/bin` on `PATH` and restart your AI session after installation.
 
 ```bash
 ( set -euo pipefail
-  EXPECTED_SHA="aae868a1932a8beb40ce0d522b955051c4ade0a9"
+  EXPECTED_SHA="${GO_WORK_SHA:?Set GO_WORK_SHA to the verified v1.17.1 release commit SHA}"
   test "${#EXPECTED_SHA}" -eq 40
   test -z "${EXPECTED_SHA//[0123456789abcdef]/}"
-  git clone --no-checkout --branch v1.17.0 --depth 1 https://github.com/AiTaste/go-work.git "$HOME/.local/share/go-work"
-  test "$(git -C "$HOME/.local/share/go-work" rev-parse 'v1.17.0^{commit}')" = "$EXPECTED_SHA"
+  git clone --no-checkout --branch v1.17.1 --depth 1 https://github.com/AiTaste/go-work.git "$HOME/.local/share/go-work"
+  test "$(git -C "$HOME/.local/share/go-work" rev-parse 'v1.17.1^{commit}')" = "$EXPECTED_SHA"
   git -C "$HOME/.local/share/go-work" checkout --detach "$EXPECTED_SHA"
   agy mcp add ai-codex -- python3 "$HOME/.local/share/go-work/mcp/ai-bridge-mcp/server.py" --mode codex
   mkdir -p "$HOME/.local/bin"
@@ -145,13 +145,13 @@ Add `"$env:LOCALAPPDATA\go-work\bin"` to your user `PATH` and restart your AI se
 ```powershell
 & {
     $ErrorActionPreference = 'Stop'
-    $expectedSha = 'aae868a1932a8beb40ce0d522b955051c4ade0a9'
-    if ($expectedSha -cnotmatch '\A[0-9a-f]{40}\z') { throw 'Invalid pinned v1.17.0 release commit SHA' }
+    $expectedSha = [string]$env:GO_WORK_SHA
+    if ($expectedSha -cnotmatch '\A[0-9a-f]{40}\z') { throw 'Set GO_WORK_SHA to the verified v1.17.1 release commit SHA' }
     if (-not $env:LOCALAPPDATA) { throw 'LOCALAPPDATA is required' }
     $repo = "$env:LOCALAPPDATA\go-work"
-    git clone -c core.autocrlf=false --no-checkout --branch v1.17.0 --depth 1 https://github.com/AiTaste/go-work.git "$env:LOCALAPPDATA\go-work"
+    git clone -c core.autocrlf=false --no-checkout --branch v1.17.1 --depth 1 https://github.com/AiTaste/go-work.git "$env:LOCALAPPDATA\go-work"
     if ($LASTEXITCODE -ne 0) { throw 'Clone failed' }
-    $actualSha = git -C $repo rev-parse 'v1.17.0^{commit}'
+    $actualSha = git -C $repo rev-parse 'v1.17.1^{commit}'
     if ($LASTEXITCODE -ne 0 -or $actualSha -cne $expectedSha) { throw 'Release SHA mismatch' }
     git -C $repo -c core.autocrlf=false checkout --detach $expectedSha
     if ($LASTEXITCODE -ne 0) { throw 'Checkout failed' }
@@ -176,19 +176,19 @@ Add `"$env:LOCALAPPDATA\go-work\bin"` to your user `PATH` and restart your AI se
 <details>
 <summary><strong>Upgrade an existing installation (clean checkout only)</strong></summary>
 
-**Before upgrading or downgrading**, stop dispatch and use the running version to drain and settle all in-flight jobs and child processes, including Host jobs still awaiting managed lock release. Resolve pending candidates and stop the old server and helpers. Preserve worktrees and state. From **v1.11.0–v1.16.0 to v1.17.0**, keep the `v1.11` state directory. For versions before `v1.11.0`, use a fresh private `AI_BRIDGE_STATE_DIR` and follow the [full upgrade procedure](mcp/ai-bridge-mcp/README.md#register-as-an-mcp-server). The upgrade blocks below pin the `v1.17.0` release commit `aae868a1932a8beb40ce0d522b955051c4ade0a9`.
+**Before upgrading or downgrading**, stop dispatch and use the running version to drain and settle all in-flight jobs and child processes, including Host jobs still awaiting managed lock release. Resolve pending candidates and stop the old server and helpers. Preserve worktrees and state. From **v1.11.0–v1.17.0 to v1.17.1**, keep the `v1.11` state directory. For versions before `v1.11.0`, use a fresh private `AI_BRIDGE_STATE_DIR` and follow the [full upgrade procedure](mcp/ai-bridge-mcp/README.md#register-as-an-mcp-server). The upgrade blocks below require the same verified `v1.17.1` `GO_WORK_SHA`.
 
 **macOS / Linux (Bash / zsh)**
 
 ```bash
 ( set -euo pipefail
-  EXPECTED_SHA="aae868a1932a8beb40ce0d522b955051c4ade0a9"
+  EXPECTED_SHA="${GO_WORK_SHA:?Set GO_WORK_SHA to the verified v1.17.1 release commit SHA}"
   test "${#EXPECTED_SHA}" -eq 40
   test -z "${EXPECTED_SHA//[0123456789abcdef]/}"
   dirty="$(git -C "$HOME/.local/share/go-work" status --short)"
   test -z "$dirty"
-  git -C "$HOME/.local/share/go-work" fetch --tags --depth 1 origin tag v1.17.0
-  test "$(git -C "$HOME/.local/share/go-work" rev-parse 'v1.17.0^{commit}')" = "$EXPECTED_SHA"
+  git -C "$HOME/.local/share/go-work" fetch --tags --depth 1 origin tag v1.17.1
+  test "$(git -C "$HOME/.local/share/go-work" rev-parse 'v1.17.1^{commit}')" = "$EXPECTED_SHA"
   git -C "$HOME/.local/share/go-work" checkout --detach "$EXPECTED_SHA"
   mkdir -p "$HOME/.local/bin"
   chmod +x "$HOME/.local/share/go-work/mcp/ai-bridge-mcp/watch.py" "$HOME/.local/share/go-work/mcp/ai-bridge-mcp/wait.py"
@@ -202,16 +202,16 @@ Add `"$env:LOCALAPPDATA\go-work\bin"` to your user `PATH` and restart your AI se
 ```powershell
 & {
     $ErrorActionPreference = 'Stop'
-    $expectedSha = 'aae868a1932a8beb40ce0d522b955051c4ade0a9'
-    if ($expectedSha -cnotmatch '\A[0-9a-f]{40}\z') { throw 'Invalid pinned v1.17.0 release commit SHA' }
+    $expectedSha = [string]$env:GO_WORK_SHA
+    if ($expectedSha -cnotmatch '\A[0-9a-f]{40}\z') { throw 'Set GO_WORK_SHA to the verified v1.17.1 release commit SHA' }
     if (-not $env:LOCALAPPDATA) { throw 'LOCALAPPDATA is required' }
     $repo = "$env:LOCALAPPDATA\go-work"
     if (-not (Test-Path -LiteralPath "$repo\.git" -PathType Container)) { throw 'Missing go-work checkout' }
     $dirty = git -C $repo status --short
     if ($LASTEXITCODE -ne 0 -or $dirty) { throw 'A clean checkout is required' }
-    git -C $repo fetch --tags --depth 1 origin tag v1.17.0
+    git -C $repo fetch --tags --depth 1 origin tag v1.17.1
     if ($LASTEXITCODE -ne 0) { throw 'Fetch failed' }
-    $actualSha = git -C $repo rev-parse 'v1.17.0^{commit}'
+    $actualSha = git -C $repo rev-parse 'v1.17.1^{commit}'
     if ($LASTEXITCODE -ne 0 -or $actualSha -cne $expectedSha) { throw 'Release SHA mismatch' }
     git -C $repo -c core.autocrlf=false checkout --detach $expectedSha
     if ($LASTEXITCODE -ne 0) { throw 'Checkout failed' }
@@ -336,17 +336,15 @@ Routine Worker floor: `gpt-6.1-sol medium` (qualified medium needs no warning); 
 
 ---
 
-## What's New in `v1.17.0`
+## What's New in `v1.17.1`
 
-- **S6 — Physical protocol split.** Twelve files separate shared, Mode A, Mode B, SVN and Legacy contracts with deduplicated hot paths, conditional loading and bounded recovery.
+- **Windows state paths.** Resolve Windows repository roots independently from private-state ownership checks (`state_base`); retain strict private-state ACLs.
+- **Scratch lifecycle.** Two namespaces (`shared-cache/<tool>/`, `runs/<topic>/<id>/`), automatic per-slice/settlement/sign-off GC, a Bootstrap artifact baseline and `owned_scratch_roots` prevent abandoned test outputs. Closeout reports reclaimed files/MB and remaining footprint. Windows guidance covers elevation, private temp ACLs and `icacls /C` failures.
+- **Local tests.** Canonical in-process/ephemeral local mDNS tests are permitted; external LAN device discovery still needs separate consent.
 
-- **Managed landing locks.** On named branches, `/go-work` sets `require_managed_lock=true` for `mcp-full` landing and verification. The bridge coordinates linked checkouts and reports lock ownership through zero-write `workspace_status`. Confirm release before cleanup.
-- **Host reliability.** POSIX jobs derive `USER` and `LOGNAME` from the OS UID when available. A single-line preamble reminds Hosts to keep custom keys outside receipts. Echo filtering (`_strip_contract_spans`) strips echoed Host preambles while preserving genuine authentication and timeout diagnostics.
-- **Rework decisions.** The bridge checks up to five recent deltas for repeated changes to the same files. Leaders compare these signals with failure fingerprints and revise the Design Brief when fixes stop converging.
-- **Review and verification.** Reviewers search the repository for related contract tests. Blind verification keeps historical failures out of Phase 1. Even tiny follow-up fixes require fresh checks of affected behavior.
-- **Planning and handoff.** Step 2 identifies independent work in the dependency graph. The cumulative `call_cap` accepts 1–150 calls, including harness and environment retries. After landing and cleanup, check handoffs over 25 KB for history to archive.
+Retains `v1.17.0`: managed landing locks and release checks, UID-derived POSIX identity, echo-safe receipts, bounded rework diagnostics, repository-wide contract review, blind verification, DAG scheduling, 1–150 cumulative calls, wave compaction and the isolated 12-file Skill package.
 
-The four-tool bridge interface and `v1.11` state directory are unchanged (`serverInfo.version: 1.17.0`). See the [Mode A tool & schema checklist](mcp/ai-bridge-mcp/README.md#exposed-tools-per-enabled-engine-e) and full release history in **[CHANGELOG.md](CHANGELOG.md)**.
+The four-tool bridge interface and `v1.11` state directory are unchanged (`serverInfo.version: 1.17.1`). See the [Mode A tool & schema checklist](mcp/ai-bridge-mcp/README.md#exposed-tools-per-enabled-engine-e) and full release history in **[CHANGELOG.md](CHANGELOG.md)**.
 
 ---
 

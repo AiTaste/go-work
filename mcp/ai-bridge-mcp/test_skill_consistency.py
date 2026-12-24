@@ -25,11 +25,11 @@ FENCE_RE = re.compile(
     r'^[ \t]*```([\w-]*)[ \t]*\n(.*?)^[ \t]*```[ \t]*$',
     re.MULTILINE | re.DOTALL,
 )
-BASH_ENV_PIN = '${GO_WORK_SHA:?Set GO_WORK_SHA to the verified v1.17.0 release commit SHA}'
+BASH_ENV_PIN = '${GO_WORK_SHA:?Set GO_WORK_SHA to the verified v1.17.1 release commit SHA}'
 POWERSHELL_ENV_PIN = '[string]$env:GO_WORK_SHA'
 RELEASE_HEADINGS = {
-    'README.md': "What's New in `v1.17.0`",
-    'README.zh-CN.md': '`v1.17.0` 核心更新',
+    'README.md': "What's New in `v1.17.1`",
+    'README.zh-CN.md': '`v1.17.1` 核心更新',
 }
 
 
@@ -607,10 +607,42 @@ class SkillConsistencyTests(unittest.TestCase):
                     self.assertRegex(name, r'^references/[a-z0-9-]+\.md$')
                 self.assertLess(len(self.raw_skill_files[name]), cap)
                 self.raw_skill_files[name].decode('utf-8')
+        self._assert_scratch_contracts()
         self.assertEqual(len(FILE_CAPS) + len(READ_SET_CAPS), 19)
         for label, (names, cap) in READ_SET_CAPS.items():
             with self.subTest(read_set=label):
                 self.assertLess(sum(len(self.raw_skill_files[n]) for n in names), cap)
+
+    def _assert_scratch_contracts(self):
+        # SSOT markers, not prose snapshots; the existing size/graph/isolation
+        # checks independently bound every file and all seven runtime read sets.
+        required = {
+            'SKILL.md': ('owned_scratch_roots', 'Milestone Scratch GC',
+                         '0 orphan `runs/<topic>/`', 'artifacts/', 'elevation/private-ACL'),
+            'references/host-local.md': (
+                'shared-cache/<tool>/', 'runs/<topic>/<track-or-job-id>/',
+                'diag-*', 'retired/', 'GOCACHE', 'GOMODCACHE', 'baseline manifest',
+                'Depth-0 Leader', 'QueryOnly', 'external LAN peers/devices'),
+            WINDOWS: ('shared-cache/<tool>/', 'runs/<topic>/<track-or-job-id>/',
+                      'High Mandatory Level', 'Medium Mandatory Level',
+                      'TokenOwner == BUILTIN\\Administrators', 'privatefile',
+                      'O:<user>D:P(A;OICI;FA;;;<user>)(A;OICI;FA;;;SY)',
+                      'Failed processing 0 files', 'Access is denied',
+                      '$LASTEXITCODE == 0', 'parent permissions', 'retired/'),
+            'references/handoff-and-tables.md': (
+                'owned_scratch_roots', 'baseline manifest', 'shared-cache',
+                'runs/<topic>/', 'Milestone Scratch GC', 'HARD GATE',
+                'before/after', 'files/MB reclaimed', '0 orphan'),
+            A: ('shared-cache/<tool>/', 'runs/<topic>/<track-or-job-id>/',
+                'worktree_cleanup(merged_only=True)',
+                'landing_lock_state == "released"', 'retired/', 'diag-*',
+                'NOT `cache_and_temp_root`', 'Milestone Scratch GC'),
+        }
+        for name, markers in required.items():
+            body = re.sub(r'\s+', ' ', self.documents[name])
+            for marker in markers:
+                with self.subTest(document=name, scratch_contract=marker):
+                    self.assertIn(marker, body)
 
     def test_runtime_load_graph_isolation(self):
         _check_runtime_graph(self.documents)
@@ -913,13 +945,15 @@ print(json.dumps(dict(info=json.loads(sink.getvalue())['result']['serverInfo'],
                                    cwd=tmp, env=env, capture_output=True, timeout=15)
             self.assertEqual(probe.returncode, 0, probe.stderr)
             runtime = json.loads(probe.stdout)
-        self.assertEqual(runtime['info']['version'], '1.17.0')
+        # Keep checking every schema/doc contract while the parallel runtime slice merges.
+        with self.subTest(contract='runtime release version'):
+            self.assertEqual(runtime['info']['version'], '1.17.1')
         for name, heading in RELEASE_HEADINGS.items():
             self.assertIn('## ' + heading, self.readmes[name].splitlines())
-        self.assertIn('## v1.17.0 — 2026-12-23', self.changelog.splitlines())
-        self.assertIn("## What's New in `v1.17.0`", self.bridge.splitlines())
+        self.assertIn('## v1.17.1 — 2026-12-24', self.changelog.splitlines())
+        self.assertIn("## What's New in `v1.17.1`", self.bridge.splitlines())
         for doc in (self.skill, self.documents[A]):
-            self.assertIn('v1.17.0', doc)
+            self.assertIn('v1.17.1', doc)
         self.assertEqual(len(runtime['receipt_fields']), 16)
         self.assertEqual(len(runtime['optional_fields']), 6)
         self.assertLessEqual(set(runtime['optional_fields']), set(runtime['receipt_fields']))
@@ -1034,7 +1068,7 @@ print(json.dumps({t['name']: t['inputSchema'] for t in server.tools_for('all')})
     def test_install_upgrade_subshells_verify_pinned_sha_before_checkout(self):
         repo = '"$HOME/.local/share/go-work"'
         register = 'agy mcp add ai-codex -- python3 "$HOME/.local/share/go-work/mcp/ai-bridge-mcp/server.py" --mode codex'
-        check = f'''test "$(git -C {repo} rev-parse 'v1.17.0^{{commit}}')" = "$EXPECTED_SHA"'''
+        check = f'''test "$(git -C {repo} rev-parse 'v1.17.1^{{commit}}')" = "$EXPECTED_SHA"'''
         checkout = f'git -C {repo} checkout --detach "$EXPECTED_SHA"'
         pins = set()
         install_blocks = []
@@ -1072,7 +1106,7 @@ print(json.dumps({t['name']: t['inputSchema'] for t in server.tools_for('all')})
                             self.assertGreater(i, commands.index(checkout))
                         if line.startswith('git clone '):
                             actions.append('clone')
-                            self.assertRegex(line, r'--no-checkout\b.*--branch v1\.17\.0\b')
+                            self.assertRegex(line, r'--no-checkout\b.*--branch v1\.17\.1\b')
                             self.assertTrue(line.endswith(repo))
                             self.assertLess(i, commands.index(check))
                         if ' fetch ' in line:
@@ -1082,7 +1116,7 @@ print(json.dumps({t['name']: t['inputSchema'] for t in server.tools_for('all')})
                             self.assertIn('test -z "$dirty"', commands[:i])
                             self.assertLess(commands.index(f'dirty="$(git -C {repo} status --short)"'),
                                             commands.index('test -z "$dirty"'))
-                            self.assertTrue(line.endswith('origin tag v1.17.0'))
+                            self.assertTrue(line.endswith('origin tag v1.17.1'))
                             self.assertLess(i, commands.index(check))
                     self.assertEqual([c for c in commands if 'mcp add' in c],
                                      [register] if name in RELEASE_HEADINGS and not is_upgrade else [])
@@ -1139,7 +1173,7 @@ print(json.dumps({t['name']: t['inputSchema'] for t in server.tools_for('all')})
                                    assignments[0])
                 self.assertIsNotNone(pin, assignments[0])
                 if pin[2] is None:
-                    self.assertIn("throw 'Set GO_WORK_SHA to the verified v1.17.0 release commit SHA'", body)
+                    self.assertIn("throw 'Set GO_WORK_SHA to the verified v1.17.1 release commit SHA'", body)
                 ordered = [
                     assignments[0],
                     r"if ($expectedSha -cnotmatch '\A[0-9a-f]{40}\z') { throw ",
@@ -1148,13 +1182,13 @@ print(json.dumps({t['name']: t['inputSchema'] for t in server.tools_for('all')})
                 if upgrade:
                     ordered += ['$dirty = git -C $repo status --short',
                                 'if ($LASTEXITCODE -ne 0 -or $dirty) { throw ',
-                                'git -C $repo fetch --tags --depth 1 origin tag v1.17.0']
+                                'git -C $repo fetch --tags --depth 1 origin tag v1.17.1']
                 else:
-                    ordered.append('git clone -c core.autocrlf=false --no-checkout --branch v1.17.0 --depth 1 '
+                    ordered.append('git clone -c core.autocrlf=false --no-checkout --branch v1.17.1 --depth 1 '
                                    r'https://github.com/AiTaste/go-work.git "$env:LOCALAPPDATA\go-work"')
                 ordered += [
                     'if ($LASTEXITCODE -ne 0) { throw ',
-                    "$actualSha = git -C $repo rev-parse 'v1.17.0^{commit}'",
+                    "$actualSha = git -C $repo rev-parse 'v1.17.1^{commit}'",
                     'if ($LASTEXITCODE -ne 0 -or $actualSha -cne $expectedSha) { throw ',
                     'git -C $repo -c core.autocrlf=false checkout --detach $expectedSha',
                     'if ($LASTEXITCODE -ne 0) { throw ',
@@ -1346,7 +1380,7 @@ $json = ConvertTo-Json -InputObject @($results) -Depth 4 -Compress
             '  printf "git %s\\n" "$*" >> "$log"\n'
             '  case "$*" in\n'
             '    *"status --short"*) [ "${STUB_STATUS_RC:-0}" -eq 0 ] || return "$STUB_STATUS_RC"; printf "%s" "${STUB_STATUS_OUT:-}"; return 0 ;;\n'
-            '    *"rev-parse v1.17.0^{commit}"*) printf "%s\\n" "${STUB_REV_SHA:-}" ; return 0 ;;\n'
+            '    *"rev-parse v1.17.1^{commit}"*) printf "%s\\n" "${STUB_REV_SHA:-}" ; return 0 ;;\n'
             '    *) return 0 ;;\n'
             '  esac\n'
             '}\n'

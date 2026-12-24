@@ -4,6 +4,25 @@ All notable changes to `go-work` (`skills/go-work/` and `mcp/ai-bridge-mcp/`) ar
 
 ---
 
+## v1.17.1 — 2026-12-24
+
+### Bridge (`ai-bridge-mcp`)
+
+- **B1 — Windows repo-root/private-state boundary.** Separate repository-root resolution from private-state `state_base` ownership validation; ordinary repository ACLs no longer trigger private-state failures. Preserve private-state owner/DACL protections.
+- **B2 — Local test boundary.** Canonical unit/integration tests may use ephemeral loopback or default in-process local test sockets, including WebRTC/ICE `QueryOnly` mDNS, without targeting external LAN peers. External LAN probing, discovery and connections remain outside local-only; `remote-read` does not authorize discovery. Skip only tests requiring real external LAN peers/devices for this boundary.
+
+### Workflow (`skills/go-work`)
+
+- **S1 — Scratch namespaces and auto-GC.** Prevent recurrence of the Windows 4.48 GB scratch leak. Require `cache_and_temp_root/shared-cache/<tool>/` for concurrency-safe reusable caches and `runs/<topic>/<track-or-job-id>/` for isolated scratch; forbid flat dumps and duplicate per-slice Go caches. Depth-0 Leader synchronously reclaims scratch after merged cleanup, after diagnosis/settled Host release, and at human sign-off archival. Include moved `retired/` fixtures; retain compact text evidence. Report files/MB reclaimed and remaining footprint before clean closeout.
+- **S2 — Artifact baseline.** Bootstrap records pre-existing repo `artifacts/` and known nested artifact manifests. Prefer test-output redirection to runs; prune only new milestone-owned outputs throughout Landing/Verify/diagnosis and sign-off.
+- **S3 — Windows hygiene.** Pre-Flight warns on High integrity/Administrator ownership and mixing elevated/normal sessions. Initialize private temp ACLs for current user and SYSTEM. Require `Failed processing 0 files` in `icacls /C` output, even with exit code zero; first delete deletable scratch and recreate/rotate through parent permissions.
+- **S4 — Recovery and closeout.** Persist `owned_scratch_roots` in the recovery/resource ledger. Step 5 and sign-off verify GC metrics, zero orphan topic runs and the Milestone Scratch GC hard gate.
+- **S5 — Cleanup linkage.** `worktree_cleanup` removes Git worktrees, branches and snapshot refs only. Immediately pair each merged cleanup with scratch GC; reclaim Host job runs including `retired/` after settlement, recorded evidence and `landing_lock_state == "released"`.
+
+**Bridge compatibility.** `serverInfo.version: 1.17.1`; schemas, managed lock contract and `v1.11` state directory are unchanged from `v1.17.0`. Drain/settle jobs and pending lock releases before changing components. Pre-tag install/upgrade instructions require a verified `GO_WORK_SHA`; the follow-up release commit pins that exact SHA.
+
+---
+
 ## v1.17.0 — 2026-12-23
 
 ### Bridge (`ai-bridge-mcp`)

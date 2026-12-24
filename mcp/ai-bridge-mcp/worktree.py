@@ -617,7 +617,7 @@ def main_worktree_root(repo):
     if pc.normalize_path_key(repo) not in roots:
         raise BridgeError('target missing from worktree inventory')
     _reject_symlink_components(main)
-    with pc.open_pinned_dir(main, allow_top_level_alias=False, state_base=True):
+    with pc.open_pinned_dir(main, allow_top_level_alias=False, state_base=not pc.IS_WINDOWS):
         repository(str(main))
         common = (main / git(main, 'rev-parse', '--git-common-dir')).resolve()
         if (not pc.paths_equal(common, (Path(repo) / git(repo, 'rev-parse', '--git-common-dir')).resolve())

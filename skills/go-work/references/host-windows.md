@@ -27,11 +27,22 @@ if ($LASTEXITCODE -ne 0 -or $tracked.Count -ne 0) { throw 'local/ unsafe' }
 
 Release the lock in `finally` only after verifying the exact owner token for this acquisition. Remove only the verified owner file with `Remove-Item -LiteralPath $ownerFile -ErrorAction Stop`, then the empty lock directory with `[IO.Directory]::Delete($lockDir, $false)`. Stop on uncertainty. Never recurse.
 
+At Windows Pre-Flight check process integrity/elevation: `High Mandatory Level`
+or `TokenOwner == BUILTIN\Administrators` indicates elevated ownership risk versus
+`Medium Mandatory Level`. Routine development started elevated MUST emit a cold-start
+warning: new files/dirs can be owned by `BUILTIN\Administrators`, causing owner-SID
+and Go `privatefile` failures after returning to a normal terminal. Advise against
+mixing elevated/non-elevated sessions; record facts in `host_profile` and handoff.
+
 ## 2. Subprocess Pipe-Hang Prevention & Host Fixture Cleanup
 
-For external CLIs, GUIs and servers, pass `stdin=DEVNULL` and prefer log-file redirection over `capture_output=True` or `PIPE`. Descendants can keep inherited pipes open after the parent exits. Bound waits and close handles. Prefer graceful shutdown. Restrict `taskkill /T /F` to positively identified, authorized Host-owned test fixtures only. Verify the recorded PID, start time and tree ownership before use. Never bypass managed Job Objects or scan arbitrary user processes.
+External CLIs/GUIs/servers: `stdin=DEVNULL`, log files over inherited `PIPE`/
+`capture_output=True`; descendants may retain pipes. Bound waits/close handles,
+prefer graceful shutdown. `taskkill /T /F` ONLY authorized Host fixtures with proven
+PID/start time/tree ownership. Never bypass Job Objects or scan user processes.
 
-For Stage 2 launch each shard with closed input (`stdin=DEVNULL`) and redirect stdout and stderr to dedicated logs. Register teardown first, drain and stop owned services gracefully, then verify exit via recorded handles without scanning unrelated processes.
+Stage 2: register teardown first; each shard has closed input and dedicated stdout/
+stderr logs. Drain/stop gracefully; verify exit via recorded handles, no unrelated scans.
 
 ## 3. Worktrees, NTFS Junctions, Long Paths & Line Endings
 
@@ -45,7 +56,33 @@ Reject path traversal via `..`, symlinks, unexpected reparse points or unverifie
 
 Use argv arrays for native tools. For `PYTEST_ADDOPTS`, JSON or regex consumers, use forward slashes where accepted and quote or escape for that parser. Never apply blanket slash conversion or blindly strip `\\?\`.
 
-Use the advisory `host_profile.cache_and_temp_root` on a writable drive for per-run scratch space and redirected caches. Set process-local `TEMP` and `TMP` to a short owned directory and check expanded DB/PG paths at Step 0 only for gates that use them. Keep `readonly_dep_dirs` and `python_envs` read-only, even across drives. Never rebuild, install into or clean them.
+Initialize `host_profile.cache_and_temp_root` on a writable drive with private ACL:
+strip inherited drive-root `Authenticated Users:(M)`; ONLY `<current_user>` and
+`SYSTEM` have Full Control: `O:<user>D:P(A;OICI;FA;;;<user>)(A;OICI;FA;;;SY)`.
+Resolve `<user>` to current user SID; verify owner and effective ACL before tests.
+Broad temp ACLs break Go/security tests; never relax private-state DACL checks.
+
+No flat dumping: exactly `<cache_and_temp_root>/shared-cache/<tool>/` for bounded
+concurrency-safe warm caches (Go `GOCACHE` separate from `GOMODCACHE`), and
+`<cache_and_temp_root>/runs/<topic>/<track-or-job-id>/` for slice/Landing/Verify/diag
+`GOTMPDIR`, `TEMP`/`TMP`, artifacts, `retired/`, `.test.exe` and logs. Forbid duplicate
+500 MB–1 GB `s1-gocache`/`diag-gocache`; non-concurrent caches live/die in run dirs.
+Depth-0 Leader auto-GCs (never user): immediately after merged cleanup remove track
+scratch/non-shared caches; after handoff diagnosis remove `diag-*`, after Host
+settlement/confirmed lock release/recorded receipts and criteria remove job dirs
+including `retired/`; at human sign-off execute Milestone Scratch GC with file/MB
+metrics per Handoff. Apply HL ownership checks and artifact baseline.
+
+Never trust `icacls ... /C` `$LASTEXITCODE == 0` alone: files may still report
+`Access is denied`. Parse output for `Failed processing 0 files` as well. On
+non-elevated cleanup of un-reownable junk, first delete deletable owned contents,
+then recreate/rotate via parent permissions; track any retained old dir for GC.
+If permissions still block GC, record blocker; do not claim clean closeout or
+immediately burden the user with manual admin commands.
+
+Set process-local `TEMP`/`TMP` to short owned run paths; Step 0 checks expanded DB/PG
+paths only for active gates. Keep `readonly_dep_dirs`/`python_envs` read-only across
+drives: never rebuild, install into or clean them.
 
 Give each Stage 2 shard distinct short `TEMP`/`TMP` and PG17 data and socket directories. Validate expanded path and socket lengths before launch, including generated file names.
 
