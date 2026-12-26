@@ -48,7 +48,7 @@ Routine execution recommends at least `gpt-6.1-sol medium`; qualified medium nee
 
 ### Register as an MCP Server
 
-Step 1 — Before installing or upgrading, obtain the `v2.0.0` release commit SHA from an independent trusted source. Export it as `GO_WORK_SHA` in Bash or zsh, or set `$env:GO_WORK_SHA` in PowerShell. The scripts check all 40 lowercase hex digits against the tag before checkout. Choose the fresh install or upgrade block for [POSIX](#macos-and-linux-posix) or [Windows](#windows-powershell-install-upgrade-shims--registration).
+Step 1 — The commands below pin the `v2.0.0` release commit `cc73b5d787c5192733cf1445b104ea29fa08dd72`. Only the unpinned instructions in the tag require exporting `GO_WORK_SHA` in Bash or zsh, or setting `$env:GO_WORK_SHA` in PowerShell, from an independent trusted source. The scripts check all 40 lowercase hex digits against the tag before checkout. Choose the fresh install or upgrade block for [POSIX](#macos-and-linux-posix) or [Windows](#windows-powershell-install-upgrade-shims--registration).
 
 **Breaking upgrade to `state/v2`.** Never run v1.11 and v2 concurrently on the same repository. Their separate state directories cannot coordinate active jobs or leases.
 
@@ -63,7 +63,7 @@ Run the fresh install in `bash` or interactive `zsh`.
 
 ```bash
 ( set -euo pipefail
-  EXPECTED_SHA="${GO_WORK_SHA:?Set GO_WORK_SHA to the verified v2.0.0 release commit SHA}"
+  EXPECTED_SHA="cc73b5d787c5192733cf1445b104ea29fa08dd72"
   test "${#EXPECTED_SHA}" -eq 40
   test -z "${EXPECTED_SHA//[0123456789abcdef]/}"
   git clone --no-checkout --branch v2.0.0 --depth 1 https://github.com/AiTaste/go-work.git "$HOME/.local/share/go-work"
@@ -80,7 +80,7 @@ To upgrade an existing clean checkout to `v2.0.0`, run the following block inste
 
 ```bash
 ( set -euo pipefail
-  EXPECTED_SHA="${GO_WORK_SHA:?Set GO_WORK_SHA to the verified v2.0.0 release commit SHA}"
+  EXPECTED_SHA="cc73b5d787c5192733cf1445b104ea29fa08dd72"
   test "${#EXPECTED_SHA}" -eq 40
   test -z "${EXPECTED_SHA//[0123456789abcdef]/}"
   dirty="$(git -C "$HOME/.local/share/go-work" status --short)"
@@ -152,8 +152,8 @@ python3 "$HOME/.local/share/go-work/mcp/ai-bridge-mcp/server.py" --mode all
 ```powershell
 & {
     $ErrorActionPreference = 'Stop'
-    $expectedSha = [string]$env:GO_WORK_SHA
-    if ($expectedSha -cnotmatch '\A[0-9a-f]{40}\z') { throw 'Set GO_WORK_SHA to the verified v2.0.0 release commit SHA' }
+    $expectedSha = 'cc73b5d787c5192733cf1445b104ea29fa08dd72'
+    if ($expectedSha -cnotmatch '\A[0-9a-f]{40}\z') { throw 'Invalid pinned v2.0.0 release commit SHA' }
     if (-not $env:LOCALAPPDATA) { throw 'LOCALAPPDATA is required' }
     $repo = "$env:LOCALAPPDATA\go-work"
     git clone -c core.autocrlf=false --no-checkout --branch v2.0.0 --depth 1 https://github.com/AiTaste/go-work.git "$env:LOCALAPPDATA\go-work"
@@ -181,8 +181,8 @@ python3 "$HOME/.local/share/go-work/mcp/ai-bridge-mcp/server.py" --mode all
 ```powershell
 & {
     $ErrorActionPreference = 'Stop'
-    $expectedSha = [string]$env:GO_WORK_SHA
-    if ($expectedSha -cnotmatch '\A[0-9a-f]{40}\z') { throw 'Set GO_WORK_SHA to the verified v2.0.0 release commit SHA' }
+    $expectedSha = 'cc73b5d787c5192733cf1445b104ea29fa08dd72'
+    if ($expectedSha -cnotmatch '\A[0-9a-f]{40}\z') { throw 'Invalid pinned v2.0.0 release commit SHA' }
     if (-not $env:LOCALAPPDATA) { throw 'LOCALAPPDATA is required' }
     $repo = "$env:LOCALAPPDATA\go-work"
     if (-not (Test-Path -LiteralPath "$repo\.git" -PathType Container)) { throw 'Missing go-work checkout' }

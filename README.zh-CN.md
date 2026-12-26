@@ -92,13 +92,13 @@ flowchart LR
 - **环境要求**：macOS、Linux（POSIX）或原生 Windows（免 WSL2）；Python >= 3.9（零第三方依赖）；已登录目标引擎 CLI；推荐 Git >= 2.30（核心 worktree 支持 >= 2.20；Windows 使用 Git for Windows 与 `py -3`）。
 - **如果你用 Claude Code、Codex CLI 或 OpenCode（而非 Antigravity `agy`）**：请把下方脚本里的 `agy mcp add ...` 那一行替换为紧随其后折叠块里对应的注册命令（否则 `set -e` 会在创建 `watch`/`wait` 链接前中断）。**已有旧版需要升级？** 先排空在途任务，再使用下方升级脚本。
 
-安装或升级前，请从独立可信来源核实 `v2.0.0` 发布提交的 SHA。在 Bash 或 zsh 中将其导出为 `GO_WORK_SHA`，在 PowerShell 中设置 `$env:GO_WORK_SHA`。脚本会在检出前核对标签指向的提交与这 40 位小写十六进制值是否一致。
+下方命令已锁定 `v2.0.0` 发布提交 `cc73b5d787c5192733cf1445b104ea29fa08dd72`。仅标签内未锁定版本需要从独立可信来源核实并在 Bash 或 zsh 中导出 `GO_WORK_SHA`（或在 PowerShell 中设置 `$env:GO_WORK_SHA`）。脚本会在检出前核对标签指向的提交与这 40 位小写十六进制值是否一致。
 
 **全新安装 · macOS / Linux（Bash / zsh）** —— 将 `~/.local/bin` 加入 `PATH`，安装完成后重启 AI 会话。
 
 ```bash
 ( set -euo pipefail
-  EXPECTED_SHA="${GO_WORK_SHA:?Set GO_WORK_SHA to the verified v2.0.0 release commit SHA}"
+  EXPECTED_SHA="cc73b5d787c5192733cf1445b104ea29fa08dd72"
   test "${#EXPECTED_SHA}" -eq 40
   test -z "${EXPECTED_SHA//[0123456789abcdef]/}"
   git clone --no-checkout --branch v2.0.0 --depth 1 https://github.com/AiTaste/go-work.git "$HOME/.local/share/go-work"
@@ -145,8 +145,8 @@ opencode mcp add --global ai-codex -- python3 "$HOME/.local/share/go-work/mcp/ai
 ```powershell
 & {
     $ErrorActionPreference = 'Stop'
-    $expectedSha = [string]$env:GO_WORK_SHA
-    if ($expectedSha -cnotmatch '\A[0-9a-f]{40}\z') { throw 'Set GO_WORK_SHA to the verified v2.0.0 release commit SHA' }
+    $expectedSha = 'cc73b5d787c5192733cf1445b104ea29fa08dd72'
+    if ($expectedSha -cnotmatch '\A[0-9a-f]{40}\z') { throw 'Invalid pinned v2.0.0 release commit SHA' }
     if (-not $env:LOCALAPPDATA) { throw 'LOCALAPPDATA is required' }
     $repo = "$env:LOCALAPPDATA\go-work"
     git clone -c core.autocrlf=false --no-checkout --branch v2.0.0 --depth 1 https://github.com/AiTaste/go-work.git "$env:LOCALAPPDATA\go-work"
@@ -176,13 +176,13 @@ opencode mcp add --global ai-codex -- python3 "$HOME/.local/share/go-work/mcp/ai
 <details>
 <summary><strong>升级已有安装（仅限干净的工作区）</strong></summary>
 
-**升级到 `state/v2` 不迁移旧状态。** 先停止派发，用仍在使用 `v1.11` 状态的旧版桥接服务排空任务和子进程，结清租约与待释放的锁和审批，处理完所有未合并候选。若有遗留，暂停升级并保留工作树。随后停止旧服务及辅助工具，单独保留旧状态。严禁在同一仓库并行运行 v1.11 和 v2。请按[完整升级流程](mcp/ai-bridge-mcp/README.md#register-as-an-mcp-server)操作，运行下方脚本前按上文设置 `GO_WORK_SHA`。
+**升级到 `state/v2` 不迁移旧状态。** 先停止派发，用仍在使用 `v1.11` 状态的旧版桥接服务排空任务和子进程，结清租约与待释放的锁和审批，处理完所有未合并候选。若有遗留，暂停升级并保留工作树。随后停止旧服务及辅助工具，单独保留旧状态。严禁在同一仓库并行运行 v1.11 和 v2。请按[完整升级流程](mcp/ai-bridge-mcp/README.md#register-as-an-mcp-server)操作。下方升级脚本已锁定 `v2.0.0` 发布提交 `cc73b5d787c5192733cf1445b104ea29fa08dd72`。
 
 **macOS / Linux (Bash / zsh)**
 
 ```bash
 ( set -euo pipefail
-  EXPECTED_SHA="${GO_WORK_SHA:?Set GO_WORK_SHA to the verified v2.0.0 release commit SHA}"
+  EXPECTED_SHA="cc73b5d787c5192733cf1445b104ea29fa08dd72"
   test "${#EXPECTED_SHA}" -eq 40
   test -z "${EXPECTED_SHA//[0123456789abcdef]/}"
   dirty="$(git -C "$HOME/.local/share/go-work" status --short)"
@@ -202,8 +202,8 @@ opencode mcp add --global ai-codex -- python3 "$HOME/.local/share/go-work/mcp/ai
 ```powershell
 & {
     $ErrorActionPreference = 'Stop'
-    $expectedSha = [string]$env:GO_WORK_SHA
-    if ($expectedSha -cnotmatch '\A[0-9a-f]{40}\z') { throw 'Set GO_WORK_SHA to the verified v2.0.0 release commit SHA' }
+    $expectedSha = 'cc73b5d787c5192733cf1445b104ea29fa08dd72'
+    if ($expectedSha -cnotmatch '\A[0-9a-f]{40}\z') { throw 'Invalid pinned v2.0.0 release commit SHA' }
     if (-not $env:LOCALAPPDATA) { throw 'LOCALAPPDATA is required' }
     $repo = "$env:LOCALAPPDATA\go-work"
     if (-not (Test-Path -LiteralPath "$repo\.git" -PathType Container)) { throw 'Missing go-work checkout' }
