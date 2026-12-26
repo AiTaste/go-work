@@ -309,7 +309,7 @@ class PatchLeaseTests(Fixture):
         jobs._check_approval(str(self.source), path, record, digest)
         assert_failed_audit_blocks_landing()
 
-    @mock.patch.dict(os.environ, AI_BRIDGE_ALLOW_FULL_ACCESS='1')
+    @mock.patch.dict(os.environ, AI_BRIDGE_ALLOW_FULL_ACCESS='1', AI_BRIDGE_CODEX_BIN=sys.executable)
     def test_reverify_at_reservation_and_consumption(self):
         args = self.patch_for_review()
         jid = self.review()
