@@ -113,6 +113,34 @@ class ReadJobs(unittest.TestCase):
                 self.ask()
         self.launch.assert_not_called()
 
+    def test_standalone_verdict_and_final_truncation(self):
+        for text, verdict in (('GATE: GO', 'GO'), ('## **GATE: NO-GO**', 'NO-GO'),
+                              ('**GATE: GO**', 'GO'), ('GATE: _GO_.', 'GO'),
+                              ('   ### GATE: GO', 'GO'), ('\tGATE: GO', 'unknown'),
+                              ('P1 remains unresolved. Expected output after remediation:\n\n    GATE: GO', 'unknown'),
+                              ('GATE: **NO-GO**', 'NO-GO'), ('**GATE**: NO-GO', 'NO-GO'),
+                              ('**GATE:** `NO-GO`.', 'NO-GO'), ('**GATE**: `NO-GO`', 'unknown'),
+                              ('GATE: GO\n\nCorrection...\n\nGATE: **NO-GO**', 'unknown'),
+                              ('GATE: GO\n**GATE**: `NO-GO`', 'unknown'),
+                              ('Earlier GATE: **NO-GO**.\nGATE: GO', 'unknown'),
+                              ('GATE: GO\nor GATE: NO-GO', 'unknown'), ('GATE: GO\nor NO-GO', 'unknown'),
+                              ('GATE: GO\nCorrection pending', 'unknown'),
+                              ('```\nGATE: **NO-GO**\n```\nGATE: GO', 'GO'),
+                              ('> GATE: NO-GO\n`GATE: GO`', 'GO'),
+                              ('GATE: GO\nGATE: NO-GO', 'unknown'), ('No verdict', 'unknown'),
+                              ('> GATE: GO', 'unknown'), ('Example GATE: GO', 'unknown'),
+                              ('~~~md\nGATE: GO\n~~~', 'unknown'), ('```\nGATE: GO', 'unknown')):
+            with self.subTest(text=text):
+                self.assertEqual(jobs._review_verdict(dict(ok=True, review=text)), verdict)
+        row = dict(ok=True, review='GATE: GO')
+        for fields in (dict(ok=False), dict(candidate_mutated=True), dict(review_truncated=True)):
+            self.assertEqual(jobs._review_verdict(dict(row, **fields)), 'unknown')
+        self.assertEqual(jobs.compact_result(dict(row, review='x' * 70000 + '\nGATE: GO'))['review_verdict'], 'unknown')
+        with mock.patch.object(jobs, 'MAX_RESULT_BYTES', 4096):
+            compact = jobs.compact_result(dict(row, review='界' * 8000 + '\nGATE: GO', review_mode='primary'))
+            self.assertTrue(compact['review_truncated'])
+            self.assertEqual((compact['review_verdict'], compact['review_mode']), ('unknown', 'primary'))
+
     def test_mutated_review_disclosure_and_pair_validation(self):
         jid = jobs.start_review('codex', dict(cwd=str(self.cwd)), '')['job_id']
         def mutate(*args, **kwargs):

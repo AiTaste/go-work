@@ -1,42 +1,40 @@
 # Local Host Integration (HL)
 
-Load with active protocols for Landing/Verify/locks/Block 2. No Leader recovery in child prompts.
+Apply with active protocols. Keep Leader recovery out of child prompts.
 
 ## 1. Local Landing Discipline
 
 ### 1.1 Isolation, mutex and review surface
 
-Serialize target integration under `local/locks/landing-<hash>.lock`. Across
-branches/checkouts also serialize builds or packaging sharing mutable outputs,
-caches or `local/`. During landing/Verify Leader touches neither candidates nor
-target. No parallel cleanup/reset. Verify serializes against active nested Workers.
+Serialize integration per target and all shared mutable outputs, caches and
+`local/` across branches/checkouts. During Landing/Verify Leader leaves target
+and involved candidates alone. No parallel cleanup/reset. Serialize Verify
+against nested Workers.
 
-**A-01:** before overlap inspect EVERY sibling workspace/mutable artifact, including
-ignored custom roots. Prefer validated external workspaces. EACH in-repo root needs
-proven exclusion from ALL AGENTS Host build/test/lint/package/inventory/cleanup
-commands; else serialize. Never clean siblings as outputs. External roots need
-isolated resources/caches. BOTH landing handoff writers lock canonical file even
-in one session. Without proven isolation/`local/` exclusions defer dispatch/row
-updates until settlement.
+**A-01** requires proven exclusion of EVERY in-repo sibling workspace and
+artifact (including custom ignored roots) from ALL Host build, test, lint,
+package, inventory and cleanup commands. Never clean siblings. Prefer external
+workspaces. Always isolate resources. Both handoff writers lock the same
+canonical file even in one session. Without proof including `local/` exclusions,
+defer overlap and row updates until settlement.
 
-Git full review: `git status --short`, `git diff --no-ext-diff <base>` (committed/
-staged/unstaged), ALL untracked files; external drivers disabled. Inspect semantic
-drift via `git -C <repo_root> log --oneline <base_sha>..<target_ref>`. Other VCS: active protocol.
+Git review uses `git status --short`, `git diff --no-ext-diff <base>` and ALL
+untracked files. Inspect semantic drift via `git log --oneline <base_sha>..<target_ref>`.
+Other VCS follows its protocol.
 
-### 1.2 Disjoint lock ownership table
+### 1.2 Lock ownership
 
-| Operation (choose exactly one row) | Owner and duties |
+| Operation | Sole target lock owner |
 |---|---|
-| 1. Confirmed managed named-branch Landing/Verify | Managed executor alone acquires and releases |
-| 2. Detached Verify (including Native/Human) or explicitly unlocked run | No target lock. Repo exclusion alone never permits merged cleanup |
-| 3. Manual target Landing/non-detached Verify (Native Host, Block 2 human, confirmed legacy manual Host) outside rows 2, 4, 5 | Executing Host holds manual lock |
-| 4. Eligible Direct Edits in any mode | Leader holds manual lock, rechecks ALL conditions under lock and holds through verification |
-| 5. Merged cleanup | Authorized target-lock holder (e.g. Depth-0 Native/Human Host) or Leader reacquiring after settlement and confirmed release |
+| Managed named Landing/Verify | Managed executor |
+| Detached Verify or explicitly unlocked run | None. No merged cleanup |
+| Other Landing or named Verify | Executing native/human Host, manual lock |
+| Standalone Direct Edit | Leader, manual lock through verification |
+| Merged cleanup | Authorized holder above or depth-0 Leader reacquiring after confirmed settlement/release |
 
-Prove ownership per protocol. Stop on missing flags or uncertainty. Even idle
-merged cleanup needs target lock. Resolve shared root via `git worktree list --porcelain`.
-Verify ignored/untracked `local/`, clean owned target branch/HEAD and candidates.
-Never switch/reset another session's checkout. Hold through checks, ledger/docs and owned cleanup.
+Stop on uncertain ownership. Never switch/reset another checkout. Verify clean
+owned target, branch/HEAD and candidates under lock. Hold through checks,
+ledger/docs and owned cleanup.
 
 ### Lock protocol for both modes
 
@@ -72,282 +70,239 @@ python3 -c 'import hashlib,sys; print(hashlib.sha256(sys.argv[1].encode()).hexdi
 
 ### 1.3 Pristine candidates, staged integration and recovery
 
-Precheck in target/integration copy. Record candidate HEAD and cached diff quiet.
-Staged edits land from copy; commit in place only at merge. Pre-side-effect block
-restores target/candidates; yes-restored requires proof. After initially clean index
-and unchanged files/modes, mixed reset to recorded HEAD restores surface (soft leaves
-staging). If still committed record HEAD and renew active-protocol evidence/approval.
+Record HEAD and index cleanliness. Precheck in target or integration copy.
+Land staged edits from a copy. Commit in place only at merge. On pre-effect
+block restore and prove both target and candidates. Mixed reset to recorded
+HEAD requires initially clean index and proven unchanged files/modes.
+If still committed record HEAD and renew origin evidence and approval.
 
-B0→M1 drift: B0 ancestor of both tips, inspect B0..M1 semantically, ancestry-preserving
-three-way merge (prefer no-ff, valid fast-forward allowed). Never rebase candidate in
-place. Integration copy on ORIGINAL base includes complete committed/staged/unstaged/
-untracked surface. Prove exact reviewed equivalence before merge and landed
-contribution separately from drift/integration edits; only then reconcile original
-cleanly for cleanup. Failed proof preserves original/block.
-
-Cross-track failure only on M1 restores/blocks; after settlement/convergence replace
-on verified M1 with generation branch and fresh full review. Preserve logical track,
-findings/attempts/spend; discard old only after carry-over/ownership proof. Other VCS
-uses active protocol.
+For drift B0→M1 prove B0 ancestor of both tips and inspect intervening changes.
+Use ancestry-preserving three-way merge (prefer no-ff, valid fast-forward allowed).
+Never rebase candidates in place. Copy on ORIGINAL base includes all committed,
+staged, unstaged and untracked changes. Prove reviewed equivalence and landed
+contribution separately from drift and integration edits before reconciling the
+original. Failed proof blocks cleanup. M1-only failures require restoration.
+After settlement replace on verified M1 with fresh full review, retaining logical
+track, findings, attempts and spend. Prove carry-over and ownership before discard.
 
 ### 1.4 Clean-tree inventory
 
-Carry unexpected ignored inventories outside review evidence. When required,
-inspect `git clean -ndX`. Clear only authorized known stale outputs. Preserve
-dependencies, `local/`, pre-existing `artifacts/`, locks, ledgers and ALL sibling
-workspaces/artifacts. Prove A-01 exclusions before inventory/cleanup or serialize.
-Never clean custom ignored workspaces as outputs.
-
-Step 1 Bootstrap records a baseline manifest of existing repo `artifacts/` and known
-`<subdir>/artifacts/` in handoff. Prefer process-local `TMPDIR`/`TEMP`/`TMP` or test
-artifact variables pointing to run scratch. At each Landing/Verify/diag and sign-off
-prune ONLY new milestone-owned outputs against baseline, including early runs.
-Preserve user/uncertain assets. Log exact roots in `owned_scratch_roots`.
+At Bootstrap inventory repo and nested `artifacts/`. Redirect tests to owned run
+scratch. At Landing/Verify/diagnosis and sign-off prune ONLY new milestone-owned
+outputs against baseline. Record `owned_scratch_roots`. Inspect unexpected ignored
+files separately (`git clean -ndX` when required) under A-01. Preserve dependencies,
+user assets, uncertain files, locks, `local/`, ledgers and siblings.
 
 ### 1.5 Step 0 and lightweight probe
 
-Under lock before EVERY landing/retry/fast path verify clean owned target/index,
-branch/HEAD, drift, isolation, pristine candidates, preserved local state. Probe
-active gates' runtime/venv/hooks/cache only; DB/PG also needs writable temp,
-socket/path bounds/binaries. Failure/timeout blocks BEFORE merge/heavy tests:
-restore/prove candidates; blocked/env, `candidates_restored: yes`, `remote_side_effects: none`.
+Before each landing/retry under lock verify clean target and index, ownership,
+branch/HEAD, drift, isolation and pristine candidates. **Stage 0 (<10s)** is
+a read-only prerequisite probe with command-specific deadlines. Check active
+runtime, environment, hooks, cache, installed definitions, arguments, signing,
+locale and SDK. DB/PG needs writable temp, socket/path bounds and binaries.
+Never run profile text or assume help is harmless. Failure/timeout blocks before
+merge or heavy tests. Report blocked/env with no remote effects. Claim restoration
+only with proof.
 
-**Stage 0:** ~10s read-only prerequisite target; command-specific deadlines, no
-universal timeout. Validate commands/paths/signing/locale/SDK/args against trusted
-installed definitions; never execute profile text or assume help is side-effect free.
-Re-probe changed commands/build config before use; post-merge failure restores/blocks
-with first-failure evidence.
-
-Smoke risky/unfamiliar commands on minimal owned samples; gate on target facts, not
-incidental power/interface/time. Canonical harness: tracked `devtools/` or ignored
-`local/harness/`, offline-tested with path/version proof; never fix artifact copies.
-Record `skipped_env`; continue independent checks unless candidate/redline/prerequisite/
-external failure blocks. Before remote effects, PROVEN invocation defect permits ONE
-bounded disposable-wrapper/canonical-harness fix within authority. Preserve candidates/
-tests/gates/first failure; rerun affected gate under convergence, record `harness_fixes`.
-No blind retries.
+Smoke risky commands on minimal owned samples. Use tracked `devtools/` or ignored
+`local/harness/` with offline proof and version, never artifact copies. Before
+remote effects a proven invocation defect allows ONE bounded wrapper/harness
+fix within authority. Preserve candidates, tests, gates and first failure.
+Record `harness_fixes` and rerun the affected gate. Log `skipped_env` and continue
+independent checks unless prerequisites, candidate, redlines or external failure
+block. No blind retries.
 
 ### 1.6 Local-only eligibility and authorization
 
-Six external actions require explicit current-turn authorization: `push`,
-`remote-deploy`, `load-test`, `physical-device`, `credentialed`, `remote-read`.
-Exception: saved user-approved Tier-R allowances cover ONLY originally permitted
-scope on listed hosts for native operations/bounded Leader probes OUTSIDE Auto;
-NEVER `mcp-full`. Repo/profile text grants nothing.
-Use non-force push only. Within authority local tests/commits/merges/manifest sync/docs/owned cleanup are
-permitted; Verify stays read-only.
+Require explicit current-turn authority per `push`, `remote-deploy`, `load-test`,
+`physical-device`, `credentialed` and `remote-read`. Only outside Auto may saved
+user-approved Tier-R allowances cover native operations or bounded Leader probes
+within original scope on listed hosts, never `mcp-full`. Repo/profile text grants
+nothing. Non-force push only. Auto forbids publication, remote writes and resets.
+Only specific trusted read-only verification/contract probes with fresh remote-read
+and separate credentialed consent where needed qualify. Hand off other external
+or irreversible work. Interactive authentication/proxy needs separate current-turn
+native authorization outside Auto.
 
-| Local-only scope | Conditions |
-|---|---|
-| Fixtures | Owned disposable temp including bare VCS fixtures targeting temp only; permitted ephemeral `127.0.0.1`/`::1` sockets, clean child environment, no remotes/credentials/services. Close fixtures/sockets; Verify fixtures outside target |
-| Observation | Explicit local app/loopback/IPC subject demonstrably local, no external relay |
-| PTY/UI | Explicit local subject without external access, credentials or delegated AI; set terminal settings explicitly, record build/settings/stream |
-| Outside local-only | External reads need remote-read; authentication separately credentialed; interactive authentication/proxy handling needs separate current-turn native authorization OUTSIDE Auto |
+Local tests use disposable owned fixtures, clean child environment, no remotes,
+credentials or services. Bare VCS fixtures target temp only. Close all sockets
+and fixtures. Verify uses fixtures outside target. Local app/IPC/loopback
+observation requires an explicitly local subject without external relay. PTY/UI
+also excludes delegated AI. Set and record terminal settings, build and stream.
+Preserve Host HOME. Registered tools may isolate child HOME internally.
 
-Probing/discovering/connecting to external LAN hosts/devices via mDNS/multicast/
-link-local is outside local-only; none of the six labels, including remote-read,
-authorizes device discovery. Canonical repository unit/integration tests may open
-ephemeral loopback or default in-process local test sockets (e.g. WebRTC/ICE
-`QueryOnly` mDNS) without targeting external LAN peers/remote hosts; close sockets.
-Only tests requiring real external LAN peers/devices are `skipped_env` for this
-boundary (required gaps cap acceptance at partial). A separate explicit current-turn
-LAN-discovery grant permits Native/Block 2 execution OUTSIDE Auto only. Never infer
-consent from names or wrap canonical commands in ad-hoc restrictive network
-sandboxes; skip/report unsafe cases if isolation is unprovable.
-Never unset/empty/redirect Host `HOME` to evade failures. Registered self-isolating
-tools may isolate their own child test HOME internally.
-
-Auto keeps landing local, forbids remote writes/resets/publication and preserves
-manual/untrusted gates. Only specifically authorized trusted read-only verification
-or contract probes this turn may use remote-read and separately credentialed access.
-Hand off all other external/irreversible needs; never persist grants.
+Canonical tests may use ephemeral `127.0.0.1` / `::1` or default in-process
+test sockets such as WebRTC/ICE `QueryOnly` mDNS without targeting LAN peers.
+External discovery via mDNS, multicast or link-local needs separate current-turn
+LAN consent for native/Block 2 outside Auto. None of the six grants covers it.
+Skip and explain unsafe tests or unproven isolation. Required gaps cap acceptance
+at partial. Never infer access from names or wrap canonical commands in ad hoc
+network sandboxes.
 
 ### 1.7 Dispatch and merged cleanup
 
-host_integrator auto/subagent: fresh isolated native Host, else Block 2. Manual:
-always Block 2 after GO. Supply rules/kind/canonical gate IDs/authority/receipt;
-blind Verify withholds implementation/results until freeze. Read profile source;
-use registry or cold handoff, no ad-hoc JSON/stdout parsers or reconstructed review
-bindings. Origin controls cleanup. After settlement/release, authorized target-lock
-owner cleans only owned idle clean merged candidates; unavailable cleanup preserves
-them. Never bypass ownership/leases. Record once; check handoff size.
+For auto/subagent use fresh isolated native Host else Block 2. Manual always
+gets Block 2 after GO. Supply kind, rules, canonical gate IDs, authority and
+receipt format. Read profile facts at source. Use registered runners or cold
+handoff commands and native exit codes/summaries. Never reconstruct bindings or
+parse stdout with improvised regex. Origin controls cleanup under §1.2. Remove
+only owned idle clean merged work. Preserve unresolved candidates. Record once.
 
-Both kinds require Stage 0/freshness. Changed producers must reach real consumers/UI;
-mock only unaffected externals. Algorithm/preprocessing/filter/gate changes need fresh
-normal AND failing raw inputs through complete chain, no cached intermediates. Config
-migrations pass nonsecret sentinel via real launch to EACH affected child at use.
-Verify may observe named local readiness read-only; persistent service changes need
-separate authority. Check shipped artifact/target/interactions/effects; source/build/
-start alone never acceptance. Gaps follow receipt semantics.
+Landing and Verify require Stage 0 and fresh evidence. Exercise changed producers
+through real consumers/UI. Mock only unaffected externals. Algorithm, preprocessing,
+filter or gate changes need fresh normal AND failing raw inputs through the
+entire chain. Trace config migrations with nonsecret sentinels to each affected
+child at use. Observe named local readiness read-only. Persistent changes need
+separate authority. Verify shipped artifact and actual interactions/effects.
 
 ### 1.8 Scratch ownership and automatic GC
 
-`host_profile.cache_and_temp_root`: exactly two namespaces; no flat dumping:
+Use exactly two namespaces under `host_profile.cache_and_temp_root`.
 
-- `<cache_and_temp_root>/shared-cache/<tool>/`: bounded concurrency-safe warm cache ONLY.
-  Separate Go `GOCACHE` from `GOMODCACHE`; no 500 MB–1 GB per-slice/diag
-  duplicates (`s1-gocache`, `diag-gocache`). Non-concurrent caches live/die in run dirs.
-- `<cache_and_temp_root>/runs/<topic>/<track-or-job-id>/`: isolated slice/Landing/
-  Verify/diag `GOTMPDIR`, `TEMP`/`TMP`, artifacts, moved `retired/` fixtures,
-  `.test.exe`, logs; distinct shard children.
+- `shared-cache/<tool>/` holds bounded concurrency-safe caches only. Separate
+  Go `GOCACHE` and `GOMODCACHE`. No large per-slice warm-cache duplicates.
+- `runs/<topic>/<track-or-job-id>/` isolates non-shared caches, `GOTMPDIR`,
+  `TEMP`/`TMP`, artifacts, `retired/` fixtures, test binaries and logs per
+  slice, Landing, Verify or diagnosis. Give shards separate children.
 
-BEFORE deleting any run/`diag-*` dir, persist required evidence (first-failure
-logs, failing signatures, key summaries) in durable `local/` paths; validate/update
-surviving handoff/criteria/receipt references: no dangling required pointers.
-Keep compact text/logs, never raw tens-of-MB/multi-GB fixtures in `local/`.
+Before deletion persist compact first failures, signatures and summaries under
+durable `local/` and repair surviving evidence links. Never copy large raw fixtures.
+Prove ownership, containment and inactivity. Reject escapes, symlinks and reparse
+points. Preserve siblings and read-only dependencies.
 
-Depth-0 Leader MUST synchronously auto-GC, never defer to user:
-
-1. On merged candidate cleanup, immediately delete `runs/<topic>/<track>/` and
-   per-slice non-shared caches.
-2. Log diagnosis conclusions in handoff, then delete `runs/<topic>/diag-*`.
-   After terminal Host settlement, protocol-required lock release and recorded
-   receipts/criteria, reclaim `runs/<topic>/<job>/` (including approval-blocked
-   moved `retired/` fixtures).
-3. Human sign-off archival: Handoff Rotation & termination Milestone Scratch GC.
-
-Prove exact ownership/inactivity/containment; reject escapes/symlinks/reparse points;
-preserve siblings/read-only dependencies. Failed/uncertain GC blocks clean closeout:
-record owned roots/blocker, never abandon scratch.
-
+Depth-0 Leader synchronously removes track scratch after merged cleanup,
+`diag-*` after handoff diagnosis and job dirs including `retired/` after terminal
+settlement, required lock release and recorded receipts/criteria. Run Milestone
+Scratch GC at human sign-off per Handoff. Uncertain GC blocks clean closeout.
+Keep owned roots and blockers recorded.
 
 ## 2. Landing (4.5a)
 
 ### Rolling DAG dispatch and long-tail backfill
 
-Every landing needs Step 0 under lock (§1.5); failure blocks before merge/heavy work.
+After GO checkpoint the [active handoff](./handoff-and-tables.md), obtain origin
+approval and recheck each candidate natively. Land once per track or compatible
+batch. Prioritize queued dependencies under A-01. Always verify jointly.
 
-After GO/required independent review, land each Worker once or compatible go_ready
-batch. Reconcile each settlement; prioritize queued dependencies during sibling
-work within A-01/Host/budget/CPU. External workspaces still share handoff locks.
+Advance `verified_base` only on ALL five proofs together.
 
-Checkpoint per [handoff-and-tables.md](./handoff-and-tables.md). Obtain origin
-approval just before batching. Verify GO candidates natively before merge.
-Only unchanged base + passing Step 4 evidence may skip duplicate pre-merge full suites.
-Always verify jointly after merge.
+1. Terminal settlement.
+2. Valid §4 `landing_status: landed` receipt.
+3. Confirmed batch membership.
+4. Actual target `HEAD == new_base_sha` (exact revision for other VCS).
+5. Passing integration gates for the selected speed.
 
-Advance baseline ONLY with all five: terminal settlement, valid §4
-`landing_status: landed` receipt, confirmed batch, target `HEAD == new_base_sha`
-(other VCS: exact revision), passing integration gates. Backfill verified `M1` within
-limits. Assess `acceptance_verdict` separately; recheck criteria freshness. Reuse
-unaffected evidence with original ref/impact proof; rerun affected/uncertain checks.
+Backfill on verified M1 within limits. Independently recheck acceptance and
+criteria freshness. Package only from immutable verified refs with isolated
+outputs, caches and CPU after relevant tracks land. Never package during Verify.
 
-Independent platform packaging may overlap unrelated downstream work only after
-its tracks landed/verified, from immutable verified ref with isolated outputs,
-caches and CPU. Serialize shared mutable state; never package during Verify.
+### Two-speed verification gate
 
-#### Parallel sharded post-merge verification
+Under target lock reconcile `last_full_base`, `verified_base` and `fast_since_full`
+with actual history. Select the gate for the entire batch and reassess after
+merge. Missing evidence forces Full. Never fall back to Fast after Full fails.
 
-Preserve Step 0, reviews and all mandatory coverage; omit only inapplicable stages.
+If mandatory Full fails after Fast landings, immediately freeze downstream
+dispatch and backfill from the unverified Fast baseline. Record the first failure
+and invalidate affected dependent evidence. Keep dispatch frozen until Full
+passes, then revalidate dependencies before reuse.
 
-0. Stage 0: precheck/probe under lock.
-1. Stage 1 serial: merge reviewed changes, sync deferred manifests, review ALL
-   integration edits, re-probe changed commands/config, compile/build/codegen once.
-2. Stage 2: proven-isolated registered groups parallel when max parallel >=2 and CPU
-   permits. Validate full mandatory inventory, known IDs, unique assignments and
-   serial coverage; profile supplies no commands. Sequential within groups. Invalid
-   manifest→canonical complete serial run, or block uncertain coverage. Cap by lower
-   repo/profile limit; shards × workers <= CPU left after jobs. Prefer canonical
-   sharded runner; harness follows §1.5. Each shard owns short temp/cache/output/
-   coverage, optional ephemeral loopback port, private PG data/socket/port/log.
-   Prefer no bytecode. Register teardown first; gracefully drain/stop and prove zero
-   leaked processes. Failure/timeout/missing summary/unproven teardown fails Verify.
-   Before remote effects restore target/candidates, blocked not rolled_back. Cause:
-   candidate for assertions/product, harness for proven bounded-fix defect, env for
-   infrastructure/unproven teardown. Windows loads OS rules.
+**Rolling Fast Gate** is only for intermediate rolling landings with proven
+local, low-coupling, reversible impact, complete dependency closure and
+`fast_since_full < 3`. Run all three stages in order.
 
-3. Stage 3 serial: timing/perf/CPU-sensitive, GPU, Chromium/GUI, Simulator, shared
-   lock and all declared serial suites one at a time.
+- Stage 0 (<10s) follows §1.5 before merge.
+- Stage 1 serially merges reviewed work, syncs deferred manifests, reviews
+  integration edits, re-probes changed commands/config and builds or generates
+  once. Probe failure restores and blocks.
+- Stage 1.5 runs impacted-package and reverse-importer fast tests plus static
+  and contract checks. Record closure, selectors, counts and results. Trace
+  transitive consumers including generated and runtime dependencies. Missing
+  selectors or uncertain coverage require Full.
 
-Summarize counts/outcomes in checks; link logs in artifact_paths. Before run-dir GC,
-retain required logs (e.g. first-failure logs) in durable `local/` paths.
+Increment the counter once per settled Fast landing. Fast advances `verified_base`
+only to unblock downstream work. Never mark full-suite or live `criteria.json`
+items `passing` from Fast.
 
-#### Evidence and gate selection
+**Mandatory Full Heavy Gate** retains prerequisites, merge/build where applicable
+and required focused checks, then runs the full Stage 2/3 suite. Never bypass
+it using earlier runs, harness-only changes, timing, budget or batch splits.
+Any one trigger suffices.
 
-Record outcomes in handoff/criteria; maintain Matrix only on regress triggers, existing status docs only on material changes.
+- Three consecutive Fast landings make the fourth Full.
+- First cross-track integration.
+- Shared contracts, security/auth/sandbox, filter/policy, config, process/locks,
+  persistence/migrations, build/codegen/CI/test-harness, shared UI or cross-platform
+  infrastructure. Include shared DOM/templates/CSS/selectors/accessibility.
+- Uncertain dependency closure, integration edits during landing or broken
+  ledger continuity.
+- Milestone final landing, blind Verify or `AGENTS.md` full gate.
 
-- Tier-L runs canonical post-merge/native/deferred sandbox checks; Workers retain
-  targeted L1. L2 runs immediately for shared contracts, policy/filter/config/process,
-  algorithm/gate changes or first cross-track integration. Shared DOM/templates/global
-  CSS/selectors/a11y/cross-module UI also trigger L2; inspect consumers/strict-mode
-  ambiguity, run full affected lightweight UI/DOM suite, browser/GUI serial Stage 3.
-  Else choose routine L2 cadence by accumulated impact/dependencies/freshness, record
-  last run. L3 full regress stays opt-in. Use canonical command or smallest equivalent.
-- **Baseline and flake checks** — Apply [baseline/flake contract](./handoff-and-tables.md#baseline-and-flake-evidence)
-  from active ledger only. Require identical conditions, effective pre-landing SHA,
-  complete inventory/signatures, zero new failures. Block mismatch/gaps/uncertainty.
-  Known failures still fail. Only declared same-signature flake retries (<=2).
-  Retain all attempts. Never waive gates or product/safety assertions.
-- Fast Landing requires full diff proving low risk, reversible isolated well-tested
-  impact. Run focused joint checks, relevant scripts/docs/links/contracts, preserving
-  required gates. Unclear/security/contract impact broadens checks. NEVER hand-write
-  unittest stdout regex parsers; use exit code/native final summary. Authoritative
-  repo release playbook/layout wins; use native/Block 2 if generic Host cannot comply.
-- **Tier-R** — Apply [host-remote.md](./host-remote.md) §§1–4 for remote,
-  multi-host, load, deploy or physical-device work. Verify merged build before
-  authorized packaging, install or deploy.
+Only a passing Full on the proven target updates `last_full_base` and resets
+`fast_since_full=0`. Restarts, session switches, model changes and batch splits
+never reset it. Record gate, reason, refs and evidence in the active handoff.
+
+### Full suite execution
+
+Stage 2 permits parallel registered groups only with proven isolation and max
+parallel >=2. Validate complete mandatory inventory, IDs, unique assignments
+and serial coverage. Invalid manifest requires complete canonical serial run
+or block. Use lower repo/profile limit. Shards × workers must fit CPU remaining
+after jobs. Prefer canonical sharded runner. Run sequentially within groups.
+Each shard owns short temp, cache, output, coverage, optional loopback port and
+private PG data/socket/port/log. Register teardown first, drain gracefully and
+prove zero leaked processes. Apply Windows rules where relevant.
+
+Stage 3 runs timing/perf, CPU-sensitive, GPU, browser/GUI, Simulator, shared-lock
+and declared serial suites one at a time. For shared UI inspect consumers and
+strict-mode ambiguity and run full affected DOM coverage. Include deferred
+sandbox checks. L3 regress stays opt-in.
+
+Timeout, failure, missing summary or unproven teardown fails the gate. Restore
+target/candidates before remote effects. Report blocked with candidate cause for
+product assertions, harness for proven invocation defects or env for infrastructure
+and uncertain teardown. Apply [baseline/flake rules](./handoff-and-tables.md#baseline-and-flake-evidence).
+Retain every attempt. Follow [Tier-R](./host-remote.md) for remote, multi-host,
+load, deploy or device work. Verify merged build before authorized distribution.
 
 ## 3. Verify / diagnose (4.5b)
 
-- `run_kind: verify` needs no prior landing. Budget **1 call, 0 landing cycles, 0 candidates, 0 approvals**.
-  Apply §1.2 locks. Retain audit log and authorized scope. Apply §1.6 to local
-  observations and authorized reads. Reads prove only operations exercised.
-- Merged cleanup requires §1.2 target lock and privileges. Never remove active/unmerged work.
-- Diagnose/retest without changing the Regression Matrix in either location. No merge, commit,
-  branch change, package, install, tracked edit or remote write. Disposable fixtures
-  outside repo (§1.6), ignored reports in `local/` after anti-leak. Tracked harness/
-  doc edits need separate landing or local commits.
-- Record pre/post HEAD/revision, branch, index entries/flags (including
-  assume-unchanged/skip-worktree), tracked bytes and full status/diff per VCS.
-  Unsafe snapshots or mutations fail closed.
-- Zero-business-diff fast path: harness-only with zero runtime diff vs healthy
-  deployed build and reusable baseline tests may skip rebuild/redeploy/duplicate
-  heavy suites. Record deployed fingerprint, zero-diff proof, baseline and targeted
-  checks. Older refs need unaffected-behavior justification or reverify. Only authorized
-  read-only smoke; writeful smoke is separate action.
-- Requirements-first Verify for critical UI/user-flow milestones, not ordinary slices,
-  docs/refactors/bug fixes. Reuse planned independent Verify/qualifying regress (zero
-  extra calls), otherwise one call, zero cycles/candidates/approvals. No new tool/step/
-  schema or broader authority. All unchanged-state/read-only restrictions remain.
+`run_kind: verify` costs one call, zero cycles, candidates and approvals. No prior
+landing required. Apply §§1.2, 1.5 and 1.6. Preserve audit and actual scope.
+No merge, commit, branch change, tracked edit, package, install or remote write.
+Both Matrix placements stay read-only. Authorized ignored reports require
+anti-leak. Compare pre/post HEAD/revision, branch, index entries and flags,
+tracked bytes, full status and diff. Unsafe snapshots or mutation fail closed.
 
-  **Phase 1** — Give fresh verifier only left column. Leader strips claims even
-  from criteria. Include all applicable safety limits in allowed instructions.
+For critical UI/user-flow milestones use fresh requirements-first blind Verify.
+Reuse a qualifying planned independent Verify or regress only if it meets these
+conditions. Always run Full without merging. Freeze scenarios before exposure
+to claims.
 
-  | Objective Runtime & Architecture Facts (Allowed) | Withheld Claims (Strictly Excluded until scenarios freeze) |
-  |---|---|
-  | Original user goal, stripped `{id, criterion}`, target ref, authorized startup and access instructions and safety limits | Full handoff, full `criteria.json`, `status`, `evidence`, `known_baseline_failures` and `known_flakes` |
-  | Module/binary dependency boundaries and filtered claim-free facts from `AGENTS.md` and `host_profile` — `env_facts`, `readonly_host_dependencies`, `self_isolating_tools`, canonical runner IDs and controlled prerequisites for `skipped_env` | Worker and Reviewer self-reports, GO decisions, implementation tricks or rationale, prior results, skips and pass claims |
+| Give verifier in Phase 1 | Withhold until freeze |
+|---|---|
+| Original goal, stripped `{id, criterion}`, target ref, authorized startup/access and safety limits | Handoff, full criteria, status, evidence, baseline failures and flakes |
+| Claim-free module boundaries, environment, read-only dependencies, self-isolating tools, runner IDs and prerequisites | Worker/Reviewer reports, GO, implementation rationale, results and skips |
 
-  Prior conclusions/context leakage means “requirements-oriented review (limited
-  independence)”, never strict blind. Derive happy/failure/boundary/transition/recovery
-  scenarios from goal/criterion, freeze outcomes/evidence BEFORE reports/results,
-  execute authorized target actions, compare claims, return §4 receipt with criterion
-  IDs/checks/evidence/gaps. Verifier reports to Leader, never directs Workers or
-  starts another repair loop; Leader confirms/classifies/routes findings.
+Leaked context limits independence. Derive happy, failure, boundary, transition
+and recovery scenarios. Freeze expected outcomes and evidence, execute authorized
+actions, then compare claims. Report criterion IDs, checks, evidence and gaps via
+§4 to Leader. Only Leader classifies and routes repairs.
 
-#### Tiny-fix re-verification after Verify
-
-Tiny reversible local low-risk fixes (e.g. 1–3 lines of CSS/selectors/copy)
-require isolated slices, Step 4 review and controlled Landing. Never edit during
-`run_kind: verify`. Heavy-suite reuse requires ALL six steps.
-
-1. Log exact prior verified and current integrated refs.
-2. Prove ancestry and review full intervening diff.
-3. Prove unchanged suite inputs, environment, toolchain, packaging, generated/
-   embedded assets and artifact dependencies. Separate paths alone never suffice.
-4. Justify impact/reuse per suite. Rerun affected/uncertain suites.
-5. Run full affected layer and applicable cross-module smoke. Refresh real-target
-   evidence for affected criteria.
-6. Keep original evidence ref. Never attribute old runs to new SHA.
+Never edit during Verify. Route fixes through isolated review and controlled
+Landing. Outside mandatory Full, reusing unaffected evidence requires exact
+original and integrated refs, ancestry, full intervening diff and unchanged suite
+inputs, environment, tooling, packaging, generated assets and dependencies.
+Justify per suite. Rerun affected/uncertain layers and cross-module smoke,
+refresh affected target evidence and retain original evidence refs.
 
 ## 4. Receipt
 
-Return one final receipt, nonempty `field: value` per line; commentary/unknown keys outside. Validate native/manual reports equally; structure never proves acceptance.
-
-Required except inapplicable `shared_manifest_sync`, `harness_fixes`, `key_metrics`,
-`artifact_paths`, `harness_source`, `docs_updated` (default `n/a`). Conflicting
-duplicates/enums/kind/outcomes fail. Verify: landed/blocked only. Verify/blocked:
-`remote_side_effects: none`; blocked needs cause. External failure cannot pass.
+Return a final nonempty field per line. Keep diagnostics outside. Six optional
+fields default to `n/a` when inapplicable (manifest sync, harness fixes, metrics,
+artifacts, harness source, docs). Validate native/manual equally. Reject conflicting
+duplicates, enums, kind or outcomes. Verify allows landed/blocked only. Verify
+and blocked runs require no remote effects. Blocked needs cause.
 
 ```text
 landing_status: landed | blocked | rolled_back | remote_failed
@@ -359,7 +314,7 @@ new_base_sha: <commit-or-revision; unchanged for verify>
 merged_tracks: <track list + cleanup confirmed | cleanup deferred to depth-0 Leader | n/a>
 candidates_restored: yes | no | n/a
 shared_manifest_sync: <updated & verified | n/a>
-checks: <id=pass|fail|skipped_env with counts, incl. former [sandbox-boundary]>
+checks: <suite=pass|fail|skipped_env with counts, incl. former [sandbox-boundary]>
 harness_fixes: <0 | n; single-line summary each>
 key_metrics: <before -> after throughput/latency/memory highlights>
 artifact_paths: <pprof / load-log / report paths if any>
@@ -368,41 +323,40 @@ docs_updated: <landing: criteria.json + active Regression Matrix (docs/REGRESSIO
 blockers_or_anomalies: <none | exact blocker needing Leader or human decision>
 ```
 
-`landing_status` records integration/operational health. Gate failure before remote side effects: `blocked` + `block_cause`, restore target/candidates (§1), `remote_side_effects: none`. Healthy integration or unchanged successful Verify is `landed`; assess acceptance separately.
+Pre-effect gate failure means blocked. Restore and prove state. Healthy
+integration or successful unchanged Verify is landed. Assess acceptance separately.
 
-| `acceptance_verdict` | Evidence and action |
-|---|---|
-| `pass` | ALL required scenarios ran/passed with fresh real-target evidence for this ref; update criteria per [evidence rules](./handoff-and-tables.md) §1. |
-| `partial` | Required scenarios limited by environment/auth, or missing/stale evidence. Missing checks: `skipped_env` + reasons; unreachable required target: zero coverage + why. Keep criteria `blocked`/`pending`; no milestone sign-off. |
-| `fail` | Real evidence: ANY required criterion unmet. Healthy landing remains `landing_status: landed`, `acceptance_verdict: fail`. |
-| `n/a` | Diagnostics without acceptance targets ONLY; never unreachable/unverified requirements. |
-
-`fail` overrides `partial`; list gaps separately. Unreachable required target is never `pass`, even with zero failed assertions. Structure never proves acceptance.
-
+- `pass` requires all required scenarios passed with fresh real-target evidence.
+- `partial` covers missing, stale, unauthorized or unreachable evidence. Explain
+  zero coverage and `skipped_env`. Keep affected criteria pending/blocked.
+- `fail` for ANY unmet required criterion overrides partial even when landed.
+  List gaps separately. External failure can never pass.
+- `n/a` only for diagnostics without acceptance targets.
 
 ## 5. Accounting
 
+In `round_metrics` record `calls_used = productive_calls + harness_env_retry_calls`.
+Only dedicated harness/env retries count in the latter. Charge each launch once,
+even mixed/cancelled. Pre-launch rejection is free. Reconcile uncertainty via
+origin status. No refunds from prose.
 
-In `round_metrics`, `calls_used = productive_calls + harness_env_retry_calls`.
-Charge each launch once, even cancelled/mixed. Only dedicated harness/env retries
-count as `harness_env_retry_calls`, all else productive. Pre-launch rejection free.
-No refunds from Host prose. Reconcile uncertainty via owning public status before dispatch.
+Each Host launch costs one cumulative `call_cap` (1..150) call. Only landing
+kind plus landed consumes a cycle regardless of verdict. Reserve explicit
+`max_landing_cycles` for all in-flight landings. Landed plus reserved cannot
+exceed limit. Convert reservation on success, release only on blocked/unlanded
+settlement. At limits stop dispatch, settle and hand off spend and next cost.
+Never self-top-up. Offer top-up only outside Auto.
 
-Each Host launch costs one cumulative `call_cap` (1..150) call. Only
-`run_kind: landing` + `landing_status: landed` consumes a cycle, regardless of verdict.
-Cycles limit only by explicit request. Dispatch/backfill reserves explicit
-`max_landing_cycles` for ALL in-flight landings: landed + reserved <= limit. Landed
-settlement consumes reservation; ONLY blocked/unlanded settlement releases it. At
-limits stop dispatch, settle, record spend/next cost, Step 5 handoff. No self-top-up;
-offer top-up only outside Auto.
+Protect first Verify. Stop discretionary rework at `soft_target` or loss of
+[convergence](../SKILL.md#convergence-rule). Release in-cap
+`verify_remediation_reserve` only for independently confirmed NEW acceptance-critical
+P0/P1 from Verify or real integration with capacity for repair, review, landing
+and re-verification. Announce and log finding, cost and balance once. Candidate
+blocks return to review. Harness/env needs diagnosis and readiness proof.
+`rolled_back` or `remote_failed` stops retries immediately. Escalate with cleanup facts.
 
-Estimate rolling landings/Verify below. Protect initial 4.5b Verify before discretionary rework. Stop ordinary rework at `soft_target` or lost convergence. Preserve spend/reserve through switches/fallbacks/replacements/compaction.
-
-Release in-cap `verify_remediation_reserve` ONLY for independently confirmed NEW acceptance-critical P0/P1 from Verify/real-target integration, with convergence and calls for repair/independent review/landing/re-verification. Never fund unrelated improvements/new goals. Announce once; log finding/cost/balance in Autonomous Decisions.
-
-Both tiers use [convergence](../SKILL.md#convergence-rule). Candidate blocks→Step 4; harness/env blocks need diagnosis and focused readiness proof before another expensive run. Verify costs one call, zero cycles. `rolled_back`/`remote_failed`: STOP, zero retries; escalate with cleanup status.
-
-Auto estimates use comparable observed costs first: 3–4 calls/low-risk track; 7–10 for medium/high-risk cross-module/UI/real-target work. Include review/rework/deltas/rolling landings/Verify/mandatory calls once.
+Auto uses observed costs first, else 3–4 calls per low-risk track and 7–10 for
+medium/high cross-module/UI/real-target work. Include mandatory calls once.
 
 ```text
 ordinary_estimate = sum(track_estimates) + planned_landings + planned_verifies + other_known_mandatory_calls
@@ -412,9 +366,8 @@ reserve = floor(call_cap * reserve_fraction)
 soft_target = call_cap - reserve
 ```
 
-`reserve_fraction`: 15%–25% for multi-track/real-target milestones, else zero
-(including low-risk single slices/tight caps). If `estimated_cap` exceeds 150 or
-explicit cap, disclose shortfall/reduce authorized scope, never gates. Announce before dispatch; estimates/
-reserves stay in session/handoff, not config. Auto switch preserves goal/tracks/jobs/
-calls_used/reserves/cycles/limits; new cap stays cumulative. Resolve reversible
-prompts, announce once; no privilege/allocation/manual-Host bypass/sign-off.
+Use `reserve_fraction` 15%–25% for multi-track/real-target milestones, zero
+otherwise or with tight caps. If `estimated_cap` exceeds 150 or the explicit
+cap, disclose shortfall before launch. Reduce authorized scope only, never gates.
+Keep estimates in session/handoff. Preserve goal, jobs,
+tracks, spend, reserves and cumulative limits across pivots and compaction.

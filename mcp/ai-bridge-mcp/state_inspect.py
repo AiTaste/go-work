@@ -15,8 +15,7 @@ import platform_compat as pc
 
 _POLICIES = {'ordinary_repo', 'state_base_parent', 'bridge_private_dir',
              'bridge_private_file', 'private_scratch_root', 'tool_state'}
-_STATE_DIRS = ('jobs', 'logs', 'progress', 'runtime', 'worktrees',
-               'approvals-v1.11', 'sync-reviews', 'doctor')
+_STATE_DIRS = ('jobs', 'logs', 'progress', 'runtime', 'worktrees', 'approvals', 'doctor')
 _HEX = re.compile('[0-9a-f]{64}')
 
 

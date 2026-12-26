@@ -350,6 +350,33 @@ def _matches_path(stored, path):
             and '..' not in Path(stored).parts and pc.paths_equal(stored, path))
 
 
+def git_common_dir(repo):
+    return (Path(repo) / git(repo, 'rev-parse', '--git-common-dir')).resolve()
+
+
+def _matches_repo(record, repo):
+    if 'git_common_dir' not in record:
+        return _matches_path(record.get('repo_path'), repo)
+    common = record['git_common_dir']
+    return (isinstance(common, str) and pc.is_local_absolute_path(common) and '\x00' not in common
+            and _matches_path(common, str(git_common_dir(repo))))
+
+
+def _registration_repo(record, path):
+    """Use the surviving candidate's inventory only when its shared Git identity matches."""
+    origin = record['repo_path']
+    try:
+        if not _worktree_missing(origin):
+            validated = repository(origin)
+            if _matches_repo(record, validated):
+                return validated
+    except (BridgeError, OSError):
+        pass  # A former linked checkout may now contain a non-repository or unsafe link.
+    if _matches_repo(record, path):
+        return str(path)
+    raise BridgeError('worktree registration repository mismatch')
+
+
 def _resolved(path):
     if pc.IS_WINDOWS:
         _reject_symlink_components(path)
@@ -382,7 +409,7 @@ def owned_worktree_paths(cwd, *, manifests=None, create=True):
                     or not isinstance(record.get('repo_path'), str)):
                 raise BridgeError('invalid worktree ownership manifest')
             if root.is_dir() or record.get('state') != 'removing':
-                verify_registered_branch(record['repo_path'], root, branch(record.get('branch_name')))
+                verify_registered_branch(_registration_repo(record, root), root, branch(record.get('branch_name')))
         except BridgeError:
             raise
         except (OSError, ValueError, TypeError, KeyError) as exc:
@@ -1504,6 +1531,106 @@ def _hash_untracked_entry(root_path, rel_bytes, hasher, budget, limit=None):
         os.close(dfd)
 
 
+@contextlib.contextmanager
+def _untracked_regular(root, rel):
+    parts = os.fsdecode(rel).split('/')
+    if any(p in ('', '.', '..') for p in parts):
+        raise BridgeError('unsafe untracked file')
+    if pc.IS_WINDOWS:
+        with _windows_entry(root, parts) as (kind, fd, size):
+            if kind != 'file':
+                raise BridgeError('expected regular file')
+            yield fd, size
+        return
+    parent = _open_untracked_parent_dir(root, parts[:-1])
+    try:
+        if not stat.S_ISREG(os.lstat(parts[-1], dir_fd=parent).st_mode):
+            raise BridgeError('expected regular file')
+        fd = os.open(parts[-1], os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK, dir_fd=parent)
+        try:
+            st = os.fstat(fd)
+            if not stat.S_ISREG(st.st_mode):
+                raise BridgeError('expected regular file')
+            yield fd, st.st_size
+        finally:
+            os.close(fd)
+    finally:
+        os.close(parent)
+
+
+def _numstat_count(row):
+    added, deleted, _ = row.split(b'\t', 2)
+    if not added.isdigit() or not deleted.isdigit():
+        raise ValueError('binary or invalid numstat')
+    return int(added) + int(deleted)
+
+
+def delta_lines_changed(wt_path, base_or_snap_ref):
+    """Count the live delta without staging files or writing Git objects."""
+    try:
+        root = _git_root(wt_path)
+        base = git(root, 'rev-parse', '--verify', '--end-of-options', base_or_snap_ref + '^{commit}')
+        state = _check_digest_paths(root, base_sha=base)
+        options = ['--no-ext-diff', '--no-renames', '--no-textconv', '--numstat', '-z']
+        raw = _git_bytes(root, ['diff', *options, base, '--'])
+        changes = {row.split(b'\t', 2)[2]: _numstat_count(row) for row in raw.split(b'\0') if row}
+        untracked = _git_bytes(root, ['ls-files', '--others', '--exclude-standard', '-z'])
+        remaining = max_digest_bytes()
+        prior_blobs = None
+        for rel in untracked.split(b'\0'):
+            if not rel:
+                continue
+            with _untracked_regular(root, rel) as (fd, size):
+                remaining -= size
+                if remaining < 0:
+                    return None, True
+                fingerprint = hashlib.sha1(b'blob %d\0' % size) if rel in changes else None
+                lines = read = 0
+                last = b''
+                while True:
+                    chunk = os.read(fd, 65536)
+                    if not chunk:
+                        break
+                    read += len(chunk)
+                    if read > size or b'\0' in chunk:
+                        return None, True
+                    if fingerprint is not None:
+                        fingerprint.update(chunk)
+                    lines += chunk.count(b'\n')
+                    last = chunk[-1:]
+                if read != size:
+                    return None, True
+                if rel not in changes:
+                    changes[rel] = lines + int(last not in (b'', b'\n'))
+                    continue
+                # A snapshot can already contain this untracked file. Replace the
+                # apparent deletion with its actual diff against the snapshot blob.
+                if prior_blobs is None:
+                    prior_blobs = {}
+                    for entry in state.base.split(b'\0'):
+                        if entry:
+                            info, name = entry.split(b'\t', 1)
+                            prior_blobs[name] = info.split()[2].decode('ascii')
+                blob = prior_blobs[rel]
+                if fingerprint.hexdigest() == blob:
+                    changes[rel] = 0
+                    continue
+                remaining -= int(git(root, 'cat-file', '-s', blob))
+                if remaining < 0:
+                    return None, True
+                previous = _git_bytes(root, ['cat-file', 'blob', blob])
+                comparison = subprocess.run(
+                    [_git_binary(), *_read_config_args(root), '-C', root, 'diff', '--no-index',
+                     *options, '--', '-', './' + os.fsdecode(rel)], input=previous, env=safe_git_env(),
+                    stdout=subprocess.PIPE, stderr=subprocess.PIPE, timeout=30)
+                if comparison.returncode not in (0, 1):
+                    return None, True
+                changes[rel] = _numstat_count(comparison.stdout) if comparison.returncode else 0
+        return sum(changes.values()), False
+    except (BridgeError, OSError, ValueError, TypeError, LookupError, subprocess.SubprocessError):
+        return None, True
+
+
 def _checkout_sidecar_path(mp):
     return mp.with_suffix('.checkout')
 
@@ -1879,10 +2006,11 @@ def validate_snapshot_metadata(record):
     refs = record.get('snapshot_refs', [])
     oids = record.get('snapshot_oids', {})
     heads = record.get('snapshot_heads', {})
+    pre_digests = record.get('snapshot_pre_digests', {})
     scopes_raw = record.get('snapshot_scopes', {})
     table_raw = record.get('scope_table', {})
     if (not isinstance(refs, list) or not isinstance(oids, dict)
-            or not isinstance(heads, dict) or not isinstance(scopes_raw, dict)
+            or not isinstance(heads, dict) or not isinstance(pre_digests, dict) or not isinstance(scopes_raw, dict)
             or not isinstance(table_raw, dict)):
         raise BridgeError('invalid snapshot metadata')
     if 'snapshot_key' in record:
@@ -1894,11 +2022,11 @@ def validate_snapshot_metadata(record):
         raise BridgeError('resume_count does not match snapshot history length')
     latest = record.get('latest_snapshot_ref')
     if not refs:
-        if oids or heads or scopes_raw or table_raw or latest is not None or 'resume_allowed_paths' in record:
+        if oids or heads or pre_digests or scopes_raw or table_raw or latest is not None or 'resume_allowed_paths' in record:
             raise BridgeError('inconsistent snapshot scope metadata')
         if 'snapshot_key' in record:
             _snapshot_key(record)
-        return dict(refs=[], oids={}, heads={}, scopes={}, scope_ids={})
+        return dict(refs=[], oids={}, heads={}, pre_digests={}, scopes={}, scope_ids={})
     prefix = SNAPSHOT_REF_PREFIX + _snapshot_key(record) + '/'
     for idx, ref in enumerate(refs, start=1):
         if not validate_snapshot_ref(ref).startswith(prefix):
@@ -1915,7 +2043,10 @@ def validate_snapshot_metadata(record):
         head = heads.get(ref)
         if not isinstance(head, str) or not re.fullmatch('[0-9a-f]{40}', head):
             raise BridgeError('missing or invalid snapshot HEAD in ownership manifest')
-    if len(set(refs)) != len(refs) or set(oids) != set(refs) or set(heads) != set(refs):
+        digest = pre_digests.get(ref)
+        if not isinstance(digest, str) or not DIGEST_PATTERN.fullmatch(digest):
+            raise BridgeError('missing or invalid snapshot pre-resume digest')
+    if len(set(refs)) != len(refs) or any(set(m) != set(refs) for m in (oids, heads, pre_digests)):
         raise BridgeError('inconsistent snapshot metadata')
     prior_allowed = normalize_allowed_paths(record.get('allowed_paths'))
     table = {}
@@ -1970,7 +2101,8 @@ def validate_snapshot_metadata(record):
         cur_resume = normalize_allowed_paths(record['resume_allowed_paths'])
         if cur_resume != latest_scope:
             raise BridgeError('resume_allowed_paths does not match authoritative snapshot scope')
-    return dict(refs=list(refs), oids=dict(oids), heads=dict(heads), scopes=resolved_scopes, scope_ids=resolved_ids)
+    return dict(refs=list(refs), oids=dict(oids), heads=dict(heads), pre_digests=dict(pre_digests),
+                scopes=resolved_scopes, scope_ids=resolved_ids)
 
 
 def _snapshot_oids(record):
@@ -1990,7 +2122,7 @@ def _parse_snapshot_headers(body):
     for line in body.splitlines():
         if ': ' in line:
             k, _, v = line.partition(': ')
-            if k in ('key', 'seq', 'prev', 'head', 'base', 'candidate-scope', 'scope', 'raw-manifest'):
+            if k in ('key', 'seq', 'prev', 'head', 'base', 'candidate-scope', 'scope', 'raw-manifest', 'pre-digest'):
                 if k in bound:
                     raise BridgeError('duplicate snapshot metadata header')
                 bound[k] = v.strip()
@@ -1999,7 +2131,7 @@ def _parse_snapshot_headers(body):
 
 def verify_snapshot_ref_oid(repo_or_wt, ref, expected_oid, expected_head=None, expected_scope_id=None,
                             check_binding=False, *, expected_key=None, expected_seq=None, expected_prev=None,
-                            expected_base=None, expected_candidate_scope_id=None):
+                            expected_base=None, expected_candidate_scope_id=None, expected_pre_digest=None):
     """Verify exact direct (unpeeled, non-symbolic) snapshot ref OID, commit type, and immutable commit-message bindings."""
     validate_snapshot_ref(ref)
     _assert_not_symbolic_ref(repo_or_wt, ref)
@@ -2025,6 +2157,8 @@ def verify_snapshot_ref_oid(repo_or_wt, ref, expected_oid, expected_head=None, e
                 raise BridgeError('snapshot predecessor chain mismatch')
         if expected_base is not None and bound.get('base') != expected_base:
             raise BridgeError('snapshot base SHA binding mismatch')
+        if expected_pre_digest is not None and bound.get('pre-digest') != expected_pre_digest:
+            raise BridgeError('snapshot pre-resume digest binding mismatch')
         if expected_candidate_scope_id is not None:
             if bound.get('candidate-scope') != expected_candidate_scope_id:
                 raise BridgeError('snapshot candidate scope binding mismatch')
@@ -2077,6 +2211,7 @@ def verify_snapshot_history(repo_or_wt, record):
             expected_prev=prev_oid,
             expected_base=base_sha,
             expected_candidate_scope_id=cand_sid,
+            expected_pre_digest=meta['pre_digests'][ref],
             check_binding=True,
         )
         prev_oid = oids[ref]
@@ -2338,7 +2473,8 @@ def _index_tree(worktree_path):
 
 
 def capture_snapshot(repo_root, worktree_path, snap_key, seq, scope_id=None, *,
-                     prev_oid=None, base_sha=None, candidate_scope_id=None):
+                     pre_digest, prev_oid=None, base_sha=None, candidate_scope_id=None,
+                     publish_ref=True):
     ref = validate_snapshot_ref(SNAPSHOT_REF_PREFIX + str(snap_key) + '/' + str(seq))
     _assert_not_symbolic_ref(repo_root, ref)
     head_sha = git(worktree_path, 'rev-parse', '--verify', 'HEAD')
@@ -2380,6 +2516,7 @@ def capture_snapshot(repo_root, worktree_path, snap_key, seq, scope_id=None, *,
         f'seq: {seq}',
         f'prev: {prev_oid if prev_oid is not None else "none"}',
         f'head: {head_sha}',
+        f'pre-digest: {pre_digest}',
         f'base: {base_sha if base_sha is not None else "none"}',
         f'candidate-scope: {candidate_scope_id if candidate_scope_id is not None else "none"}',
         f'scope: {scope_id if scope_id is not None else "none"}',
@@ -2395,12 +2532,13 @@ def capture_snapshot(repo_root, worktree_path, snap_key, seq, scope_id=None, *,
         if proc.returncode:
             raise BridgeError('snapshot commit failed')
         oid = proc.stdout.strip()
-    _assert_not_symbolic_ref(repo_root, ref)
-    git(repo_root, 'update-ref', '--no-deref', ref, oid, '0' * 40)
+    if publish_ref:
+        _assert_not_symbolic_ref(repo_root, ref)
+        git(repo_root, 'update-ref', '--no-deref', ref, oid, '0' * 40)
     return {'snapshot_ref': ref, 'snapshot_sha': oid, 'snapshot_head': head_sha}
 
 
-def owned_manifest(repo, raw_path, *, create=True):
+def owned_manifest(repo, raw_path, *, create=True, allow_patching=False):
     if not isinstance(raw_path, str) or not pc.is_abs_path(raw_path):
         raise BridgeError('worktree_path must be absolute')
     _reject_symlink_components(raw_path)
@@ -2416,14 +2554,15 @@ def owned_manifest(repo, raw_path, *, create=True):
         raise BridgeError('candidate is not an owned bridge worktree') from exc
     except (ValueError, RecursionError) as exc:
         raise BridgeError('invalid ownership manifest') from exc
-    if (not isinstance(record, dict) or not _matches_path(record.get('repo_path'), repo)
+    if (not isinstance(record, dict) or not _matches_repo(record, repo)
             or not _matches_path(record.get('worktree_path'), path)):
         raise BridgeError('candidate ownership manifest mismatch')
     if not isinstance(record.get('base_sha'), str) or not re.fullmatch('[0-9a-f]{40}', record['base_sha']):
         raise BridgeError('missing or invalid base_sha in ownership manifest')
     if record.get('allocation_unused_rollback_pending'):
         raise BridgeError('failed worktree allocation requires cleanup before reuse')
-    if record.get('state') != 'active' or record.get('status', 'idle') != 'idle':
+    statuses = ('idle', 'patching') if allow_patching else ('idle',)
+    if record.get('state') != 'active' or record.get('status') not in statuses:
         raise BridgeError('candidate worktree is not idle')
     verify_registered_branch(repo, path, branch(record.get('branch_name')))
     return record
@@ -2447,16 +2586,16 @@ def _rework_warning(resume_count, cap, override):
             'further rework requires allow_extra_rework=true with extra_rework_reason')
 
 
-def normalize_extra_rework_reason(value):
+def normalize_extra_rework_reason(value, field='extra_rework_reason'):
     if not isinstance(value, str) or '\x00' in value:
-        raise BridgeError('extra_rework_reason must be a non-empty string')
+        raise BridgeError(f'{field} must be a non-empty string')
     if len(value) > EXTRA_REWORK_REASON_LIMIT:
-        raise BridgeError(f'extra_rework_reason exceeds {EXTRA_REWORK_REASON_LIMIT} characters')
+        raise BridgeError(f'{field} exceeds {EXTRA_REWORK_REASON_LIMIT} characters')
     if any(not c.isprintable() and c not in '\r\n\t' for c in value):
-        raise BridgeError('extra_rework_reason must contain printable text only')
+        raise BridgeError(f'{field} must contain printable text only')
     cleaned = value.strip()
     if not cleaned:
-        raise BridgeError('extra_rework_reason must contain printable non-whitespace text')
+        raise BridgeError(f'{field} must contain printable non-whitespace text')
     return cleaned
 
 
@@ -2485,8 +2624,15 @@ def validate_resume_args(arguments):
         raise BridgeError('extra_rework_reason requires allow_extra_rework=true')
 
 
+def check_patch_cancelled(cancel):
+    if cancel is not None and cancel.is_set():
+        raise BridgeError('patch preparation cancelled')
+
+
 def prepare_resume(repo_path, worktree_path, expected_digest, allowed_paths=None,
-                   allow_extra_rework=False, extra_rework_reason=None):
+                   allow_extra_rework=False, extra_rework_reason=None, expected_resume_count=None,
+                   expected_latest_snapshot_oid=None, inherit_narrowed_scope=False,
+                   initial_status='idle', patch_meta=None, cancel=None):
     if not isinstance(allow_extra_rework, bool):
         raise BridgeError('allow_extra_rework must be a boolean')
     if allow_extra_rework:
@@ -2502,12 +2648,24 @@ def prepare_resume(repo_path, worktree_path, expected_digest, allowed_paths=None
         raise BridgeError('candidate_digest mismatch before resume')
     allowed = normalize_allowed_paths(allowed_paths)
     prior_allowed = normalize_allowed_paths(record.get('allowed_paths'))
-    if prior_allowed:
-        if allowed is not None and any(not path_in_allowed(p, prior_allowed) for p in allowed):
-            raise BridgeError('allowed_paths cannot widen on resume')
+    previous = prior_allowed
+    if inherit_narrowed_scope:
+        narrowed = normalize_allowed_paths(record.get('resume_allowed_paths'))
+        previous = narrowed or prior_allowed
+        if allowed is None:
+            allowed = narrowed
+    if previous and allowed is not None and any(not path_in_allowed(p, previous) for p in allowed):
+        raise BridgeError('allowed_paths cannot widen on resume')
     sid = _scope_id(allowed) if allowed is not None else None
     cand_sid = _scope_id(prior_allowed) if prior_allowed is not None else None
     meta = verify_snapshot_history(repo, record)
+    if expected_resume_count is not None and (
+            type(expected_resume_count) is not int or expected_resume_count != len(meta['refs'])):
+        raise BridgeError('expected_resume_count mismatch before resume')
+    prev_oid = meta['oids'][meta['refs'][-1]] if meta['refs'] else None
+    if (expected_resume_count is not None or expected_latest_snapshot_oid is not None) and (
+            expected_latest_snapshot_oid != prev_oid):
+        raise BridgeError('expected_latest_snapshot_oid mismatch before resume')
     table = dict(record.get('scope_table', {}))
     scopes = dict(record.get('snapshot_scopes', {}))
     seq = len(meta['refs']) + 1
@@ -2518,35 +2676,43 @@ def prepare_resume(repo_path, worktree_path, expected_digest, allowed_paths=None
             f'rework cap exceeded (current resume_count={len(meta["refs"])}, hard cap={cap}); '
             'escalate or stop rework loop, or pass allow_extra_rework=true with extra_rework_reason'
         )
-    prev_oid = meta['oids'][meta['refs'][-1]] if meta['refs'] else None
     key = _snapshot_key(record)
     snap = capture_snapshot(repo, path, key, seq, scope_id=sid,
                             prev_oid=prev_oid, base_sha=record['base_sha'],
-                            candidate_scope_id=cand_sid)
+                            candidate_scope_id=cand_sid, pre_digest=before['candidate_digest'],
+                            publish_ref=False)
     ref = snap['snapshot_ref']
+    if allowed is not None:
+        table[sid] = allowed
+        scopes[ref] = sid
+    else:
+        scopes[ref] = None
+    record.update(repo_path=repo, git_common_dir=str(git_common_dir(repo)),
+                  snapshot_key=key, snapshot_refs=meta['refs'] + [ref],
+                  snapshot_oids={**meta['oids'], ref: snap['snapshot_sha']},
+                  snapshot_heads={**meta['heads'], ref: snap['snapshot_head']},
+                  snapshot_pre_digests={**meta['pre_digests'], ref: before['candidate_digest']},
+                  scope_table=table, snapshot_scopes=scopes,
+                  latest_snapshot_ref=ref, resume_count=seq, status=initial_status)
+    if patch_meta is not None:
+        record.update(patch_meta, patch_generation=seq, patch_pre_digest=before['candidate_digest'],
+                      patch_pre_content_digest=before['content_digest'])
+    if allowed is not None:
+        record['resume_allowed_paths'] = allowed
+    else:
+        record.pop('resume_allowed_paths', None)
+    validate_snapshot_metadata(record)
+    if len(_encode_manifest(record)) > MAX_RESUME_MANIFEST_BYTES:
+        raise BridgeError('ownership manifest exceeds resume headroom limit')
+    after = candidate_digest(path, target='base', ref=record['base_sha'])
+    if after != before:
+        raise BridgeError('candidate mutated while preparing resume')
+    check_patch_cancelled(cancel)
+    _assert_not_symbolic_ref(repo, ref)
+    git(repo, 'update-ref', '--no-deref', ref, snap['snapshot_sha'], '0' * 40)
     try:
-        if allowed is not None:
-            table[sid] = allowed
-            scopes[ref] = sid
-        else:
-            scopes[ref] = None
-        record.update(snapshot_key=key, snapshot_refs=meta['refs'] + [ref],
-                      snapshot_oids={**meta['oids'], ref: snap['snapshot_sha']},
-                      snapshot_heads={**meta['heads'], ref: snap['snapshot_head']},
-                      scope_table=table, snapshot_scopes=scopes,
-                      latest_snapshot_ref=ref, resume_count=seq, status='idle')
-        if allowed is not None:
-            record['resume_allowed_paths'] = allowed
-        else:
-            record.pop('resume_allowed_paths', None)
-        validate_snapshot_metadata(record)
-        if len(_encode_manifest(record)) > MAX_RESUME_MANIFEST_BYTES:
-            raise BridgeError('ownership manifest exceeds resume headroom limit')
-        after = candidate_digest(path, target='base', ref=record['base_sha'])
-        if after != before:
-            raise BridgeError('candidate mutated while preparing resume')
         _write_manifest(manifest_path(path), record)
-    except Exception:
+    except BaseException:
         remove_snapshot_ref(repo, ref, snap['snapshot_sha'])
         raise
     out = dict(record, resumed=True, prior_digest=before['candidate_digest'],
@@ -2582,6 +2748,7 @@ def rollback_resume_snapshot(repo_root, worktree_path, snapshot_ref):
     record['snapshot_refs'] = new_refs
     record['snapshot_oids'] = new_oids
     record['snapshot_heads'] = new_heads
+    record['snapshot_pre_digests'] = {ref: meta['pre_digests'][ref] for ref in new_refs}
     record['snapshot_scopes'] = new_scopes
     record['scope_table'] = new_table
     record['latest_snapshot_ref'] = new_refs[-1] if new_refs else None
@@ -2893,7 +3060,7 @@ def plan_worktree_roots(repo_path, worktree_root=None):
 
 
 def create(repo_path, base_ref='HEAD', branch_name=None, worktree_root=None, checkout=True, allowed_paths=None,
-           *, active_host_present=None):
+           active_host_present=None, initial_status='idle', patch_meta=None, cancel=None):
     depth()
     _ensure_min_git_version()
     repo = repository(repo_path)
@@ -2926,17 +3093,20 @@ def create(repo_path, base_ref='HEAD', branch_name=None, worktree_root=None, che
         raise BridgeError('nested owned worktree layout is forbidden')
     for d in plan.private_dirs:
         _private_dir(d)
-    record = {'repo_path': repo, 'worktree_path': str(path), 'branch_name': name,
-              'base_sha': base_sha, 'run_id': run_id, 'checkout': checkout, 'state': 'creating', 'status': 'idle'}
+    record = {'repo_path': repo, 'git_common_dir': str(git_common_dir(repo)),
+              'worktree_path': str(path), 'branch_name': name, 'base_sha': base_sha,
+              'run_id': run_id, 'checkout': checkout, 'state': 'creating', 'status': 'creating'}
     if allowed is not None:
         record['allowed_paths'] = allowed
     mp = manifest_path(path)
     # Reserve the name exclusively before publishing the first complete record.
     flags = os.O_WRONLY | os.O_CREAT | os.O_EXCL | getattr(os, 'O_NOFOLLOW', 0)
     os.close(os.open(mp, flags, 0o600))
+    creating = record
     add_started = worktree_added = False
+    raw_scan_failed = False
     try:
-        _atomic_replace_manifest(mp, record)
+        _atomic_replace_manifest(mp, creating)
         # Pre-create the lease alongside the manifest before adding the checkout.
         with _open_lease(mp.with_suffix('.lease.lock')):
             pass
@@ -2947,14 +3117,25 @@ def create(repo_path, base_ref='HEAD', branch_name=None, worktree_root=None, che
         worktree_added = True
         if checkout:
             git(str(path), 'reset', '--hard', 'HEAD')
+            raw_scan_failed = True
             captured = _base_tree_raw_drifts(path, base_sha, capture_digests=True)
+            raw_scan_failed = False
             if captured:
                 _write_checkout_sidecar(mp, base_sha, captured)
         else:
             # --no-checkout leaves the index absent, which Git interprets as staged
             # deletions. Seed just the index so rollback can prove it still matches HEAD.
             git(path, 'read-tree', base_sha)
-        record['state'] = 'active'
+        record = dict(creating)
+        if patch_meta is not None:
+            baseline = candidate_digest(path, target='base', ref=base_sha)
+            if baseline['candidate_head_sha'] != base_sha:
+                raise BridgeError('worktree HEAD changed during patch creation')
+            record.update(patch_meta, resume_count=0, patch_generation=0,
+                          patch_pre_digest=baseline['candidate_digest'],
+                          patch_pre_content_digest=baseline['content_digest'])
+        check_patch_cancelled(cancel)
+        record.update(state='active', status=initial_status)
         _atomic_replace_manifest(mp, record)
     except Exception:
         try:
@@ -2969,11 +3150,11 @@ def create(repo_path, base_ref='HEAD', branch_name=None, worktree_root=None, che
                 with jobs.dispatch_locked() if active_host_present is None else contextlib.nullcontext():
                     if active_host_present is None:
                         active_host_present = jobs.active_host_job_for_repo(repo)[0] is not None
-                    _rollback_unused_allocation_locked(repo, dict(record, state='creating'),
-                                                       expected_state='creating',
-                                                       active_host_present=active_host_present)
+                    _rollback_unused_allocation_locked(repo, creating, expected_state='creating',
+                                                       active_host_present=active_host_present,
+                                                       raw_scan_failed=raw_scan_failed)
             else:
-                _atomic_replace_manifest(mp, dict(record, state='create_failed', status='idle'))
+                _atomic_replace_manifest(mp, dict(_without_patch_lease(record), state='create_failed', status='idle'))
         except Exception as rollback:
             raise BridgeError('worktree creation failed and rollback incomplete; '
                               'reconcile ownership manifest before reuse') from rollback
@@ -2981,7 +3162,7 @@ def create(repo_path, base_ref='HEAD', branch_name=None, worktree_root=None, che
     return record
 
 
-def _verify_unused_checkout(repo, path, record):
+def _verify_unused_checkout(repo, path, record, *, allow_baseline=False, skip_raw=False):
     verify_registered_branch(repo, path, record['branch_name'])
     base = record['base_sha']
     if git(path, 'rev-parse', '--verify', 'HEAD') != base:
@@ -2996,13 +3177,15 @@ def _verify_unused_checkout(repo, path, record):
                 raise BridgeError('unused allocation contains unexpected files')
             return
     _assert_clean_index_flags(path)
+    git(path, 'diff', '--no-ext-diff', '--quiet', 'HEAD')
     if (git(path, 'status', '--porcelain', '--untracked-files=all', '--ignored', '--ignore-submodules=none')
-            or _base_tree_raw_drifts(path, base, baseline_digests={})):
+            or (not skip_raw and _base_tree_raw_drifts(path, base, baseline_digests=None if allow_baseline else {}))):
         raise BridgeError('checkout changed; rollback refused')
 
 
 def _rollback_unused_allocation_locked(repo, record, *, expected_state='active',
-                                       active_host_present=False, already_leased=False):
+                                       active_host_present=False, already_leased=False,
+                                       raw_scan_failed=False, explicit_cleanup=False, before_remove=None):
     """Caller holds dispatch. Take leases before inspecting job receipts or removing anything."""
     import jobs
     path = Path(record['worktree_path'])
@@ -3011,19 +3194,27 @@ def _rollback_unused_allocation_locked(repo, record, *, expected_state='active',
     _reject_symlink_components(path)
     if (expected_state not in ('creating', 'active', 'removing') or record.get('state') != expected_state
             or not pc.is_abs_path(path) or str(path.resolve()) != record['worktree_path']
-            or record['repo_path'] != str(repo) or pc.paths_equal(path, repo)
+            or not _matches_repo(record, repo) or pc.paths_equal(path, repo)
             or not re.fullmatch('[a-f0-9]{16}', record.get('run_id', ''))
             or path.name != 'ai-bridge-' + record['run_id'] or not re.fullmatch('[a-f0-9]{40}', base)
-            or record.get('status') != 'idle' or type(record.get('checkout')) is not bool
+            or record.get('status') != ('creating' if expected_state == 'creating' else 'idle')
+            or type(record.get('checkout')) is not bool
             or type(record.get('resume_count', 0)) is not int or record.get('resume_count', 0) != 0
             or record.get('snapshot_refs', []) != [] or record.get('snapshot_oids')
             or (expected_state == 'removing' and record.get('allocation_unused_rollback_pending') is not True)):
         raise BridgeError('not an unused worktree allocation')
     mp = manifest_path(path, create=False)
+    unpublished = record['checkout'] and (expected_state == 'creating' or (
+        record.get('allocation_unused_rollback_pending') is True and record.get('checkout_never_published') is True))
+    unverified = record.get('checkout_raw_limit_exceeded') is True
+    if unverified and not explicit_cleanup:
+        raise BridgeError('failed allocation requires explicit cleanup')
 
     def validate():
         if mp is None or _read_manifest_file(mp) != record:
             raise BridgeError('allocation ownership changed')
+        if unpublished:
+            return
         try:
             _checkout_sidecar_path(mp).lstat()
         except FileNotFoundError:
@@ -3047,17 +3238,26 @@ def _rollback_unused_allocation_locked(repo, record, *, expected_state='active',
         present = not _worktree_missing(path)
         if present:
             identity = path.lstat()
-            _verify_unused_checkout(repo, path, record)
+            # Only synchronous creation rollback can assume no intervening edits.
+            _verify_unused_checkout(repo, path, record, allow_baseline=unpublished,
+                                    skip_raw=expected_state == 'creating' or unverified)
             if pc.IS_WINDOWS and _cleanup_inventory(path, record, False)[1]:
                 raise BridgeError('unused allocation contains junctions')
             _verify_cleanup_root(path, identity)
         elif expected_state != 'removing' or pc.normalize_path_key(path) in registered_worktrees(repo):
             raise BridgeError('unexpected missing or still registered worktree')
         validate()
+        record = _without_patch_lease(record)
+        if unpublished:
+            record['checkout_never_published'] = True
+            if raw_scan_failed:
+                record['checkout_raw_limit_exceeded'] = True
         if active_host_present:
             if expected_state != 'removing':
                 _write_manifest(mp, dict(record, state='active', allocation_unused_rollback_pending=True))
             return
+        if before_remove is not None:
+            before_remove()
         if present:
             _write_manifest(mp, dict(record, state='removing', allocation_unused_rollback_pending=True))
             _verify_cleanup_root(path, identity)
@@ -3066,6 +3266,8 @@ def _rollback_unused_allocation_locked(repo, record, *, expected_state='active',
         removed = dict(record, state='removed', status='removed')
         removed.pop('allocation_unused_rollback_pending', None)
         _write_manifest(mp, removed)
+        if unpublished:
+            _unlink_checkout_sidecar(mp)
 
 
 def stats(record, list_offset=None, list_limit=None):
@@ -3120,6 +3322,8 @@ def stats(record, list_offset=None, list_limit=None):
 
 
 def _encode_manifest(record):
+    if 'patch_token' in record:
+        raise BridgeError('refusing to persist a patch token')
     encoded = json.dumps(record).encode('utf-8')
     if len(encoded) > MAX_STATE_BYTES:
         raise BridgeError('ownership manifest exceeds maximum size limit')
@@ -3171,6 +3375,8 @@ def begin_run(worktree_path, job_name=None, identity=None):
     if not mp.exists() or pc.is_reparse_point(mp):
         raise BridgeError('no ownership manifest; refusing to start subprocess')
     record = _read_json(mp, MAX_STATE_BYTES, owned=True)
+    if record.get('status') == 'patching':
+        raise BridgeError('worktree has an active patch lease')
     record['state'] = 'in_use'
     record['status'] = 'running'
     _reset_run_group(record)
@@ -3215,6 +3421,8 @@ def end_run(worktree_path, unsettled=False, pgid=None, job_name=None, identity=N
     if not mp.exists() or pc.is_reparse_point(mp):
         raise BridgeError('no ownership manifest')
     record = _read_json(mp, MAX_STATE_BYTES, owned=True)
+    if record.get('status') == 'patching':
+        raise BridgeError('worktree has an active patch lease')
     if unsettled:
         record['state'] = 'unsettled'
         record['status'] = 'unsettled'
@@ -3358,7 +3566,85 @@ def _delete_cleanup_branch(repo, name, merged_only, expected_head):
         git(repo, 'branch', '-d' if merged_only else '-D', '--', name)
 
 
-def cleanup(repo_path, worktree_path, branch_name, allow_active_job=False, exclude_job_id=None, merged_only=False):
+def _without_patch_lease(record):
+    idle = dict(record, status='idle')
+    for key in ('patch_id', 'patch_token_hash', 'patch_started_epoch', 'patch_mode',
+                'patch_pre_digest', 'patch_pre_content_digest'):
+        idle.pop(key, None)
+    return idle
+
+
+def _verify_abandon_create(repo, record):
+    """Check the original lease baseline, including on retry after interrupted removal."""
+    path = Path(record['worktree_path'])
+    base = record['base_sha']
+    name = branch(record['branch_name'])
+    if (record.get('patch_mode') != 'create' or record.get('resume_count') != 0
+            or record.get('checkout') is not True or not _matches_repo(record, repo)
+            or not thread_holds_exclusive_ancestor_lease(path) or pc.paths_equal(repo, path)
+            or not re.fullmatch('ai-bridge-[a-f0-9]{16}', path.name) or _nested_owned_worktree(path)):
+        raise BridgeError('invalid unused patch allocation')
+    mp = manifest_path(path, create=False)
+    if mp is None or _read_manifest_file(mp) != record:
+        raise BridgeError('patch ownership changed')
+    verify_snapshot_history(repo, record)
+    entry = registered_worktrees(repo).get(pc.normalize_path_key(path))
+    if not entry and record['state'] == 'removing' and _worktree_missing(path):
+        return None
+    if not entry or any(line == 'locked' or line.startswith('locked ') for line in entry.splitlines()):
+        raise BridgeError('patch checkout missing or locked')
+    identity = path.lstat()
+    if pc.IS_WINDOWS and _cleanup_inventory(path, record, True)[1]:
+        raise BridgeError('patch checkout contains junctions')
+    _verify_unused_checkout(repo, path, record, allow_baseline=True)
+    current = candidate_digest(path, target='base', ref=base)
+    if (current['candidate_head_sha'] != base or current['candidate_digest'] != record.get('patch_pre_digest')
+            or current['content_digest'] != record.get('patch_pre_content_digest')
+            or ignored_new_entries(path) or _read_manifest_file(mp) != record):
+        raise BridgeError('patch checkout or ownership changed')
+    _verify_cleanup_root(path, identity)
+    return identity
+
+
+def _finish_abandon_create(repo, record, identity):
+    path = Path(record['worktree_path'])
+    name = record['branch_name']
+    mp = manifest_path(path)
+    if identity is not None:
+        _verify_cleanup_root(path, identity)
+        _remove_worktree(repo, path, name, True, identity)
+    # The requested base need not be merged into repo HEAD. Delete only the
+    # unused allocation ref, atomically checking its original OID.
+    ref = 'refs/heads/' + name
+    if git(repo, 'branch', '--list', '--', name):
+        if any('branch ' + ref in entry.splitlines() for entry in registered_worktrees(repo).values()):
+            raise BridgeError('patch branch is still in use')
+        _assert_not_symbolic_ref(repo, ref)
+        git(repo, 'update-ref', '--no-deref', '-d', ref, record['base_sha'])
+    _write_manifest(mp, dict(_without_patch_lease(record), state='removed', status='removed'))
+    _unlink_checkout_sidecar(mp)
+
+
+def _abandon_unmodified_create_locked(repo, record):
+    """Caller holds dispatch and the exclusive ancestor leases. Never discard uncertain edits."""
+    import jobs
+    if record.get('state') != 'active' or record.get('status') != 'patching':
+        return False
+    if jobs.active_host_job_for_repo(repo, include_pending=True)[0] is not None:
+        return False
+    try:
+        identity = _verify_abandon_create(repo, record)
+    except (BridgeError, OSError, ValueError, KeyError, TypeError, subprocess.SubprocessError):
+        return False
+    # Retain the baseline for recovery until both checkout and branch are gone.
+    removing = dict(record, state='removing', status='removing')
+    _write_manifest(manifest_path(record['worktree_path']), removing)
+    _finish_abandon_create(repo, removing, identity)
+    return True
+
+
+def cleanup(repo_path, worktree_path, branch_name, allow_active_job=False, exclude_job_id=None, merged_only=False,
+            *, before_remove=None):
     depth()
     if type(merged_only) is not bool:
         raise BridgeError('merged_only must be a boolean')
@@ -3377,9 +3663,12 @@ def cleanup(repo_path, worktree_path, branch_name, allow_active_job=False, exclu
         record = _read_manifest_file(mp)
         if record is None:
             raise BridgeError('no ownership manifest; cleanup refused')
-        if (not _matches_path(record.get('repo_path'), repo)
+        if (not _matches_repo(record, repo)
                 or not _matches_path(record.get('worktree_path'), path) or record.get('branch_name') != name):
             raise BridgeError('ownership manifest mismatch')
+        if record.get('state') == 'active' and record.get('status') == 'patching':
+            if merged_only or not _worktree_missing(path):
+                raise BridgeError('worktree has an active patch lease; seal or abandon patch before cleanup')
         return record
 
     record = read_owned()
@@ -3404,7 +3693,8 @@ def cleanup(repo_path, worktree_path, branch_name, allow_active_job=False, exclu
         if record.get('allocation_unused_rollback_pending'):
             if merged_only:
                 raise BridgeError('failed allocation requires cleanup with merged_only=false')
-            _rollback_unused_allocation_locked(repo, record, expected_state=record['state'], already_leased=True)
+            _rollback_unused_allocation_locked(repo, record, expected_state=record['state'],
+                                               already_leased=True, explicit_cleanup=True, before_remove=before_remove)
             return dict(ok=True, cleaned=True, worktree_path=str(path), branch_name=name)
         recovering = record.get('state') in ('unsettled', 'in_use')
         if recovering:
@@ -3421,6 +3711,12 @@ def cleanup(repo_path, worktree_path, branch_name, allow_active_job=False, exclu
         if recovering:
             _restore_idle(record)
         if record['state'] == 'removing':
+            if record.get('patch_mode') == 'create':
+                identity = _verify_abandon_create(repo, record)
+                if before_remove is not None:
+                    before_remove()
+                _finish_abandon_create(repo, record, identity)
+                return dict(ok=True, cleaned=True, worktree_path=str(path), branch_name=name)
             previous = record.get('cleanup_merged_only', merged_only)
             if type(previous) is not bool:
                 raise BridgeError('invalid cleanup mode in ownership manifest')
@@ -3433,8 +3729,11 @@ def cleanup(repo_path, worktree_path, branch_name, allow_active_job=False, exclu
             if (record['state'] != 'active' or merged_only or entry or not _worktree_missing(path)
                     or not _branch_and_snapshots_absent(repo, name, record)):
                 raise BridgeError('worktree missing or not registered in git; unable to confirm complete removal')
-            record.update(state='removed', status='removed')
-            _write_manifest(mp, record)
+            if before_remove is not None:
+                before_remove()
+            cleaned = _without_patch_lease(record)
+            cleaned.update(state='removed', status='removed')
+            _write_manifest(mp, cleaned)
             _unlink_checkout_sidecar(mp)
             return {'ok': True, 'cleaned': True, 'worktree_path': str(path), 'branch_name': name}
         if not entry and record['state'] != 'removing':
@@ -3484,6 +3783,8 @@ def cleanup(repo_path, worktree_path, branch_name, allow_active_job=False, exclu
         _encode_manifest(removing)
 
         # Phase 2. Every destructive step is recoverable from this durable intent.
+        if before_remove is not None:
+            before_remove()
         _write_manifest(mp, removing)
         _unbind_junctions(path, identity, junctions)
         _delete_cleanup_snapshots(repo, pending, oids)

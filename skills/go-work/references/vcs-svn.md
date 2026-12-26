@@ -3,8 +3,8 @@
 Load only for SVN repositories alongside generic native execution §1. Git loads
 zero bytes here. Restore `AGENTS.md`, current read-only/trust and external-action
 authority BEFORE `svn log`, `update`, checkout or commit: these may access network.
-SVN ALWAYS uses the full isolated pipeline: Direct Edit, including Auto-Gear Direct
-Edit, is prohibited. Auto Mode never publishes, even with remote write consent this turn.
+SVN ALWAYS uses the full isolated pipeline. Direct Edit is prohibited.
+Auto Mode never publishes, even with remote write consent this turn.
 
 ## 1. Discovery, identity and anti-leak
 

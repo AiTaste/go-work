@@ -101,11 +101,7 @@ def run_job(name, args):
 
 
 def review_result(engine, args):
-    """Exercise native review and tracker internals, including exceptions before compaction."""
-    with jobs.active_sync_review(args['cwd'], engine) as tracker:
-        result = jobs.run_review(jobs.prepare_review(engine, args), server.CONTRACT)
-        tracker.finish(result)
-        return result
+    return jobs.run_review(jobs.prepare_review(engine, args), server.CONTRACT)
 
 
 class BridgeTests(unittest.TestCase):
@@ -208,7 +204,7 @@ class BridgeTests(unittest.TestCase):
         for version in ('2025-11-25', '2025-06-18'):
             s, sink = self.handshake(version=version)
             self.assertEqual(json.loads(sink.getvalue())['result']['protocolVersion'], version)
-            self.assertEqual(json.loads(sink.getvalue())['result']['serverInfo']['version'], '1.17.2')
+            self.assertEqual(json.loads(sink.getvalue())['result']['serverInfo']['version'], '2.0.0')
             self.assertTrue(s.ready)
 
 
@@ -744,7 +740,7 @@ class BridgeTests(unittest.TestCase):
             self.assertTrue(spec['annotations']['openWorldHint'])
             self.assertTrue(spec['annotations']['destructiveHint'])
             self.assertIn('NO SANDBOX', spec['description'])
-            self.assertEqual(len(server.tools_for('codex')), 9)
+            self.assertEqual(len(server.tools_for('codex')), 11)
 
     def test_land_refuses_unowned_mismatched_unapproved_busy_and_out_of_scope_candidates(self):
         repo, _ = self.repo()

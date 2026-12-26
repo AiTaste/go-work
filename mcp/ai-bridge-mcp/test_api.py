@@ -1,4 +1,4 @@
-"""v1.11 detached MCP surface. All model entry points are test doubles."""
+"""v2 detached MCP surface. All model entry points are test doubles."""
 import io
 import itertools
 import json
@@ -30,7 +30,8 @@ class ApiTests(unittest.TestCase):
             self.addCleanup(patch.stop)
 
     def test_exact_surface_and_flat_schemas(self):
-        shared = {'workspace_status', 'candidate_inspect', 'worktree_cleanup'}
+        shared = {'workspace_status', 'candidate_inspect', 'worktree_cleanup',
+                  'worktree_prepare_patch', 'worktree_seal_patch'}
         for enabled in ('0', '1'):
             for mode in (*runner.ENGINES, 'both', 'all', 'claude,agy,claude'):
                 with self.subTest(mode=mode, enabled=enabled), mock.patch.dict(os.environ, AI_BRIDGE_ALLOW_FULL_ACCESS=enabled):
@@ -54,7 +55,7 @@ class ApiTests(unittest.TestCase):
             options = {'title', 'timeout_sec', 'model', effort}
             fields = {
                 'read': ({'kind', 'cwd'}, options | {'prompt', 'instructions', 'expected_digest',
-                                                     'since_snapshot', 'base', 'commit', 'uncommitted'}),
+                                                     'review_mode', 'since_snapshot', 'base', 'commit', 'uncommitted'}),
                 'write': ({'prompt', 'repo_path'}, options | {'base_ref', 'branch_name', 'worktree_root',
                           'resume_worktree', 'expected_digest', 'allowed_paths', 'keep_worktree',
                           'allow_extra_rework', 'extra_rework_reason'}),
@@ -80,6 +81,92 @@ class ApiTests(unittest.TestCase):
                     self.assertEqual((props['model']['default'], props[effort]['default']), runner.selection(engine))
                     self.assertIn(engine + '_cancel', spec['description'])
 
+
+    def test_review_mode_presence_rules(self):
+        spec = next(t for t in server.TOOLS if t['name'] == 'codex_read')
+        for fields in (dict(kind='ask', prompt='q', review_mode='primary'),
+                       dict(kind='review', review_mode='primary', since_snapshot='x'),
+                       dict(kind='review', review_mode='delta'), dict(kind='review', review_mode='other')):
+            args = dict(fields, cwd=self.cwd)
+            with self.subTest(fields=fields):
+                with self.assertRaises(runner.BridgeError):
+                    server.validate(spec, args)
+                with self.assertRaises(runner.BridgeError):
+                    jobs.prepare_review('codex', args)
+
+    def test_recursive_approval_options(self):
+        spec = next(t for t in server.TOOLS if t['name'] == 'candidate_approve')
+        args = dict(repo_path=self.cwd, worktree_path=self.cwd, expected_digest='sha256:' + 'a' * 64,
+                    note='GO', review_job_id='1' * 32)
+        item = dict(review_job_id=args['review_job_id'], finding_ref='R1', severity='p2',
+                    disposition='p2_style_nitpick', rationale='keep existing style')
+        server.validate(spec, dict(args, triage_overrides=[item]))
+        with self.assertRaisesRegex(runner.BridgeError, 'docs_only_exempt'):
+            server.validate_approval_options(dict(docs_only_exempt=True, triage_overrides=[]))
+        bad = [[42], [{}], [item, dict(item, rationale='another reason')],
+               [dict(item, finding_ref=str(i)) for i in range(33)]]
+        for changes in (dict(foo=1), dict(review_job_id='bad'), dict(review_job_id='2' * 32),
+                        dict(severity='p0'), dict(severity='p1'), dict(disposition='needs_evidence'),
+                        dict(finding_ref=' '), dict(finding_ref='x' * 121), dict(rationale=''),
+                        dict(rationale='  '), dict(rationale='x\n'), dict(rationale='a\x00b'),
+                        dict(rationale='y' * 501)):
+            bad.append([dict(item, **changes)])
+        for items in bad:
+            with self.subTest(items=items), self.assertRaises(runner.BridgeError):
+                server.validate(spec, dict(args, triage_overrides=items))
+        unique = server.tool('fixture', '', dict(rows=server.prop('array', uniqueItems=True,
+            items=server.prop('object', properties=dict(flag=server.prop('boolean'), count=server.prop('integer'))))), [])
+        for rows in ([dict(flag=True, count=1), dict(count=1, flag=True)], [dict(flag=1)], [dict(count=False)]):
+            with self.assertRaises(runner.BridgeError):
+                server.validate(unique, dict(rows=rows))
+
+    def test_patch_modes_validated_before_dispatch(self):
+        create = dict(repo_path=self.cwd)
+        patch = dict(create, worktree_path=self.cwd, expected_digest='sha256:' + '1' * 64,
+                     expected_resume_count=0)
+        resumed = dict(patch, expected_resume_count=1, expected_latest_snapshot_oid='a' * 40)
+        with mock.patch.object(jobs, 'prepare_patch') as prepare:
+            for args in (dict(create, allow_extra_rework=False), dict(create, expected_resume_count=0),
+                         dict(patch, branch_name='ai-bridge-x'), dict(patch, base_ref='HEAD'),
+                         dict(patch, worktree_root=self.cwd), dict(patch, expected_resume_count=True),
+                         dict(patch, expected_resume_count=-1), dict(patch, expected_resume_count=1),
+                         dict(resumed, expected_resume_count=0), dict(resumed, expected_latest_snapshot_oid='bad'),
+                         dict(create, worktree_path=self.cwd, expected_resume_count=0),
+                         dict(create, worktree_path=self.cwd, expected_digest=patch['expected_digest'])):
+                with self.subTest(args=args), self.assertRaises(runner.BridgeError):
+                    server.execute('worktree_prepare_patch', args)
+            prepare.assert_not_called()
+            for args in (create, patch, resumed):
+                server.execute('worktree_prepare_patch', args)
+                prepare.assert_called_with(args, cancel=None)
+        with self.assertRaises(runner.BridgeError):
+            server.execute('worktree_seal_patch', dict(create, worktree_path=self.cwd, patch_token='a' * 64,
+                                                       action='delete'))
+
+    def test_seal_recovery_fields_are_exclusive_and_required(self):
+        target = dict(repo_path=self.cwd, worktree_path=self.cwd)
+        seal = dict(target, patch_token='a' * 64)
+        fields = dict(expected_patch_id='b' * 32, expected_digest='sha256:' + 'c' * 64, recovery_reason='lost reply')
+        recover = dict(target, action='recover', **fields)
+        spec = next(t for t in server.TOOLS if t['name'] == 'worktree_seal_patch')
+        self.assertCountEqual(spec['inputSchema']['required'], target)
+        for args in (seal, dict(seal, action='abandon'), recover):
+            server.validate(spec, args)
+        invalid = [target, dict(target, action='abandon'), dict(recover, patch_token=seal['patch_token']),
+                   dict(recover, recovery_reason='  '), dict(recover, recovery_reason='bad\x1b'),
+                   dict(recover, recovery_reason='x' * 501), dict(recover, expected_patch_id='bad'),
+                   dict(recover, expected_digest='bad')]
+        for key in fields:
+            invalid.append({k: v for k, v in recover.items() if k != key})
+            for action in ('seal', 'abandon'):
+                invalid.append(dict(seal, action=action, **{key: fields[key]}))
+        with mock.patch.object(jobs, '_patch_repo', side_effect=AssertionError):
+            for args in invalid:
+                with self.subTest(args=args):
+                    with self.assertRaises(runner.BridgeError):
+                        server.validate(spec, args)
+                    with self.assertRaises(runner.BridgeError):
+                        jobs.seal_patch(args)
 
     def test_read_rejects_cross_kind_fields_by_presence_and_conflicting_targets(self):
         targets = dict(uncommitted=True, base='HEAD', commit='1234567', since_snapshot='refs/ai-bridge-snap/x/1')

@@ -974,6 +974,7 @@ _ORIG_RUN_CLI = run_cli
 
 # Contract prefixes that CLIs may echo (including line-wrapped or truncated forms).
 _CONTRACT_STARTS = (
+    re.compile(r'\bbridge(?:\s|\\[nrt])+(?:primary|delta)(?:\s|\\[nrt])+review\.', re.IGNORECASE),
     re.compile(r'\blocal\s+isolated\s+bridge\s+task\.', re.IGNORECASE),
     re.compile(r'\bfull-access\s+host\s+(?:landing|verify-only)\b', re.IGNORECASE),
 )
@@ -1123,7 +1124,8 @@ def _is_failed_envelope(obj):
 def _bridge_contracts(prompt=None):
     try:
         import server
-        known = (server.CONTRACT, server.LAND_CONTRACT, server.VERIFY_CONTRACT)
+        known = (server.CONTRACT, server.LAND_CONTRACT, server.VERIFY_CONTRACT,
+                 server.REVIEW_PRIMARY_CONTRACT, server.REVIEW_DELTA_CONTRACT)
     except (ImportError, AttributeError):
         known = ()
     # Detached workers may have been dispatched with a different contract revision.
@@ -1163,15 +1165,22 @@ def _strip_contract_spans(text, *, preserve_newlines=False, contracts=None):
                         break
                     actual = word.group().lower()
                     cursor = word.end()
-                    # A CLI may wrap a compound word immediately after a hyphen.
-                    while actual.endswith('-') and actual != expected and expected.startswith(actual):
-                        word = _CONTRACT_WORD.match(out, _CONTRACT_GAP.match(out, cursor).end())
+                    # Narrow terminals can wrap anywhere in a long identifier.
+                    while actual != expected and expected.startswith(actual):
+                        gap = _CONTRACT_GAP.match(out, cursor)
+                        if not actual.endswith('-') and not re.search(r'[\r\n]|\\[rn]', gap.group()):
+                            break
+                        word = _CONTRACT_WORD.match(out, gap.end())
                         if not word:
                             break
-                        actual += word.group().lower()
+                        joined = actual + word.group().lower()
+                        if not expected.startswith(joined.rstrip(_TRAIL_PUNCT)):
+                            break
+                        actual = joined
                         cursor = word.end()
                     if actual != expected:
-                        if actual.rstrip(_TRAIL_PUNCT) == expected.rstrip(_TRAIL_PUNCT):
+                        if (actual.rstrip(_TRAIL_PUNCT) == expected.rstrip(_TRAIL_PUNCT)
+                                or (expected.startswith(actual.rstrip('….')) and cursor == len(out))):
                             end = max(end, cursor)
                         break
                     end = max(end, cursor)

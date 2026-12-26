@@ -78,6 +78,32 @@ class WorktreeTests(unittest.TestCase):
             yield platform
 
 
+    def test_line_metrics_across_platforms(self):
+        (self.repo / 'base.txt').write_bytes(b'a\nb\n')
+        extra = self.repo / 'new'
+        extra.mkdir()
+        target = extra / 'text'
+        target.write_bytes(b'first\nlast')
+        for platform in (contextlib.nullcontext(), self.windows_git()):
+            with platform:
+                self.assertEqual(wt.delta_lines_changed(self.repo, self.base), (5, False))
+                with mock.patch.object(wt, 'max_digest_bytes', return_value=2):
+                    self.assertEqual(wt.delta_lines_changed(self.repo, self.base), (None, True))
+        target.write_bytes(b'bin\0data')
+        self.assertEqual(wt.delta_lines_changed(self.repo, self.base), (None, True))
+        wt.git(self.repo, 'add', 'new')
+        self.assertEqual(wt.delta_lines_changed(self.repo, self.base), (None, True))
+        self.assertEqual(wt.delta_lines_changed(self.repo, 'missing-ref'), (None, True))
+
+    def test_detached_read_preserves_named_job(self):
+        jid = 'f' * 32
+        ctx = dict(cwd=str(self.repo), engine='codex', timeout_sec=20, model='fixture', effort='high',
+                   target='uncommitted', value=None, extra={}, instructions='')
+        with mock.patch.object(pc, 'IS_WINDOWS', True), mock.patch.object(runner, 'run_engine',
+                return_value=dict(ok=True, answer='ok')) as engine:
+            jobs._run_read_engine('review', ctx, '', None, mock.Mock(), None, jid, None, None, None)
+            self.assertEqual(engine.call_args.kwargs['job_name'], pc.job_object_name(jid))
+
     def test_streamed_candidate_and_raw_fingerprints(self):
         files = {b'empty': b'', b'large': bytes(range(256)) * 513 + b'\x1a\r\n'}
         for name, data in files.items():
@@ -470,6 +496,26 @@ class WorktreeTests(unittest.TestCase):
         self.assertEqual(wt._read_manifest_file(mp)['state'], 'removing')
         self.assertTrue(path.exists())
         self.assertEqual(wt.git(self.repo, 'rev-parse', snap['snapshot_ref']), snap['snapshot_sha'])
+
+    def test_registration_repo_validates_origin_before_matches_repo(self):
+        rec = self.create()
+        path = Path(rec['worktree_path'])
+        origin = self.root / 'linked-origin'
+        origin.mkdir()
+        record = dict(rec, repo_path=str(origin), git_common_dir=str(wt.git_common_dir(self.repo)))
+        seen_matches = []
+        real_matches = wt._matches_repo
+
+        def record_matches(r, candidate_repo):
+            seen_matches.append(str(candidate_repo))
+            return real_matches(r, candidate_repo)
+
+        with mock.patch.object(wt, 'repository', side_effect=wt.BridgeError('unsafe junction')) as repo_check, \
+                mock.patch.object(wt, '_matches_repo', side_effect=record_matches):
+            resolved = wt._registration_repo(record, path)
+        self.assertEqual(resolved, str(path))
+        repo_check.assert_called_once_with(str(origin))
+        self.assertEqual(seen_matches, [str(path)])
 
 
 if __name__ == '__main__':

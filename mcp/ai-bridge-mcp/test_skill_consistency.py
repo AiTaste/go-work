@@ -25,52 +25,54 @@ FENCE_RE = re.compile(
     r'^[ \t]*```([\w-]*)[ \t]*\n(.*?)^[ \t]*```[ \t]*$',
     re.MULTILINE | re.DOTALL,
 )
-BASH_ENV_PIN = '${GO_WORK_SHA:?Set GO_WORK_SHA to the verified v1.17.2 release commit SHA}'
+BASH_ENV_PIN = '${GO_WORK_SHA:?Set GO_WORK_SHA to the verified v2.0.0 release commit SHA}'
 POWERSHELL_ENV_PIN = '[string]$env:GO_WORK_SHA'
 RELEASE_HEADINGS = {
-    'README.md': "What's New in `v1.17.2`",
-    'README.zh-CN.md': '`v1.17.2` 核心更新',
+    'README.md': "What's New in `v2.0.0`",
+    'README.zh-CN.md': '`v2.0.0` 核心更新',
 }
 
 
 # Physical package and independently bounded runtime read sets (UTF-8 bytes).
 FILE_CAPS = {
-    'SKILL.md': 15000, 'references/setup.md': 16000,
-    'references/host-local.md': 28000, 'references/handoff-and-tables.md': 26000,
+    'SKILL.md': 15000, 'references/setup.md': 15000,
+    'references/host-local.md': 24000, 'references/handoff-and-tables.md': 22000,
     'references/host-windows.md': 7000, 'references/host-remote.md': 8000,
     'references/regress.md': 8000, 'references/retro.md': 8000,
-    'references/mode-a-bridge.md': 32000, 'references/legacy-bridge.md': 8000,
+    'references/mode-a-bridge.md': 28000,
     'references/mode-b-native.md': 15000, 'references/vcs-svn.md': 8000,
 }
-A, B, SVN, LEGACY, SETUP, WINDOWS, REMOTE = (
+A, B, SVN, SETUP, WINDOWS, REMOTE = (
     'references/' + name + '.md' for name in
-    ('mode-a-bridge', 'mode-b-native', 'vcs-svn', 'legacy-bridge', 'setup', 'host-windows', 'host-remote'))
+    ('mode-a-bridge', 'mode-b-native', 'vcs-svn', 'setup', 'host-windows', 'host-remote'))
 HOT_SHARED = ('SKILL.md', 'references/host-local.md', 'references/handoff-and-tables.md')
 READ_SET_CAPS = {
-    'Git A hot': (HOT_SHARED + (A,), 96000),
-    'Git B hot': (HOT_SHARED + (B,), 80000),
-    'SVN B hot': (HOT_SHARED + (B, SVN), 86000),
-    'Git A recovery': (('SKILL.md', A), 46000),
-    'Git B recovery': (('SKILL.md', B), 30000),
-    'SVN recovery': (('SKILL.md', B, SVN), 38000),
-    'full package': (tuple(FILE_CAPS), 158000),
+    'Git A hot': (HOT_SHARED + (A,), 76001),
+    'Git B hot': (HOT_SHARED + (B,), 68000),
+    'SVN B hot': (HOT_SHARED + (B, SVN), 75000),
+    'Git A recovery': (('SKILL.md', A), 40000),
+    'Git B recovery': (('SKILL.md', B), 27000),
+    'SVN recovery': (('SKILL.md', B, SVN), 34000),
+    'full package': (tuple(FILE_CAPS), 138000),
 }
-SHARED_FILES = set(FILE_CAPS) - {A, B, SVN, LEGACY}
-MODE_FILES = {A, B, SVN, LEGACY}
+SHARED_FILES = set(FILE_CAPS) - {A, B, SVN}
+MODE_FILES = {A, B, SVN}
 # Inclusive release targets supplement the strict file and read-set caps.
 RELEASE_MAX_BYTES = {
-    'SKILL.md': 14907, SETUP: 14189,
-    'references/host-local.md': 27442, 'references/handoff-and-tables.md': 24024,
-    WINDOWS: 6172, REMOTE: 6063, 'references/regress.md': 7019, 'references/retro.md': 6830,
-    A: 27949, LEGACY: 4030, B: 11320, SVN: 6543,
+    'SKILL.md': 12437, SETUP: 12714,
+    'references/host-local.md': 20963, 'references/handoff-and-tables.md': 18285,
+    WINDOWS: 6097, REMOTE: 6065, 'references/regress.md': 7019, 'references/retro.md': 6823,
+    A: 24309, B: 11300, SVN: 6509,
 }
 CURRENT_A_ONLY = ('state_preflight_failed', 'landing_lock_liveness', 'landing_lock_job_id',
                   'landing_lock_engine', 'model_launch_entered', '--check-env')
 GIT_B_ONLY = ('native-v2', 'unlock-stale')
 SVN_OPS = r'\bsvn\b|svn_isolation|single-wc|SVN工作区'
-EXCLUSIVE_NAMES = r'(?:mode-a-bridge|mode-b-native|vcs-svn|legacy-bridge)\.md'
+EXCLUSIVE_NAMES = r'(?:mode-a-bridge|mode-b-native|vcs-svn)\.md'
 BRIDGE_OPS = (
     r'workspace_status|candidate_inspect|candidate_approve|worktree_cleanup|\bdoctor\.py\b|'
+    r'worktree_prepare_patch|worktree_seal_patch|(?a:\breview_mode\b)|triage_overrides|docs_only_exempt|'
+    r'auto_cleanup_merged|cleanup_status|landing_confirmed|expected_patch_id|recovery_reason|'
     r'(?<!\w)(?:<(?:e|engine)>|codex|claude|agy|opencode|deepseek|engine|e|\*)_'
     r'(?:read|write|status|cancel|land_full_access)\b|'
     r'AI_BRIDGE_[A-Z_]+|candidate_digest|content_digest|reviewed_content_digest|'
@@ -203,16 +205,16 @@ def _isolation_lines(name, body):
 
 def _isolation_leaks(name, body):
     normalized = re.sub(r'\s+', ' ', '\n'.join(_isolation_lines(name, body))).casefold()
-    if name in (A, LEGACY):
+    if name == A:
         patterns = [SVN_OPS, NATIVE_OPS, NATIVE_CLEANUP, r'mode\s*b\b', r'mode-b-native\.md|vcs-svn\.md']
     elif name == B:
-        patterns = [SVN_OPS, BRIDGE_OPS, r'mode\s*a\b', r'mode-a-bridge\.md|vcs-svn\.md|legacy-bridge\.md']
+        patterns = [SVN_OPS, BRIDGE_OPS, r'mode\s*a\b', r'mode-a-bridge\.md|vcs-svn\.md']
     elif name == SVN:
         patterns = [BRIDGE_OPS, r'mode\s*a\b', EXCLUSIVE_NAMES]
     else:
         patterns = [SHARED_OPS, EXCLUSIVE_NAMES]
     leaks = [m.group() for pattern in patterns for m in re.finditer(pattern, normalized, re.IGNORECASE)]
-    if name != A:  # Legacy also predates these diagnostics.
+    if name != A:
         leaks.extend(key for key in CURRENT_A_ONLY if key in normalized)
     git_only = _section(body, GIT_ONLY_HEADING).casefold() if name == B else ''
     # Count occurrences so a valid use in §2 cannot mask a duplicate in §1.
@@ -263,15 +265,7 @@ def _check_runtime_graph(documents):
                             or PROTOCOL_ROUTES.get(condition) != ref or condition in routes):
                         raise ValueError(f'unconditional/invalid protocol route: {name}: {line}')
                     routes[condition] = (ref, fragment, line)
-                elif ref == name:
-                    pass  # Local section links do not cross protocol boundaries.
-                elif name == A and ref == LEGACY:
-                    if not (heading == '## 1. Live seven-tool and version/schema gate'
-                            and condition == 'Confirmed older than v1.17.0' and in_cell):
-                        raise ValueError('legacy edge lacks version trigger')
-                elif name == LEGACY and ref == A:
-                    pass  # Same-mode schema recheck, never an opposite-mode load.
-                else:
+                elif ref != name:
                     raise ValueError(f'cross-protocol edge: {name} -> {ref}')
             if name in SHARED_FILES - {'SKILL.md'} and ref == SETUP:
                 raise ValueError('shared reference bypasses cold routing')
@@ -283,7 +277,7 @@ def _check_runtime_graph(documents):
         raise ValueError('SVN must use native §1 only')
 
 
-def _runtime_loads(documents, *, vcs='git', mode='a', legacy=False, cold=False,
+def _runtime_loads(documents, *, vcs='git', mode='a', cold=False,
                    windows=False, tier_r=False, regress=False, retro=False,
                    recovery=None):
     """Traverse actual edges selected by SOURCE triggers, never destination allowlists."""
@@ -301,7 +295,6 @@ def _runtime_loads(documents, *, vcs='git', mode='a', legacy=False, cold=False,
         'Windows only': windows, 'Tier-R only': tier_r,
         '`/go-work regress` or Matrix maintenance': regress,
         '`/go-work retro`, accepted suggestion or natural-language retrospective request': retro,
-        'Confirmed older than v1.17.0': legacy,
     }
     found, pending = set(), ['SKILL.md']
     while pending:
@@ -323,8 +316,6 @@ def _runtime_loads(documents, *, vcs='git', mode='a', legacy=False, cold=False,
                 if condition not in triggers:
                     raise ValueError(f'unknown routing trigger: {condition}')
                 enabled = triggers[condition]
-            elif name == A and condition == 'Confirmed older than v1.17.0':
-                enabled = legacy
             elif 'Only on Windows hosts load' in line:
                 enabled = windows
             elif 'Tier-R' in line or 'Tier-R' in heading:
@@ -589,19 +580,19 @@ class SkillConsistencyTests(unittest.TestCase):
     def test_markdown_links_and_heading_anchors(self):
         headings = {path: _anchors(body) for path, body in self.markdown.items()}
         preserved = {
-            'SKILL.md': {'convergence-rule', 'dispatch-and-review'},
+            'SKILL.md': {'convergence-rule', 'dispatch-and-review', 'active-protocols', 'standalone-direct-edit'},
             'references/host-local.md': {'5-accounting', '1-local-landing-discipline', '4-receipt',
-                                         'lock-protocol-for-both-modes'},
-            'references/handoff-and-tables.md': {'historical-wave-compaction',
-                                                'baseline-and-flake-evidence', 'cold-start-initializer'},
+                                         'lock-protocol-for-both-modes', 'two-speed-verification-gate',
+                                         'rolling-dag-dispatch-and-long-tail-backfill'},
+            'references/handoff-and-tables.md': {'historical-wave-compaction', 'two-speed-verification-ledger',
+                                                 'baseline-and-flake-evidence', 'cold-start-initializer'},
             SETUP: {'strong-model-requirement--weak-model-warning'},
-            A: {'conditional-full-access', 'rolling-dag-dispatch-and-long-tail-backfill'},
+            A: {'1-live-seven-tool-and-versionschema-gate', 'live-v2-schema', 'conditional-full-access',
+                'rolling-dag-dispatch-and-long-tail-backfill', 'leader-patch-lease',
+                'zero-self-review-and-machine-binding', 'managed-merged-cleanup', 'depth-0-recovery'},
         }
-        self.assertEqual(sum(map(len, preserved.values())), 12)
         for name, anchors in preserved.items():
             self.assertLessEqual(anchors, headings[SKILL_DIR / name], name)
-        self.assertIn('rolling-dag-dispatch-and-long-tail-backfill',
-                      headings[SKILL_DIR / 'references/host-local.md'])
 
         for source, body in self.markdown.items():
             for path, fragment, match in _links(body):
@@ -616,6 +607,7 @@ class SkillConsistencyTests(unittest.TestCase):
     def test_skill_size(self):
         self.assertEqual(set(self.all_skill_files), set(FILE_CAPS))
         self.assertFalse((SKILL_DIR / 'references/vcs-and-mode-b.md').exists())
+        self.assertFalse((SKILL_DIR / 'references/legacy-bridge.md').exists())
         for name, cap in FILE_CAPS.items():
             with self.subTest(file=name):
                 if name != 'SKILL.md':
@@ -625,22 +617,24 @@ class SkillConsistencyTests(unittest.TestCase):
                 self.assertLessEqual(len(raw), RELEASE_MAX_BYTES[name])
                 raw.decode('utf-8')
         self._assert_scratch_contracts()
-        self.assertEqual(len(FILE_CAPS) + len(READ_SET_CAPS), 19)
+        self.assertEqual(len(FILE_CAPS) + len(READ_SET_CAPS), 18)
         for label, (names, cap) in READ_SET_CAPS.items():
             with self.subTest(read_set=label):
                 self.assertLess(sum(len(self.raw_skill_files[n]) for n in names), cap)
-        self.assertLessEqual(sum(map(len, self.raw_skill_files.values())), 156500)
+        self.assertLessEqual(sum(map(len, self.raw_skill_files.values())), 138000)
 
     def _assert_scratch_contracts(self):
         # SSOT markers, not prose snapshots; the existing size/graph/isolation
         # checks independently bound every file and all seven runtime read sets.
         required = {
-            'SKILL.md': ('owned_scratch_roots', 'Milestone Scratch GC',
-                         '0 orphan `runs/<topic>/`', 'artifacts/', 'elevation/private-ACL'),
+            'SKILL.md': ('2.0.0', 'Milestone Scratch GC', 'artifacts/', 'scratch',
+                         'last_full_base', 'fast_since_full'),
             'references/host-local.md': (
+                'At Bootstrap inventory repo and nested `artifacts/`',
+                'outputs against baseline', 'Preserve dependencies',
                 'shared-cache/<tool>/', 'runs/<topic>/<track-or-job-id>/',
-                'diag-*', 'retired/', 'GOCACHE', 'GOMODCACHE', 'baseline manifest',
-                'Depth-0 Leader', 'QueryOnly', 'external LAN peers/devices'),
+                'diag-*', 'retired/', 'GOCACHE', 'GOMODCACHE', 'Depth-0 Leader', 'QueryOnly',
+                'owned_scratch_roots', 'last_full_base', 'fast_since_full', 'Two-speed verification gate'),
             WINDOWS: ('shared-cache/<tool>/', 'runs/<topic>/<track-or-job-id>/',
                       'High Mandatory Level', 'Medium Mandatory Level',
                       'TokenOwner == BUILTIN\\Administrators', 'privatefile',
@@ -648,13 +642,16 @@ class SkillConsistencyTests(unittest.TestCase):
                       'Failed processing 0 files', 'Access is denied',
                       '$LASTEXITCODE == 0', 'parent permissions', 'retired/'),
             'references/handoff-and-tables.md': (
-                'owned_scratch_roots', 'baseline manifest', 'shared-cache',
-                'runs/<topic>/', 'Milestone Scratch GC', 'HARD GATE',
-                'before/after', 'files/MB reclaimed', '0 orphan'),
-            A: ('shared-cache/<tool>/', 'runs/<topic>/<track-or-job-id>/',
-                'worktree_cleanup(merged_only=True)',
-                'landing_lock_state == "released"', 'retired/', 'diag-*',
-                'NOT `cache_and_temp_root`', 'Milestone Scratch GC'),
+                'artifacts baseline', 'pre-existing artifacts',
+                'owned_scratch_roots', 'shared-cache', 'runs/<topic>/', 'Milestone Scratch GC',
+                'HARD GATE', 'before/after', 'files/MB reclaimed', '0 orphan',
+                'last_full_base', 'fast_since_full'),
+            A: ('2.0.0', 'state/v2', 'worktree_cleanup(merged_only=True)', 'Milestone Scratch GC',
+                'Worktree cleanup excludes scratch',
+                'Only confirmed `released` without pending work permits',
+                'owned_scratch_roots', 'require_managed_lock', 'landing_lock_managed=true', 'not_acquired',
+                'worktree_prepare_patch', 'worktree_seal_patch', 'review_mode', 'triage_overrides',
+                'docs_only_exempt', 'auto_cleanup_merged', 'landing_confirmed', 'cleanup_status'),
         }
         for name, markers in required.items():
             body = re.sub(r'\s+', ' ', self.documents[name])
@@ -690,8 +687,8 @@ class SkillConsistencyTests(unittest.TestCase):
                     self.assertLessEqual(set(HOT_SHARED), loaded)
                 self.assertEqual(SETUP in loaded, flags.get('cold', False))
                 self.assertFalse(loaded & {WINDOWS, REMOTE, 'references/retro.md', 'references/regress.md'})
-        loaded = _runtime_loads(self.documents, legacy=True, cold=True, windows=True, tier_r=True)
-        self.assertLessEqual({A, LEGACY, SETUP, WINDOWS, REMOTE}, loaded)
+        loaded = _runtime_loads(self.documents, cold=True, windows=True, tier_r=True)
+        self.assertLessEqual({A, SETUP, WINDOWS, REMOTE}, loaded)
         self.assertNotIn(B, loaded)
         for flag, own, other in [('retro', 'references/retro.md', 'references/regress.md'),
                                   ('regress', 'references/regress.md', 'references/retro.md')]:
@@ -719,9 +716,9 @@ class SkillConsistencyTests(unittest.TestCase):
             ('SKILL.md', self.skill.replace('native §1 only; never §2', 'native §2 Git-only')),
             ('SKILL.md', self.skill + '\nAlways load [bridge](./references/mode-a-bridge.md).\n'),
             (B, self.documents[B] + '\nRead [SVN](./vcs-svn.md).\n'),
-            (SVN, self.documents[SVN] + '\nRead [legacy](./legacy-bridge.md).\n'),
+            (SVN, self.documents[SVN] + '\nRead [bridge](./mode-a-bridge.md).\n'),
         ]
-        for anchor in ('2-git-only-native-isolation', 'mode-b-native-auto-gear-native_idle'):
+        for anchor in ('2-git-only-native-isolation', 'standalone-direct-edit-native_idle'):
             mutations.append((B, self.documents[B].replace(
                 NATIVE_HEADING + '\n', NATIVE_HEADING + '\n[Git-only](#' + anchor + ')\n', 1)))
         for name, body in mutations:
@@ -746,8 +743,8 @@ class SkillConsistencyTests(unittest.TestCase):
 
     def test_isolation_counterexamples(self):
         for key in CURRENT_A_ONLY:
-            with self.subTest(legacy_leak=key):
-                self.assertIn(key, _isolation_leaks(LEGACY, key))
+            with self.subTest(shared_leak=key):
+                self.assertIn(key, _isolation_leaks('SKILL.md', key))
         for key in GIT_B_ONLY:
             with self.subTest(generic_leak=key):
                 mixed = f'{NATIVE_HEADING}\n{key}\n{GIT_ONLY_HEADING}\n{key}'
@@ -759,6 +756,9 @@ class SkillConsistencyTests(unittest.TestCase):
             ('references/host-windows.md', 'git -C $mainRoot worktree remove -- $candidate'),
             ('references/host-remote.md', 'AI_BRIDGE_PROGRESS_FILE'),
             (B, 'workspace_status(repo_path)'),
+            (SETUP, 'review_mode="primary"'),
+            (SVN, 'worktree_prepare_patch(repo_path)'),
+            (B, 'auto_cleanup_merged=true'),
             ('references/host-local.md', 'mode-a-bridge.md'),
             ('SKILL.md', '### Active protocols\n| Mode B | candidate_inspect |'),
             (B, '#### N3–N7 · Check the checkout, local files and outstanding work\n'
@@ -782,6 +782,7 @@ class SkillConsistencyTests(unittest.TestCase):
             (SETUP, '## 1. Config Schema (`~/.config/go-work/config.json`)\n'
                     '```json\n{\n  "mode": "auto",\n  "mcp_bridge": "none",\n'
                     '  "svn_isolation": "auto",\n  "host_integrator": "auto"\n}\n```'),
+            (SETUP, 'review_model and delta_review_model'),
             ('references/host-local.md', 'host_integrator: "mcp-full"'),
             (B, '## 1. Generic native execution and CLI capability matrix\n'
                 '| `codex` | available | read-only | `-c mcp_servers={}` |'),
@@ -831,10 +832,10 @@ class SkillConsistencyTests(unittest.TestCase):
         for name, tokens in [
                 (A, ['mode-b-native.md', 'vcs-svn.md', 'git worktree remove candidate',
                      'git -C repo worktree remove candidate', 'git branch -d candidate']),
-                (B, ['mode-a-bridge.md', 'vcs-svn.md', 'legacy-bridge.md']),
-                (SVN, ['mode-a-bridge.md', 'legacy-bridge.md']),
+                (B, ['mode-a-bridge.md', 'vcs-svn.md']),
+                (SVN, ['mode-a-bridge.md']),
                 ('references/host-local.md', ['mode-b-native.md', 'mode-a-bridge.md',
-                                               'vcs-svn.md', 'legacy-bridge.md', 'git branch -d candidate'])]:
+                                               'vcs-svn.md', 'git branch -d candidate'])]:
             for token in tokens:
                 with self.subTest(name=name, token=token):
                     self.assertTrue(_isolation_leaks(name, self.documents[name] + '\n' + token))
@@ -917,13 +918,15 @@ class SkillConsistencyTests(unittest.TestCase):
         body = self.documents[A]
         section = _section(body, '### Conditional full access')
         self.assertTrue(section)
-        self.assertIn('`require_managed_lock`', section)
+        self.assertIn('require_managed_lock', section)
         self.assertEqual(_section(body.replace('\n', '\r\n'), '### Conditional full access'), section)
 
     def test_gated_managed_lock_schema(self):
-        full_access = _section(self.documents[A], '### Conditional full access')
+        full_access = re.sub(r'\s+', ' ', _section(self.documents[A], '### Conditional full access'))
+        self.assertIn('Pass true for named Landing AND Verify and confirm `landing_lock_managed=true`',
+                      full_access)
         self.assertIn('`require_managed_lock`', full_access)
-        self.assertIn('`require_managed_lock=true`', full_access)
+        self.assertIn('`auto_cleanup_merged`', full_access)
         code = """
 import json, sys
 sys.path.insert(0, sys.argv[1])
@@ -941,21 +944,43 @@ print(json.dumps({tool['name']: tool['inputSchema'] for tool in server.tools_for
         self.assertIs(schemas['worktree_cleanup']['properties']['merged_only']['default'], False)
         self.assertEqual(schemas['worktree_cleanup']['properties']['merged_only']['type'], 'boolean')
         self.assertNotIn('merged_only', schemas['worktree_cleanup']['required'])
-        for name in ('codex_land_full_access', 'claude_land_full_access'):
+        approval = schemas['candidate_approve']
+        required = {'repo_path', 'worktree_path', 'expected_digest', 'note'}
+        self.assertCountEqual(approval['required'], required)
+        self.assertIs(approval['additionalProperties'], False)
+        props = approval['properties']
+        self.assertEqual(set(props), required | {'review_job_id', 'docs_only_exempt', 'triage_overrides'})
+        self.assertEqual(props['docs_only_exempt'], dict(type='boolean', default=False))
+        overrides = props['triage_overrides']
+        self.assertEqual(overrides['type'], 'array')
+        self.assertEqual(overrides['maxItems'], 32)
+        item = overrides['items']
+        self.assertEqual(item['type'], 'object')
+        self.assertIs(item['additionalProperties'], False)
+        fields = {'review_job_id', 'finding_ref', 'severity', 'disposition', 'rationale'}
+        self.assertCountEqual(item['required'], fields)
+        self.assertEqual(set(item['properties']), fields)
+        self.assertEqual(item['properties']['review_job_id'], props['review_job_id'])
+        self.assertEqual(item['properties']['severity']['enum'], ['p2', 'dismissed'])
+        self.assertEqual(item['properties']['disposition']['enum'],
+                         ['p2_style_nitpick', 'dismissed_by_review', 'deferred_nonblocking'])
+        land_tools = {name for name in schemas if name.endswith('_land_full_access')}
+        self.assertEqual(land_tools, {'codex_land_full_access', 'claude_land_full_access'})
+        for name in land_tools:
             with self.subTest(tool=name):
                 schema = schemas[name]
-                lock = schema['properties']['require_managed_lock']
-                self.assertEqual(lock['type'], 'boolean')
-                self.assertIs(lock['default'], False)
-                self.assertNotIn('require_managed_lock', schema['required'])
+                self.assertIs(schema['additionalProperties'], False)
+                for field in ('require_managed_lock', 'auto_cleanup_merged'):
+                    flag = schema['properties'][field]
+                    self.assertEqual(flag['type'], 'boolean')
+                    self.assertIs(flag['default'], False)
+                    self.assertNotIn(field, schema['required'])
+                self.assertNotIn('exclude_job_id', schema['properties'])
                 self.assertNotIn('not_acquired', schema['properties'])
                 for field in ('required_actions', 'authorized_actions'):
                     self.assertEqual(set(schema['properties'][field]['items']['enum']),
                                      {'push', 'remote-deploy', 'load-test', 'physical-device', 'credentialed', 'remote-read'})
                 self.assertIs(schema['properties']['required_actions']['uniqueItems'], True)
-        self.assertIn('`not_acquired`', self.documents[A])
-        self.assertIn('runtime results, never input schema', self.documents[A])
-
 
     def test_runtime_contract_and_release(self):
         # Probe the actual inventory and handshake without inheriting operator overrides.
@@ -978,15 +1003,11 @@ print(json.dumps(dict(info=json.loads(sink.getvalue())['result']['serverInfo'],
                                    cwd=tmp, env=env, capture_output=True, timeout=15)
             self.assertEqual(probe.returncode, 0, probe.stderr)
             runtime = json.loads(probe.stdout)
-        # Keep checking every schema/doc contract while the parallel runtime slice merges.
-        with self.subTest(contract='runtime release version'):
-            self.assertEqual(runtime['info']['version'], '1.17.2')
+        self.assertEqual(runtime['info']['version'], '2.0.0')
         for name, heading in RELEASE_HEADINGS.items():
             self.assertIn('## ' + heading, self.readmes[name].splitlines())
-        self.assertIn('## v1.17.2 — 2026-12-24', self.changelog.splitlines())
-        self.assertIn("## What's New in `v1.17.2`", self.bridge.splitlines())
-        for doc in (self.skill, self.documents[A]):
-            self.assertIn('v1.17.2', doc)
+        self.assertIn('## v2.0.0 — 2026-12-26', self.changelog.splitlines())
+        self.assertIn("## What's New in `v2.0.0`", self.bridge.splitlines())
         self.assertEqual(len(runtime['receipt_fields']), 16)
         self.assertEqual(len(runtime['optional_fields']), 6)
         self.assertLessEqual(set(runtime['optional_fields']), set(runtime['receipt_fields']))
@@ -1019,6 +1040,13 @@ print(json.dumps(dict(info=json.loads(sink.getvalue())['result']['serverInfo'],
         shared = {
             'workspace_status': ({'repo_path'}, {'lock_owner_token'}),
             'candidate_inspect': ({'repo_path', 'worktree_path'}, {'since_snapshot', 'list_offset', 'list_limit'}),
+            'worktree_prepare_patch': (
+                {'repo_path'}, {'base_ref', 'branch_name', 'worktree_root', 'allowed_paths', 'worktree_path',
+                                'expected_digest', 'expected_resume_count', 'expected_latest_snapshot_oid',
+                                'allow_extra_rework', 'extra_rework_reason'}),
+            'worktree_seal_patch': (
+                {'repo_path', 'worktree_path'},
+                {'patch_token', 'action', 'expected_patch_id', 'expected_digest', 'recovery_reason'}),
             'worktree_cleanup': ({'repo_path', 'worktree_path', 'branch_name'}, {'merged_only'}),
         }
         ordinary = {engine + '_' + action for engine in models
@@ -1031,7 +1059,14 @@ print(json.dumps(dict(info=json.loads(sink.getvalue())['result']['serverInfo'],
                     required, optional = shared[name]
                     schema = tool['inputSchema']
                     self.assertCountEqual(schema['required'], required)
-                    self.assertLessEqual(required | optional, schema['properties'].keys())
+                    self.assertIs(schema['additionalProperties'], False)
+                    props = schema['properties']
+                    self.assertEqual(set(props), required | optional)
+                    if name == 'worktree_prepare_patch':
+                        self.assertEqual(props['allowed_paths']['maxItems'], 256)
+                    elif name == 'worktree_seal_patch':
+                        self.assertEqual(props['action']['enum'], ['seal', 'abandon', 'recover'])
+                        self.assertEqual(props['action']['default'], 'seal')
                 else:
                     engine, action = name.split('_', 1)
                     self._assert_ordinary_schema(engine, action, tool)
@@ -1059,6 +1094,7 @@ print(json.dumps({t['name']: t['inputSchema'] for t in server.tools_for('all')})
                                    cwd=tmp, env=env, capture_output=True, timeout=15)
             self.assertEqual(probe.returncode, 0, probe.stderr)
             schemas = json.loads(probe.stdout)
+        self.assertEqual(schemas['worktree_prepare_patch']['properties']['allowed_paths']['maxItems'], 300)
         for name, schema in schemas.items():
             if name.endswith('_write'):
                 self.assertEqual(schema['properties']['allowed_paths']['maxItems'], 300)
@@ -1068,7 +1104,7 @@ print(json.dumps({t['name']: t['inputSchema'] for t in server.tools_for('all')})
         options = {'model', effort, 'title', 'timeout_sec'}
         required, optional = {
             'read': ({'kind', 'cwd'}, options | {'prompt', 'instructions', 'expected_digest', 'base',
-                                                 'commit', 'uncommitted', 'since_snapshot'}),
+                                                 'commit', 'uncommitted', 'since_snapshot', 'review_mode'}),
             'write': ({'prompt', 'repo_path'}, options | {'base_ref', 'branch_name', 'worktree_root',
                       'keep_worktree', 'allowed_paths', 'resume_worktree', 'expected_digest',
                       'allow_extra_rework', 'extra_rework_reason'}),
@@ -1085,6 +1121,7 @@ print(json.dumps({t['name']: t['inputSchema'] for t in server.tools_for('all')})
         self.assertIs(tool['annotations']['readOnlyHint'], action in ('read', 'status'))
         if action == 'read':
             self.assertCountEqual(props['kind']['enum'], ['ask', 'review'])
+            self.assertEqual(props['review_mode']['enum'], ['primary', 'delta'])
             timeout = props['timeout_sec']
             self.assertNotIn('default', timeout)
             self.assertEqual((timeout['exclusiveMinimum'], timeout['maximum']), (0, 1800))
@@ -1101,7 +1138,7 @@ print(json.dumps({t['name']: t['inputSchema'] for t in server.tools_for('all')})
     def test_install_upgrade_subshells_verify_pinned_sha_before_checkout(self):
         repo = '"$HOME/.local/share/go-work"'
         register = 'agy mcp add ai-codex -- python3 "$HOME/.local/share/go-work/mcp/ai-bridge-mcp/server.py" --mode codex'
-        check = f'''test "$(git -C {repo} rev-parse 'v1.17.2^{{commit}}')" = "$EXPECTED_SHA"'''
+        check = f'''test "$(git -C {repo} rev-parse 'v2.0.0^{{commit}}')" = "$EXPECTED_SHA"'''
         checkout = f'git -C {repo} checkout --detach "$EXPECTED_SHA"'
         pins = set()
         install_blocks = []
@@ -1139,7 +1176,7 @@ print(json.dumps({t['name']: t['inputSchema'] for t in server.tools_for('all')})
                             self.assertGreater(i, commands.index(checkout))
                         if line.startswith('git clone '):
                             actions.append('clone')
-                            self.assertRegex(line, r'--no-checkout\b.*--branch v1\.17\.2\b')
+                            self.assertRegex(line, r'--no-checkout\b.*--branch v2\.0\.0\b')
                             self.assertTrue(line.endswith(repo))
                             self.assertLess(i, commands.index(check))
                         if ' fetch ' in line:
@@ -1149,7 +1186,7 @@ print(json.dumps({t['name']: t['inputSchema'] for t in server.tools_for('all')})
                             self.assertIn('test -z "$dirty"', commands[:i])
                             self.assertLess(commands.index(f'dirty="$(git -C {repo} status --short)"'),
                                             commands.index('test -z "$dirty"'))
-                            self.assertTrue(line.endswith('origin tag v1.17.2'))
+                            self.assertTrue(line.endswith('origin tag v2.0.0'))
                             self.assertLess(i, commands.index(check))
                     self.assertEqual([c for c in commands if 'mcp add' in c],
                                      [register] if name in RELEASE_HEADINGS and not is_upgrade else [])
@@ -1192,7 +1229,7 @@ print(json.dumps({t['name']: t['inputSchema'] for t in server.tools_for('all')})
             overview = name in ('README.md', 'README.zh-CN.md')
             self.assertEqual(len(blocks), 2 if overview else 4)
             for body in blocks:
-                self.assertNotRegex(body, r'(?i)<v[^>\n]*>')
+                self.assertNotRegex(body, r'(?m)(?:^|\s)#|<[^>\n]+>', name)
             if not overview:
                 self.assertEqual([block.strip() for block in blocks[2:]], [register, opt_in])
             for index, body in enumerate(blocks[:2]):
@@ -1206,7 +1243,7 @@ print(json.dumps({t['name']: t['inputSchema'] for t in server.tools_for('all')})
                                    assignments[0])
                 self.assertIsNotNone(pin, assignments[0])
                 if pin[2] is None:
-                    self.assertIn("throw 'Set GO_WORK_SHA to the verified v1.17.2 release commit SHA'", body)
+                    self.assertIn("throw 'Set GO_WORK_SHA to the verified v2.0.0 release commit SHA'", body)
                 ordered = [
                     assignments[0],
                     r"if ($expectedSha -cnotmatch '\A[0-9a-f]{40}\z') { throw ",
@@ -1215,13 +1252,13 @@ print(json.dumps({t['name']: t['inputSchema'] for t in server.tools_for('all')})
                 if upgrade:
                     ordered += ['$dirty = git -C $repo status --short',
                                 'if ($LASTEXITCODE -ne 0 -or $dirty) { throw ',
-                                'git -C $repo fetch --tags --depth 1 origin tag v1.17.2']
+                                'git -C $repo fetch --tags --depth 1 origin tag v2.0.0']
                 else:
-                    ordered.append('git clone -c core.autocrlf=false --no-checkout --branch v1.17.2 --depth 1 '
+                    ordered.append('git clone -c core.autocrlf=false --no-checkout --branch v2.0.0 --depth 1 '
                                    r'https://github.com/AiTaste/go-work.git "$env:LOCALAPPDATA\go-work"')
                 ordered += [
                     'if ($LASTEXITCODE -ne 0) { throw ',
-                    "$actualSha = git -C $repo rev-parse 'v1.17.2^{commit}'",
+                    "$actualSha = git -C $repo rev-parse 'v2.0.0^{commit}'",
                     'if ($LASTEXITCODE -ne 0 -or $actualSha -cne $expectedSha) { throw ',
                     'git -C $repo -c core.autocrlf=false checkout --detach $expectedSha',
                     'if ($LASTEXITCODE -ne 0) { throw ',
@@ -1396,7 +1433,7 @@ $json = ConvertTo-Json -InputObject @($results) -Depth 4 -Compress
                     self.assertFalse(line.lstrip().startswith('#'),
                                      f'{doc_label} block must not contain `#` comment: {line}')
                     self.assertNotIn(' #', line, f'{doc_label} block must not contain inline `#` comment: {line}')
-                self.assertNotRegex(body, r'<[a-zA-Z0-9_.-]+>',
+                self.assertNotRegex(body, r'<[^>\n]+>',
                                     f'{doc_label} block must not contain angle-bracket redirection placeholders')
                 if not any(re.match(r'\s*git\s+.*\b(?:clone|fetch)\b', ln) for ln in body.splitlines()):
                     copyable_shell_blocks.append((doc_label, body))
@@ -1413,7 +1450,7 @@ $json = ConvertTo-Json -InputObject @($results) -Depth 4 -Compress
             '  printf "git %s\\n" "$*" >> "$log"\n'
             '  case "$*" in\n'
             '    *"status --short"*) [ "${STUB_STATUS_RC:-0}" -eq 0 ] || return "$STUB_STATUS_RC"; printf "%s" "${STUB_STATUS_OUT:-}"; return 0 ;;\n'
-            '    *"rev-parse v1.17.2^{commit}"*) printf "%s\\n" "${STUB_REV_SHA:-}" ; return 0 ;;\n'
+            '    *"rev-parse v2.0.0^{commit}"*) printf "%s\\n" "${STUB_REV_SHA:-}" ; return 0 ;;\n'
             '    *) return 0 ;;\n'
             '  esac\n'
             '}\n'

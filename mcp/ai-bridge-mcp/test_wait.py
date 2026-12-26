@@ -74,7 +74,7 @@ class WaitTests(unittest.TestCase):
         self.temp = tempfile.TemporaryDirectory(prefix='ai-bridge-wait-tests-')
         self.addCleanup(self.temp.cleanup)
         self.root = Path(os.path.realpath(self.temp.name))
-        self.state = self.root / 'state' / 'v1.11'
+        self.state = self.root / 'state' / 'v2'
         self.receipts = self.state / 'jobs'
         self.receipts.mkdir(parents=True)
         self.addCleanup(mock.patch.stopall)

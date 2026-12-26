@@ -4,6 +4,24 @@ All notable changes to `go-work` (`skills/go-work/` and `mcp/ai-bridge-mcp/`) ar
 
 ---
 
+## v2.0.0 — 2026-12-26
+
+### Bridge (`ai-bridge-mcp`)
+
+- **Leader Patch Lease.** `worktree_prepare_patch` persists an exclusive lease. `worktree_seal_patch` supports `seal`, `abandon` and orphan recovery with `recover`. Approval of Leader patches requires an independent GO `review_job_id` bound to the current generation and digests, with a narrow `docs_only_exempt` exception. The bridge writes the audit record before publishing approval.
+- **Managed cleanup.** Opt in with `auto_cleanup_merged` on landing. The supervisor persists `landing_confirmed` before removing proven merged candidates under the managed lock. A separate `cleanup_status` identifies unfinished cleanup even after a crash.
+- **Review convergence.** `review_mode` selects a full `primary` review or a `delta` against a validated snapshot. Echo-safe contracts and strict recursive schema checks guard review evidence. At most 32 `triage_overrides` can record P2 or dismissed findings. They cannot clear blockers.
+- Removed `sync-reviews` and the legacy `doctor.py` quarantine workflow. State and environment diagnostics are read-only.
+
+### Skill (`go-work`)
+
+- The deterministic Two-Speed Verification Gate tracks `last_full_base`, `verified_base` and `fast_since_full` across handoffs to choose fast checks or a full run.
+- Removed `legacy-bridge.md`. The 11-file package totals 132,416 UTF-8 bytes. The Git Mode A hot read set shrank about 19% to 75,899 bytes (76,000-byte limit).
+
+**Breaking upgrade to `state/v2`.** Stop dispatch and use the old bridge with its `v1.11` state to drain jobs, settle leases and pending releases, and resolve all unmerged candidates before switching. Never run v1.11 and v2 concurrently on the same repository. Preserve old state separately. Upgrade all components together and verify `serverInfo.version` is `2.0.0` and the [live schemas](mcp/ai-bridge-mcp/README.md#exposed-tools-per-enabled-engine-e) match. Pre-tag instructions require an independently verified `GO_WORK_SHA`.
+
+---
+
 ## v1.17.2 — 2026-12-24
 
 - **A — Launch safety.** A read-only state-tree preflight reports all invalid directories with `state_preflight_failed` and `job_started=false`. Pre-spawn failure rolls back unused fresh allocations or defers cleanup during active Host backfill. Receipts distinguish failures before engine launch.

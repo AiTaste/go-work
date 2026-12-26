@@ -12,7 +12,7 @@ qualified reviewer follows cold outage tree.
 |---|---|---|---|
 | `codex` | Native agent tools when enabled | `codex review` or fresh read-only review agent | Bind to fixed base and include untracked files explicitly. Wrappers/temp MCP configs must pass `-c mcp_servers={}` before overrides to avoid merging `~/.codex/config.toml`. |
 | `claude` | Agent/subagent tool when available | Fresh read-only review subagent (do not assume `claude review`) | Disable inherited MCP with `--strict-mcp-config` and no configured servers. Put `--` before prompt when using `--allowedTools`: `claude --allowedTools ... -- <prompt>`. |
-| `agy` | Native `invoke_subagent` when exposed | Fresh read-only subagent review (no dedicated CLI review) | Effort-suffixed model IDs (e.g. `gemini-4-neon-high`) must match `--effort`; never combine a mismatched suffix with `--effort`. `--settings` rejects `"mcpServers": {}`; use `permissions.deny: ["mcp(*)"]`. |
+| `agy` | Native `invoke_subagent` when exposed | Fresh read-only subagent (no CLI review) | Trusted repos only (unsealed hooks). Effort-suffixed model IDs (e.g. `gemini-4-neon-high`) must match `--effort`; never mismatch them. `--settings` rejects `"mcpServers": {}`; use `permissions.deny: ["mcp(*)"]`. |
 | `opencode` | Task/subagent support when available | Fresh agent configured read-only (no dedicated CLI review) | Enforce read-only agent permissions with `external_directory: 'deny'` (fail closed; never relax by default). OpenCode 2.5.1 cross-worktree access to shared `<main-repo-root>/local/` needs explicit directory allow rules or prompts may time out. Configured MCP entries must be explicitly disabled for native-only execution, verified against installed CLI support; never assume an empty overlay clears inherited servers. |
 
 For OpenCode cross-repo read-only reviews, embed non-sensitive excerpts/hashes inside `cwd` or delegate to an authorized reviewer/Leader; log unverified external refs. Any Mode B shared-directory allow rules require explicit authorization and must not silently relax the read-only external-directory boundary.
@@ -49,9 +49,10 @@ or serialize; external copies still isolate caches/resources and lock shared fil
     `git worktree remove <path> && git branch -D <branch>`, then remove matching
     sidecar. For merged work use `git branch -d <branch>` after identical checks.
 
-### Mode B Native Auto-Gear (native_idle)
+### Standalone Direct Edit (native_idle)
 
-Apply kernel Auto-Gear risk/coverage; ALL guards including N2, counts only impact hints.
+Leader never edits native candidates. Only the kernel's standalone Direct Edit
+may touch the idle main target. Apply ALL guards including N2.
 
 Public Git misses zero-footprint synchronous reviews. `native_idle=idle` requires
 positive proof of exclusive use AND N1–N8 passing. Activity/residue means busy, missing/conflicting/incomplete
@@ -104,7 +105,7 @@ permits only locking, under-lock `idle` permits editing.
 - **N8 Landing lock and recheck** — Require no Host mutex pre-lock. After N1–N7
   pass, atomically acquire `<main-repo-root>/local/locks/landing-<target-branch-slug>.lock`
   with unique `owner_token=<token>` per shared Host protocol. Match token to
-  `owner`, repeat N1–N7 excluding only this lock. Recheck ALL Auto-Gear guards
+  `owner`, repeat N1–N7 excluding only this lock. Recheck ALL Direct Edit guards
   against same baseline before edits.
 
   Hold through edit, full diff, targeted checks and any user-authorized local commit.

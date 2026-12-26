@@ -170,6 +170,22 @@ class RunnerPlatformTests(unittest.TestCase):
             lookup.return_value = None
             self.assertTrue({'USER', 'LOGNAME'}.isdisjoint(runner.minimal_env(1)))
 
+    def test_review_contract_echoes(self):
+        for contract in (server.REVIEW_PRIMARY_CONTRACT, server.REVIEW_DELTA_CONTRACT):
+            prompt = server.CONTRACT + '\n' + contract
+            self.assertIn(contract, runner._bridge_contracts(prompt))
+            for echo in (contract, textwrap.fill(contract, width=43), textwrap.fill(contract, width=9),
+                         contract[:-7],
+                         contract.replace('GATE: GO or', '\nGATE: GO\nor'), contract.partition(' GO or')[0] + ' GO'):
+                with self.subTest(echo=echo):
+                    self.assertEqual(runner._strip_contract_spans(echo), '')
+                    self.assertEqual(server.jobs._review_verdict(dict(ok=True, review=echo)), 'unknown')
+                    for engine in ('codex', 'claude'):
+                        self.assertEqual(runner._failure_kind(engine, {}, dict(stderr=echo), prompt), 'cli-error')
+                    for error, kind in (('invalid credentials', 'auth'), ('model not found', 'model-unavailable')):
+                        output = dict(stderr=echo + '\n' + error)
+                        self.assertEqual(runner._failure_kind('codex', {}, output, prompt), kind)
+
     def test_assembled_host_contract_echo(self):
         self.assertIn('Do not probe, discover or connect to external LAN hosts or devices, including through '
                       'multicast, mDNS or link-local discovery.', server.HOST_LOCAL_CONTRACT)

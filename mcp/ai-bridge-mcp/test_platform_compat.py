@@ -323,14 +323,14 @@ class NativeFiles(unittest.TestCase):
         env = dict(os.environ, AI_BRIDGE_STATE_DIR=str(base))
         for existing in (False, True):
             if existing:
-                (base / 'v1.11').mkdir(mode=0o700)
+                (base / 'v2').mkdir(mode=0o700)
             with self.subTest(existing=existing):
                 probe = subprocess.run([sys.executable, '-B', '-c', 'import runner'],
                                        cwd=Path(__file__).parent, env=env, capture_output=True, timeout=10)
                 self.assertNotEqual(probe.returncode, 0)
                 self.assertIn(b'unsafe owner or permissions', probe.stderr)
                 self.assertEqual(stat.S_IMODE(base.stat().st_mode), 0o775)
-                self.assertEqual((base / 'v1.11').exists(), existing)
+                self.assertEqual((base / 'v2').exists(), existing)
 
     @unittest.skipUnless(pc.IS_WINDOWS, 'NTFS junction')
     def test_native_readonly_junction(self):
@@ -426,9 +426,9 @@ class WindowsLogic(unittest.TestCase):
         env = {'LocalAppData': 'local', 'SystemRoot': r'C:\Windows', 'Temp': 't',
                'HTTP_PROXY': 'a', 'https_proxy': 'b', 'All_Proxy': 'c', 'no_proxy': 'd'}
         self.assertEqual(pc.windows_essential_env(dict(env, IGNORED='x', PATH='z')), env)
-        self.assertEqual(pc.default_state_dir(env, home), Path('local') / 'ai-bridge-mcp/v1.11')
-        self.assertEqual(pc.default_state_dir({}, home), home / 'AppData/Local/ai-bridge-mcp/v1.11')
-        self.assertEqual(pc.default_state_dir(dict(env, ai_bridge_state_dir='exact'), home), Path('exact') / 'v1.11')
+        self.assertEqual(pc.default_state_dir(env, home), Path('local') / 'ai-bridge-mcp/v2')
+        self.assertEqual(pc.default_state_dir({}, home), home / 'AppData/Local/ai-bridge-mcp/v2')
+        self.assertEqual(pc.default_state_dir(dict(env, ai_bridge_state_dir='exact'), home), Path('exact') / 'v2')
         with mock.patch.object(os.path, 'isdir', return_value=True):
             paths = pc.default_system_path(r'C:\Work', dict(env, **{'ProgramFiles(x86)': r'c:\program files'}))
         dirs = paths.split(';')

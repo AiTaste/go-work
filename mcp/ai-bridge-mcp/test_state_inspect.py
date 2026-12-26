@@ -78,14 +78,14 @@ class Policies(unittest.TestCase):
     @unittest.skipIf(pc.IS_WINDOWS, 'POSIX metadata')
     def test_collect_all_fixed_and_extra_paths(self):
         with tempfile.TemporaryDirectory() as temp:
-            state = Path(temp).resolve() / 'v1.11'
+            state = Path(temp).resolve() / 'v2'
             state.mkdir(mode=0o700)
             (state / 'jobs').touch()
             (state / 'logs').symlink_to(state)
             (state / 'extra').mkdir(mode=0o700)
             rows = si.inspect_state_tree(state, include_by_repo=True, extra_dirs=['extra'],
-                                         relevant_files=[state / 'approvals-v1.11' / ('a' * 64 + '.json')])
-            self.assertEqual(len(rows), 13)
+                                         relevant_files=[state / 'approvals' / ('a' * 64 + '.json')])
+            self.assertEqual(len(rows), 12)
             self.assertEqual(rows[-1]['policy'], 'bridge_private_file')
             results = {r['path']: r['outcome'] for r in rows}
             self.assertEqual(results[str(state / 'jobs/by-repo')], 'wrong_type')
@@ -220,7 +220,7 @@ class Checkout(unittest.TestCase):
         self.base = Path(tmp.name).resolve()
         self.repo = self.base / 'main'
         self.repo.mkdir(mode=0o700)
-        self.state = self.base / 'state/v1.11'
+        self.state = self.base / 'state/v2'
         for args in (('init', '-q', '-b', 'main'), ('-c', 'user.name=Fixture', '-c',
                      'user.email=fixture@example.invalid', 'commit', '--allow-empty', '-qm', 'base')):
             si._git(self.repo, None, *args)

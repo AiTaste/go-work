@@ -47,7 +47,8 @@ COMMAND_CATEGORIES = (set(jobs.COMMAND_CATEGORIES.values()) if HAS_SUPERVISOR el
                       {'test', 'build', 'lint', 'git', 'python', 'node', 'go', 'rust', 'shell'}) | {'other'}
 
 PHASES = {'running': 'RUNNING', 'preparing': 'PREPARING', 'thinking': 'THINKING', 'files': 'EDITING',
-          'command': 'COMMAND', 'finishing': 'FINISHING', 'done': 'DONE', 'failed': 'FAILED',
+          'command': 'COMMAND', 'finishing': 'FINISHING', 'landing_confirmed': 'CLEANING',
+          'done': 'DONE', 'failed': 'FAILED',
           'unsettled': 'UNSETTLED', 'timed_out': 'TIMED OUT', 'cancelled': 'CANCELLED'}
 
 STYLES = {'heading': '1;36', 'title': '1', 'muted': '90', 'model': '35',

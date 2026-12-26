@@ -2,7 +2,7 @@
 
 Load only for remote, multi-host, load, deploy or physical-device runs. Apply [host-local.md](./host-local.md) first, including its lock, authorization, verify-only restrictions, receipt and accounting rules.
 
-**Tier-R Hosts** — Read the VCS-ignored `local/<phase>-hosts.md` (multi-topic `local/<topic>-<phase>-hosts.md`) or reuse legacy `local/<phase>.md` in place. Check node redlines and the user-approved test-host allowlist. Permissions are never self-granted. Never infer authorization from non-secret connection commands.
+**Tier-R Hosts** — Read the VCS-ignored `local/<phase>-hosts.md` (multi-topic `local/<topic>-<phase>-hosts.md`) or reuse existing `local/<phase>.md` in place. Check node redlines and the user-approved test-host allowlist. Permissions are never self-granted. Never infer authorization from non-secret connection commands.
 
 Outside Auto Mode only, saved user-approved allowances cover native operations and bounded Leader probes in their scope. The active mode protocol may require fresh turn authorization. Needs never grant consent. Remote reads need `remote-read`; authenticated reads also need separately authorized `credentialed`. Verify forbids remote writes, setup and resets.
 

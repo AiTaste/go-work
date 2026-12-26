@@ -1,7 +1,10 @@
 """C4/C5 local fixtures. AsyncReviewTests require Host process inspection."""
+import hashlib
+import io
 import json
 import os
 from pathlib import Path
+import shutil
 import subprocess
 import sys
 import threading
@@ -38,6 +41,681 @@ class Fixture(unittest.TestCase):
 
     def resumed(self, record, **kwargs):
         return worktree.prepare_resume(record['repo_path'], record['worktree_path'], self.digest(record), **kwargs)
+
+
+class PatchLeaseTests(Fixture):
+    def setUp(self):
+        super().setUp()
+        self.source, self.git = self.repo()
+        self.create = dict(repo_path=str(self.source), worktree_root=str(self.root / 'trees'))
+        patch = mock.patch.object(worktree, 'uid_tmp_root', return_value=self.root)
+        patch.start()
+        self.addCleanup(patch.stop)
+
+    def prepare(self, args):
+        published = []
+        replace = worktree._atomic_replace_manifest
+
+        def observe(mp, row):
+            replace(mp, row)
+            published.append(worktree._read_manifest_file(mp))
+
+        with mock.patch.object(worktree, '_atomic_replace_manifest', side_effect=observe):
+            result = server.execute('worktree_prepare_patch', args)
+        expected = [] if 'worktree_path' in args else [('creating', 'creating')]
+        self.assertEqual([(row['state'], row['status']) for row in published], expected + [('active', 'patching')])
+        row = published[-1]
+        self.assertEqual(row['patch_generation'], result['resume_count'])
+        token = result['patch_token']
+        self.assertEqual(row['patch_token_hash'], hashlib.sha256(token.encode('ascii')).hexdigest())
+        self.assertNotIn('patch_token_hash', result)
+        logs = list((runner.STATE / 'logs').glob('*worktree-prepare-patch*'))
+        self.assertTrue(logs)
+        for file in runner.STATE.rglob('*.json'):
+            self.assertNotIn(token.encode(), file.read_bytes())
+        self.target = dict(repo_path=str(self.source), worktree_path=result['worktree_path'])
+        self.finish = dict(self.target, patch_token=token)
+        self.path = Path(result['worktree_path'])
+        self.mp = worktree.manifest_path(self.path)
+        return result
+
+    def review(self, text='GATE: GO', snapshot=None, **output):
+        args = dict(cwd=str(self.path), review_mode='primary')
+        if snapshot:
+            args.update(review_mode='delta', since_snapshot=snapshot)
+        with mock.patch.object(jobs, '_launch_worker') as launch:
+            jid = jobs.start_review('codex', args, server.CONTRACT)['job_id']
+        _, meta, payload, _ = launch.call_args.args
+        self.assertNotIn('resume_count', meta)
+        self.assertNotIn('resumed', meta)
+        with mock.patch.object(runner, 'codex_review_exec') as native, \
+                mock.patch.object(runner, 'run_engine', return_value=dict(ok=True, answer=text, **output)) as engine:
+            result = jobs.run_review(payload['context'], server.CONTRACT, revalidate=True)
+        native.assert_not_called()
+        self.assertIn(server.REVIEW_DELTA_CONTRACT if snapshot else server.REVIEW_PRIMARY_CONTRACT,
+                      engine.call_args.args[1])
+        jobs.atomic(jobs.job_path(jid), meta)
+        jobs._finish(jid, result, 'done', threading.Event())
+        row = jobs.view(jobs.load(jid))
+        self.assertTrue(row['ok'], row)
+        for key in jobs.REVIEW_BINDING_FIELDS + ('review_mode', 'review_verdict'):
+            self.assertEqual(row[key], result[key])
+        return jid
+
+    def patch_for_review(self, name='module.py'):
+        self.prepare(self.create)
+        (self.path / name).write_text('initial')
+        sealed = jobs.seal_patch(self.finish)
+        return dict(self.target, expected_digest=sealed['candidate_digest'], note='GO')
+
+    @mock.patch.dict(os.environ, AI_BRIDGE_ALLOW_FULL_ACCESS='1')
+    def test_review_chain_rework_and_drift(self):
+        args = self.patch_for_review()
+        path = str(self.path)
+        with self.assertRaisesRegex(runner.BridgeError, 'review_job_id'):
+            jobs.approve_candidate(args)
+        first = self.review('GATE: NO-GO')
+        with self.assertRaisesRegex(runner.BridgeError, 'GO verdict'):
+            jobs.approve_candidate(dict(args, review_job_id=first))
+        resume = self.resumed(self.target_record())
+        ref = resume['snapshot_ref']
+        self.assertEqual(resume['snapshot_pre_digests'][ref], args['expected_digest'])
+        with self.assertRaisesRegex(runner.BridgeError, 'review_job_id'):
+            jobs.approve_candidate(args)
+        (self.path / 'module.py').write_text('partial')
+        self.review('GATE: NO-GO', ref)
+        latest = self.resumed(self.target_record())
+        (self.path / 'module.py').write_text('fixed')
+        job = self.review(snapshot=latest['snapshot_ref'])
+        args.update(expected_digest=self.digest(latest), review_job_id=job)
+        self.assertTrue(jobs.approve_candidate(args)['approved'])
+        self.assertEqual(jobs.load(job)['candidate_generation'], 2)
+        # Removing primary coverage invalidates the entire chain even with a valid delta GO.
+        primary = jobs.load(first)
+        result_path = jobs.job_path(first).with_suffix('.result.json')
+        result = worktree.read_state_json(result_path)
+        for data in (primary, result):
+            data.pop('review_mode')
+        jobs.atomic(jobs.job_path(first), primary)
+        jobs.atomic(result_path, result)
+        with self.assertRaisesRegex(runner.BridgeError, 'primary review chain'):
+            jobs.approve_candidate(args)
+        with self.assertRaisesRegex(runner.BridgeError, 'primary review chain'):
+            jobs.prepare_review('codex', dict(cwd=path, review_mode='delta', since_snapshot=ref))
+
+    def target_record(self):
+        return worktree.owned_manifest(str(self.source), str(self.path))
+
+    def test_pre_resume_digest_drift_and_rollback(self):
+        args = self.patch_for_review()
+        self.review()
+        (self.path / 'module.py').write_text('unreviewed')
+        snap = self.resumed(self.target_record())
+        ref = snap['snapshot_ref']
+        with self.assertRaisesRegex(runner.BridgeError, 'primary review chain'):
+            jobs.prepare_review('codex', dict(cwd=str(self.path), review_mode='delta', since_snapshot=ref))
+        with self.assertRaisesRegex(runner.BridgeError, 'pre-resume digest'):
+            worktree.validate_snapshot_metadata(dict(snap, snapshot_pre_digests={}))
+        forged = dict(snap, snapshot_pre_digests={ref: args['expected_digest']})
+        with self.assertRaisesRegex(runner.BridgeError, 'digest binding mismatch'):
+            worktree.verify_snapshot_history(str(self.path), forged)
+        worktree.rollback_resume_snapshot(str(self.source), str(self.path), ref)
+        self.assertEqual(self.target_record()['snapshot_pre_digests'], {})
+
+    @mock.patch.dict(os.environ, AI_BRIDGE_ALLOW_FULL_ACCESS='1')
+    def test_primary_approval_and_triage_integrity(self):
+        args = self.patch_for_review()
+        for jid in (self.review('no verdict'), self.review(answer_truncated=True)):
+            with self.assertRaises(runner.BridgeError):
+                jobs.approve_candidate(dict(args, review_job_id=jid))
+        jid = self.review()
+        item = dict(review_job_id=jid, severity='p2', disposition='deferred_nonblocking',
+                    finding_ref='F1', rationale='covered by a later style pass')
+        args.update(review_job_id=jid, triage_overrides=[item])
+        for change in (dict(severity='p1'), dict(disposition='needs_evidence'), dict(rationale=' '),
+                       dict(review_job_id='a' * 32)):
+            with self.assertRaises(runner.BridgeError):
+                jobs.approve_candidate(dict(args, triage_overrides=[dict(item, **change)]))
+        self.assertTrue(jobs.approve_candidate(args)['approved'])
+        audit, = (runner.STATE / 'logs').glob('*candidate-approval*.json')
+        self.assertEqual(worktree.read_state_json(audit)['triage_overrides'], [item])
+        record = self.target_record()
+        path = str(self.path)
+        digest = jobs._candidate_snapshot(path, record)
+        meta = jobs.load(jid)
+        receipt = worktree.read_state_json(jobs.job_path(jid).with_suffix('.result.json'))
+        for changes in (dict(candidate_mutated=True), dict(review_truncated=True),
+                        dict(reviewed_candidate_digest='sha256:' + 'b' * 64),
+                        dict(reviewed_content_digest='sha256:' + 'a' * 64),
+                        dict(candidate_generation=1), dict(reviewed_base_sha='a' * 40),
+                        dict(reviewed_worktree_path=str(self.source)), dict(mode='ask')):
+            with self.subTest(changes=changes), mock.patch.object(jobs, 'load', return_value=dict(meta, **changes)), \
+                    mock.patch.object(worktree, 'read_state_json', return_value=dict(receipt, **changes)), \
+                    self.assertRaises(runner.BridgeError):
+                jobs._verify_review_binding(jid, path, record, digest)
+
+    @mock.patch.dict(os.environ, AI_BRIDGE_ALLOW_FULL_ACCESS='1')
+    def test_reconciled_review_after_result_publication(self):
+        args = self.patch_for_review()
+        jid = self.review()
+        job = jobs.job_path(jid)
+        result = worktree.read_state_json(job.with_suffix('.result.json'))
+        self.assertEqual(result['review_verdict'], 'GO')
+        meta = jobs.load(jid)
+        meta.pop('review_verdict')
+        meta.update(status='failed', phase='failed', ok=False, reconciled_crash=True)
+        jobs.atomic(job, meta)
+        self.assertTrue(jobs._receipt_pair_valid(meta, result))
+        self.assertFalse(jobs._receipt_pair_valid(dict(meta, review_verdict='unknown'), result))
+        self.assertFalse(jobs._receipt_pair_valid(dict(meta, reconciled_crash=False), result))
+        self.assertEqual(jobs.view(meta)['review_verdict'], 'unknown')
+        workspace = jobs.workspace_status(dict(repo_path=str(self.source)))
+        self.assertEqual(workspace['reasons'], ['owned_worktree'])
+        self.assertIsNone(jobs.active_job_for_worktree(self.path, reject_pending_recovery=True))
+        self.assertIsNone(jobs._readonly_active_job_for_worktree(self.path, repo_path=str(self.source)))
+        with self.assertRaisesRegex(runner.BridgeError, 'settled'):
+            jobs.approve_candidate(dict(args, review_job_id=jid))
+        self.assertTrue(jobs.approve_candidate(dict(args, review_job_id=self.review()))['approved'])
+
+    @mock.patch.dict(os.environ, AI_BRIDGE_ALLOW_FULL_ACCESS='1')
+    def test_docs_exemption_and_audit_first(self):
+        args = dict(self.patch_for_review('guide.MD'), docs_only_exempt=True)
+        ap = jobs._approval_path(str(self.path))
+        for failure in (None, False, OSError('fixture')):
+            with mock.patch.object(runner, 'metadata', return_value=failure,
+                                   side_effect=failure if isinstance(failure, Exception) else None):
+                with self.assertRaisesRegex(runner.BridgeError, 'audit failed'):
+                    jobs.approve_candidate(args)
+                self.assertFalse(ap.exists())
+        with self.assertRaises(runner.BridgeError):
+            jobs.approve_candidate(dict(args, review_job_id='a' * 32))
+        (self.path / 'docs').mkdir()
+        (self.path / 'docs' / 'notes.md').write_text('notes')
+        args.update(expected_digest=self.digest(self.target_record()))
+        self.assertTrue(jobs.approve_candidate(args)['approved'])
+        (self.path / 'original.txt').write_text('edits')
+        args.update(expected_digest=self.digest(self.target_record()))
+        with self.assertRaisesRegex(runner.BridgeError, 'docs_only_exempt'):
+            jobs.approve_candidate(args)
+        (self.path / 'main.py').write_text('code')
+        args.update(expected_digest=self.digest(self.target_record()))
+        with self.assertRaisesRegex(runner.BridgeError, 'docs_only_exempt'):
+            jobs.approve_candidate(args)
+        base = self.target_record()['base_sha']
+        for files in ([], [b'original.txt'], [b'dev-requirements.txt'], [b'vendor/modules.txt'],
+                      [b'meson_options.txt'], [b'src/__tests__/fixtures/expected.txt'],
+                      [b'src/__tests__/fixtures/expected.md'], [b'docs/fixtures/golden.md'],
+                      [b'docs/tests/case.md'], [b'docs/__tests__/case.md'], [b'docs/testdata/golden.md'],
+                      [b'docs/.internal/note.md'], [b'.hidden.md'], [b'_draft.md'], [b'docs/_private/note.md'],
+                      [b'docs/__fixtures__/golden.md'], [b'docs/__snapshots__/golden.md'],
+                      [b'docs/renderer.test.md'], [b'docs/foo.spec.md'], [b'docs/skills.md'],
+                      [b'docs/Release Notes.md'], [b'docs/Regression Matrix.md'],
+                      [b'docs/Release Notes/v2.0.md'], [b'docs/releases/v2.0.md'],
+                      [b'docs/Regression Matrix/renderer.md'], [b'docs/security/notes.md'],
+                      [b'docs/dev-requirements.md'], [b'docs/security-notes.md'], [b'docs/REGRESSION-MATRIX.md'],
+                      [b'tests/case.txt'], [b'.github/workflows/doc.md'],
+                      [b'mcp/help.md'], [b'skills/x.md'], [b'AGENTS.md'], [b'CLAUDE.md'],
+                      [b'requirements.txt'], [b'CMakeLists.txt'], [b'AGENTS.override.md'],
+                      [b'CONTRACT-v2.md'], [b'SKILL-draft.md'], [b'requirements-dev/base.txt'],
+                      [b'constraints-prod/packages.txt'], [b'contracts-v2/foo.md'], [b'README.md'],
+                      [b'README.zh-CN.md'], [b'CHANGELOG.md'], [b'requirements/dev.txt'],
+                      [b'Constraints/prod.txt'], [b'docs/SETUP_guide.md'], [b'.CoDeX/notes.md'],
+                      [b'docs/ci/run.txt'], [b'LICENSE.txt'], [b'pip-dev.txt']):
+            with self.subTest(files=files), mock.patch.object(worktree, '_changed_files_bytes', return_value=files):
+                self.assertFalse(jobs._docs_only(str(self.path), base))
+
+    def test_docs_only_plain_and_executable_notes(self):
+        self.prepare(self.create)
+        notes = self.path / 'docs' / 'notes.md'
+        notes.parent.mkdir()
+        notes.write_text('notes')
+        base = self.git('rev-parse', 'HEAD')
+        self.assertTrue(jobs._docs_only(str(self.path), base))
+        worktree.git(str(self.path), 'add', '--chmod=+x', 'docs/notes.md')
+        self.assertFalse(jobs._docs_only(str(self.path), base))
+
+    @mock.patch.dict(os.environ, AI_BRIDGE_ALLOW_FULL_ACCESS='1')
+    def test_reapproval_blocks_active_landing_and_fails_closed_on_audit_failure(self):
+        args = dict(self.patch_for_review('guide.md'), docs_only_exempt=True)
+        jobs.approve_candidate(args)
+        path = str(self.path)
+        record = self.target_record()
+        digest = jobs._candidate_snapshot(path, record)
+        ap = jobs._approval_path(path)
+        available = jobs._check_approval(str(self.source), path, record, digest)
+        jid = 'a' * 32
+        reserved = dict(available, state='reserved', reserved_by=jid)
+        jobs.atomic(ap, reserved)
+        landing = dict(job_id=jid, mode='land', status='running', repo_path=str(self.source),
+                       worktree_path=str(self.source), candidates=[dict(worktree_path=path)],
+                       worker_pid=12345, recent_events=[])
+        jobs.atomic(jobs.job_path(jid), landing)
+        with mock.patch.object(jobs, 'worker_state', return_value='alive'), \
+                self.assertRaisesRegex(runner.BridgeError, 'active or unsettled job'):
+            jobs.approve_candidate(args)
+        self.assertEqual(worktree.read_state_json(ap), reserved)
+
+        def assert_failed_audit_blocks_landing():
+            with mock.patch.object(runner, 'metadata', side_effect=OSError('fixture')):
+                with self.assertRaisesRegex(runner.BridgeError, 'audit failed'):
+                    jobs.approve_candidate(args)
+            with self.assertRaisesRegex(runner.BridgeError, 'already used'):
+                jobs._check_approval(str(self.source), path, record, digest)
+
+        jobs.atomic(jobs.job_path(jid), dict(landing, status='failed'))
+        assert_failed_audit_blocks_landing()
+        self.assertEqual(worktree.read_state_json(ap), reserved)
+        jobs.approve_candidate(args)
+        jobs._check_approval(str(self.source), path, record, digest)
+        assert_failed_audit_blocks_landing()
+
+    @mock.patch.dict(os.environ, AI_BRIDGE_ALLOW_FULL_ACCESS='1')
+    def test_reverify_at_reservation_and_consumption(self):
+        args = self.patch_for_review()
+        jid = self.review()
+        jobs.approve_candidate(dict(args, review_job_id=jid))
+        request = dict(repo_path=str(self.source), candidate_worktrees=[str(self.path)],
+                       expected_digests=[args['expected_digest']], prompt='land')
+        ap = jobs._approval_path(str(self.path))
+        receipt = worktree.read_state_json(ap)
+        result_path = jobs.job_path(jid).with_suffix('.result.json')
+        original = worktree.read_state_json(result_path)
+        amended = 'amended\nGATE: GO'
+        changed = dict(original, review=amended, review_full_chars=len(amended))
+        with mock.patch.object(jobs, '_launch_worker') as launch, \
+                mock.patch.object(jobs, 'identity', return_value='fixture'), \
+                mock.patch.object(jobs, 'cli_group_state', return_value='dead'), \
+                mock.patch.object(runner, 'run_engine') as engine:
+            jobs.atomic(ap, dict(receipt, review_job_id='0' * 32))
+            with self.assertRaises(runner.BridgeError):
+                jobs.start_land('codex', request, '')
+            jobs.atomic(ap, receipt)
+            jobs.atomic(result_path, changed)
+            with self.assertRaisesRegex(runner.BridgeError, 'evidence changed'):
+                jobs.start_land('codex', request, '')
+            launch.assert_not_called()
+            jobs.atomic(result_path, original)
+            jobs.start_land('codex', request, '')
+            host, data, payload, _ = launch.call_args.args
+            jobs._reserve_host(data, launch.call_args.kwargs['snapshots'])
+            self.assertEqual(worktree.read_state_json(ap)['state'], 'reserved')
+            jobs.atomic(result_path, changed)
+            jobs.land_worker(host, payload, threading.Event())
+            engine.assert_not_called()
+            self.assertIn('evidence changed', jobs.view(jobs.load(host))['error'])
+            self.assertEqual(worktree.read_state_json(ap)['state'], 'invalidated')
+
+    def test_raw_limit_rolls_back_unpublished_create_even_when_deferred(self):
+        (self.source / 'large').write_bytes(b'x' * 1048577)
+        self.git('add', 'large')
+        self.git('commit', '-qm', 'exceed raw limit')
+        base = self.git('rev-parse', 'HEAD')
+        with mock.patch.dict(os.environ, AI_BRIDGE_MAX_RAW_MANIFEST_BYTES='1048576'):
+            for deferred in (False, True):
+                branch = 'ai-bridge/' + ('deferred' if deferred else 'immediate')
+                host = ('a' * 32, dict(mode='land', status='running', base_sha=base)) if deferred else (None, None)
+                with self.subTest(deferred=deferred), mock.patch.object(jobs, 'active_host_job_for_repo', return_value=host):
+                    with self.assertRaisesRegex(runner.BridgeError, 'AI_BRIDGE_MAX_RAW_MANIFEST_BYTES'):
+                        jobs.prepare_patch(dict(self.create, branch_name=branch, base_ref=base))
+                rows = [worktree._read_manifest_file(mp) for mp in (runner.STATE / 'worktrees').glob('*.json')]
+                row, = [r for r in rows if r['branch_name'] == branch]
+                path = Path(row['worktree_path'])
+                self.assertNotIn('patch_token_hash', row)
+                self.assertNotIn('patching_worktree', jobs.workspace_status(dict(repo_path=str(self.source)))['reasons'])
+                for verify in (False, True):
+                    jobs._check_host_conflicts(str(self.source), verify=verify)
+                if deferred:
+                    self.assertEqual((row['state'], row['status']), ('active', 'idle'))
+                    self.assertTrue(row['checkout_never_published'] and row['allocation_unused_rollback_pending'])
+                    self.assertTrue(row['checkout_raw_limit_exceeded'])
+                    with jobs.dispatch_locked():
+                        jobs._drain_unused_allocations(str(self.source), [])
+                        with self.assertRaisesRegex(runner.BridgeError, 'required cleanup; cannot land'):
+                            jobs._drain_unused_allocations(str(self.source), [str(path)])
+                    self.assertTrue(path.is_dir())
+                    with self.assertRaisesRegex(runner.BridgeError, 'merged_only=false'):
+                        worktree.cleanup(str(self.source), str(path), branch, merged_only=True)
+                    (path / 'keep').touch()
+                    with self.assertRaisesRegex(runner.BridgeError, 'checkout changed'):
+                        worktree.cleanup(str(self.source), str(path), branch, merged_only=False)
+                    (path / 'keep').rename(self.root / 'saved')
+                    self.assertTrue(worktree.cleanup(str(self.source), str(path), branch, merged_only=False)['cleaned'])
+                else:
+                    self.assertEqual((row['state'], row['status']), ('removed', 'removed'))
+                self.assertFalse(path.exists() or self.git('branch', '--list', branch))
+
+    def test_deferred_cancel_preserves_checkout_baseline_until_clean_removal(self):
+        (self.source / '.gitattributes').write_bytes(b'original.txt text eol=crlf\n')
+        self.git('add', '.gitattributes')
+        self.git('commit', '-qm', 'checkout baseline')
+        base = self.git('rev-parse', 'HEAD')
+        host = ('a' * 32, dict(mode='land', status='running', base_sha=base))
+        with mock.patch.object(jobs, 'active_host_job_for_repo', return_value=host), \
+                mock.patch.object(worktree, 'candidate_digest', side_effect=runner.BridgeError('cancelled')), \
+                self.assertRaisesRegex(runner.BridgeError, 'cancelled'):
+            jobs.prepare_patch(dict(self.create, base_ref=base))
+        mp, = (runner.STATE / 'worktrees').glob('*.json')
+        row = worktree._read_manifest_file(mp)
+        sidecar = worktree._checkout_sidecar_path(mp)
+        baseline = sidecar.read_bytes()
+        path = Path(row['worktree_path'])
+        tracked = path / 'original.txt'
+        original = tracked.read_bytes()
+        self.assertIn(b'\r\n', original)
+        tracked.write_bytes(original.replace(b'\r\n', b'\n'))
+        worktree.git(path, 'add', '--renormalize', 'original.txt')
+        self.assertFalse(worktree.git(path, 'status', '--porcelain'))
+        with jobs.dispatch_locked():
+            jobs._drain_unused_allocations(str(self.source), [])
+        with self.assertRaisesRegex(runner.BridgeError, 'checkout changed'):
+            worktree.cleanup(str(self.source), str(path), row['branch_name'], merged_only=False)
+        self.assertEqual(sidecar.read_bytes(), baseline)
+        tracked.write_bytes(original)
+        worktree.git(path, 'add', '--renormalize', 'original.txt')
+        with jobs.dispatch_locked():
+            jobs._drain_unused_allocations(str(self.source), [])
+        self.assertFalse(path.exists() or sidecar.exists())
+        self.assertEqual(worktree._read_manifest_file(mp)['state'], 'removed')
+
+    def test_cancel_before_publish_removes_sidecar_or_rolls_back_snapshot(self):
+        (self.source / '.gitattributes').write_bytes(b'original.txt text eol=crlf\n')
+        self.git('add', '.gitattributes')
+        self.git('commit', '-qm', 'checkout baseline')
+        cancel = threading.Event()
+        digest = worktree.candidate_digest
+
+        def cancel_create(path, **kwargs):
+            self.assertTrue(worktree._checkout_sidecar_path(worktree.manifest_path(path)).exists())
+            result = digest(path, **kwargs)
+            cancel.set()
+            return result
+
+        with mock.patch.object(worktree, 'candidate_digest', side_effect=cancel_create):
+            with self.assertRaisesRegex(runner.BridgeError, 'patch preparation cancelled'):
+                server.execute('worktree_prepare_patch', self.create, cancel)
+        mp, = (runner.STATE / 'worktrees').glob('*.json')
+        self.assertEqual(worktree._read_manifest_file(mp)['state'], 'removed')
+        self.assertFalse(worktree._checkout_sidecar_path(mp).exists())
+        self.assertFalse(self.git('branch', '--list', 'ai-bridge/*'))
+        cancel.clear()
+        self.prepare(self.create)
+        sealed = jobs.seal_patch(self.finish)
+        before = self.mp.read_bytes()
+        capture = worktree.capture_snapshot
+
+        def cancel_resume(*args, **kwargs):
+            snap = capture(*args, **kwargs)
+            cancel.set()
+            return snap
+
+        args = dict(self.target, expected_resume_count=0, expected_digest=sealed['candidate_digest'])
+        with mock.patch.object(worktree, 'capture_snapshot', side_effect=cancel_resume):
+            with self.assertRaisesRegex(runner.BridgeError, 'patch preparation cancelled'):
+                server.execute('worktree_prepare_patch', args, cancel)
+        self.assertTrue(cancel.is_set())
+        self.assertEqual(self.mp.read_bytes(), before)
+        self.assertFalse(self.git('for-each-ref', worktree.SNAPSHOT_REF_PREFIX))
+
+    def test_prepare_patch_defers_snapshot_ref_until_after_digest_verification(self):
+        self.prepare(self.create)
+        sealed = jobs.seal_patch(self.finish)
+        before = self.mp.read_bytes()
+        real_digest = worktree.candidate_digest
+        calls = []
+
+        def abort_on_post_capture_scan(path, **kwargs):
+            calls.append(1)
+            if len(calls) == 2:
+                # Even a hard termination before rollback must see zero published snapshot refs.
+                self.assertFalse(self.git('for-each-ref', worktree.SNAPSHOT_REF_PREFIX))
+                raise BaseException('simulated hard kill during scan')
+            return real_digest(path, **kwargs)
+
+        args = dict(self.target, expected_resume_count=0, expected_digest=sealed['candidate_digest'])
+        with mock.patch.object(worktree, 'candidate_digest', side_effect=abort_on_post_capture_scan):
+            with self.assertRaises(BaseException):
+                server.execute('worktree_prepare_patch', args)
+        self.assertEqual(len(calls), 2)
+        self.assertEqual(self.mp.read_bytes(), before)
+        self.assertFalse(self.git('for-each-ref', worktree.SNAPSHOT_REF_PREFIX))
+        # Candidate remains clean and inspectable with no orphan ref inventory mismatch.
+        inspected = jobs.inspect_candidate(self.target)
+        self.assertEqual(inspected['status'], 'idle')
+
+    def test_missing_patching_checkout_reconciles_via_cleanup_after_git_prune(self):
+        lease = self.prepare(self.create)
+        shutil.rmtree(self.path)
+        ws = jobs.workspace_status(dict(repo_path=str(self.source)))
+        self.assertEqual(ws['state'], 'busy')
+        self.assertIn('patching_worktree', ws['reasons'])
+        with self.assertRaisesRegex(runner.BridgeError, 'patching worktree'):
+            jobs._check_host_conflicts(str(self.source), verify=False)
+        with self.assertRaisesRegex(runner.BridgeError, 'patch lease'):
+            worktree.cleanup(**self.target, branch_name=lease['branch_name'], merged_only=True)
+        with self.assertRaisesRegex(runner.BridgeError, 'missing or not registered'):
+            worktree.cleanup(**self.target, branch_name=lease['branch_name'], merged_only=False)
+        self.git('worktree', 'prune')
+        self.git('branch', '-D', lease['branch_name'])
+        ws_pruned = jobs.workspace_status(dict(repo_path=str(self.source)))
+        self.assertIn(str(self.path), ws_pruned['owned_worktrees'])
+        self.assertIn('patching_worktree', ws_pruned['reasons'])
+        cleaned = worktree.cleanup(**self.target, branch_name=lease['branch_name'], merged_only=False)
+        self.assertTrue(cleaned['cleaned'])
+        row = worktree._read_manifest_file(self.mp)
+        self.assertEqual((row['state'], row['status']), ('removed', 'removed'))
+        self.assertNotIn('patch_token_hash', row)
+        self.assertEqual(jobs.workspace_status(dict(repo_path=str(self.source)))['state'], 'idle')
+        jobs._check_host_conflicts(str(self.source), verify=False)
+
+    def test_cancel_while_waiting_for_transport_abandons_published_patch(self):
+        sink = io.BytesIO()
+        transport = server.Transport(io.BytesIO(), sink)
+        bridge = server.Server('both', transport)
+        event = bridge.active[1] = threading.Event()
+        ready = threading.Event()
+        send = transport.send
+
+        def sending(*args, **kwargs):
+            ready.set()
+            return send(*args, **kwargs)
+
+        worker = threading.Thread(target=bridge.call, args=(1, 'worktree_prepare_patch', self.create, event))
+        with mock.patch.object(transport, 'send', side_effect=sending):
+            try:
+                with transport.lock:
+                    worker.start()
+                    self.assertTrue(ready.wait(30))
+                    mp, = (runner.STATE / 'worktrees').glob('*.json')
+                    row = worktree._read_manifest_file(mp)
+                    self.assertEqual(row['status'], 'patching')
+                    bridge.dispatch(dict(jsonrpc='2.0', method='notifications/cancelled', params=dict(requestId=1)))
+            finally:
+                worker.join()
+        self.assertEqual(sink.tell(), 0)
+        self.assertEqual(worktree._read_manifest_file(mp)['state'], 'removed')
+        self.assertFalse(Path(row['worktree_path']).exists() or self.git('branch', '--list', row['branch_name']))
+
+    def test_broken_reply_abandons_undelivered_patch(self):
+        transport = mock.Mock()
+        transport.send.side_effect = BrokenPipeError()
+        bridge = server.Server('both', transport)
+        event = bridge.active[1] = threading.Event()
+        bridge.call(1, 'worktree_prepare_patch', self.create, event)
+        self.assertTrue(event.is_set())
+        payload = transport.send.call_args.args[0]['result']
+        self.assertFalse(payload['isError'])
+        result = json.loads(payload['content'][0]['text'])
+        row = worktree._read_manifest_file(worktree.manifest_path(result['worktree_path']))
+        self.assertEqual(row['state'], 'removed')
+        self.assertNotIn('patch_token_hash', row)
+        self.assertFalse(Path(result['worktree_path']).exists() or self.git('branch', '--list', result['branch_name']))
+
+    def test_recover_orphan_checks_live_identity_and_preserves_out_of_scope_changes(self):
+        self.prepare(dict(self.create, allowed_paths=['src', 'original.txt']))
+        sealed = jobs.seal_patch(self.finish)
+        lease = self.prepare(dict(self.target, allowed_paths=['src'], expected_resume_count=0,
+                                  expected_digest=sealed['candidate_digest']))
+        changed = self.path / 'outside'
+        changed.write_bytes(b'preserve')
+        live = jobs.inspect_candidate(self.target)
+        args = dict(self.target, action='recover', expected_patch_id=live['patch_id'],
+                    expected_digest=live['candidate_digest'], recovery_reason='private recovery rationale')
+        before = self.mp.read_bytes()
+        for invalid in (dict(args, expected_patch_id='0' * 32), dict(args, expected_digest=lease['candidate_digest']),
+                        dict(args, patch_token=lease['patch_token'])):
+            with self.assertRaises(runner.BridgeError):
+                server.execute('worktree_seal_patch', invalid)
+        with mock.patch.object(jobs, 'active_job_for_worktree', return_value='a' * 32):
+            with self.assertRaisesRegex(runner.BridgeError, 'active or unsettled'):
+                jobs.seal_patch(args)
+        self.assertEqual(self.mp.read_bytes(), before)
+        result = server.execute('worktree_seal_patch', args)
+        self.assertTrue(result['recovered'] and result['preserved'] and result['requires_independent_review'])
+        self.assertFalse(result['cleaned'] or result['scope_ok'] or result['resume_scope_ok'])
+        for key in ('candidate_digest', 'content_digest', 'head_sha', 'resume_count'):
+            self.assertEqual(result[key], live[key])
+        self.assertEqual(changed.read_bytes(), b'preserve')
+        row = worktree.owned_manifest(str(self.source), str(self.path))
+        self.assertEqual((row['status'], row['recovered_from_patch_id']), ('idle', lease['patch_id']))
+        self.assertEqual((row['patch_origin'], row['patch_generation'], row['resume_count']), ('leader_patch', 1, 1))
+        self.assertTrue(row['requires_independent_review'])
+        self.assertNotIn('patch_token_hash', row)
+        self.assertEqual(worktree.verify_snapshot_history(self.path, row)['refs'], [lease['snapshot_ref']])
+        audit, = (runner.STATE / 'logs').glob('*worktree-recover-patch*')
+        self.assertNotIn(args['recovery_reason'], audit.read_text())
+        self.assertNotIn(lease['patch_token'], audit.read_text())
+        self.assertNotIn('patching_worktree', jobs.workspace_status(dict(repo_path=str(self.source)))['reasons'])
+        jobs._check_host_conflicts(str(self.source), verify=False)
+        with self.assertRaisesRegex(runner.BridgeError, 'out-of-scope'):
+            jobs._verify_land_candidates(str(self.source), [str(self.path)], [live['candidate_digest']])
+        self.assertTrue(worktree.cleanup(**self.target, branch_name=lease['branch_name'], merged_only=False)['cleaned'])
+
+    def test_create_seal_and_worker_review_obligation(self):
+        lease = self.prepare(dict(self.create, allowed_paths=['original.txt']))
+        before = worktree._read_manifest_file(self.mp)
+        self.assertEqual(before['patch_pre_digest'], self.digest(lease))
+        self.assertEqual(before['patch_pre_content_digest'], lease['content_digest'])
+        with self.assertRaises(runner.BridgeError):
+            jobs.seal_patch(dict(self.finish, patch_token='0' * 64))
+        self.assertEqual(worktree._read_manifest_file(self.mp), before)
+        (self.path / 'original.txt').write_bytes(b'one\ntwo\n')
+        sealed = server.execute('worktree_seal_patch', self.finish)
+        self.assertEqual(sealed['delta_lines_changed'], 3)
+        self.assertTrue(sealed['scope_ok'] and sealed['scope_applicable'])
+        self.assertFalse(sealed['delta_lines_unknown'] or sealed['resume_scope_applicable'])
+        with self.assertRaises(runner.BridgeError):
+            jobs.seal_patch(self.finish)
+        args = dict(repo_path=str(self.source), resume_worktree=str(self.path),
+                    expected_digest=sealed['candidate_digest'], prompt='rework')
+        with mock.patch.object(jobs, '_launch_worker'):
+            jobs.start('codex', args, '')
+        row = worktree.owned_manifest(str(self.source), str(self.path))
+        self.assertEqual((row['patch_origin'], row['patch_generation'], row['resume_count']), ('leader_patch', 0, 1))
+        self.assertTrue(row['requires_independent_review'])
+        self.assertEqual({k for k in row if k.startswith('patch_')}, {'patch_origin', 'patch_generation'})
+
+    def test_patch_cas_narrowing_and_abandon_preserves_generation(self):
+        lease = self.prepare(dict(self.create, allowed_paths=['src', 'original.txt']))
+        (self.path / 'src').mkdir()
+        file = self.path / 'src' / 'new'
+        file.write_bytes(b'one\ntwo\n')
+        sealed = jobs.seal_patch(self.finish)
+        args = dict(self.target, expected_digest=sealed['candidate_digest'], expected_resume_count=0)
+        with mock.patch.dict(os.environ, AI_BRIDGE_ALLOW_FULL_ACCESS='1'):
+            jobs.approve_candidate(dict(self.target, expected_digest=sealed['candidate_digest'], note='GO',
+                                        review_job_id=self.review()))
+        first = self.prepare(dict(args, allowed_paths=['src']))
+        self.assertEqual(jobs.inspect_candidate(self.target)['delta_lines_changed'], 0)
+        abandoned = jobs.seal_patch(dict(self.finish, action='abandon'))
+        self.assertTrue(abandoned['preserved'])
+        self.assertEqual(abandoned['resume_count'], 1)
+        row = worktree._read_manifest_file(self.mp)
+        self.assertTrue(row['requires_independent_review'])
+        self.assertEqual(worktree.verify_snapshot_history(self.path, row)['refs'], [first['snapshot_ref']])
+        with self.assertRaisesRegex(runner.BridgeError, 'resumed since approval'):
+            jobs._check_approval(str(self.source), str(self.path), row,
+                                 worktree.candidate_digest(self.path, ref=lease['base_sha']))
+        current = dict(args, expected_resume_count=1, expected_latest_snapshot_oid=first['snapshot_sha'])
+        for stale in (args, dict(current, expected_latest_snapshot_oid='0' * 40),
+                      dict(current, allowed_paths=['original.txt'])):
+            with self.assertRaises(runner.BridgeError):
+                jobs.prepare_patch(stale)
+            self.assertEqual(worktree._read_manifest_file(self.mp), row)
+        second = self.prepare(current)
+        self.assertEqual(second['resume_allowed_paths'], ['src'])
+        file.write_bytes(b'one\nthree\n')
+        outside = self.path / 'original.txt'
+        original = outside.read_bytes()
+        outside.write_bytes(b'outside')
+        with self.assertRaisesRegex(runner.BridgeError, 'out-of-scope'):
+            jobs.seal_patch(self.finish)
+        self.assertEqual(worktree._read_manifest_file(self.mp)['status'], 'patching')
+        outside.write_bytes(original)
+        result = jobs.seal_patch(self.finish)
+        self.assertTrue(result['resume_scope_applicable'] and result['resume_scope_ok'])
+        self.assertEqual((result['delta_lines_changed'], result['delta_files']), (2, ['src/new']))
+
+    def test_abandon_unmerged_base_and_recover_interrupted_removal(self):
+        self.git('checkout', '-qb', 'topic')
+        self.git('commit', '--allow-empty', '-qm', 'topic')
+        self.git('checkout', '-q', 'main')
+        lease = self.prepare(dict(self.create, base_ref='topic'))
+        with mock.patch.object(worktree, '_remove_worktree', side_effect=OSError('interrupted')):
+            with self.assertRaisesRegex(OSError, 'interrupted'):
+                jobs.seal_patch(dict(self.finish, action='abandon'))
+        self.assertEqual(worktree._read_manifest_file(self.mp)['state'], 'removing')
+        ignored = self.path / 'ignored'
+        ignored.mkdir()
+        (ignored / 'keep').write_bytes(b'keep')
+        cleanup = dict(self.target, branch_name=lease['branch_name'])
+        with self.assertRaises(runner.BridgeError):
+            worktree.cleanup(**cleanup)
+        self.assertEqual((ignored / 'keep').read_bytes(), b'keep')
+        ignored.rename(self.root / 'kept')
+        self.assertTrue(worktree.cleanup(**cleanup)['cleaned'])
+        self.assertFalse(self.path.exists())
+        self.assertFalse(self.git('branch', '--list', lease['branch_name']))
+        self.assertEqual(self.git('rev-parse', 'topic'), lease['base_sha'])
+        self.assertEqual(worktree._read_manifest_file(self.mp)['state'], 'removed')
+
+    def test_locked_create_abandon_preserves_checkout(self):
+        self.prepare(self.create)
+        self.git('worktree', 'lock', str(self.path))
+        result = jobs.seal_patch(dict(self.finish, action='abandon'))
+        self.assertTrue(result['preserved'])
+        self.assertTrue(self.path.is_dir())
+        self.assertEqual(worktree._read_manifest_file(self.mp)['status'], 'idle')
+
+    def test_abandon_only_removes_pristine_create(self):
+        for change in ('edit', 'ignored', 'staged', 'hidden', 'clean'):
+            with self.subTest(change=change):
+                lease = self.prepare(self.create)
+                file = self.path / 'original.txt'
+                if change == 'ignored':
+                    (self.path / 'ignored').mkdir()
+                    file = self.path / 'ignored' / 'new'
+                if change == 'hidden':
+                    worktree.git(self.path, 'update-index', '--assume-unchanged', 'original.txt')
+                if change != 'clean':
+                    file.write_bytes(b'keep')
+                if change == 'staged':
+                    worktree.git(self.path, 'add', 'original.txt')
+                    file.write_bytes(b'main unchanged\n')
+                with mock.patch.object(worktree, 'git', wraps=worktree.git) as git:
+                    result = jobs.seal_patch(dict(self.finish, action='abandon'))
+                    for call in git.call_args_list:
+                        self.assertNotIn('--force', call.args)
+                        self.assertNotIn('-D', call.args)
+                row = worktree._read_manifest_file(self.mp)
+                self.assertEqual(result['cleaned'], change == 'clean')
+                if change == 'clean':
+                    self.assertFalse(self.path.exists())
+                    self.assertFalse(self.git('branch', '--list', lease['branch_name']))
+                    self.assertEqual(row['state'], 'removed')
+                else:
+                    self.assertTrue(result['preserved'] and row['requires_independent_review'])
+                    self.assertEqual(row['status'], 'idle')
+                    self.assertEqual(file.read_bytes(), b'main unchanged\n' if change == 'staged' else b'keep')
 
 
 class ResumeScopeTests(Fixture):

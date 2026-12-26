@@ -148,6 +148,133 @@ class WorkspaceStatusTests(_Fixture):
             rec = worktree.create(str(repo), worktree_root=str(self.root / 'trees'))
         return repo, git, rec['worktree_path'], rec['branch_name']
 
+    def test_patch_lease_reverse_exclusion_and_read_only_observation(self):
+        repo, git, path, branch = self.external_candidate()
+        target = dict(repo_path=str(repo), worktree_path=path)
+        digest = jobs.inspect_candidate(target)['candidate_digest']
+        lease = jobs.prepare_patch(dict(target, expected_digest=digest, expected_resume_count=0))
+        linked = self.root / 'linked'
+        git('worktree', 'add', '-b', 'linked', str(linked))
+        with self.unchanged_state():
+            for root in (repo, linked):
+                status = self.status(root)
+                self.assertEqual(status['state'], 'busy')
+                self.assertIn('patching_worktree', status['reasons'])
+            row = jobs.inspect_candidate(target)
+            self.assertEqual((row['status'], row['patch_id']), ('patching', lease['patch_id']))
+            self.assertTrue(row['requires_independent_review'])
+            self.assertFalse(row['scope_applicable'] or row['resume_scope_applicable'])
+            self.assertNotIn('patch_token', json.dumps(row))
+        with mock.patch.object(jobs, '_launch_worker') as launch:
+            for kind in ('landing', 'verify'):
+                with self.assertRaisesRegex(runner.BridgeError, 'patching'):
+                    jobs.start_land('codex', dict(repo_path=str(linked), prompt='host', run_kind=kind), '')
+            for merged in (True, False):
+                with self.assertRaisesRegex(runner.BridgeError, 'active patch lease'):
+                    worktree.cleanup(str(repo), path, branch, merged_only=merged)
+            with self.assertRaisesRegex(runner.BridgeError, 'not idle'):
+                jobs.start('codex', dict(repo_path=str(repo), resume_worktree=path,
+                                         expected_digest=digest, prompt='work'), '')
+            with self.assertRaisesRegex(runner.BridgeError, 'not idle'):
+                jobs.approve_candidate(dict(target, expected_digest=digest, note='GO'))
+            for review in (jobs.prepare_review, jobs.start_review):
+                with self.assertRaisesRegex(runner.BridgeError, 'not idle'):
+                    review('codex', dict(cwd=path), '')
+            launch.assert_not_called()
+        jobs.seal_patch(dict(target, patch_token=lease['patch_token']))
+        self.assertNotIn('patching_worktree', self.status(repo)['reasons'])
+
+    def test_patch_survives_reused_linked_origin_without_blocking_other_repos(self):
+        repo, git = self.repo()
+        linked = self.root / 'linked'
+        git('worktree', 'add', '-b', 'linked', str(linked))
+        with mock.patch.object(worktree, 'uid_tmp_root', return_value=self.root):
+            lease = jobs.prepare_patch(dict(repo_path=str(linked), worktree_root=str(self.root / 'trees')))
+        path = lease['worktree_path']
+        target = dict(repo_path=str(repo), worktree_path=path)
+        git('worktree', 'remove', str(linked))
+        unrelated, _ = self.repo('linked')
+        with self.assertRaisesRegex(runner.BridgeError, 'ownership manifest mismatch'):
+            worktree.owned_manifest(str(unrelated), path, allow_patching=True)
+        with self.unchanged_state():
+            self.assertEqual(self.status(unrelated)['state'], 'idle')
+            status = self.status(repo)
+            self.assertEqual(status['state'], 'busy')
+            self.assertIn('patching_worktree', status['reasons'])
+            self.assertEqual(jobs.inspect_candidate(target)['patch_id'], lease['patch_id'])
+        for verify in (False, True):
+            jobs._check_host_conflicts(str(unrelated), verify=verify)
+            with self.assertRaisesRegex(runner.BridgeError, 'patching'):
+                jobs._check_host_conflicts(str(repo), verify=verify)
+        sealed = jobs.seal_patch(dict(target, patch_token=lease['patch_token']))
+        self.assertTrue(sealed['ok'])
+        for verify in (False, True):
+            jobs._check_host_conflicts(str(repo), verify=verify)
+        self.assertTrue(worktree.cleanup(**target, branch_name=lease['branch_name'])['cleaned'])
+        self.assertFalse(Path(path).exists() or git('branch', '--list', lease['branch_name']))
+
+    def test_snapshot_review_survives_missing_and_reused_resume_origin(self):
+        repo, git, path, branch = self.external_candidate()
+        target = dict(repo_path=str(repo), worktree_path=path)
+        linked = self.root / 'linked'
+        latest = {}
+        for count, action in enumerate(('seal', 'recover')):
+            git('worktree', 'add', '--detach', str(linked))
+            lease = jobs.prepare_patch(dict(target, repo_path=str(linked), expected_resume_count=count,
+                                            expected_digest=jobs.inspect_candidate(target)['candidate_digest'], **latest))
+            git('worktree', 'remove', str(linked))
+            if action == 'recover':
+                self.repo('linked')
+            (Path(path) / 'tracked.txt').write_bytes(action.encode())
+            live = jobs.inspect_candidate(target)
+            args = (dict(patch_token=lease['patch_token']) if action == 'seal' else
+                    dict(expected_patch_id=live['patch_id'], expected_digest=live['candidate_digest'],
+                         recovery_reason='lost reply'))
+            self.assertTrue(jobs.seal_patch(dict(target, action=action, **args))['ok'])
+            ctx = jobs.prepare_review('codex', dict(cwd=path, since_snapshot=lease['snapshot_ref'],
+                                                    expected_digest=live['candidate_digest']))
+            with mock.patch.object(jobs, '_run_read_engine', return_value=dict(ok=True, review='fixture')):
+                review = jobs.run_review(ctx, '', revalidate=True)
+            self.assertTrue(review['ok'])
+            self.assertEqual(review['snapshot_sha'], lease['snapshot_sha'])
+            self.assertEqual(review['delta_files'], ['tracked.txt'])
+            latest = dict(expected_latest_snapshot_oid=lease['snapshot_sha'])
+        self.assertTrue(worktree.cleanup(**target, branch_name=branch)['cleaned'])
+
+    def test_patch_prepare_host_guards(self):
+        repo, git, path, _ = self.external_candidate()
+        base = git('rev-parse', 'HEAD')
+        create = dict(repo_path=str(repo))
+        patch = dict(create, worktree_path=path, expected_resume_count=0,
+                     expected_digest=jobs.inspect_candidate(dict(create, worktree_path=path))['candidate_digest'])
+        with mock.patch.object(jobs, '_reconcile_for_dispatch', side_effect=jobs.load):
+            for host in (dict(mode='verify'), dict(mode='land', status='unsettled'),
+                         dict(mode='land', status='failed', approval_release_pending=True)):
+                self.receipt(repo_path=str(repo), worktree_path=str(repo), base_sha=base, **host)
+                for args in (dict(create, base_ref=base), patch):
+                    with self.assertRaises(runner.BridgeError):
+                        jobs.prepare_patch(args)
+            self.receipt(repo_path=str(repo), worktree_path=str(repo), mode='land', base_sha=base,
+                         candidates=[dict(worktree_path=path)])
+            for args in (create, dict(create, base_ref='0' * 40), patch):
+                with self.assertRaises(runner.BridgeError):
+                    jobs.prepare_patch(args)
+            sibling = jobs.prepare_patch(dict(create, base_ref=base))
+            self.assertEqual(sibling['base_sha'], base)
+            target = dict(create, worktree_path=sibling['worktree_path'])
+            with jobs.dispatch_locked(), worktree.hold_ancestor_leases(sibling['worktree_path']):
+                row = worktree.owned_manifest(str(repo), sibling['worktree_path'], allow_patching=True)
+                self.assertFalse(worktree._abandon_unmodified_create_locked(str(repo), row))
+            abandoned = jobs.seal_patch(dict(target, action='abandon', patch_token=sibling['patch_token']))
+            self.assertTrue(abandoned['ok'] and abandoned['preserved'] and abandoned['deferred_for_active_host'])
+            self.assertEqual((abandoned['cleaned'], abandoned['resume_count']), (False, 0))
+            self.assertTrue(Path(sibling['worktree_path']).is_dir())
+            self.assertEqual(git('rev-parse', sibling['branch_name']), base)
+            idle = worktree.owned_manifest(str(repo), sibling['worktree_path'])
+            self.assertEqual((idle['status'], idle['patch_origin']), ('idle', 'leader_patch'))
+            self.assertTrue(idle['requires_independent_review'])
+            self.assertNotIn('patch_token_hash', idle)
+
     def test_repo_root_is_not_private_state_and_managed_lock_lifecycle(self):
         repo, _ = self.repo()
         locks = repo / 'local/locks'
@@ -278,8 +405,9 @@ class WorkspaceStatusTests(_Fixture):
             self.assertEqual(jobs.active_host_job_for_repo(repo), (None, None))
         with self.subTest(receipt='conflicting common directory'):
             self.receipt(status='done', launch_pending=True, repo_path=str(repo), git_common_dir=str(other / '.git'))
+            self.assertEqual(jobs.active_host_job_for_repo(repo), (None, None))
             with self.assertRaisesRegex(runner.BridgeError, 'corrupt or contradictory job receipt'):
-                jobs.active_host_job_for_repo(repo)
+                jobs.active_host_job_for_repo(other)
         self.receipt(status='done', repo_path=str(other), worktree_path=str(other))
         for corrupt in (False, True):
             if corrupt:
@@ -548,6 +676,135 @@ Path('seen').touch()
                             landing_lock_token=secret, landing_lock_state='held', landing_lock_managed=True,
                             landing_lock_name=name, landing_lock_identity=identity, landing_lock_origin='held',
                             landing_lock_main_root=str(repo), landing_lock_temp=temp)
+
+    def confirmed_landing(self, *, errors=(), **fields):
+        repo, git = self.repo()
+        self.managed_receipt(repo)
+        head = git('rev-parse', 'HEAD')
+        pending = [e['worktree_path'] for e in errors] + [str(repo / 'candidate')]
+        candidates = [dict(worktree_path=p) for p in pending]
+        return jobs.update(self.jid, mode='land', run_kind='landing', auto_cleanup_merged=True,
+                           landing_confirmed=True, phase='landing_confirmed', confirmed_head_sha=head,
+                           confirmed_branch='main', candidates=candidates, confirmed_candidates=candidates,
+                           confirmed_log_path=str(self.root / 'audit'),
+                           confirmed_receipt=dict(new_base_sha=head, landing_status='landed', merged_tracks='T4',
+                                                  acceptance_verdict='pass'),
+                           cleanup_progress=dict(cleaned=[], pending=pending, errors=list(errors)), **fields)
+
+    def reconcile_dead(self):
+        with mock.patch.object(jobs, 'worker_state', return_value='dead'), \
+                mock.patch.object(jobs, 'worker_group_state', return_value='dead'), \
+                mock.patch.object(jobs, 'cli_group_state', return_value='dead'):
+            return jobs.reconcile(self.jid)
+
+    def provisional_landing(self):
+        checkpoint = self.confirmed_landing()
+        result = dict(ok=True, head_sha=checkpoint['confirmed_head_sha'], receipt=checkpoint['confirmed_receipt'],
+                      log_path=checkpoint['confirmed_log_path'], receipt_valid=True, **jobs._cleanup_result('pending'))
+        path = jobs.job_path(self.jid).with_suffix('.result.json')
+        with mock.patch.object(jobs, 'cli_group_state', return_value='owned'):
+            jobs._finish(self.jid, result, 'done', threading.Event())
+        return path
+
+    def test_auto_cleanup_replaces_provisional_unsettled_result(self):
+        path = self.provisional_landing()
+        provisional = worktree.read_state_json(path)
+        self.assertEqual((provisional['ok'], provisional['terminal_status'], provisional['cleanup_status']),
+                         (False, 'unsettled', 'prohibited'))
+        data = self.reconcile_dead()
+        final = worktree.read_state_json(path)
+        self.assertEqual((data['status'], data['ok'], data['landing_lock_state']), ('done', True, 'release_pending'))
+        self.assertTrue(data['landing_lock_release_pending'])
+        self.assertEqual((final['ok'], final['terminal_status'], final['cleanup_status']), (True, 'done', 'pending'))
+        self.assertTrue(jobs._receipt_pair_valid(data, final))
+
+    def test_auto_cleanup_preserves_contradictory_unsettled_result(self):
+        path = self.provisional_landing()
+        provisional = worktree.read_state_json(path)
+        provisional['receipt']['merged_tracks'] = 'other'
+        jobs.atomic(path, provisional)
+        original = path.read_bytes()
+        data = self.reconcile_dead()
+        self.assertEqual(path.read_bytes(), original)
+        self.assertEqual((data['status'], data['ok'], data['cleanup_status']), ('failed', False, 'prohibited'))
+        self.assertTrue(data['landing_lock_tampered'])
+        self.assertFalse(data['landing_lock_release_pending'])
+
+    def test_auto_cleanup_retries_after_replacement_receipt_published(self):
+        path = self.provisional_landing()
+        atomic = jobs.atomic
+
+        def interrupt(target, value):
+            atomic(target, value)
+            if target == path:
+                raise InterruptedError
+
+        with mock.patch.object(jobs, 'atomic', side_effect=interrupt), self.assertRaises(InterruptedError):
+            self.reconcile_dead()
+        stale = jobs.load(self.jid)
+        self.assertEqual((stale['status'], stale['cleanup_status']), ('unsettled', 'prohibited'))
+        published = worktree.read_state_json(path)
+        self.assertEqual(published['terminal_status'], 'done')
+        data = self.reconcile_dead()
+        self.assertEqual((data['status'], data['ok'], data['landing_lock_state']), ('done', True, 'release_pending'))
+        self.assertFalse(data.get('landing_lock_tampered'))
+        self.assertTrue(jobs._receipt_pair_valid(data, published))
+
+    def test_confirmed_landing_preserves_result_tamper(self):
+        self.confirmed_landing()
+        path = jobs.job_path(self.jid).with_suffix('.result.json')
+        jobs.atomic(path, dict(ok=False, terminal_status='unsettled', unsettled=True,
+                               landing_lock_tampered=True, **jobs._cleanup_result('prohibited')))
+        original = path.read_bytes()
+        data = self.reconcile_dead()
+        self.assertEqual((data['status'], data['ok'], data['cleanup_status']), ('failed', False, 'prohibited'))
+        self.assertTrue(data['landing_lock_tampered'])
+        self.assertFalse(data['landing_lock_release_pending'])
+        self.assertEqual(jobs._drain_landing_lock_release(self.jid)['landing_lock_state'], 'held')
+        self.assertEqual(path.read_bytes(), original)
+
+    def test_auto_cleanup_checks_published_done_result_against_checkpoint(self):
+        checkpoint = self.confirmed_landing()
+        path = jobs.job_path(self.jid).with_suffix('.result.json')
+        for status in ('pending', 'complete'):
+            with self.subTest(status=status):
+                jobs.atomic(jobs.job_path(self.jid), checkpoint)
+                jobs.atomic(path, dict(ok=True, terminal_status='done', head_sha=checkpoint['confirmed_head_sha'],
+                                       receipt=checkpoint['confirmed_receipt'], receipt_valid=True,
+                                       log_path=checkpoint['confirmed_log_path'],
+                                       summary='published by supervisor', **jobs._cleanup_result(status)))
+                original = path.read_bytes()
+                data = self.reconcile_dead()
+                self.assertEqual(path.read_bytes(), original)
+                if status == 'pending':
+                    self.assertEqual((data['status'], data['cleanup_status']), ('done', 'pending'))
+                    self.assertTrue(data['landing_lock_release_pending'])
+                else:
+                    self.assertEqual((data['status'], data['cleanup_status']), ('failed', 'prohibited'))
+                    self.assertTrue(data['landing_lock_tampered'])
+                    self.assertFalse(data['landing_lock_release_pending'])
+
+    def test_confirmed_landing_recovery_only_marks_untouched_candidates_interrupted(self):
+        dirty = dict(worktree_path=str(self.root / 'dirty'), reason='candidate_dirty')
+        checkpoint = self.confirmed_landing(errors=[dirty])
+        untouched = checkpoint['cleanup_progress']['pending'][1]
+        row = jobs.view(self.reconcile_dead())
+        self.assertEqual(row['auto_cleanup_errors'], [
+            dirty, dict(worktree_path=untouched, reason='supervisor_interrupted_during_cleanup')])
+
+    def test_confirmed_landing_crash_with_tamper_retains_lock(self):
+        data = self.confirmed_landing(landing_lock_tampered=True)
+        repo = Path(data['repo_path'])
+        with mock.patch.object(jobs, 'worker_state', return_value='dead'), \
+                mock.patch.object(jobs, 'worker_group_state', return_value='dead'), \
+                mock.patch.object(jobs, 'cli_group_state', return_value='dead'), \
+                mock.patch.object(jobs, '_release_reservations', side_effect=AssertionError):
+            row = jobs.view(jobs.reconcile(self.jid))
+            self.assertFalse(row['ok'] or row['landing_lock_release_pending'])
+            self.assertEqual((row['status'], row['cleanup_status']), ('failed', 'prohibited'))
+            self.assertTrue(row['landing_lock_tampered'])
+            self.assertEqual(jobs._drain_landing_lock_release(self.jid)['landing_lock_state'], 'held')
+        self.assertTrue((repo / 'local/locks' / data['landing_lock_name']).is_dir())
 
     def test_workspace_liveness_and_successor_reaping(self):
         repo, _ = self.repo()
@@ -845,6 +1102,401 @@ Path('seen').touch()
                 self.assertEqual(settled['status'], 'cancelled')
                 self.assertTrue(settled['landing_lock_tampered'])
                 self.assertFalse(settled['landing_lock_release_pending'])
+
+
+class AutoCleanupTests(_Fixture):
+    def test_land_schema_and_verify_rejection(self):
+        args = dict(prompt='verify', repo_path=str(self.root), run_kind='verify', auto_cleanup_merged=True)
+        for spec in server.TOOLS:
+            self.assertNotIn('exclude_job_id', spec['inputSchema']['properties'])
+            if spec['name'].endswith('_land_full_access'):
+                option = spec['inputSchema']['properties']['auto_cleanup_merged']
+                self.assertEqual(option['type'], 'boolean')
+                self.assertIs(option['default'], False)
+                with self.assertRaisesRegex(runner.BridgeError, 'verify forbids auto_cleanup_merged'):
+                    server.validate(spec, args)
+                server.validate(spec, dict(args, auto_cleanup_merged=False))
+        with self.assertRaisesRegex(runner.BridgeError, 'verify forbids auto_cleanup_merged'):
+            jobs.start_land('codex', args, '')
+
+    def prepare(self, *kinds, auto=True, name='repo'):
+        self.target, self.git = self.repo(name)
+        self.kinds = kinds
+        self.paths = []
+        digests = []
+        # Freeze only pre-launch snapshots. All post-Host Git and content checks run live.
+        snapshots = {}
+        self.before_host = mock.patch.object(jobs, '_candidate_snapshot', side_effect=lambda path, _: snapshots[path])
+        self.before_host.start()
+        self.addCleanup(self.before_host.stop)
+        for index, kind in enumerate(kinds):
+            record = worktree.create(str(self.target))
+            path = record['worktree_path']
+            self.paths.append(path)
+            (Path(path) / f'file{index}').write_bytes(b'reviewed\n')
+            if kind == 'committed':
+                self.commit(path)
+            snapshots[path] = worktree.candidate_digest(path, ref=record['base_sha'])
+            digest = snapshots[path]['candidate_digest']
+            if kind == 'snapshot':
+                self.snapshot = worktree.prepare_resume(str(self.target), path, digest)['snapshot_ref']
+            jobs.approve_candidate(dict(repo_path=str(self.target), worktree_path=path,
+                                        expected_digest=digest, note='GO'))
+            digests.append(digest)
+        args = dict(repo_path=str(self.target), prompt='land', candidate_worktrees=self.paths,
+                    expected_digests=digests, require_managed_lock=True)
+        if auto:
+            args['auto_cleanup_merged'] = True
+
+        def publish(jid, data, payload, engine, *, snapshots):
+            with mock.patch.object(jobs, 'identity', return_value='fixture'):
+                jobs._reserve_host(data, snapshots)
+            jobs.atomic(jobs.job_path(jid), dict(data, worker_pid=12345, worker_identity='fixture'))
+            self.jid, self.payload = jid, payload
+
+        with mock.patch.object(jobs, '_launch_worker', side_effect=publish):
+            started = jobs.start_land('codex', args, '')
+        self.assertIs(started['auto_cleanup_merged'], auto)
+        self.cands = started['candidates']
+
+    @staticmethod
+    def commit(path):
+        worktree.git(path, 'add', '.')
+        worktree.git(path, 'commit', '-m', 'candidate')
+
+    def host(self, **fields):
+        self.before_host.stop()
+        for index, (kind, cand) in enumerate(zip(self.kinds, self.cands)):
+            path = cand['worktree_path']
+            file = Path(path) / f'file{index}'
+            if kind == 'copy':
+                (self.target / file.name).write_bytes(file.read_bytes())
+                self.commit(str(self.target))
+                worktree.git(path, 'add', file.name)
+                worktree.git(path, 'reset', '--hard', 'HEAD')
+                continue
+            if kind == 'mismatch':
+                file.write_bytes(b'unreviewed\n')
+            if kind != 'committed':
+                self.commit(path)
+            if kind == 'squash':
+                self.git('merge', '--squash', cand['branch_name'])
+                self.git('commit', '-m', 'squashed')
+            else:
+                self.git('merge', '--no-edit', cand['branch_name'])
+            if kind == 'dirty':
+                file.write_bytes(b'keep me\n')
+        receipt = dict(landing_status='landed', acceptance_verdict='pass', block_cause='n/a',
+                       remote_side_effects='none', run_kind='landing', new_base_sha=self.git('rev-parse', 'HEAD'),
+                       merged_tracks='T4', candidates_restored='n/a', checks='passed', blockers_or_anomalies='none')
+        receipt.update(fields)
+        return dict(ok=True, answer='\n'.join(f'{k}: {v}' for k, v in receipt.items()))
+
+    def land(self, **fields):
+        with mock.patch.object(runner, 'run_engine', side_effect=lambda *a, **kw: self.host(**fields)), \
+                mock.patch.object(jobs, 'cli_group_state', return_value='dead'):
+            jobs.land_worker(self.jid, self.payload, threading.Event())
+        row = jobs.view(jobs.load(self.jid))
+        self.assertNotIn('result_unverified', row)
+        return row
+
+    def test_managed_cleanup_orders_audit_checkpoint_finish_and_release(self):
+        self.prepare('snapshot', 'committed')
+        events = []
+        acquire, cleanup, finish = pc.acquire_landing_lock, worktree.cleanup, jobs._finish
+
+        def pin(*args, hold, **kwargs):
+            identity = acquire(*args, hold=hold, **kwargs)
+            hold.callback(events.append, 'close')
+            return identity
+
+        def remove(repo, path, name, *, before_remove, **kwargs):
+            self.assertTrue(callable(before_remove))
+            self.assertEqual(kwargs, dict(merged_only=True, exclude_job_id=self.jid))
+            checkpoint = jobs.load(self.jid)
+            self.assertTrue(checkpoint['landing_confirmed'])
+            self.assertEqual(checkpoint['phase'], 'landing_confirmed')
+            self.assertIn('CLEANING', watch.render(read_only=True))
+            self.assertEqual(checkpoint['confirmed_candidates'], self.cands)
+            self.assertEqual(checkpoint['cleanup_progress']['cleaned'], self.paths[:len(events)])
+            self.assertEqual(checkpoint['cleanup_progress']['pending'], self.paths[len(events):])
+            log = Path(checkpoint['confirmed_log_path'])
+            self.assertIn('full-access-land-', log.name)
+            self.assertEqual(json.loads(log.read_text())['head_sha'], checkpoint['confirmed_head_sha'])
+            jobs._verify_host_lock(checkpoint)
+            events.append('cleanup')
+            return cleanup(repo, path, name, before_remove=before_remove, **kwargs)
+
+        def publish(*args):
+            events.append('finish')
+            return finish(*args)
+
+        with mock.patch.object(pc, 'acquire_landing_lock', side_effect=pin), \
+                mock.patch.object(worktree, 'cleanup', side_effect=remove), \
+                mock.patch.object(jobs, '_finish', side_effect=publish):
+            row = self.land()
+        self.assertEqual(events, ['cleanup', 'cleanup', 'finish', 'close'])
+        self.assertTrue(row['ok'], row)
+        self.assertEqual(row['receipt']['landing_status'], 'landed')
+        self.assertEqual(row['landing_lock_state'], 'released')
+        self.assertEqual(row['cleanup_status'], 'complete')
+        self.assertEqual(row['auto_cleaned_worktrees'], self.paths)
+        self.assertEqual((row['auto_cleaned_count'], row['auto_cleanup_errors_count']), (2, 0))
+        for cand in self.cands:
+            self.assertFalse(Path(cand['worktree_path']).exists())
+            self.assertFalse(self.git('branch', '--list', cand['branch_name']))
+        self.assertFalse(self.git('for-each-ref', self.snapshot))
+
+    def test_pending_candidates_stay_intact_and_cleanup_continues(self):
+        self.prepare('squash', 'copy', 'dirty', 'mismatch', 'failure', 'clean')
+        cleanup = worktree.cleanup
+
+        def remove(repo, path, name, **kwargs):
+            self.assertIn(path, self.paths[-2:])
+            self.assertTrue(kwargs['merged_only'])
+            if path == self.paths[-2]:
+                raise OSError('private fixture error')
+            return cleanup(repo, path, name, **kwargs)
+
+        with mock.patch.object(worktree, 'cleanup', side_effect=remove):
+            row = self.land()
+        self.assertTrue(row['ok'], row)
+        self.assertEqual(row['receipt']['landing_status'], 'landed')
+        self.assertEqual(row['cleanup_status'], 'pending')
+        self.assertEqual(row['auto_cleaned_worktrees'], self.paths[-1:])
+        self.assertEqual(row['auto_cleanup_errors'], [
+            dict(worktree_path=p, reason=r) for p, r in zip(self.paths, (
+                'candidate_not_merged_ancestor', 'candidate_tip_at_base', 'candidate_dirty',
+                'candidate_content_mismatch', 'cleanup_failed'))])
+        self.assertTrue(all(Path(p).is_dir() for p in self.paths[:-1]))
+        self.assertNotIn('private fixture', json.dumps(row))
+
+    def test_receipt_audit_and_opt_out_guards(self):
+        for name, fields in [('verdict', dict(acceptance_verdict='fail')), ('sha', dict(new_base_sha='a' * 40)),
+                             ('tracks', dict(merged_tracks='N/A')), ('audit', {}), ('default', {})]:
+            with self.subTest(name=name), contextlib.ExitStack() as stack:
+                self.prepare('clean', name=name, auto=name != 'default')
+                if name == 'audit':
+                    stack.enter_context(mock.patch.object(runner, 'metadata', side_effect=OSError('private')))
+                remove = stack.enter_context(mock.patch.object(worktree, 'cleanup'))
+                row = self.land(**fields)
+                remove.assert_not_called()
+                self.assertNotIn('landing_confirmed', jobs.load(self.jid))
+                self.assertTrue(Path(self.paths[0]).is_dir())
+                self.assertEqual(row['cleanup_status'], 'skipped' if name == 'default' else 'prohibited')
+                self.assertEqual(row['auto_cleaned_count'], 0)
+                if name == 'audit':
+                    self.assertFalse(row['ok'] or row['receipt_valid'])
+                    self.assertEqual(row['status'], 'failed')
+
+    def test_ignored_candidate_assets_survive_auto_cleanup(self):
+        self.prepare('clean')
+        keep = Path(self.paths[0]) / 'local' / 'keep.txt'
+        keep.parent.mkdir()
+        keep.write_bytes(b'protected')
+        row = self.land()
+        self.assertTrue(row['ok'], row)
+        self.assertEqual((row['receipt']['landing_status'], row['cleanup_status']), ('landed', 'pending'))
+        self.assertEqual(row['auto_cleanup_errors'], [
+            dict(worktree_path=self.paths[0], reason='candidate_has_ignored_files')])
+        self.assertEqual(keep.read_bytes(), b'protected')
+
+    def test_auto_cleanup_rechecks_ignored_files_under_leases(self):
+        self.prepare('clean')
+        keep = Path(self.paths[0]) / 'local' / 'late.txt'
+        cleanup = worktree.cleanup
+
+        def remove(*args, before_remove, **kwargs):
+            def create_ignored_file():
+                keep.parent.mkdir()
+                keep.write_bytes(b'protected')
+                before_remove()
+            return cleanup(*args, before_remove=create_ignored_file, **kwargs)
+
+        with mock.patch.object(worktree, 'cleanup', side_effect=remove):
+            row = self.land()
+        self.assertTrue(row['ok'], row)
+        self.assertEqual(row['cleanup_status'], 'pending')
+        self.assertEqual(row['auto_cleanup_errors'], [
+            dict(worktree_path=self.paths[0], reason='candidate_has_ignored_files')])
+        self.assertEqual(keep.read_bytes(), b'protected')
+
+    def test_auto_cleanup_rechecks_ignored_files_created_during_digest_scan(self):
+        self.prepare('clean')
+        keep = Path(self.paths[0]) / 'local' / 'mid_digest.txt'
+        real_digest = worktree.candidate_digest
+        calls = []
+
+        def digest_and_create(*args, **kwargs):
+            result = real_digest(*args, **kwargs)
+            calls.append(1)
+            # First digest is pre-lease; second digest runs inside before_remove() under leases.
+            if len(calls) == 2:
+                keep.parent.mkdir(exist_ok=True)
+                keep.write_bytes(b'created-during-scan')
+            return result
+
+        with mock.patch.object(worktree, 'candidate_digest', side_effect=digest_and_create):
+            row = self.land()
+        self.assertEqual(len(calls), 2)
+        self.assertTrue(row['ok'], row)
+        self.assertEqual((row['receipt']['landing_status'], row['cleanup_status']), ('landed', 'pending'))
+        self.assertEqual(row['auto_cleanup_errors'], [
+            dict(worktree_path=self.paths[0], reason='candidate_has_ignored_files')])
+        self.assertEqual(keep.read_bytes(), b'created-during-scan')
+
+    def test_auto_cleanup_rechecks_tip_reset_to_base_under_leases(self):
+        self.prepare('snapshot')
+        cleanup, dispatch = worktree.cleanup, jobs.dispatch_locked
+        mutated = []
+
+        @contextlib.contextmanager
+        def reset_before_lease():
+            if not mutated:
+                mutated.append(True)
+                worktree.git(self.paths[0], 'reset', '--hard', self.cands[0]['base_sha'])
+            with dispatch():
+                yield
+
+        def remove(*args, **kwargs):
+            with mock.patch.object(jobs, 'dispatch_locked', reset_before_lease):
+                return cleanup(*args, **kwargs)
+
+        with mock.patch.object(worktree, 'cleanup', side_effect=remove):
+            row = self.land()
+        self.assertTrue(row['ok'], row)
+        self.assertEqual((row['receipt']['landing_status'], row['cleanup_status']), ('landed', 'pending'))
+        self.assertEqual(row['auto_cleanup_errors'], [
+            dict(worktree_path=self.paths[0], reason='candidate_tip_at_base')])
+        self.assertTrue(Path(self.paths[0]).is_dir())
+        self.assertTrue(self.git('branch', '--list', self.cands[0]['branch_name']))
+        self.assertTrue(self.git('for-each-ref', self.snapshot))
+
+    def test_lock_tamper_at_dispatch_blocks_all_removal(self):
+        self.prepare('snapshot')
+        cleanup, dispatch = worktree.cleanup, jobs.dispatch_locked
+
+        @contextlib.contextmanager
+        def delayed_dispatch():
+            data = jobs.load(self.jid)
+            self.assertTrue(jobs._cleanup_lock_intact(data))
+            (self.target / 'local/locks' / data['landing_lock_name'] / 'extra').touch()
+            with dispatch():
+                yield
+
+        def remove(*args, **kwargs):
+            with mock.patch.object(jobs, 'dispatch_locked', delayed_dispatch):
+                return cleanup(*args, **kwargs)
+
+        with mock.patch.object(worktree, 'cleanup', side_effect=remove) as attempt, \
+                mock.patch.object(pc, 'release_landing_lock') as release:
+            row = self.land()
+            attempt.assert_called_once()
+            release.assert_not_called()
+        self.assertTrue(row['landing_lock_tampered'])
+        self.assertFalse(row['ok'] or row['landing_lock_release_pending'])
+        self.assertEqual((row['status'], row['cleanup_status'], row['landing_lock_state']),
+                         ('failed', 'prohibited', 'held'))
+        self.assertEqual(row['auto_cleanup_errors'], [])
+        self.assertEqual(worktree._read_manifest_file(worktree.manifest_path(self.paths[0]))['state'], 'active')
+        self.assertTrue(Path(self.paths[0]).is_dir())
+        self.assertTrue(self.git('branch', '--list', self.cands[0]['branch_name']))
+        self.assertTrue(self.git('for-each-ref', self.snapshot))
+
+    def test_mid_cleanup_tamper_stops_removal_and_release(self):
+        self.prepare('clean', 'clean')
+        cleanup = worktree.cleanup
+
+        def tamper(*args, **kwargs):
+            result = cleanup(*args, **kwargs)
+            jobs.update(self.jid, landing_lock_tampered=True)
+            return result
+
+        with mock.patch.object(worktree, 'cleanup', side_effect=tamper) as remove, \
+                mock.patch.object(pc, 'release_landing_lock') as release:
+            row = self.land()
+            release.assert_not_called()
+            remove.assert_called_once()
+        self.assertTrue(row['landing_lock_tampered'])
+        self.assertFalse(row['ok'])
+        self.assertEqual((row['status'], row['cleanup_status'], row['landing_lock_state']),
+                         ('failed', 'prohibited', 'held'))
+        self.assertTrue(Path(self.paths[1]).is_dir())
+
+    def test_cleanup_crash_recovers_landed_then_retries_removing(self):
+        self.prepare('clean', 'clean')
+        delete_branch = worktree._delete_cleanup_branch
+
+        def interrupted(repo, name, *args):
+            if name == self.cands[1]['branch_name']:
+                raise SystemExit
+            return delete_branch(repo, name, *args)
+
+        with mock.patch.object(worktree, '_delete_cleanup_branch', side_effect=interrupted), self.assertRaises(SystemExit):
+            self.land()
+        path = self.paths[1]
+        self.assertEqual(worktree._read_manifest_file(worktree.manifest_path(path))['state'], 'removing')
+        with mock.patch.object(jobs, 'worker_state', return_value='dead'), \
+                mock.patch.object(jobs, 'worker_group_state', return_value='dead'), \
+                mock.patch.object(jobs, 'cli_group_state', return_value='dead'):
+            data = jobs.reconcile(self.jid)
+            self.assertFalse(data.get('reconciled_crash') or data.get('approval_release_pending'))
+            self.assertTrue(data['landing_lock_release_pending'])
+            row = jobs.view(data)
+            self.assertTrue(row['ok'], row)
+            self.assertEqual((row['status'], row['receipt']['landing_status'], row['cleanup_status']),
+                             ('done', 'landed', 'pending'))
+            self.assertEqual(row['auto_cleaned_worktrees'], self.paths[:1])
+            self.assertEqual(row['auto_cleanup_errors'], [
+                dict(worktree_path=path, reason='supervisor_interrupted_during_cleanup')])
+            self.assertEqual(jobs.cancel(self.jid)['landing_lock_state'], 'released')
+        self.assertEqual(worktree.read_state_json(jobs._approval_path(path))['state'], 'consumed')
+        name = jobs._landing_name('main')
+        lock = pc.acquire_landing_lock(self.target, name, b'owner_token=leader\n', '.tmp')
+        try:
+            args = dict(repo_path=str(self.target), worktree_path=path, branch_name=self.cands[1]['branch_name'],
+                        merged_only=True)
+            with self.assertRaisesRegex(RuntimeError, 'lock lost'):
+                worktree.cleanup(**args, before_remove=mock.Mock(side_effect=RuntimeError('lock lost')))
+            self.assertTrue(self.git('branch', '--list', args['branch_name']))
+            self.assertTrue(server.execute('worktree_cleanup', args)['cleaned'])
+            self.assertTrue(server.execute('worktree_cleanup', args)['already_clean'])
+        finally:
+            pc.release_landing_lock(self.target, name, lock, 'leader')
+
+    def test_cleanup_fields_validate_and_fit_budget(self):
+        paths = ['/path/' + str(i) + 'x' * 500 for i in range(100)]
+        errors = [dict(worktree_path=p, reason='candidate_dirty') for p in paths]
+        raw = dict(ok=True, terminal_status='done', **jobs._cleanup_result('pending', paths, errors))
+        small = jobs.compact_result(raw)
+        self.assertIsInstance(small['auto_cleanup_errors'][0], dict)
+        with mock.patch.object(jobs, 'MAX_RESULT_BYTES', 1024):
+            jobs._enforce_result_byte_budget(small)
+        self.assertLessEqual(len(json.dumps(small).encode()), 1024)
+        job = dict(mode='land', status='done', cleanup_status='pending')
+        self.assertTrue(jobs._receipt_pair_valid(job, small))
+        for key, count in jobs._CLEANUP_LISTS.items():
+            self.assertTrue(small[key + '_truncated'])
+            self.assertEqual(small[count], 100)
+        for change in (dict(cleanup_status='invalid'), dict(auto_cleaned_count=True),
+                       dict(auto_cleanup_errors=[dict(worktree_path='p', reason='secret')]),
+                       dict(auto_cleaned_worktrees_truncated=1), dict(auto_cleaned_worktrees=[None])):
+            self.assertFalse(jobs._result_self_consistent(dict(raw, **change)))
+        self.assertFalse(jobs._receipt_pair_valid(dict(job, cleanup_status='complete'), small))
+        self.assertFalse(jobs._result_self_consistent(dict(ok=True, landing_lock_tampered=True,
+                                                           **jobs._cleanup_result('complete', paths))))
+
+    def test_registration_recreated_origin_under_main(self):
+        repo, git = self.repo()
+        linked = repo / 'former'
+        git('worktree', 'add', '-b', 'linked', str(linked))
+        with mock.patch.object(worktree, 'uid_tmp_root', return_value=self.root):
+            record = worktree.create(str(linked), worktree_root=str(self.root / 'trees'))
+        path = record['worktree_path']
+        git('worktree', 'remove', str(linked))
+        linked.mkdir()
+        self.assertTrue(worktree._matches_repo(record, str(linked)))
+        self.assertEqual(worktree._registration_repo(record, path), path)
 
 
 class StageVerifyTests(_Fixture):
@@ -1218,6 +1870,31 @@ class StageVerifyTests(_Fixture):
             jobs.start_land('codex', args, '')
             self.assertEqual(worktree.read_state_json(approval)['state'], 'available')
             self.assertFalse(jobs.load(jid).get('approval_release_pending'))
+
+    def test_dirty_deferred_checkout_only_blocks_its_own_landing(self):
+        repo, git = self.repo()
+        linked = self.root / 'linked'
+        git('worktree', 'add', '--detach', str(linked))
+        cancel = threading.Event()
+        cancel.set()
+        with jobs.dispatch_locked(), self.assertRaisesRegex(runner.BridgeError, 'patch preparation cancelled'):
+            worktree.create(str(linked), active_host_present=True, cancel=cancel)
+        mp, = (runner.STATE / 'worktrees').glob('*.json')
+        row = worktree._read_manifest_file(mp)
+        path = row['worktree_path']
+        ignored = Path(path) / 'local' / '.DS_Store'
+        ignored.parent.mkdir()
+        ignored.write_bytes(b'keep')
+        landing = self.landing_fixture(repo)()
+        with mock.patch.object(jobs, '_launch_worker') as launch:
+            with self.assertRaisesRegex(runner.BridgeError, 'checkout changed'):
+                jobs.start_land('codex', dict(landing, candidate_worktrees=[path]), '')
+            launch.assert_not_called()
+            jobs.start_land('codex', landing, '')
+            jobs.start_land('codex', dict(repo_path=str(repo), prompt='check', run_kind='verify'), '')
+            self.assertEqual(launch.call_count, 2)
+        self.assertEqual(ignored.read_bytes(), b'keep')
+        self.assertEqual(worktree._read_manifest_file(mp), row)
 
     def test_host_defers_fresh_rollback_until_successor(self):
         repo, git = self.repo()

@@ -4,7 +4,7 @@
 
 English · [简体中文](README.zh-CN.md)
 
-[![Release](https://img.shields.io/badge/release-v1.17.2-blue)](CHANGELOG.md)
+[![Release](https://img.shields.io/badge/release-v2.0.0-blue)](CHANGELOG.md)
 [![License: MIT](https://img.shields.io/badge/license-MIT-green)](LICENSE)
 [![Platforms](https://img.shields.io/badge/platforms-macOS%20%7C%20Linux%20%7C%20Windows-lightgrey)](mcp/ai-bridge-mcp/README.md)
 [![Python](https://img.shields.io/badge/MCP%20bridge-Python%203.9%2B%20%7C%20zero--deps-informational)](mcp/ai-bridge-mcp/README.md)
@@ -77,7 +77,7 @@ Auto Mode stays **local-only by default**: repository trust, OS sandboxes, indep
 - **OpenCode**: `mkdir -p ~/.config/opencode/skills && cp -R skills/go-work ~/.config/opencode/skills/go-work`
 - **Shared agent skills**: `mkdir -p ~/.agents/skills && cp -R skills/go-work ~/.agents/skills/go-work`
 
-For manual upgrades, replace the whole Skill directory cleanly from the same verified pinned release. Do not overlay copies: avoid stale `vcs-and-mode-b.md` or nested `go-work/go-work/`. Verify the 12-file list and links below; preserve `~/.config/go-work/` and bridge state.
+For manual upgrades, replace the entire Skill directory from the verified release to avoid stale references or nested `go-work/go-work/` copies. Check the 11-file list and links below. Preserve `~/.config/go-work/` and keep old bridge state separate.
 
 </details>
 
@@ -92,17 +92,17 @@ Invoke `/go-work` in your AI coding session. On first run, it asks **at most 2 p
 - **Prerequisites**: macOS, Linux (POSIX), or native Windows (no WSL2); Python >= 3.9 (stdlib only); authenticated CLI(s) for enabled engines; Git >= 2.30 recommended (>= 2.20 supported; on Windows use Git for Windows + `py -3`).
 - **Using Claude Code, Codex CLI, or OpenCode instead of Antigravity (`agy`)?** Replace the `agy mcp add ...` line below with your host's command from the collapsible section right after it (otherwise `set -e` stops before creating the `watch`/`wait` links). **Upgrading an existing bridge?** Drain active jobs first and use the Upgrade block below.
 
-These commands pin the `v1.17.2` release commit `64e82ddacffdf32064a2cddcf05bd1c86e26c4d6`. Only the unpinned instructions in the tag require exporting `GO_WORK_SHA` in Bash or zsh, or setting `$env:GO_WORK_SHA` in PowerShell, from an independent trusted source. The scripts check all 40 lowercase hex digits against the tag before checkout.
+Before installing or upgrading, obtain the `v2.0.0` release commit SHA from an independent trusted source. Export it as `GO_WORK_SHA` in Bash or zsh, or set `$env:GO_WORK_SHA` in PowerShell. The scripts check all 40 lowercase hex digits against the tag before checkout.
 
 **Fresh install · macOS and Linux (Bash / zsh)** — Put `~/.local/bin` on `PATH` and restart your AI session after installation.
 
 ```bash
 ( set -euo pipefail
-  EXPECTED_SHA="64e82ddacffdf32064a2cddcf05bd1c86e26c4d6"
+  EXPECTED_SHA="${GO_WORK_SHA:?Set GO_WORK_SHA to the verified v2.0.0 release commit SHA}"
   test "${#EXPECTED_SHA}" -eq 40
   test -z "${EXPECTED_SHA//[0123456789abcdef]/}"
-  git clone --no-checkout --branch v1.17.2 --depth 1 https://github.com/AiTaste/go-work.git "$HOME/.local/share/go-work"
-  test "$(git -C "$HOME/.local/share/go-work" rev-parse 'v1.17.2^{commit}')" = "$EXPECTED_SHA"
+  git clone --no-checkout --branch v2.0.0 --depth 1 https://github.com/AiTaste/go-work.git "$HOME/.local/share/go-work"
+  test "$(git -C "$HOME/.local/share/go-work" rev-parse 'v2.0.0^{commit}')" = "$EXPECTED_SHA"
   git -C "$HOME/.local/share/go-work" checkout --detach "$EXPECTED_SHA"
   agy mcp add ai-codex -- python3 "$HOME/.local/share/go-work/mcp/ai-bridge-mcp/server.py" --mode codex
   mkdir -p "$HOME/.local/bin"
@@ -145,13 +145,13 @@ Add `"$env:LOCALAPPDATA\go-work\bin"` to your user `PATH` and restart your AI se
 ```powershell
 & {
     $ErrorActionPreference = 'Stop'
-    $expectedSha = '64e82ddacffdf32064a2cddcf05bd1c86e26c4d6'
-    if ($expectedSha -cnotmatch '\A[0-9a-f]{40}\z') { throw 'Invalid pinned v1.17.2 release commit SHA' }
+    $expectedSha = [string]$env:GO_WORK_SHA
+    if ($expectedSha -cnotmatch '\A[0-9a-f]{40}\z') { throw 'Set GO_WORK_SHA to the verified v2.0.0 release commit SHA' }
     if (-not $env:LOCALAPPDATA) { throw 'LOCALAPPDATA is required' }
     $repo = "$env:LOCALAPPDATA\go-work"
-    git clone -c core.autocrlf=false --no-checkout --branch v1.17.2 --depth 1 https://github.com/AiTaste/go-work.git "$env:LOCALAPPDATA\go-work"
+    git clone -c core.autocrlf=false --no-checkout --branch v2.0.0 --depth 1 https://github.com/AiTaste/go-work.git "$env:LOCALAPPDATA\go-work"
     if ($LASTEXITCODE -ne 0) { throw 'Clone failed' }
-    $actualSha = git -C $repo rev-parse 'v1.17.2^{commit}'
+    $actualSha = git -C $repo rev-parse 'v2.0.0^{commit}'
     if ($LASTEXITCODE -ne 0 -or $actualSha -cne $expectedSha) { throw 'Release SHA mismatch' }
     git -C $repo -c core.autocrlf=false checkout --detach $expectedSha
     if ($LASTEXITCODE -ne 0) { throw 'Checkout failed' }
@@ -176,19 +176,19 @@ Add `"$env:LOCALAPPDATA\go-work\bin"` to your user `PATH` and restart your AI se
 <details>
 <summary><strong>Upgrade an existing installation (clean checkout only)</strong></summary>
 
-**Before upgrading or downgrading**, stop dispatch and use the running version to drain and settle all in-flight jobs and child processes, including Host jobs still awaiting managed lock release. Resolve pending candidates and stop the old server and helpers. Preserve worktrees and state. From **v1.11.0–v1.17.1 to v1.17.2**, keep the `v1.11` state directory. For versions before `v1.11.0`, use a fresh private `AI_BRIDGE_STATE_DIR` and follow the [full upgrade procedure](mcp/ai-bridge-mcp/README.md#register-as-an-mcp-server). The upgrade blocks below pin the `v1.17.2` release commit `64e82ddacffdf32064a2cddcf05bd1c86e26c4d6`.
+**Breaking upgrade to `state/v2`.** Stop dispatch. With the old bridge still using `v1.11` state, drain all jobs and child processes, settle leases and pending releases, and resolve every unmerged candidate. If any remain unresolved, pause the upgrade and preserve the worktrees. Stop the old server and helpers. Never run v1.11 and v2 concurrently on the same repository. Keep the old state separate and follow the [upgrade procedure](mcp/ai-bridge-mcp/README.md#register-as-an-mcp-server). Set `GO_WORK_SHA` as described above before running either block.
 
 **macOS / Linux (Bash / zsh)**
 
 ```bash
 ( set -euo pipefail
-  EXPECTED_SHA="64e82ddacffdf32064a2cddcf05bd1c86e26c4d6"
+  EXPECTED_SHA="${GO_WORK_SHA:?Set GO_WORK_SHA to the verified v2.0.0 release commit SHA}"
   test "${#EXPECTED_SHA}" -eq 40
   test -z "${EXPECTED_SHA//[0123456789abcdef]/}"
   dirty="$(git -C "$HOME/.local/share/go-work" status --short)"
   test -z "$dirty"
-  git -C "$HOME/.local/share/go-work" fetch --tags --depth 1 origin tag v1.17.2
-  test "$(git -C "$HOME/.local/share/go-work" rev-parse 'v1.17.2^{commit}')" = "$EXPECTED_SHA"
+  git -C "$HOME/.local/share/go-work" fetch --tags --depth 1 origin tag v2.0.0
+  test "$(git -C "$HOME/.local/share/go-work" rev-parse 'v2.0.0^{commit}')" = "$EXPECTED_SHA"
   git -C "$HOME/.local/share/go-work" checkout --detach "$EXPECTED_SHA"
   mkdir -p "$HOME/.local/bin"
   chmod +x "$HOME/.local/share/go-work/mcp/ai-bridge-mcp/watch.py" "$HOME/.local/share/go-work/mcp/ai-bridge-mcp/wait.py"
@@ -202,16 +202,16 @@ Add `"$env:LOCALAPPDATA\go-work\bin"` to your user `PATH` and restart your AI se
 ```powershell
 & {
     $ErrorActionPreference = 'Stop'
-    $expectedSha = '64e82ddacffdf32064a2cddcf05bd1c86e26c4d6'
-    if ($expectedSha -cnotmatch '\A[0-9a-f]{40}\z') { throw 'Invalid pinned v1.17.2 release commit SHA' }
+    $expectedSha = [string]$env:GO_WORK_SHA
+    if ($expectedSha -cnotmatch '\A[0-9a-f]{40}\z') { throw 'Set GO_WORK_SHA to the verified v2.0.0 release commit SHA' }
     if (-not $env:LOCALAPPDATA) { throw 'LOCALAPPDATA is required' }
     $repo = "$env:LOCALAPPDATA\go-work"
     if (-not (Test-Path -LiteralPath "$repo\.git" -PathType Container)) { throw 'Missing go-work checkout' }
     $dirty = git -C $repo status --short
     if ($LASTEXITCODE -ne 0 -or $dirty) { throw 'A clean checkout is required' }
-    git -C $repo fetch --tags --depth 1 origin tag v1.17.2
+    git -C $repo fetch --tags --depth 1 origin tag v2.0.0
     if ($LASTEXITCODE -ne 0) { throw 'Fetch failed' }
-    $actualSha = git -C $repo rev-parse 'v1.17.2^{commit}'
+    $actualSha = git -C $repo rev-parse 'v2.0.0^{commit}'
     if ($LASTEXITCODE -ne 0 -or $actualSha -cne $expectedSha) { throw 'Release SHA mismatch' }
     git -C $repo -c core.autocrlf=false checkout --detach $expectedSha
     if ($LASTEXITCODE -ne 0) { throw 'Checkout failed' }
@@ -229,7 +229,7 @@ Add `"$env:LOCALAPPDATA\go-work\bin"` to your user `PATH` and restart your AI se
 }
 ```
 
-After updating the checkout and `watch`/`wait` shims, upgrade the Skill (including references) to the same release, restart the bridge server and AI client sessions, and verify live schemas via `tools/list`. For manual upgrades, replace the whole Skill directory cleanly from the same verified pinned release. Do not overlay copies: avoid stale `vcs-and-mode-b.md` or nested `go-work/go-work/`. Verify the 12-file list and links below; preserve `~/.config/go-work/` and bridge state.
+After updating the checkout and `watch`/`wait` shims, upgrade the Skill (including references) to the same release, restart the bridge server and AI client sessions, and verify live schemas via `tools/list`. For manual upgrades, replace the entire Skill directory from the verified release to avoid stale references or nested `go-work/go-work/` copies. Check the 11-file list and links below. Preserve `~/.config/go-work/` and keep old bridge state separate.
 
 </details>
 
@@ -290,7 +290,7 @@ agy mcp add \
 
 ## Two Modes, One Workflow
 
-Docs use three isolated paths: Git Mode A, Git Mode B, and SVN (generic native §1 plus its VCS protocol). Legacy loads only for older/unknown bridges or migration; normal configured runs skip Setup.
+Git Mode A, Git Mode B and SVN each load their own protocol. SVN also loads the generic native instructions in §1. Configured runs skip Setup. Mode A requires a matching v2 bridge.
 
 `go-work` adapts automatically when `mode` is `"auto"`, or follows your saved `"mcp"` / `"native"` preference:
 
@@ -298,10 +298,10 @@ Docs use three isolated paths: Git Mode A, Git Mode B, and SVN (generic native �
 |---|---|---|
 | **Setup** | Zero install — Skill only | Local stdio Python MCP server (zero third-party deps) |
 | **Best for** | Zero-install use, **SVN repositories**, IDEs without a headless CLI (Cursor, Windsurf, Copilot), heavy native toolchains (Xcode, .NET/WPF) | **Cross-model pairing** (e.g. Claude Code / Antigravity + Codex) or **single-tool Git users** wanting bridge-level tamper/scope checks and a live dashboard |
-| **Interface & Isolation** | Native Git worktrees with `.owner.json` sidecars; SVN CoW clones (ZFS, Btrfs, APFS, XFS), disjoint single-WC `svn changelist`, or sparse checkout | **4 detached tools per engine** (`*_read` for non-Git `ask` & Git `review`, `*_write`, `*_status`, `*_cancel`), 3 shared tools (`workspace_status`, `candidate_inspect`, `worktree_cleanup`), plus opt-in full-access landing/verify. Tier 1/1.5 OS sandboxes (Tier 2 fail-closed), `allowed_paths` & `candidate_digest` enforcement, process-group / Windows Job Object cleanup, and verified ignored NTFS junction handling |
+| **Interface & Isolation** | Native Git worktrees with `.owner.json` sidecars; SVN CoW clones (ZFS, Btrfs, APFS, XFS), disjoint single-WC `svn changelist`, or sparse checkout | **4 detached tools per engine** (`*_read` for non-Git `ask` & Git `review`, `*_write`, `*_status`, `*_cancel`), 5 shared tools (`workspace_status`, `candidate_inspect`, `worktree_prepare_patch`, `worktree_seal_patch`, `worktree_cleanup`), plus opt-in full-access landing/verify. Tier 1/1.5 OS sandboxes (Tier 2 fail-closed), `allowed_paths` & `candidate_digest` enforcement, process-group / Windows Job Object cleanup, and verified ignored NTFS junction handling |
 | **Execution & Verification** | Native subagents / sequential reviewers, public Git `native_idle` checks, shared landing locks, optional `native.py` preflight & lock helper | Rolling early landing while unrelated isolated Workers keep running (with landing locks & per-repo Host mutex), incremental micro-rework (`resume_worktree` + `since_snapshot`), zero-token `ai-bridge-wait`, interactive `ai-bridge-watch`, and optional `doctor.py` state diagnostics |
 
-> Quick Start installs `ai-bridge-watch` and `ai-bridge-wait`; `doctor.py` (offline state diagnosis) and `native.py` (Mode B Git preflight/lock wrapper) are optional local Python entry points ([Optional Local Utilities](mcp/ai-bridge-mcp/README.md#optional-local-utilities)). For the complete Mode A tool schemas, version-gated capabilities, and `tools/list` checklist, see [`mcp/ai-bridge-mcp/README.md`](mcp/ai-bridge-mcp/README.md#exposed-tools-per-enabled-engine-e).
+> Quick Start installs `ai-bridge-watch` and `ai-bridge-wait`; `doctor.py` (offline state diagnosis) and `native.py` (Mode B Git preflight/lock wrapper) are optional local Python entry points ([Optional Local Utilities](mcp/ai-bridge-mcp/README.md#optional-local-utilities)). For the complete Mode A tool schemas, v2 capabilities, and `tools/list` checklist, see [`mcp/ai-bridge-mcp/README.md`](mcp/ai-bridge-mcp/README.md#exposed-tools-per-enabled-engine-e).
 
 ---
 
@@ -336,19 +336,21 @@ Routine Worker floor: `gpt-6.1-sol medium` (qualified medium needs no warning); 
 
 ---
 
-## What's New in `v1.17.2`
+## What's New in `v2.0.0`
 
-- **Launch checks.** The bridge reports all invalid state directories before starting work. It rolls back newly allocated, unused worktrees if launch fails before spawning the worker, deferring cleanup during active Host backfill.
-- **Lock recovery.** Authorized Host dispatch can reclaim verified dead locks in the same execution scope. Tampering blocks release. The optional Git helper also supports recovery after a native command crashes.
-- **Windows diagnostics.** Run `doctor.py --check-env` to check elevation, ownership and ACLs across the workspace, scratch directories and user tools in one pass. See [local utilities](mcp/ai-bridge-mcp/README.md#optional-local-utilities).
+1. **Leader patches require independent review.** `worktree_prepare_patch` persists a Leader Patch Lease. Use `worktree_seal_patch` to `seal`, `abandon` or `recover` it. The bridge binds approval to an independent GO `review_job_id` for the exact snapshot, with a narrow `docs_only_exempt` exception. It writes the audit record before publishing approval.
+2. **Landing and verification.** With `auto_cleanup_merged` enabled, the bridge saves a `landing_confirmed` crash checkpoint before cleaning up merged candidates under the managed lock. Check `cleanup_status` separately from the landing outcome. The Skill’s deterministic Two-Speed Verification Gate uses `last_full_base`, `verified_base` and `fast_since_full` to choose fast checks or a full run.
+3. **Review convergence.** `review_mode: primary|delta` selects full or incremental review. Echo-safe contracts and strict recursive schema validation protect the verdict. Up to 32 `triage_overrides` may document P2 or dismissed findings. They cannot overrule a blocker.
 
-The four-tool bridge interface and `v1.11` state directory are unchanged (`serverInfo.version: 1.17.2`). See the [Mode A tool & schema checklist](mcp/ai-bridge-mcp/README.md#exposed-tools-per-enabled-engine-e) and full release history in **[CHANGELOG.md](CHANGELOG.md)**.
+**Breaking change.** `state/v2` starts fresh. We removed `sync-reviews`, the legacy `doctor.py` quarantine workflow and `legacy-bridge.md`. The Skill now has 11 files. The Git Mode A hot read set shrank about 19% to 75,899 bytes (≤76 KB).
+
+See the [Mode A tool and schema checklist](mcp/ai-bridge-mcp/README.md#exposed-tools-per-enabled-engine-e) and [release history](CHANGELOG.md).
 
 ---
 
 ## Documentation Map
 
-Exactly 12 Skill files; ≤158,000 UTF-8 bytes total, with per-file and seven read-set hard caps.
+The 11 Skill files total 132,416 UTF-8 bytes. Tests enforce a 138,000-byte package budget, per-file limits and seven read-set limits.
 
 | Guide | What it covers |
 |---|---|
@@ -357,7 +359,6 @@ Exactly 12 Skill files; ≤158,000 UTF-8 bytes total, with per-file and seven re
 | [skills/go-work/references/setup.md](skills/go-work/references/setup.md) | Onboarding, config schema, strong-model rules, cold-only model/config checks and mode-neutral outage fallback |
 | [skills/go-work/references/handoff-and-tables.md](skills/go-work/references/handoff-and-tables.md) | 4 Core Ledgers, wave compaction, conditional Design Briefs, Review Severity Rubric, immutable criteria, and closeout |
 | [skills/go-work/references/mode-a-bridge.md](skills/go-work/references/mode-a-bridge.md) | Mode A: live schemas, worktrees, review, approvals, managed Host contracts |
-| [skills/go-work/references/legacy-bridge.md](skills/go-work/references/legacy-bridge.md) | Mode A legacy only: older/unknown versions and migrations |
 | [skills/go-work/references/mode-b-native.md](skills/go-work/references/mode-b-native.md) | Mode B: generic native CLI execution and Git isolation |
 | [skills/go-work/references/vcs-svn.md](skills/go-work/references/vcs-svn.md) | SVN only: isolation, integration, verification and publication boundaries |
 | [skills/go-work/references/host-local.md](skills/go-work/references/host-local.md) · [host-remote.md](skills/go-work/references/host-remote.md) | Local Host landing, Step 0 pre-check, parallel sharded verify, blind evaluation, and optional Tier-R remote/device checks |

@@ -21,9 +21,14 @@ Persist per-machine defaults once; optional per-project overrides live in VCS-ig
 }
 ```
 
-Keep the optional machine-local `host_profile` in ignored `local/go-work.json` strictly objective and claim-free for Landing and blind Verify. Exclude historical outcomes, baseline exceptions, flake claims and grants of network, sandbox or credential access. It may record `git_version`, non-secret `env_var_names`, `python_bin`, `git_bin`, `tool_paths` and `sandbox_unavailable` (e.g. `["playwright", "swiftpm-cache"]`). Alongside `python_bin`, use `cache_and_temp_root` for a writable scratch directory and `readonly_dep_dirs` and `python_envs` for lists of read-only paths.
+Keep optional `host_profile` in ignored `local/go-work.json` objective and
+claim-free. Exclude verdicts, baseline failures, flakes and grants. Record
+`git_version`, nonsecret `env_var_names`, `python_bin`, `git_bin`, `tool_paths`,
+`sandbox_unavailable`, writable `cache_and_temp_root` and read-only path lists
+`readonly_dep_dirs` and `python_envs` as needed.
 
-For gate selection, prefer canonical Suite and Runner IDs when VCS-tracked `AGENTS.md` defines them. For [cold starts](./handoff-and-tables.md#cold-start-initializer) without `AGENTS.md`, use the canonical commands recorded in the active handoff. Legacy `canonical_test_cmd` and `offline_test_flags` are informational only. Never interpret `host_profile` entries as shell commands or arguments.
+Use canonical Suite/Runner IDs from tracked `AGENTS.md` or [cold-start](./handoff-and-tables.md#cold-start-initializer)
+handoff commands. Never execute profile entries as commands or arguments.
 
 | Field in `host_profile` | Meaning |
 |---|---|
@@ -35,28 +40,29 @@ For gate selection, prefer canonical Suite and Runner IDs when VCS-tracked `AGEN
 | `verify_shards` | List of proven-isolated Stage 2 groups, each a list of suite IDs, e.g. `[["unit", "static"], ["pg"]]` |
 | `verify_serial_suites` | List of Stage 3 serial suite IDs, e.g. `["gpu", "gui", "simulator"]` |
 
-Apply [host-local.md](./host-local.md) §2 for coverage, isolation and CPU checks. Step 3 briefs and Step 4.5 dispatches read the profile directly, including retries. It is advisory only and NEVER relaxes user-level security invariants or grants credentials. It never mutates `minimal_env`. Across compactions cite registered IDs or point to the canonical handoff commands. Retain runner revision and applicable environment facts in the active handoff. Direct Hosts to read the profile at source without transcribing flags. For blind Phase 1 expose only the filtered projection in [host-local.md](./host-local.md) §3. Keep `known_baseline_failures` and `known_flakes` exclusively in the active handoff per [handoff-and-tables.md](./handoff-and-tables.md) §1.
-
-For heavy native builds (SwiftPM/Xcode, dotnet/WPF, real PTY or multi-Python hosts), `local/go-work.json` may tighten `host_integrator` one way only from `"mcp-full"` to `"auto"` or `"subagent"`. Never override the user’s `"manual"` or upgrade to `"mcp-full"` (security invariant #4). Ignore other project overrides of this key.
-
+Apply [host-local.md](./host-local.md) §2 to coverage, isolation and CPU.
+Read profile at source on every dispatch including retries. Retain runner
+revision and environment facts in handoff. Never transcribe flags, change
+`minimal_env` or grant access from profile data. Blind Phase 1 gets only §3
+filtered facts. Keep `known_baseline_failures` and `known_flakes` exclusively
+in active handoff. Project `host_integrator` may only narrow user `"mcp-full"`
+to `"auto"` or `"subagent"`. Ignore other overrides and preserve `"manual"`.
 
 ### Model and policy config semantics
 
 mode auto resolves installed capability, mcp selects bridge execution, native selects
 current-tool execution; resolution never changes saved preference during outage.
-Review settings are independent of Worker choice: review_model/review_reasoning use
-the configured independent flagship at high by default. delta_review_model and
-delta_review_reasoning inherit primary settings. A faster qualified flagship high
-may cover bounded stable-contract deltas or ordinary narrow unchanged-contract
-slices; high-risk initial, milestone/pre-release final, broad/changed contracts and
-uncertain impact always use primary. Fresh context remains mandatory even when
+Select independent reviewers separately from Workers. Default to a qualified
+flagship at high. For bounded deltas after flagship high/xhigh primary review,
+default to high when core security and contract architecture are unchanged.
+Use primary for high-risk initial review, milestone/pre-release final, broad or changed contracts
+and uncertain impact. Fresh context remains mandatory even when
 Reviewer and Leader use the same model. No model choice grants trust or permission.
 
 small_task_policy ask offers direct lightweight edit versus full isolated pipeline;
 auto chooses direct only with ALL kernel guards, full always isolates. Invalid warns
 and uses ask. Auto uses guarded auto without prompting but preserves full and manual
-Host; manual follows pipeline through GO. File/line counts never excuse risk. An
-in-flight eligible Direct Edit uses identical double-check/lock/verification gates.
+Host; manual follows pipeline through GO. File/line counts never excuse risk. Direct Edit requires a standalone idle target.
 
 host_integrator auto/subagent uses fresh isolated native Host when available else
 manual handoff; manual never switches. Full access requires user selection AND live
@@ -67,7 +73,7 @@ reserves; `default_call_cap` (`1..150`, default 15) is the config default.
 
 ### Mid-session config editing
 
-User-requested persistent edits preserve all other keys and machine state. Validate merged settings per the kernel before writing; invalid explicit limits or contradictory/unreadable config stop, never overwrite. Session-only pivots and Auto Mode switches never edit config. Preserve budget/spend/reserves, tracks, ownership and manual Host selection. No Auto Mode config key exists. A saved mode never activates autonomous authority. Saved timeouts remain unchanged on upgrade; manually raise older 1680/2700 settings to 3600 if wanted.
+User-requested persistent edits preserve all other keys and machine state. Validate merged settings per the kernel before writing; invalid explicit limits or contradictory/unreadable config stop, never overwrite. Session-only pivots and Auto Mode switches never edit config. Preserve budget/spend/reserves, tracks, ownership and manual Host selection. No Auto Mode config key exists. A saved mode never activates autonomous authority.
 
 ### Flagship Model Presets
 
@@ -83,11 +89,12 @@ Use these exact built-in defaults during onboarding; never guess model names:
 
 ### Strong-Model Requirement & Weak-Model Warning
 
-The **Leader** and **Primary / Delta / Milestone Final Independent Reviewers** (all required tiers, including the effective model behind wrappers or `cli-default`) MUST use flagship reasoning models at `high` or `xhigh` effort. They coordinate multi-track dependency graphs (DAGs), enforce contracts and digests, review concurrency and security, and check that the Host can roll back a failed landing.
+The Leader and all mandatory independent reviewers need flagship reasoning at
+`high` or `xhigh`, including the actual model behind wrappers or `cli-default`.
 
 Check the effective model and effort at Pre-Flight for the Leader, during Onboarding Q2 and before every Step 4 or Pre-Release Independent Review, including retries and model changes. Match weak or economy tiers by case-insensitive tokens or segments, avoiding substring matches. The examples below illustrate common warning signs. Evaluate unfamiliar names and wrappers by their actual capabilities and effort. Absence from this list does not prove suitability.
 
-- **Anthropic** — All `haiku` tiers (`claude-haiku-*`, `claude-3-5-haiku`, `claude-4-5-haiku`) and pre-3.5 legacy tiers (`claude-3-sonnet`, `claude-3-opus`).
+- **Anthropic** — All `haiku` tiers (`claude-haiku-*`, `claude-3-5-haiku`, `claude-4-5-haiku`) and pre-3.5 tiers (`claude-3-sonnet`, `claude-3-opus`).
 - **OpenAI / Codex** — `mini`, `nano` and `spark` tiers, including `codex-mini`, `o1-mini`, `o3-mini`, `o4-mini`, `gpt-4o-mini`, `gpt-4.1-mini`, `gpt-4.1-nano`, `gpt-5-mini` and `gpt-5-nano`. Also flag `gpt-3.5`.
 - **Gemini / Antigravity** — `flash-lite`, `lite`, standard `gemini-*-flash` and `*-low` presets such as `*-neon-low`, `*-carbon-low`, `*-helium-low` and `*-hydrogen-low`.
 - **Other tiers** — `small`, `tiny`, `micro`, `instant`, `fast`, `turbo`, `distill`, low-capacity open models and non-reasoning `deepseek-chat`.
@@ -96,7 +103,7 @@ Check the effective model and effort at Pre-Flight for the Leader, during Onboar
 **Warning required** — For a weak model or low effort, warn prominently in the user's language. Name the role, detected model and effort. Explain that the reviewer or Leader may miss P0/P1 races or security flaws, break invariants or issue a false GO. Recommend available flagship presets above at `high` or `xhigh`.
 
 - **Interactive** — Recommend switching to a flagship model at high effort in the selector. Offer to pause if a reviewer cannot qualify. For the Leader retain **Proceed at my own risk**. Ask once per role per session unless the model or effort changes. During onboarding include this choice in Q2.
-- **Auto Mode** — Give a non-blocking warning. For either review tier select a qualified flagship at `high` or `xhigh` or follow §3 if unavailable. Record the warning and selection in Autonomous Decisions and surface the risk in Block 1 Risks. Keep the medium/high-risk review gate in §3.
+- **Auto Mode** — Give a non-blocking warning. For either review tier select a qualified flagship at `high` or `xhigh` or follow §3 if unavailable. Record the warning and selection in Autonomous Decisions and surface the risk in Block 1 Risks. Preserve every required independent review.
 
 
 Routine execution recommends at least `gpt-6.1-sol medium`; this qualified medium Worker needs no warning. Built-in default stays `gpt-6.1-sol high`. Low/weak Workers still warn. Mandatory Independent Reviewers never downgrade, even with Leader risk acceptance. Never compare model names lexicographically.
@@ -120,7 +127,7 @@ Classify failure before choosing a fallback. Infrastructure/account outage inclu
 |---|---|---|
 | Worker bridge / execution service | Stop retries, preserve work; independently supported native work may continue in owned isolation | Prior bridge-origin candidates FROZEN; no takeover, merge, cleanup or re-approval; retain `direct_edit_inhibited=true` |
 | Host service | Settle jobs and locks; independently supported local native Host only when original candidate contracts remain provable | Never override manual Host. Unprovable/unfinished candidates stay frozen; resettle separately under original protocol |
-| Independent Reviewer | Fresh available qualified flagship high/xhigh channel | No qualified independent channel means preserve and hand off medium/high-risk review; Leader/Host cannot substitute |
+| Independent Reviewer | Fresh available qualified flagship high/xhigh channel | No qualified independent channel means preserve and hand off mandatory review; Leader/Host cannot substitute |
 
 1. Stop new dispatches and retry loops. Preserve edits, baseline, receipts, first failures and unsettled ownership. Never silently downgrade or let a read-only Leader code.
 2. Name failed tool/model, exact symptom, completed/remaining tracks and affected candidates. Reconcile cumulative spend and reserve. Never read private tool state.

@@ -65,12 +65,12 @@ def _win_env(env):
 def default_state_dir(env=None, home=None) -> Path:
     source = _win_env(env) if IS_WINDOWS else (os.environ if env is None else env)
     if 'AI_BRIDGE_STATE_DIR' in source:
-        return Path(source['AI_BRIDGE_STATE_DIR']) / 'v1.11'
+        return Path(source['AI_BRIDGE_STATE_DIR']) / 'v2'
     if IS_WINDOWS and source.get('LOCALAPPDATA'):
         base = Path(source['LOCALAPPDATA'])
     else:
         base = Path(home or Path.home()) / ('AppData/Local' if IS_WINDOWS else '.local/state')
-    return base / 'ai-bridge-mcp' / 'v1.11'
+    return base / 'ai-bridge-mcp' / 'v2'
 
 
 def default_worktree_base(tmp_root: Path) -> Path:

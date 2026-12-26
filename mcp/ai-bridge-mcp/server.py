@@ -6,6 +6,7 @@ Zero third-party dependencies (Python 3.9+ standard library only).
 """
 import argparse
 import json
+import math
 import os
 import re
 import signal
@@ -23,6 +24,19 @@ CONTRACT = ('Local isolated bridge task. Never git push, access remote SSH/hosts
             'modify system or proxy services, read credentials, or modify another worktree. Do not invoke other AI tools, '
             'spawn agents, or use MCP bridges. Only write tasks may bind loopback sockets for local tests; '
             'close test sockets when done. Read-only requests must not edit files or start listeners. ')
+_REVIEW_FINDINGS = (
+    'For every blocking P0/P1 include location, violated invariant, introduced_or_preexisting, '
+    'production_reachability (cover real CLI, install/upgrade, test gates, CI, Windows and crash recovery), '
+    'concrete_failure_mode and disposition (confirmed | needs_evidence | dismissed). '
+    'Mark insufficient evidence needs_evidence, never downgrade it to P2. Confirmed blockers or unresolved '
+    'needs_evidence require NO-GO. End with exactly one standalone verdict line: GATE: GO or GATE: NO-GO.')
+REVIEW_PRIMARY_CONTRACT = (
+    'Bridge primary review. Perform a static full-scope review of all changes from the original baseline, '
+    'including new files, affected contracts, consumers and tests. ' + _REVIEW_FINDINGS)
+REVIEW_DELTA_CONTRACT = (
+    'Bridge delta review. Perform a focused static delta review. Verify prior blocker closures, incremental '
+    'impact and new regressions. Do not reopen unchanged settled contracts without new concrete evidence '
+    'of a reachable blocker. Do not make contradictory demands. ' + _REVIEW_FINDINGS)
 RECEIPT_FIELDS = ('landing_status', 'acceptance_verdict', 'block_cause', 'remote_side_effects', 'run_kind',
                   'new_base_sha', 'merged_tracks', 'candidates_restored', 'shared_manifest_sync', 'checks',
                   'harness_fixes', 'key_metrics', 'artifact_paths', 'harness_source', 'docs_updated',
@@ -141,6 +155,7 @@ TASK = dict(COMMON, repo_path=PATH_PROP, base_ref=prop('string', default='HEAD')
             timeout_sec=prop('number', exclusiveMinimum=0, maximum=7200, default=3600))
 REVIEW_TARGETS = {'base', 'commit', 'uncommitted', 'since_snapshot'}
 READ = dict(COMMON, kind=prop('string', enum=['ask', 'review']), cwd=PATH_PROP,
+            review_mode=prop('string', enum=['primary', 'delta']),
             base=prop('string', minLength=1), commit=prop('string', pattern=r'^[a-fA-F0-9]{7,40}$'),
             uncommitted=prop('boolean'), since_snapshot=prop('string', minLength=1, maxLength=256),
             instructions=prop('string', maxLength=131072),
@@ -148,6 +163,18 @@ READ = dict(COMMON, kind=prop('string', enum=['ask', 'review']), cwd=PATH_PROP,
             title=TASK['title'],
             timeout_sec=prop('number', exclusiveMinimum=0, maximum=1800,
                              description='ask defaults to 300 seconds (max 900), review to 1200 (max 1800).'))
+
+
+REVIEW_JOB_ID = prop('string', pattern=r'^[a-f0-9]{32}$')
+_TRIAGE_FIELDS = dict(review_job_id=REVIEW_JOB_ID, finding_ref=prop('string', minLength=1, maxLength=120),
+                      severity=prop('string', enum=['p2', 'dismissed']),
+                      disposition=prop('string', enum=['p2_style_nitpick', 'dismissed_by_review',
+                                                       'deferred_nonblocking']),
+                      rationale=prop('string', minLength=1, maxLength=500))
+APPROVAL_OPTIONS = dict(
+    review_job_id=REVIEW_JOB_ID, docs_only_exempt=prop('boolean', default=False),
+    triage_overrides=prop('array', minItems=0, maxItems=32, items=prop(
+        'object', properties=_TRIAGE_FIELDS, required=list(_TRIAGE_FIELDS), additionalProperties=False)))
 
 
 def tool(name, description, properties, required, readonly=False, open_world=False):
@@ -169,7 +196,7 @@ TOOLS = [
                                    pattern=r'^[A-Za-z0-9._:@/+-]{1,256}$',
                                    description='Optional owner token for verifying an already-held landing lock during under-lock recheck')},
          ['repo_path'], readonly=True),
-    tool('candidate_inspect', 'Inspect an owned, idle candidate without launching an engine.',
+    tool('candidate_inspect', 'Inspect an owned idle or patching candidate without launching an engine.',
          {'repo_path': PATH_PROP, 'worktree_path': PATH_PROP,
           'since_snapshot': prop('string', minLength=1, maxLength=256,
                                  description='Optional manifest-owned snapshot ref to paginate historical delta_files from'),
@@ -178,6 +205,26 @@ TOOLS = [
           'list_limit': prop('integer', minimum=1, maximum=1000,
                              description='Optional page size (1..1000) for changed/out-of-scope/delta/ignored inventories')},
          ['repo_path', 'worktree_path'], readonly=True),
+    tool('worktree_prepare_patch',
+         'Acquire a Leader patch lease. Omit worktree_path to create. For an existing candidate supply '
+         'expected_digest, expected_resume_count and, for later generations, expected_latest_snapshot_oid. '
+         'Keep the returned patch_token private until sealing or abandoning.',
+         dict({k: TASK[k] for k in ('repo_path', 'branch_name', 'worktree_root', 'allowed_paths',
+                                    'expected_digest', 'extra_rework_reason')},
+              base_ref=prop('string'), allow_extra_rework=prop('boolean'), worktree_path=PATH_PROP,
+              expected_resume_count=prop('integer', minimum=0),
+              expected_latest_snapshot_oid=prop('string', pattern=r'^[a-f0-9]{40}$')),
+         ['repo_path']),
+    tool('worktree_seal_patch', 'Seal or abandon with patch_token. To recover an orphaned lease, supply '
+         'expected_patch_id and expected_digest from candidate_inspect plus recovery_reason, without a token.',
+         dict(repo_path=PATH_PROP, worktree_path=PATH_PROP,
+              patch_token=prop('string', pattern=r'^[a-f0-9]{64}$'),
+              action=prop('string', enum=['seal', 'abandon', 'recover'], default='seal'),
+              expected_patch_id=prop('string', pattern=r'^[a-f0-9]{32}$'),
+              expected_digest=TASK['expected_digest'],
+              recovery_reason=prop('string', minLength=1, maxLength=worktree.EXTRA_REWORK_REASON_LIMIT,
+                                   description='Nonblank printable rationale for orphan recovery. Never logged.')),
+         ['repo_path', 'worktree_path']),
     tool('worktree_cleanup', 'Remove only a worktree and branch verified by a bridge ownership manifest.',
          {'repo_path': PATH_PROP, 'worktree_path': PATH_PROP, 'branch_name': prop('string'),
           'merged_only': prop('boolean', default=False)},
@@ -186,8 +233,9 @@ TOOLS = [
          'Record the Leader\'s explicit Step 4 GO for one exact candidate snapshot. Required before any '
          '<engine>_land_full_access landing call (run_kind="landing"; verify requires zero approvals); bound to repo, '
          'worktree, branch, base, HEAD, and candidate_digest; expires after 24h and is consumed by one landing. '
+         'Leader patches require a bound GO review_job_id unless strictly docs-only. '
          'Exposed only when AI_BRIDGE_ALLOW_FULL_ACCESS=1.',
-         {'repo_path': PATH_PROP, 'worktree_path': PATH_PROP,
+         {**APPROVAL_OPTIONS, 'repo_path': PATH_PROP, 'worktree_path': PATH_PROP,
           'expected_digest': prop('string', minLength=71, maxLength=71, pattern=r'^sha256:[a-f0-9]{64}$'),
           'note': prop('string', minLength=1, maxLength=1000,
                        description='Short GO verdict, e.g. "GO: full review + codex_read(kind=review), no P0/P1"')},
@@ -220,6 +268,8 @@ for _engine in runner.ENGINES:
         _land_props = {'prompt': COMMON['prompt'], 'model': COMMON['model'], _ek: COMMON[_ek],
                        'repo_path': PATH_PROP,
                        'require_managed_lock': prop('boolean', default=False),
+                       'auto_cleanup_merged': prop('boolean', default=False,
+                                                    description='Clean proven merged candidates under the managed landing lock. Landing only.'),
                        'run_kind': prop('string', enum=['landing', 'verify'], default='landing'),
                        'candidate_worktrees': prop('array', minItems=0, maxItems=jobs.LAND_MAX_CANDIDATES,
                                                    items=prop('string', minLength=1, maxLength=4096),
@@ -266,7 +316,8 @@ def _selected_tools(mode):
             if runner.full_access_enabled() and any(e in enabled for e in runner.FULL_ACCESS_ENGINES):
                 selected.append(spec)
             continue
-        if name in ('worktree_cleanup', 'candidate_inspect', 'workspace_status'):
+        if name in ('worktree_cleanup', 'worktree_prepare_patch', 'worktree_seal_patch',
+                    'candidate_inspect', 'workspace_status'):
             selected.append(spec)
         elif name.split('_', 1)[0] in enabled:
             selected.append(spec)
@@ -317,60 +368,87 @@ def tools_for(mode):
     return specs
 
 
+def _validate_schema(rule, value, key):
+    kind = rule['type']
+    if kind == 'object':
+        if not isinstance(value, dict):
+            raise runner.BridgeError(key + ' must be an object')
+        properties = rule.get('properties', {})
+        if rule.get('additionalProperties') is False and set(value) - set(properties):
+            raise runner.BridgeError('unknown argument in ' + key)
+        if any(k not in value for k in rule.get('required', ())):
+            raise runner.BridgeError('missing required argument in ' + key)
+        for name, item in value.items():
+            child = properties.get(name, rule.get('additionalProperties'))
+            if isinstance(child, dict):
+                _validate_schema(child, item, name)
+    elif kind == 'array':
+        if not isinstance(value, list):
+            raise runner.BridgeError('invalid type for ' + key)
+        if not rule.get('minItems', 0) <= len(value) <= rule.get('maxItems', 64):
+            raise runner.BridgeError('invalid length for ' + key)
+        for item in value:
+            if 'items' in rule:
+                _validate_schema(rule['items'], item, key + '[]')
+        if rule.get('uniqueItems') and len({json.dumps(v, sort_keys=True) for v in value}) != len(value):
+            raise runner.BridgeError('duplicate element for ' + key)
+    elif kind == 'string':
+        if not isinstance(value, str) or '\x00' in value:
+            raise runner.BridgeError('invalid type for ' + key)
+        if not rule.get('minLength', 0) <= len(value) <= rule.get('maxLength', 131072):
+            raise runner.BridgeError('invalid length for ' + key)
+        if 'pattern' in rule and not re.fullmatch(rule['pattern'], value):
+            raise runner.BridgeError('invalid format for ' + key)
+        if key in ('model', 'base', 'base_ref', 'commit') and (not value or value.startswith('-') or '\n' in value):
+            raise runner.BridgeError('invalid option value for ' + key)
+    elif kind in ('integer', 'number'):
+        if type(value) is not int and not (kind == 'number' and type(value) is float and math.isfinite(value)):
+            raise runner.BridgeError('invalid type for ' + key)
+        if (('minimum' in rule and value < rule['minimum']) or ('maximum' in rule and value > rule['maximum'])
+                or ('exclusiveMinimum' in rule and value <= rule['exclusiveMinimum'])):
+            raise runner.BridgeError(key + ' outside allowed range')
+    elif kind != 'boolean' or type(value) is not bool:
+        raise runner.BridgeError('invalid type for ' + key)
+    if 'enum' in rule and value not in rule['enum']:
+        raise runner.BridgeError('invalid value for ' + key)
+
+
+def validate_approval_options(values):
+    # Also used on private receipts during reservation and consumption.
+    options = {k: values[k] for k in APPROVAL_OPTIONS if k in values}
+    _validate_schema(prop('object', properties=APPROVAL_OPTIONS), options, 'approval options')
+    overrides = options.get('triage_overrides', [])
+    if options.get('docs_only_exempt') and ('review_job_id' in options or 'triage_overrides' in options):
+        raise runner.BridgeError('docs_only_exempt forbids review_job_id and triage_overrides')
+    seen = set()
+    for item in overrides:
+        if item['review_job_id'] != options.get('review_job_id'):
+            raise runner.BridgeError('triage_overrides must match review_job_id')
+        for key in ('finding_ref', 'rationale'):
+            if not item[key].isprintable() or not item[key].strip():
+                raise runner.BridgeError(key + ' must be printable and nonblank')
+        ref = item['finding_ref'].strip()
+        if ref in seen:
+            raise runner.BridgeError('duplicate finding_ref')
+        seen.add(ref)
+    return options
+
+
 def validate(spec, values):
-    if not isinstance(values, dict):
-        raise runner.BridgeError('arguments must be an object')
     schema = json.loads(json.dumps(spec['inputSchema']))
     _runtime_limits(schema['properties'])
-    if set(values) - set(schema['properties']):
-        raise runner.BridgeError('unknown argument')
-    if any(k not in values for k in schema['required']):
-        raise runner.BridgeError('missing required argument')
-    for key, value in values.items():
-        rule = schema['properties'][key]
-        kind = rule['type']
-        if ((kind == 'string' and (not isinstance(value, str) or '\x00' in value)) or
-            (kind == 'boolean' and not isinstance(value, bool)) or
-            (kind == 'integer' and (isinstance(value, bool) or not isinstance(value, int))) or
-            (kind == 'number' and (isinstance(value, bool) or not isinstance(value, (int, float)))) or
-            (kind == 'array' and not isinstance(value, list))):
-            raise runner.BridgeError('invalid type for ' + key)
-        if kind == 'integer':
-            if ('minimum' in rule and value < rule['minimum']) or ('maximum' in rule and value > rule['maximum']):
-                raise runner.BridgeError(key + ' outside allowed range')
-        if kind == 'string':
-            if len(value) < rule.get('minLength', 0) or len(value) > rule.get('maxLength', 131072):
-                raise runner.BridgeError('invalid length for ' + key)
-            if 'pattern' in rule and not re.fullmatch(rule['pattern'], value):
-                raise runner.BridgeError('invalid format for ' + key)
-            if key in ('model', 'base', 'base_ref', 'commit') and (not value or value.startswith('-') or '\n' in value):
-                raise runner.BridgeError('invalid option value for ' + key)
-        if kind == 'array':
-            if len(value) < rule.get('minItems', 0) or len(value) > rule.get('maxItems', 64):
-                raise runner.BridgeError('invalid length for ' + key)
-            item_rule = rule.get('items', {})
-            for item in value:
-                if item_rule.get('type') == 'string':
-                    if not isinstance(item, str) or '\x00' in item:
-                        raise runner.BridgeError('invalid element type for ' + key)
-                    if len(item) < item_rule.get('minLength', 0) or len(item) > item_rule.get('maxLength', 256):
-                        raise runner.BridgeError('invalid element length for ' + key)
-                    if 'pattern' in item_rule and not re.fullmatch(item_rule['pattern'], item):
-                        raise runner.BridgeError('invalid element format for ' + key)
-                    if 'enum' in item_rule and item not in item_rule['enum']:
-                        raise runner.BridgeError('invalid element value for ' + key)
-            if rule.get('uniqueItems') and len(set(value)) != len(value):
-                raise runner.BridgeError('duplicate element for ' + key)
-        if 'enum' in rule and value not in rule['enum']:
-            raise runner.BridgeError('invalid value for ' + key)
-        if kind == 'number':
-            if key in ('wait_sec', 'drain_sec'):
-                if not 0 <= value <= 120:
-                    raise runner.BridgeError(key + ' outside allowed range')
-            else:
-                jobs.timeout_for(values, 3600, rule['maximum'])
-    # Flat schemas cannot express kind-specific presence rules or a conditional timeout.
+    _validate_schema(schema, values, 'arguments')
+    if (spec['name'].endswith('_land_full_access') and values.get('run_kind') == 'verify'
+            and values.get('auto_cleanup_merged')):
+        raise runner.BridgeError('verify forbids auto_cleanup_merged')
+    if spec['name'] == 'candidate_approve':
+        validate_approval_options(values)
+    if spec['name'] == 'worktree_prepare_patch':
+        jobs.validate_patch_args(values)
+    if spec['name'] == 'worktree_seal_patch':
+        jobs.validate_seal_args(values)
     if spec['name'].endswith('_read'):
+        jobs.validate_review_mode(values)
         targets = REVIEW_TARGETS.intersection(values)
         if values.get('uncommitted') is False:
             targets.discard('uncommitted')
@@ -399,8 +477,12 @@ def execute(name, a, cancel=None):
     runner.depth()
     spec = next((t for t in TOOLS if t['name'] == name), None)
     if spec is None:
-        raise runner.BridgeError('unknown tool for bridge v1.17.2')
+        raise runner.BridgeError('unknown tool for bridge v2.0.0')
     validate(spec, a)
+    if name == 'worktree_prepare_patch':
+        return jobs.prepare_patch(a, cancel=cancel)
+    if name == 'worktree_seal_patch':
+        return jobs.seal_patch(a)
     if name == 'worktree_cleanup':
         return worktree.cleanup(**a)
     if name == 'candidate_approve':
@@ -480,15 +562,18 @@ class Transport:
         except (ValueError, UnicodeDecodeError):
             raise FrameError('invalid JSON')
 
-    def send(self, message):
+    def send(self, message, *, cancel=None):
         data = json.dumps(message, ensure_ascii=False, separators=(',', ':'), allow_nan=False).encode('utf-8')
         with self.lock:
+            if cancel is not None and cancel.is_set():
+                return False
             if self.framing == 'content-length':
                 self.sink.write(('Content-Length: %d\r\n\r\n' % len(data)).encode())
                 self.sink.write(data)
             else:
                 self.sink.write(data + b'\n')
             self.sink.flush()
+            return True
 
 
 class Server:
@@ -504,13 +589,14 @@ class Server:
         self.threads = []
         self._pending_handshake = None
 
-    def reply(self, rid, result=None, error=None):
+    def reply(self, rid, result=None, error=None, *, cancel=None):
         message = {'jsonrpc': '2.0', 'id': rid}
         message['error' if error else 'result'] = error if error else result
         try:
-            self.transport.send(message)
+            return self.transport.send(message, cancel=cancel)
         except (OSError, ValueError):
             self.cancel_all()
+            return False
 
     def error(self, rid, code, message):
         self.reply(rid, error={'code': code, 'message': message})
@@ -553,8 +639,14 @@ class Server:
                         'effort': result.get('effort')})
                 except Exception:
                     pass
-            self.reply(rid, {'content': [{'type': 'text', 'text': json.dumps(result, ensure_ascii=False)}],
-                             'isError': not result.get('ok', False)})
+            sent = self.reply(rid, {'content': [{'type': 'text', 'text': json.dumps(result, ensure_ascii=False)}],
+                                    'isError': not result.get('ok', False)}, cancel=event)
+            if not sent and name == 'worktree_prepare_patch' and result.get('ok') is True:
+                try:
+                    jobs.seal_patch(dict(repo_path=result['repo_path'], worktree_path=result['worktree_path'],
+                                         patch_token=result['patch_token'], action='abandon'))
+                except Exception:
+                    pass  # A failed release remains available for explicit, digest-bound recovery.
         finally:
             with self.lock:
                 self.active.pop(rid, None)
@@ -605,7 +697,7 @@ class Server:
                                        'offered': params['protocolVersion'], 'negotiated': version}
             self.initialized = True
             self.reply(rid, {'protocolVersion': version, 'capabilities': {'tools': {'listChanged': False}},
-                             'serverInfo': {'name': 'ai-bridge-mcp', 'version': '1.17.2'},
+                             'serverInfo': {'name': 'ai-bridge-mcp', 'version': '2.0.0'},
                              'instructions': 'Local isolated multi-agent bridge. Never invoke recursively. '
                                              'Drain jobs before upgrading. Do not share state across versions.'})
         elif method == 'server/discover':
@@ -628,7 +720,7 @@ class Server:
                 self.error(rid, -32000, 'invalid bridge configuration: ' + str(exc))
                 return
             if name not in available:
-                self.error(rid, -32602, 'tool unavailable in this mode or bridge version (v1.17.2)')
+                self.error(rid, -32602, 'tool unavailable in this mode or bridge version (v2.0.0)')
                 return
             with self.lock:
                 control = name.endswith(('_status', '_cancel')) or name == 'candidate_inspect'
