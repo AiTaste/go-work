@@ -1,8 +1,10 @@
 # go-work
 
-**Turn your AI coding agent into a disciplined engineering team — with isolated Git worktrees & SVN workspaces, rolling parallel execution, cross-model flagship review, and cross-session handoffs.**
+**Small fixes fly. Big changes get a ruthless second pair of eyes.**
 
-English · [简体中文](README.zh-CN.md)
+Turn your AI coding agent into a disciplined parallel engineering team — isolated Git worktrees & SVN workspaces, 60-second-class micro-rework via Leader Patch Lease, cross-model flagship review, managed post-merge cleanup, and seamless cross-session continuity.
+
+English · [简体中文](README.zh-CN.md) · [Quick Start](#quick-start) · [🔥 Full-Power Setup](#full-power-setup-recommended-for-trusted-local-repos) · [What's New in v2.0.0](#whats-new-in-v200)
 
 [![Release](https://img.shields.io/badge/release-v2.0.0-blue)](CHANGELOG.md)
 [![License: MIT](https://img.shields.io/badge/license-MIT-green)](LICENSE)
@@ -12,20 +14,32 @@ English · [简体中文](README.zh-CN.md)
 
 `go-work` is a portable **Agent Skill** plus an optional zero-dependency Python **MCP server (`ai-bridge-mcp`)** for **Claude Code, Codex, Antigravity, Cursor, Windsurf, OpenCode, and GitHub Copilot** across **macOS, Linux, and native Windows (no WSL2)**.
 
-Use it for multi-round features, cross-module refactors, and high-risk changes where a single chat loses context, breaks your main branch, or rubber-stamps its own bugs. Routine one-off edits stay fast or skip it altogether.
+---
+
+## Choose Your Setup at a Glance
+
+Start in 10 seconds with zero dependencies, or unlock the full parallel engineering loop with `ai-bridge-mcp`:
+
+| Setup | Best for | What you unlock |
+|---|---|---|
+| **Skill Only** · Mode B | Zero-install use, **SVN repos**, IDE-only hosts (Cursor, Windsurf, Copilot), heavy native toolchains | Native Git worktrees or SVN CoW/sparse/changelist isolation, independent review workflow, Rolling DAG planning, durable cross-session handoffs & `criteria.json` |
+| **Standard Bridge** · Mode A | Git teams wanting cross-model pairing (e.g. Claude Code / Antigravity + Codex) or bridge guardrails | OS-sandboxed isolated Workers, `allowed_paths` & `candidate_digest` tamper protection, **Leader Patch Lease**, Primary/Delta independent review, zero-token `ai-bridge-wait`, live `ai-bridge-watch` terminal dashboard |
+| **🔥 Full-Power** · Mode A preset | **Trusted local Git repos** — maximum speed with minimal prompts | Everything in Standard Bridge **plus** delegated full-access Host landing & blind verification (`mcp-full`), one-step managed `auto_cleanup_merged`, private external worktree root, tuned 16-slot parallel capacity & anti-infinite-loop `AI_BRIDGE_REWORK_CAP=3` fuse — jump to [Full-Power Setup](#full-power-setup-recommended-for-trusted-local-repos) |
 
 ---
 
-## Why `go-work`?
+## What's New in `v2.0.0`
 
-| Pain point in ordinary AI coding sessions | How `go-work` fixes it |
-|---|---|
-| **Context bloat & multi-day amnesia** — Long projects overflow the context window; fresh chats forget architecture decisions and what was actually verified. | **Compact cross-session handoffs & immutable criteria** — Durable repo rules live in `AGENTS.md`, active handoffs stay lean (~20 KB) by archiving settled wave history, and milestone sign-off stays bound to fresh evidence in `criteria.json`. |
-| **Self-review blind spots** — The same AI writes code and approves its own races, security holes, or weakened tests. | **Leader–Worker split & cross-model flagship review** — Your Leader plans and reviews while isolated Workers code; medium/high-risk changes and deltas require independent flagship review (with optional faster flagship delta reviewers, weak-model warnings, and anti-nitpick triage). |
-| **Serial wave bottlenecks, parallel collisions & scope drift** — Concurrent tasks dirty your main checkout, wait on unrelated long-tail tracks, or edit out-of-scope files. | **Isolated workspaces & Rolling DAG execution** — Parallel Git worktrees land ready batches early while unrelated Workers keep running and unblocked tracks backfill immediately (with `allowed_paths` and `candidate_digest` guards in Git bridge mode); large SVN repos isolate via CoW clones, sparse checkouts, or disjoint `svn changelist` workspaces. |
-| **"Green in mock" ≠ shipped & working** — Sandbox unit tests pass while real integration, config propagation, or live UI/protocol flows break. | **Layered real verification** — Fast slice checks in Workers, bounded parallel sharded post-merge integration on the Host, Requirements-First blind verification for critical UI/user flows, mixed-version compatibility checks, and separated Local / Contract / Live acceptance evidence. |
-| **Rigid ceremony vs. runaway autonomy** — Heavy workflows slow down tiny fixes, while unconstrained agents burn budget or push unsafe changes. | **Adaptive pacing & bounded Auto Mode** — Guarded Auto-Gear fast lane for low-risk edits, 3-dispatch Urgent Isolated Hotfix on a clean pass, and session-only `/go-work auto` with a single hard call budget, mid-session switching, and strict human approval gates. |
-| **Token-burning polling & opaque background runs** — Repeatedly checking background agents wastes tokens and hides where tasks are stuck. | **Zero-token wake-up & live dashboard** — `ai-bridge-wait` wakes on completion with zero model calls; `ai-bridge-watch` gives you a `top`-style interactive terminal view on macOS, Linux, and native Windows. |
+`v2.0.0` is a clean-break architecture built to solve **small-edit and rework friction** without giving an inch on safety, cross-model independence, or cross-platform support:
+
+1. **Fix small issues directly — still independently approved (Pillar 1 · Patch Lease & Machine Binding).** Stop spinning up a 15-minute Worker just to fix 5 lines. In trusted local repos, `worktree_prepare_patch` locks a persisted exclusive Leader Patch Lease (`status='patching'`, Create + CAS Patch modes) and `worktree_seal_patch` handles `seal`, `abandon`, or `recover`. The bridge then enforces `review_job_id` + `GATE: GO` binding in `candidate_approve` at approval, reservation, and launch (with a strict non-executable `.md` `docs_only_exempt` allowlist and audit-before-publish).
+2. **One-step managed cleanup & deterministic Two-Speed Verification (Pillar 2).** Passing `auto_cleanup_merged=true` on managed landings writes the audit log and a `landing_confirmed` crash checkpoint before cleaning merged candidates under the managed lock — with `cleanup_status` decoupled from `landing_status` and zero manual lock boilerplate. The Skill's deterministic Two-Speed Verification Gate tracks `last_full_base`, `verified_base`, and `fast_since_full` (running fast checks for up to 3 consecutive low-risk landings, requiring full verification on the 4th).
+3. **Stop endless reviewer nitpicking & cut Skill overhead by 19% (Pillar 3).** `review_mode: primary|delta` injects echo-safe anti-divergence contracts on the bridge (forbidding Delta rounds from reopening settled contracts or making contradictory demands, requiring concrete failure evidence, and defaulting eligible Delta rounds to flagship `high`), adds recursive schema validation, and provides up to 32 structured `triage_overrides` for P2/dismissed audit logging without ever overruling blockers.
+
+**Breaking change (`state/v2`).** `state/v2` starts clean. Legacy `sync-reviews`, v1.4/v1.5 `doctor.py` quarantine, and `legacy-bridge.md` are removed. The Skill package is now **11 files (132,416 B)** and the Git Mode A hot read set shrank **19.4% to 75,899 bytes** (≤76 KB).
+
+> [!IMPORTANT]
+> **Upgrading from v1.17.x (`state/v1.11`)?** Stop dispatch and use your running v1.11 bridge to drain all jobs, settle leases/pending lock releases, and resolve unmerged candidates before switching. Never run v1.11 and v2 concurrently on the same repository. See the [upgrade procedure](mcp/ai-bridge-mcp/README.md#register-as-an-mcp-server) and [CHANGELOG](CHANGELOG.md).
 
 ---
 
@@ -33,29 +47,24 @@ Use it for multi-round features, cross-module refactors, and high-risk changes w
 
 ```mermaid
 flowchart LR
-    U["You"] --> L["Leader AI<br/>Clarify · Triage · Freeze Contracts"]
-    L -->|"Low-risk direct edit<br/>(guarded Auto-Gear)"| F["Direct Edit<br/>Idle & Lock Checks · Targeted Tests"]
-    F --> C["Plain-Language Summary<br/>+ Handoff / Sign-Off"]
-    L -->|"Isolated / Rolling DAG"| W["Isolated Workers<br/>Git Worktrees / SVN"]
-    W --> R["Leader + Independent<br/>Flagship Review"]
-    R -->|"Confirmed P0/P1<br/>(micro-rework)"| W
-    R -->|"GO"| H["Host Integrator<br/>Early Landing · Sharded Real Verify"]
+    U["You"] --> L["Leader AI<br/>Clarify · Freeze Contracts · Rolling DAG"]
+    L -->|"Low-risk direct edit<br/>(guarded Auto-Gear)"| F["Direct Edit<br/>Idle & Lock · Targeted Tests"]
+    F --> C["Concise Summary<br/>+ Handoff / Sign-Off"]
+    L -->|"Isolated Worktree /<br/>Leader Patch Lease"| W["Worker or Sealed Patch<br/>Scope & Digest Guarded"]
+    W --> R["Independent Flagship Review<br/>Primary (xhigh/high) · Delta (high)"]
+    R -->|"Confirmed P0/P1<br/>(bounded rework)"| W
+    R -->|"Machine-Bound GO"| H["Host Integrator<br/>Two-Speed Verify · Managed Auto-Cleanup"]
     H --> C
     C --> U
 ```
 
 Three slash commands cover the full lifecycle:
 
-- **`/go-work`** — Plan, slice, review, and land multi-round work (automatically offers a guarded fast lane for low-risk edits and a 3-dispatch isolated hotfix path for urgent single-point fixes).
+- **`/go-work`** — Plan, slice, review, and land multi-round work (offers guarded Auto-Gear for low-risk edits and a 3-dispatch isolated hotfix path for urgent single-point fixes).
 - **`/go-work regress`** — Run your repository's scenario-level regression matrix (`auto:`, `live:`, `visual:`, `compat:`, `perf:`) without editing business code.
 - **`/go-work retro`** — Run an evidence-based retrospective to turn recurring friction into deterministic scripts, checks, and leaner `AGENTS.md` rules.
 
-**Auto Mode (session-only)** — Add `auto` explicitly when you want an unattended run for this session only (never persisted to config or handoffs):
-
-- **`/go-work auto`** — Estimates a cumulative call cap (including a built-in verification-remediation reserve) or honors a cap you set, resolves reversible choices autonomously, and stops cleanly to hand off at the cap. Invoking it mid-session switches seamlessly while preserving your spend, limits, and in-flight worktrees.
-- **`/go-work regress auto`** / **`/go-work retro auto`** — Runs safe local regression suites (reporting skips/gaps) or applies and verifies safe, evidence-backed repo improvements. Normal closeout never launches a retro automatically.
-
-Auto Mode stays **local-only by default**: repository trust, OS sandboxes, independent review, and manual Host settings all stay in force. Pushes, deploys, and final milestone sign-off always stay with you (only explicitly authorized read-only probes may run in Auto Mode).
+**Unattended Auto Mode (session-only)** — Append `auto` (`/go-work auto`, `/go-work regress auto`, `/go-work retro auto`) whenever you want continuous autonomous execution for the current session only (never persisted to config or handoffs). It estimates or honors a hard cumulative `call_cap`, resolves reversible choices autonomously, and stays **local-only by default** — pushes, deploys, and final milestone sign-off always stay with you.
 
 ---
 
@@ -83,14 +92,14 @@ For manual upgrades, replace the entire Skill directory from the verified releas
 
 ### 2. Run `/go-work` in Any Git or SVN Repo
 
-Invoke `/go-work` in your AI coding session. On first run, it asks **at most 2 plain-language questions** (plus an SVN isolation choice in SVN repos) and saves your defaults to `~/.config/go-work/config.json` (with optional per-repo overrides in ignored `local/go-work.json`).
+Invoke `/go-work` in your AI coding session. On first run, it asks **at most 2 plain-language questions** (plus an SVN isolation choice in SVN repos) and saves defaults to `~/.config/go-work/config.json` (with optional per-repo overrides in ignored `local/go-work.json`).
 
-### 3. (Optional) Add Cross-Model Pairing, Sandboxed Git Worktrees & Live Dashboard (`ai-bridge-mcp`)
+### 3. Add `ai-bridge-mcp` (Standard Bridge · Cross-Model Pairing & Live Dashboard)
 
-`npx skills add` installs only the Skill. Install `ai-bridge-mcp` to pair your Leader AI with external CLI Workers (for example Claude Code + Codex or Antigravity + Codex) or to add tamper detection, scope enforcement, and the live terminal dashboard to single-tool Git workflows.
+`npx skills add` installs only the Skill. Install `ai-bridge-mcp` to unlock isolated Git worktrees, Leader Patch Lease, cross-model flagship review, and the live `ai-bridge-watch` dashboard.
 
-- **Prerequisites**: macOS, Linux (POSIX), or native Windows (no WSL2); Python >= 3.9 (stdlib only); authenticated CLI(s) for enabled engines; Git >= 2.30 recommended (>= 2.20 supported; on Windows use Git for Windows + `py -3`).
-- **Using Claude Code, Codex CLI, or OpenCode instead of Antigravity (`agy`)?** Replace the `agy mcp add ...` line below with your host's command from the collapsible section right after it (otherwise `set -e` stops before creating the `watch`/`wait` links). **Upgrading an existing bridge?** Drain active jobs first and use the Upgrade block below.
+- **Prerequisites**: macOS, Linux (POSIX), or native Windows (no WSL2); Python >= 3.9 (stdlib only); authenticated CLI(s) for enabled engines; Git >= 2.30 recommended (>= 2.20 supported; Windows uses Git for Windows + `py -3`).
+- **Not using Antigravity (`agy`)?** Replace the `agy mcp add ...` line below with your host's registration command from the collapsible block right underneath (otherwise `set -e` stops before creating `watch`/`wait` symlinks). Want Full-Power right away? Install here first or swap in the registration command from [Full-Power Setup](#full-power-setup-recommended-for-trusted-local-repos).
 
 These commands pin the `v2.0.0` release commit `cc73b5d787c5192733cf1445b104ea29fa08dd72`. Only the unpinned instructions in the tag require exporting `GO_WORK_SHA` in Bash or zsh, or setting `$env:GO_WORK_SHA` in PowerShell, from an independent trusted source. The scripts check all 40 lowercase hex digits against the tag before checkout.
 
@@ -133,7 +142,7 @@ OpenCode (global registration, pairing with Codex):
 opencode mcp add --global ai-codex -- python3 "$HOME/.local/share/go-work/mcp/ai-bridge-mcp/server.py" --mode codex
 ```
 
-See [`mcp/ai-bridge-mcp/README.md`](mcp/ai-bridge-mcp/README.md#quick-setup) for all 5 engines, custom stdio configs, optional `AI_BRIDGE_CODEX_WRITE_NETWORK=1` loopback opt-in (which also permits outbound network inside the Codex sandbox), and optional full-access host landing.
+See [`mcp/ai-bridge-mcp/README.md`](mcp/ai-bridge-mcp/README.md#quick-setup) for all 5 engines and custom stdio configs.
 
 </details>
 
@@ -229,33 +238,47 @@ Add `"$env:LOCALAPPDATA\go-work\bin"` to your user `PATH` and restart your AI se
 }
 ```
 
-After updating the checkout and `watch`/`wait` shims, upgrade the Skill (including references) to the same release, restart the bridge server and AI client sessions, and verify live schemas via `tools/list`. For manual upgrades, replace the entire Skill directory from the verified release to avoid stale references or nested `go-work/go-work/` copies. Check the 11-file list and links below. Preserve `~/.config/go-work/` and keep old bridge state separate.
+After updating the checkout and `watch`/`wait` shims, upgrade the Skill (including references) to the same release, restart the bridge server and AI client sessions, and verify live schemas via `tools/list`. Preserve `~/.config/go-work/` and keep old `v1.11` state separate.
 
 </details>
 
-<details>
-<summary><strong>Recommended Full-Power / High-Throughput Setup</strong> (trusted local repos only, opt-in)</summary>
+---
 
-For maximum parallel throughput with minimal prompts on **trusted local repositories**, combine an external worktree directory (avoiding in-repo sibling scan conflicts for concurrent rolling landing, still subject to A-01 isolation and landing-lock checks), higher concurrency/buffer ceilings, and opt-in full-access Host landing. Enabling `AI_BRIDGE_ALLOW_FULL_ACCESS=1`, `AI_BRIDGE_CODEX_WRITE_NETWORK=1`, or OpenCode unsandboxed write relaxes OS sandbox/network isolation — keep them off on untrusted repos; `candidate_digest`, `allowed_paths`, `landing-*.lock`, independent flagship review, and human sign-off stay active.
+## Full-Power Setup (Recommended for Trusted Local Repos)
 
-**1. `~/.config/go-work/config.json`** (for pure OpenCode/wrapper setups without Codex or Claude, keep `"host_integrator": "auto"`):
+This is how `go-work` v2.0.0 is meant to fly on your own trusted local repositories. Instead of manually copying patches, running Host merges by hand, or cleaning worktrees one by one, Full-Power unlocks:
+
+- **Delegated Host Landing & Blind Verification (`mcp-full`)** — `candidate_approve` + `codex_land_full_access` / `claude_land_full_access` merge reviewed slices, run real Host integration suites, and execute read-only blind Verify with zero manual handoff prompts.
+- **One-Step Managed Auto-Cleanup** — Ready candidates land cleanly and self-clean under the managed landing lock (`auto_cleanup_merged=true` with `landing_confirmed` crash recovery).
+- **Zero-Interference Parallelism** — A private external `AI_BRIDGE_WORKTREE_ROOT` keeps your repo tree spotless while up to 16 detached Workers and independent flagship Reviewers run concurrently.
+- **Anti-Infinite-Loop Fuse (`AI_BRIDGE_REWORK_CAP=3`)** — Allows normal 1–3 rounds of rework per slice without interruption, then hard-stops runaway rework loops before they burn budget.
+
+> [!WARNING]
+> **Trusted local repositories only.** `AI_BRIDGE_ALLOW_FULL_ACCESS=1` lets Host landing/verify jobs run without an OS sandbox under your user privileges (Workers stay sandboxed by default). Never enable full access or write-network opt-ins on unfamiliar repos or external PRs. `allowed_paths`, digest-bound `candidate_approve`, managed locks, required independent review, and human final sign-off stay 100% active.
+
+### Step 1 · Merge into `~/.config/go-work/config.json`
+
+Keep your own `leader_model`, and merge these keys (optionally add `"default_call_cap": 30` and `"worker_timeout_sec": 7200` for large multi-module milestones):
 
 ```json
 {
-  "mode": "auto",
+  "mode": "mcp",
   "small_task_policy": "auto",
-  "leader_model": "gemini-4-neon-high",
   "worker_model": "gpt-6.1-sol",
   "worker_reasoning": "high",
-  "worker_timeout_sec": 7200,
-  "default_call_cap": 30,
   "mcp_bridge": "ai-codex",
-  "svn_isolation": "auto",
   "host_integrator": "mcp-full"
 }
 ```
 
-**2. MCP bridge registration example (macOS / Linux · `agy` + Codex)** — swap `agy mcp add` for your host CLI (`claude`/`codex`/`opencode`), and restart your AI session once:
+- `small_task_policy: "auto"` enables guarded low-risk direct edits (separate from unattended `/go-work auto`).
+- `host_integrator: "mcp-full"` applies to **Codex** and **Claude** bridges only (for OpenCode/DeepSeek setups, keep `"host_integrator": "auto"`).
+
+### Step 2 · Register the Bridge with Full-Power Env Vars
+
+Only **4 environment variables** are needed for everyday Full-Power operation (2 core + 2 throughput/safety controls):
+
+**macOS / Linux (`agy` + Codex example)** — If `ai-codex` is already registered, remove or update the existing registration in its original scope first, then restart your AI session:
 
 ```bash
 mkdir -p "$HOME/.cache/gw-wt"
@@ -263,45 +286,43 @@ chmod 700 "$HOME/.cache/gw-wt"
 agy mcp add \
   --env AI_BRIDGE_WORKTREE_ROOT="$HOME/.cache/gw-wt" \
   --env AI_BRIDGE_ALLOW_FULL_ACCESS=1 \
-  --env AI_BRIDGE_CODEX_WRITE_NETWORK=1 \
-  --env AI_BRIDGE_RESOURCE_PROFILE=off \
   --env AI_BRIDGE_MAX_CONCURRENT_JOBS=16 \
-  --env AI_BRIDGE_MAX_RPC_INFLIGHT=32 \
-  --env AI_BRIDGE_MAX_DIAG_BYTES=67108864 \
-  --env AI_BRIDGE_MAX_ANSWER_BYTES=67108864 \
-  --env AI_BRIDGE_MAX_DIGEST_BYTES=4294967296 \
-  --env AI_BRIDGE_MAX_RAW_MANIFEST_BYTES=8589934592 \
-  --env AI_BRIDGE_MAX_RAW_MANIFEST_FILES=1000000 \
-  --env AI_BRIDGE_MAX_ALLOWED_PATHS=1024 \
-  --env AI_BRIDGE_MAX_LAND_CANDIDATES=128 \
-  --env AI_BRIDGE_MAX_TIMEOUT_SEC=28800 \
-  --env AI_BRIDGE_MAX_READ_TIMEOUT_SEC=7200 \
-  --env AI_BRIDGE_MAX_ASK_TIMEOUT_SEC=3600 \
+  --env AI_BRIDGE_REWORK_CAP=3 \
   ai-codex -- python3 "$HOME/.local/share/go-work/mcp/ai-bridge-mcp/server.py" --mode codex
 ```
 
-- **Windows**: set `AI_BRIDGE_WORKTREE_ROOT` to an external directory outside `%LOCALAPPDATA%` and `%TEMP%` (for example `D:\gw-wt`) so Codex's Windows sandbox accepts it, and use `py -3 "$env:LOCALAPPDATA\go-work\mcp\ai-bridge-mcp\server.py"`.
-- **OpenCode / custom wrappers**: register `ai-opencode` with `--mode opencode`, set `mcp_bridge: "ai-opencode"`, `host_integrator: "auto"`, and an OpenCode `provider/model` `worker_model`, and swap the Codex opt-ins for `AI_BRIDGE_ALLOW_OPENCODE_APP_POLICY=1` and `AI_BRIDGE_ALLOW_UNSANDBOXED_WRITE=1` (plus `AI_BRIDGE_OPENCODE_BIN` / `AI_BRIDGE_OPENCODE_MODEL` as needed; `mcp-full` applies to Codex and Claude only).
-- **Unattended runs**: start a round with `/go-work auto` (session-only; never persisted in config). See [Optional Environment Variables](mcp/ai-bridge-mcp/README.md#optional-environment-variables) and [Optional Full-Access Host Landing](mcp/ai-bridge-mcp/README.md#optional-full-access-host-landing-dangerous-off-by-default) for all bounds and risk details.
+| Setting | Role | Notes |
+|---|---|---|
+| `AI_BRIDGE_WORKTREE_ROOT` | **Core** | Private external directory (`chmod 700` on POSIX) so parallel worktrees never collide with repo builds or scans |
+| `AI_BRIDGE_ALLOW_FULL_ACCESS=1` | **Core** | Unlocks `candidate_approve` and `<e>_land_full_access` (Codex / Claude only; paired with `"host_integrator": "mcp-full"`) |
+| `AI_BRIDGE_MAX_CONCURRENT_JOBS=16` | **Recommended** | Doubles detached parallel slots from default `8` (max `32`, covers Workers + Reviews + Host) |
+| `AI_BRIDGE_REWORK_CAP=3` | **Recommended** | Per-worktree hard fuse: warns at 3 resumes and blocks the 4th unless explicitly overridden with a reason |
+| `AI_BRIDGE_CODEX_WRITE_NETWORK=1` | *Optional opt-in* | Add only if sandboxed Codex tests need local loopback sockets (note: also permits outbound network inside Codex sandbox) |
+
+**Using another host CLI or Windows?**
+- **Claude Code / Codex CLI / OpenCode**: swap `agy mcp add` for `claude mcp add --scope user`, `codex mcp add`, or `opencode mcp add --global` (keeping `ai-codex` and `--mode codex` for the Codex backend; to use Claude as the backend instead, register `ai-claude` + `--mode claude` and set `"mcp_bridge": "ai-claude"` and `"worker_model": "claude-opus-5-5"` in `config.json`).
+- **Windows (PowerShell)**: create a user-owned private directory **outside `%LOCALAPPDATA%` and `%TEMP%`** (for example `D:\gw-wt` with private ACL, no junctions) so Codex's Windows sandbox accepts it, set the same 4 env vars, and use `py -3 "$env:LOCALAPPDATA\go-work\mcp\ai-bridge-mcp\server.py" --mode codex` — see [Windows PowerShell full-access registration](mcp/ai-bridge-mcp/README.md#windows-powershell-install-upgrade-shims--registration).
+
+<details>
+<summary><strong>Optional Big-Repo / Monorepo Tuning</strong> (only if you actually hit a default ceiling)</summary>
+
+All variables use the `AI_BRIDGE_` prefix. See [Operator Limits](mcp/ai-bridge-mcp/README.md#operator-limits) and [Optional Environment Variables](mcp/ai-bridge-mcp/README.md#optional-environment-variables) for defaults and hard bounds:
+
+| Symptom in huge repos | Env vars to raise |
+|---|---|
+| Large changed diffs fail digest scan | `AI_BRIDGE_MAX_DIGEST_BYTES` (e.g. `4294967296`) |
+| Massive tracked file counts | `AI_BRIDGE_MAX_RAW_MANIFEST_BYTES`, `AI_BRIDGE_MAX_RAW_MANIFEST_FILES` |
+| Very large test logs / review output | `AI_BRIDGE_MAX_DIAG_BYTES`, `AI_BRIDGE_MAX_ANSWER_BYTES` |
+| Broad multi-module slices or batches | `AI_BRIDGE_MAX_ALLOWED_PATHS` (default `256`), `AI_BRIDGE_MAX_LAND_CANDIDATES` (default `32`) |
+| Multi-hour builds or heavy audits | `AI_BRIDGE_MAX_TIMEOUT_SEC`, `AI_BRIDGE_MAX_READ_TIMEOUT_SEC`, `AI_BRIDGE_MAX_ASK_TIMEOUT_SEC` |
+| Heavy parallel CPU/RAM contention | `AI_BRIDGE_RESOURCE_PROFILE=balanced` (or `low-impact`; default is `off`) |
 
 </details>
 
----
+### Step 3 · Restart, Verify & Launch
 
-## Two Modes, One Workflow
-
-Git Mode A, Git Mode B and SVN each load their own protocol. SVN also loads the generic native instructions in §1. Configured runs skip Setup. Mode A requires a matching v2 bridge.
-
-`go-work` adapts automatically when `mode` is `"auto"`, or follows your saved `"mcp"` / `"native"` preference:
-
-| | Native Mode (Mode B) | Bridge Mode (Mode A · `ai-bridge-mcp`) |
-|---|---|---|
-| **Setup** | Zero install — Skill only | Local stdio Python MCP server (zero third-party deps) |
-| **Best for** | Zero-install use, **SVN repositories**, IDEs without a headless CLI (Cursor, Windsurf, Copilot), heavy native toolchains (Xcode, .NET/WPF) | **Cross-model pairing** (e.g. Claude Code / Antigravity + Codex) or **single-tool Git users** wanting bridge-level tamper/scope checks and a live dashboard |
-| **Interface & Isolation** | Native Git worktrees with `.owner.json` sidecars; SVN CoW clones (ZFS, Btrfs, APFS, XFS), disjoint single-WC `svn changelist`, or sparse checkout | **4 detached tools per engine** (`*_read` for non-Git `ask` & Git `review`, `*_write`, `*_status`, `*_cancel`), 5 shared tools (`workspace_status`, `candidate_inspect`, `worktree_prepare_patch`, `worktree_seal_patch`, `worktree_cleanup`), plus opt-in full-access landing/verify. Tier 1/1.5 OS sandboxes (Tier 2 fail-closed), `allowed_paths` & `candidate_digest` enforcement, process-group / Windows Job Object cleanup, and verified ignored NTFS junction handling |
-| **Execution & Verification** | Native subagents / sequential reviewers, public Git `native_idle` checks, shared landing locks, optional `native.py` preflight & lock helper | Rolling early landing while unrelated isolated Workers keep running (with landing locks & per-repo Host mutex), incremental micro-rework (`resume_worktree` + `since_snapshot`), zero-token `ai-bridge-wait`, interactive `ai-bridge-watch`, and optional `doctor.py` state diagnostics |
-
-> Quick Start installs `ai-bridge-watch` and `ai-bridge-wait`; `doctor.py` (offline state diagnosis) and `native.py` (Mode B Git preflight/lock wrapper) are optional local Python entry points ([Optional Local Utilities](mcp/ai-bridge-mcp/README.md#optional-local-utilities)). For the complete Mode A tool schemas, v2 capabilities, and `tools/list` checklist, see [`mcp/ai-bridge-mcp/README.md`](mcp/ai-bridge-mcp/README.md#exposed-tools-per-enabled-engine-e).
+1. **Restart** your AI client session once and confirm `initialize` reports `serverInfo.version == "2.0.0"` and `tools/list` exposes `worktree_prepare_patch`, `worktree_seal_patch`, `candidate_approve`, and `codex_land_full_access` (or `claude_land_full_access` when using the Claude backend).
+2. **Run `/go-work auto <your goal>`** in any trusted local Git repo on a named branch (with `local/` git-ignored and untracked). `auto_cleanup_merged=true` is passed automatically by the Skill during managed landings — no extra env var required.
 
 ---
 
@@ -316,53 +337,38 @@ Works with **Claude Code**, **Codex**, **Antigravity (`agy`)**, **Cursor**, **Wi
 |---|---|---|---|
 | **Codex (`codex`)** | `codex` | `gpt-6.1-sol` (`high`) | Tier 1 — OS sandbox + sealed config/rules (offline by default) |
 | **Claude Code (`claude`)** | `claude` | `claude-opus-5-5` (`high`) | Tier 1 — OS shell sandbox + disabled hooks/MCP inheritance |
-| **Antigravity (`agy`)** | `agy` | `gemini-4-neon-high` (`high`) | Tier 1.5 — OS sandbox (trusted repos; workspace hooks unsealed) |
+| **Antigravity (`agy`)** | `agy` | `gemini-4-neon-high` (`high`) | Tier 1.5 — OS sandbox (trusted repos only; workspace hooks unsealed) |
 | **OpenCode (`opencode`)** | `opencode` | `anthropic/claude-opus-5-5` (`high`) | Tier 2 — Fail-closed by default; app-policy read-only & **unsandboxed** write opt-ins (no OS kernel filesystem sandbox) |
 | **DeepSeek Harness (`deepseek`)** | `dsh` | `deepseek-flash-max` (`high`) | Tier 2 — Fail-closed by default; isolation depends on explicit operator-verified read-only/write profiles |
 
-Routine Worker floor: `gpt-6.1-sol medium` (qualified medium needs no warning); built-in default remains `gpt-6.1-sol high`. Leader retains flagship high/xhigh warning and risk confirmation. Primary, Delta and Milestone Final Independent Reviewers strictly require flagship high/xhigh, with no downgrade; preserve candidates and hand off if none qualifies.
-
-> **Strong-model rule**: Use flagship reasoning models at `high` or `xhigh` effort for the Leader and independent reviewers; see [Strong-Model Requirement & Weak-Model Warning](skills/go-work/references/setup.md#strong-model-requirement--weak-model-warning).
+Routine Worker floor: `gpt-6.1-sol medium` (qualified medium needs no warning); built-in default remains `gpt-6.1-sol high`. Leader retains flagship high/xhigh warning and risk confirmation. Primary, Delta, and Milestone Final Independent Reviewers strictly require flagship high/xhigh, with no downgrade; see [Strong-Model Requirement & Weak-Model Warning](skills/go-work/references/setup.md#strong-model-requirement--weak-model-warning).
 
 ---
 
 ## Built-In Engineering Guardrails
 
-- **4 Core Ledgers + Optional Tier-R Hosts**: Scale records to the work. Keep durable rules in `AGENTS.md`, active dispatches and digests in ignored `local/` handoffs (compacting settled waves to stay near 20 KB), milestone acceptance in `local/<phase>-criteria.json`, and one repo-wide Regression Matrix (`docs/REGRESSION-MATRIX.md` or `local/regression-matrix.md`), enabling Tier-R Hosts only for remote/multi-host/device projects.
-- **Risk-Based Auto-Gear & Fast Paths**: Triage by behavioral risk, reversibility, contract/security surface, and test coverage. Low-risk direct edits require idle and lock verification; urgent single-point medium/high-risk fixes can use the 3-dispatch isolated hotfix path (on a clean first pass) without dropping independent flagship review or approval gates.
-- **Bounded Convergence & Budget Discipline**: Every round runs under one cumulative hard `call_cap` with no automatic top-up. Confirmed P0/P1 fixes are batched for micro-rework (never P2 nitpicks), and any rollback or external failure stops immediately with zero retries.
-- **Supply-Chain & Workspace Safety**: Pure Python stdlib (zero third-party dependencies). The Skill never downloads external code, installs packages, or edits your MCP config on its own; untrusted repos default to read-only, `local/` is anti-leak checked before every write, Tier 2 engines stay fail-closed, and external/privileged actions require explicit human authorization (always per-turn for `mcp-full`).
-- **Honest Verification & Concise Closeout**: Separate local unit/integration counts, contract checks, and live protocol evidence; use Requirements-First blind verification for critical UI/user flows; finish with a concise summary in your language and leave final milestone sign-off to you.
-
----
-
-## What's New in `v2.0.0`
-
-1. **Leader patches require independent review.** `worktree_prepare_patch` persists a Leader Patch Lease. Use `worktree_seal_patch` to `seal`, `abandon` or `recover` it. The bridge binds approval to an independent GO `review_job_id` for the exact snapshot, with a narrow `docs_only_exempt` exception. It writes the audit record before publishing approval.
-2. **Landing and verification.** With `auto_cleanup_merged` enabled, the bridge saves a `landing_confirmed` crash checkpoint before cleaning up merged candidates under the managed lock. Check `cleanup_status` separately from the landing outcome. The Skill’s deterministic Two-Speed Verification Gate uses `last_full_base`, `verified_base` and `fast_since_full` to choose fast checks or a full run.
-3. **Review convergence.** `review_mode: primary|delta` selects full or incremental review. Echo-safe contracts and strict recursive schema validation protect the verdict. Up to 32 `triage_overrides` may document P2 or dismissed findings. They cannot overrule a blocker.
-
-**Breaking change.** `state/v2` starts fresh. We removed `sync-reviews`, the legacy `doctor.py` quarantine workflow and `legacy-bridge.md`. The Skill now has 11 files. The Git Mode A hot read set shrank about 19% to 75,899 bytes (≤76 KB).
-
-See the [Mode A tool and schema checklist](mcp/ai-bridge-mcp/README.md#exposed-tools-per-enabled-engine-e) and [release history](CHANGELOG.md).
+- **4 Core Ledgers + Optional Tier-R Hosts**: Durable rules in `AGENTS.md`, compact wave-archived handoffs (~20 KB) in ignored `local/`, immutable evidence-bound acceptance in `local/<phase>-criteria.json`, one repo-wide Regression Matrix, and Tier-R Hosts only for remote/multi-host/device projects.
+- **Bounded Convergence & Budget Discipline**: Every round runs under one cumulative hard `call_cap` with no self-top-up. Pure P2 nitpicks never open rework rounds; two unconverged rounds on the same core mechanism stop patches and force a Design Brief rewrite; any rollback or external failure stops immediately with zero retries.
+- **Supply-Chain & Workspace Safety**: Pure Python stdlib (zero third-party dependencies). The Skill never downloads external code, installs packages, or edits your MCP config on its own; untrusted repos default to read-only sealed Tier-1 Codex/Claude bridges or sealed native read-only agents (never `agy`); `local/` is anti-leak checked before every write; external/privileged actions require fresh human authorization.
+- **Honest Verification & Human Sign-Off**: Separates local unit/integration counts, contract checks, and live target evidence; supports Requirements-First blind verification for critical UI/user flows; keeps final milestone sign-off strictly with you.
 
 ---
 
 ## Documentation Map
 
-The 11 Skill files total 132,416 UTF-8 bytes. Tests enforce a 138,000-byte package budget, per-file limits and seven read-set limits.
+The 11 Skill files total 132,416 UTF-8 bytes (Git Mode A hot read set: 75,899 bytes). Tests enforce a 138,000-byte package budget, per-file limits, and seven read-set limits.
 
 | Guide | What it covers |
 |---|---|
 | [skills/go-work/SKILL.md](skills/go-work/SKILL.md) | Conditional entry kernel (≤15,000 UTF-8 bytes) |
-| [mcp/ai-bridge-mcp/README.md](mcp/ai-bridge-mcp/README.md) | Full MCP bridge setup, all 5 engines, tool schemas, env vars, local utilities, security boundaries, and tests |
-| [skills/go-work/references/setup.md](skills/go-work/references/setup.md) | Onboarding, config schema, strong-model rules, cold-only model/config checks and mode-neutral outage fallback |
-| [skills/go-work/references/handoff-and-tables.md](skills/go-work/references/handoff-and-tables.md) | 4 Core Ledgers, wave compaction, conditional Design Briefs, Review Severity Rubric, immutable criteria, and closeout |
-| [skills/go-work/references/mode-a-bridge.md](skills/go-work/references/mode-a-bridge.md) | Mode A: live schemas, worktrees, review, approvals, managed Host contracts |
+| [mcp/ai-bridge-mcp/README.md](mcp/ai-bridge-mcp/README.md) | Full MCP bridge manual: 5 engines, tool schemas, env vars, `doctor.py`/`native.py` utilities, security boundaries, and tests |
+| [skills/go-work/references/setup.md](skills/go-work/references/setup.md) | Onboarding, config schema, strong-model rules, and outage fallback |
+| [skills/go-work/references/handoff-and-tables.md](skills/go-work/references/handoff-and-tables.md) | 4 Core Ledgers, wave compaction, Design Briefs, Review Severity Rubric, immutable criteria, and closeout |
+| [skills/go-work/references/mode-a-bridge.md](skills/go-work/references/mode-a-bridge.md) | Mode A: live v2 schemas, Patch Lease, worktrees, review binding, approvals, and managed Host cleanup |
 | [skills/go-work/references/mode-b-native.md](skills/go-work/references/mode-b-native.md) | Mode B: generic native CLI execution and Git isolation |
-| [skills/go-work/references/vcs-svn.md](skills/go-work/references/vcs-svn.md) | SVN only: isolation, integration, verification and publication boundaries |
-| [skills/go-work/references/host-local.md](skills/go-work/references/host-local.md) · [host-remote.md](skills/go-work/references/host-remote.md) | Local Host landing, Step 0 pre-check, parallel sharded verify, blind evaluation, and optional Tier-R remote/device checks |
-| [skills/go-work/references/host-windows.md](skills/go-work/references/host-windows.md) | Windows hosts only — PowerShell, NTFS junctions, caches, and diagnostics |
+| [skills/go-work/references/vcs-svn.md](skills/go-work/references/vcs-svn.md) | SVN only: isolation, integration, verification, and publication boundaries |
+| [skills/go-work/references/host-local.md](skills/go-work/references/host-local.md) · [host-remote.md](skills/go-work/references/host-remote.md) | Local Host landing, Step 0 pre-check, Two-Speed Verify, sharded testing, blind evaluation, and Tier-R remote/device checks |
+| [skills/go-work/references/host-windows.md](skills/go-work/references/host-windows.md) | Windows hosts only — PowerShell, private ACLs, NTFS junctions, caches, and diagnostics |
 | [skills/go-work/references/regress.md](skills/go-work/references/regress.md) · [retro.md](skills/go-work/references/retro.md) | `/go-work regress` scenario matrix and `/go-work retro` engineering retrospective playbooks |
 | [CHANGELOG.md](CHANGELOG.md) | Version-by-version release notes |
 

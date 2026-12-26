@@ -1,8 +1,10 @@
 # go-work
 
-**把你的 AI 编程工具变成一支有纪律的工程团队——Git Worktree / 大型 SVN 隔离并行、滚动 DAG 调度、跨模型旗舰审查与跨会话无缝交接。**
+**小改快如直修，大改严防自审。**
 
-[English](README.md) · 简体中文
+把你的 AI 编程工具变成一支有纪律的并行工程团队——Git Worktree / 大型 SVN 隔离并行、Leader Patch Lease 极速微返工、跨模型旗舰独立复审、合入托管自动清理与跨会话无缝续干。
+
+[English](README.md) · 简体中文 · [快速上手](#快速上手) · [🔥 满血配置](#满血配置受信任本地仓库推荐) · [v2.0.0 核心更新](#v200-核心更新)
 
 [![Release](https://img.shields.io/badge/release-v2.0.0-blue)](CHANGELOG.md)
 [![License: MIT](https://img.shields.io/badge/license-MIT-green)](LICENSE)
@@ -10,22 +12,32 @@
 [![Python](https://img.shields.io/badge/MCP%20bridge-Python%203.9%2B%20%7C%20zero--deps-informational)](mcp/ai-bridge-mcp/README.md)
 [![VCS](https://img.shields.io/badge/VCS-Git%20%26%20SVN-orange)](skills/go-work/references/vcs-svn.md)
 
-`go-work` 是一套可移植的 **Agent Skill**，并附带零依赖 Python **MCP 桥接服务（`ai-bridge-mcp`）**，支持 **Claude Code、Codex、Antigravity、Cursor、Windsurf、OpenCode 和 GitHub Copilot**，覆盖 **macOS、Linux 与原生 Windows（免 WSL2）**。
-
-它专为多轮复杂需求、跨模块重构和高风险工程任务打造——解决单会话上下文爆炸、改乱主分支、模型“既当运动员又当裁判”的痛点；日常随手小改可走快车道或直接跳过。
+`go-work` 是一套可移植的 **Agent Skill**，并附带零依赖 Python **MCP 桥接服务（`ai-bridge-mcp`）**，支持 **Claude Code、Codex、Antigravity、Cursor、Windsurf、OpenCode 和 GitHub Copilot**，原生覆盖 **macOS、Linux 与 Windows（免 WSL2）**。
 
 ---
 
-## 为什么需要 `go-work`？
+## 三档用法一览：从 10 秒零安装到满血并行团队
 
-| 普通 AI 编程会话的常见痛点 | `go-work` 如何解决 |
-|---|---|
-| **长任务上下文爆炸、换会话失忆** —— 需求做两天上下文就满，新窗口忘了架构决策，也分不清哪些真测过、哪些没测。 | **精简跨会话交接 + 不可篡改的验收标准** —— 长期规范沉淀在 `AGENTS.md`，活跃交接文档通过历史波次归档保持在约 20 KB，里程碑验收在 `criteria.json` 中绑定新鲜证据并由人工签收。 |
-| **同一模型自写自审、盲区放行** —— 写代码的模型自己查自己，极易漏掉并发竞态、安全漏洞或被偷偷削弱的测试。 | **总控规划审查 + 跨模型旗舰独立二审** —— 主力 AI 负责拆解与主审，隔离 Worker 负责编码；中高风险改动与返工强制独立旗舰审校（支持初审/增量双层旗舰搭配、弱模型预警与反吹毛求疵分级）。 |
-| **整波干等、并行撞车、顺手改乱无关文件** —— 多任务把主分支搞脏，或所有任务卡在一条慢路径上干等。 | **隔离工作区 + 滚动 DAG 并发调度** —— Git 并行 worktree 支持就绪批次提前落地、无关独立 Worker 继续并行、解封任务立即补位（Git 桥接模式提供 `allowed_paths` 越界拦截与 `candidate_digest` 防篡改校验）；大型 SVN 仓库支持 CoW 克隆、稀疏检出或互斥目录 `svn changelist` 隔离。 |
-| **Mock 跑绿 ≠ 真实可用** —— 沙箱单测全绿，合入后真实联调报错、配置未透传、真机或浏览器打不开。 | **分层真实验收** —— Worker 只跑切片快测，Host 负责合入后的分片并行真实集成、关键 UI/用户流的需求优先盲测、新旧版本互通校验，并在收尾分列本地测试、契约检查与真实外部验证证据。 |
-| **小改嫌重、放手跑又怕失控** —— 固定重流程拖慢小修复，完全放权又容易烧爆预算或擅自推送。 | **按风险自动变速 + 受控自动模式** —— 低风险改动自动走带锁直改快车道，紧急单点中高风险修复首次干净通过仅需 3 次调用；`/go-work auto` 仅在当前会话生效，受单一硬预算上限、随时中途切入与严格人类审批门禁约束。 |
-| **等后台 Agent 狂烧 Token、像黑盒** —— 反复轮询后台任务白烧额度，也不知道卡在哪一步。 | **零 Token 唤醒 + 实时终端看板** —— `ai-bridge-wait` 后台零模型调用唤醒，`ai-bridge-watch` 在 macOS、Linux 和原生 Windows 上提供 `top` 风格的交互式实时看板。 |
+| 配置档位 | 适用场景 | 解锁能力 |
+|---|---|---|
+| **零安装 Skill** · Mode B | 零依赖即装即用、**SVN 仓库**、纯 IDE 宿主（Cursor / Windsurf / Copilot）、重型原生工具链 | 原生 Git worktree 或 SVN CoW/稀疏检出/changelist 隔离、独立复审流程、滚动 DAG 规划、跨会话交接与不可篡改 `criteria.json` |
+| **标准桥接** · Mode A | Git 跨模型协作（如 Claude Code / Antigravity + Codex）或单工具想要防篡改护栏 | OS 沙箱隔离 Worker、`allowed_paths` 越界与 `candidate_digest` 防篡改校验、**Leader Patch Lease**、初审/增量复审、零 Token `ai-bridge-wait`、`ai-bridge-watch` 实时终端看板 |
+| **🔥 满血配置** · Mode A 推荐组合 | **受信任的本地 Git 仓库** —— 最高并发、最少打断 | 包含标准桥接全部能力，**额外解锁**全权限托管落地与需求优先盲测（`mcp-full`）、合入一步自动清理（`auto_cleanup_merged`）、仓外隔离工作树、16 路高并发槽位与 `AI_BRIDGE_REWORK_CAP=3` 防死循环保险丝 —— 直达 [满血配置](#满血配置受信任本地仓库推荐) |
+
+---
+
+## `v2.0.0` 核心更新
+
+`v2.0.0` 是彻底重构的破坏性大版本——在不妥协一分安全底线的前提下，根治**“小修改与返工太慢太重”**的老大难问题：
+
+1. **小修直接改，机器强绑独立审（支柱 1 · Patch Lease 与防自审）。** 改 5 行代码不再动辄重起 15 分钟重型 Worker。在受信任本地仓中，`worktree_prepare_patch` 持持久化排他租约（`status='patching'`，支持新建与 CAS 补丁模式），`worktree_seal_patch` 负责 `seal` / `abandon` / `recover`。桥接代码在审批、预占和合入启动三处强制校验 `review_job_id` + 明确 `GATE: GO`（仅严格白名单的非可执行 `.md` 文档允许 `docs_only_exempt`），且先写审计再发审批。
+2. **合入一步自动清 + 确定性双速验证（支柱 2）。** 托管落地开启 `auto_cleanup_merged=true` 后，桥接先写审计日志和 `landing_confirmed` 崩溃断点，再在托管锁内自动清理已合并候选，并将 `cleanup_status` 与 `landing_status` 解耦，告别每轮手写加锁清理脚本。Skill 新增双速验证门禁（`last_full_base` / `verified_base` / `fast_since_full`）：低风险连续快测最多 3 次，第 4 次自动触发全量验证。
+3. **治住二轮无限挑刺 + Skill 热读瘦身 19%（支柱 3）。** `review_mode: primary|delta` 由桥接服务端注入防发散契约（禁止 Delta 轮重开未变契约、禁止互斥整改、强制举证三要素，合规增量复审默认降用旗舰 `high` 更快收敛），配合递归严格 Schema 校验与最多 32 条 `triage_overrides`（给 P2/已驳回项结构化记账，绝不可抵消 P0/P1 阻断项）。
+
+**不兼容变更（`state/v2`）。** `state/v2` 使用全新状态目录；移除 `sync-reviews`、旧版 `doctor.py` 隔离流程和 `legacy-bridge.md`。Skill 精简至 **11 个文件（132,416 字节）**，Git Mode A 常规热读集缩减 **19.4% 至 75,899 字节**（上限 76 KB）。
+
+> [!IMPORTANT]
+> **从 v1.17.x（`state/v1.11`）升级？** 先停止派发，用旧版 `v1.11` 桥接排空所有在途任务、结清租约与待释放锁并处理完未合并候选，再切换到 `v2.0.0`。严禁在同一仓库并行运行 v1.11 和 v2。详见[完整升级流程](mcp/ai-bridge-mcp/README.md#register-as-an-mcp-server)与 [CHANGELOG](CHANGELOG.md)。
 
 ---
 
@@ -33,29 +45,24 @@
 
 ```mermaid
 flowchart LR
-    U["你"] --> L["Leader 总控<br/>澄清目标 · 风险分流 · 冻结契约"]
-    L -->|"低风险直改<br/>（带守卫快车道）"| F["轻量直改<br/>空闲与锁检查 · 定向验证"]
+    U["你"] --> L["Leader 总控<br/>澄清目标 · 冻结契约 · 滚动 DAG"]
+    L -->|"低风险直改<br/>（带守卫快车道）"| F["轻量直改<br/>空闲与锁检查 · 定向快测"]
     F --> C["简明人话总结<br/>+ 交接 / 签收"]
-    L -->|"隔离切片 / 滚动 DAG"| W["隔离 Worker<br/>Git Worktree / SVN"]
-    W --> R["Leader 主审 +<br/>跨模型旗舰独立二审"]
-    R -->|"确认 P0/P1<br/>（增量微返工）"| W
-    R -->|"通过 GO"| H["Host 集成落地<br/>就绪早落地 · 分片真实验收"]
+    L -->|"隔离 Worktree /<br/>Leader Patch Lease"| W["隔离 Worker 或封存补丁<br/>范围与摘要强校验"]
+    W --> R["跨模型旗舰独立复审<br/>初审 (xhigh/high) · 增量 (high)"]
+    R -->|"确认 P0/P1<br/>（受控微返工）"| W
+    R -->|"机器绑定 GO"| H["Host 集成落地<br/>双速真实验证 · 托管自动清理"]
     H --> C
     C --> U
 ```
 
 三条命令覆盖完整研发闭环：
 
-- **`/go-work`** —— 规划、切片、审查并落地多轮任务（遇到低风险改动自动提示走快车道，遇到紧急单点中高风险缺陷支持 3 次调用的隔离热修复通道）。
+- **`/go-work`** —— 规划、切片、审查并落地多轮任务（低风险改动自动提示走快车道，紧急单点中高风险缺陷支持 3 次调用的隔离热修复通道）。
 - **`/go-work regress`** —— 按需运行仓库级场景回归矩阵（`auto:` / `live:` / `visual:` / `compat:` / `perf:`），默认不改业务代码。
 - **`/go-work retro`** —— 基于真实回执做工程复盘，把高频踩坑沉淀为确定性脚本、检查项和精简的 `AGENTS.md` 规则。
 
-**自动模式（仅当前会话生效）** —— 需要无人值守跑完全程时在命令后显式加上 `auto`（绝不会写入配置文件或带入下一次交接）：
-
-- **`/go-work auto`** —— 自动按复杂度估算累计调用上限（并内置验证修复预留额度），或遵循你本轮指定的上限；自动决策可逆事项，触顶即干净收尾交接。中途输入可无缝切入，保留已耗预算、上限与在途 worktree。
-- **`/go-work regress auto`** / **`/go-work retro auto`** —— 运行安全的本地回归套件并报告跳过项，或按实际证据应用并验证安全的仓库内工程改进。常规收尾不会自动触发复盘。
-
-自动模式**默认纯本地运行**：仓库信任门禁、OS 沙箱、独立复审和手动合入设置均保持有效。推送、部署和最终里程碑签收始终留给你亲自处理（自动模式仅在当轮明确授权时允许只读探测）。
+**无人值守自动模式（仅当次会话生效）** —— 在命令后显式加上 `auto`（`/go-work auto`、`/go-work regress auto`、`/go-work retro auto`）即可持续自主推进（绝不持久化到配置或交接）。自动估算或遵循你指定的硬 `call_cap`，自主处理可逆决策，且**默认纯本地运行**——推送、部署和最终里程碑签收始终留给你亲自确认。
 
 ---
 
@@ -83,14 +90,14 @@ flowchart LR
 
 ### 2. 在任意 Git 或 SVN 仓库中输入 `/go-work`
 
-首次运行时，它会用**最多 2 个大白话问题**（SVN 仓库会额外确认隔离策略）把默认偏好保存到 `~/.config/go-work/config.json`（也可用被忽略的 `local/go-work.json` 按项目覆盖）。
+首次运行时，它用**最多 2 个大白话问题**（SVN 仓库额外确认隔离策略）把默认偏好保存到 `~/.config/go-work/config.json`（也可用被忽略的 `local/go-work.json` 按项目覆盖）。
 
-### 3. （可选）开启跨模型协作、沙箱 Git Worktree 与实时看板（`ai-bridge-mcp`）
+### 3. 安装 `ai-bridge-mcp`（标准桥接 · 跨模型协作与实时看板）
 
-`npx skills add` 仅安装 Skill。安装 `ai-bridge-mcp` 后，你可以把主力 AI 与外部 CLI Worker 配对（例如 Claude Code + Codex、Antigravity + Codex），或让单工具 Git 用户也拥有防篡改校验、越界拦截和实时终端看板。
+`npx skills add` 仅安装 Skill。安装 `ai-bridge-mcp` 后即可解锁沙箱 Git worktree、Leader Patch Lease、跨模型独立复审与 `ai-bridge-watch` 实时看板。
 
 - **环境要求**：macOS、Linux（POSIX）或原生 Windows（免 WSL2）；Python >= 3.9（零第三方依赖）；已登录目标引擎 CLI；推荐 Git >= 2.30（核心 worktree 支持 >= 2.20；Windows 使用 Git for Windows 与 `py -3`）。
-- **如果你用 Claude Code、Codex CLI 或 OpenCode（而非 Antigravity `agy`）**：请把下方脚本里的 `agy mcp add ...` 那一行替换为紧随其后折叠块里对应的注册命令（否则 `set -e` 会在创建 `watch`/`wait` 链接前中断）。**已有旧版需要升级？** 先排空在途任务，再使用下方升级脚本。
+- **不是用 Antigravity（`agy`）？** 把下方脚本里的 `agy mcp add ...` 一行替换为紧随其后折叠块里的对应宿主命令（否则 `set -e` 会在创建 `watch`/`wait` 链接前中断）。想一步到位直接上满血？装完这里再按下方[满血配置](#满血配置受信任本地仓库推荐)注册，或直接替换其中的注册命令。
 
 下方命令已锁定 `v2.0.0` 发布提交 `cc73b5d787c5192733cf1445b104ea29fa08dd72`。仅标签内未锁定版本需要从独立可信来源核实并在 Bash 或 zsh 中导出 `GO_WORK_SHA`（或在 PowerShell 中设置 `$env:GO_WORK_SHA`）。脚本会在检出前核对标签指向的提交与这 40 位小写十六进制值是否一致。
 
@@ -133,7 +140,7 @@ OpenCode（全局注册，搭配 Codex）：
 opencode mcp add --global ai-codex -- python3 "$HOME/.local/share/go-work/mcp/ai-bridge-mcp/server.py" --mode codex
 ```
 
-全部 5 大引擎配置、自定义 stdio 参数、可选 Codex 写任务回环联网开关 `AI_BRIDGE_CODEX_WRITE_NETWORK=1`（注意同时会允许沙箱内出网流量）及可选全权限宿主落地，详见 [`mcp/ai-bridge-mcp/README.md`](mcp/ai-bridge-mcp/README.md#quick-setup)。
+全部 5 大引擎配置与自定义 stdio 参数详见 [`mcp/ai-bridge-mcp/README.md`](mcp/ai-bridge-mcp/README.md#quick-setup)。
 
 </details>
 
@@ -229,33 +236,47 @@ opencode mcp add --global ai-codex -- python3 "$HOME/.local/share/go-work/mcp/ai
 }
 ```
 
-升级检出目录和 `watch`/`wait` 快捷脚本后，请同步将 Skill（含参考文档）更新到同一版本，重启桥接服务与 AI 会话，并通过 `tools/list` 核对实时接口。手动升级时，请用已核实的发布版本整体替换 Skill 目录，避免旧文件残留或目录嵌套成 `go-work/go-work/`。核对下方 11 个文件及其链接，保留 `~/.config/go-work/`，并单独保存旧版桥接状态。
+升级检出目录和 `watch`/`wait` 快捷脚本后，请同步将 Skill（含参考文档）更新到同一版本，重启桥接服务与 AI 会话，并通过 `tools/list` 核对实时接口。保留 `~/.config/go-work/`，并单独保存旧 `v1.11` 状态。
 
 </details>
 
-<details>
-<summary><strong>满血 / 高吞吐推荐配置</strong>（仅限受信任的本地仓库，按需开启）</summary>
+---
 
-在**受信任的本地仓库**中追求最高并行吞吐与最少打断时，建议同时开启：仓外独立 worktree 目录（避免仓内兄弟目录扫描冲突，在满足 A-01 隔离与合入锁检查前提下更顺畅地滚动并发落地）、拉高并发与大仓/日志上限，以及全权限宿主自动合入。开启 `AI_BRIDGE_ALLOW_FULL_ACCESS=1`、`AI_BRIDGE_CODEX_WRITE_NETWORK=1` 或 OpenCode 无沙箱写会放宽 OS 沙箱/断网隔离，请勿用于陌生仓库；`candidate_digest`、`allowed_paths`、`landing-*.lock`、独立旗舰审校与人工终签仍保持生效。
+## 满血配置（受信任本地仓库推荐）
 
-**1. `~/.config/go-work/config.json`**（纯 OpenCode/换壳环境且未配 Codex/Claude 时，`"host_integrator"` 保持 `"auto"`）：
+这是 `go-work` v2.0.0 在你自己的**受信任本地仓库**上最爽的打开方式——不再需要手工粘补丁、手工切窗口跑合入测试，也不用每轮写脚本清 worktree。开启满血后直接解锁：
+
+- **全权限托管落地与需求优先盲测（`mcp-full`）**：`candidate_approve` + `codex_land_full_access` / `claude_land_full_access` 自动合并审查通过的切片、跑真实 Host 集成测试与只读盲测，全程无需手动接管。
+- **合入一步自动清理**：托管落地确认成功后在托管锁内自动清理已合并 worktree 与快照引用（`auto_cleanup_merged=true` + `landing_confirmed` 断点恢复）。
+- **零干扰高并发**：仓外私有 `AI_BRIDGE_WORKTREE_ROOT` 让主仓始终干净，最多 16 个 Worker 与独立旗舰评审并行滚动推进。
+- **防死循环硬熔断（`AI_BRIDGE_REWORK_CAP=3`）**：单切片允许 1–3 轮正常返工丝滑不打断，第 4 轮由桥接代码直接截停交回人工拍板，彻底告别失控补丁循环。
+
+> [!WARNING]
+> **仅限受信任的本地仓库使用。** `AI_BRIDGE_ALLOW_FULL_ACCESS=1` 会让 Host 落地与验证任务以你的当前用户权限无 OS 沙箱运行（日常 Worker 仍默认在 OS 沙箱内）。严禁对陌生仓库或外部 PR 开启全权限或联网写开关。`allowed_paths`、摘要强绑定的 `candidate_approve`、托管合入锁、强制独立复审与人工终签均保持 100% 生效。
+
+### 第 1 步 · 合并进 `~/.config/go-work/config.json`
+
+保留你自己现有的 `leader_model`，把下面几项核心字段合并进配置即可（大型多模块项目可按需额外加上 `"default_call_cap": 30`、`"worker_timeout_sec": 7200`）：
 
 ```json
 {
-  "mode": "auto",
+  "mode": "mcp",
   "small_task_policy": "auto",
-  "leader_model": "gemini-4-neon-high",
   "worker_model": "gpt-6.1-sol",
   "worker_reasoning": "high",
-  "worker_timeout_sec": 7200,
-  "default_call_cap": 30,
   "mcp_bridge": "ai-codex",
-  "svn_isolation": "auto",
   "host_integrator": "mcp-full"
 }
 ```
 
-**2. MCP 桥接注册示例（macOS / Linux · `agy` + Codex）** —— 如用其他宿主 CLI（`claude`/`codex`/`opencode`），替换 `agy mcp add` 前缀即可；改完重启一次 AI 会话生效：
+- `small_task_policy: "auto"` 开启受守卫的低风险快车道直改（与无人值守的 `/go-work auto` 相互独立）。
+- `host_integrator: "mcp-full"` 仅支持 **Codex** 和 **Claude** 桥接引擎（纯 OpenCode / DeepSeek 环境保持 `"host_integrator": "auto"`）。
+
+### 第 2 步 · 用 4 个核心环境变量注册满血 MCP 服务
+
+日常满血只需要 **4 个环境变量**（2 个核心必配 + 2 个推荐吞吐/保险丝）：
+
+**macOS / Linux（`agy` + Codex 示例）** —— 如果此前已注册过同名 `ai-codex`，请先在原作用域删除或直接修改旧注册，改完重启一次 AI 会话生效：
 
 ```bash
 mkdir -p "$HOME/.cache/gw-wt"
@@ -263,45 +284,43 @@ chmod 700 "$HOME/.cache/gw-wt"
 agy mcp add \
   --env AI_BRIDGE_WORKTREE_ROOT="$HOME/.cache/gw-wt" \
   --env AI_BRIDGE_ALLOW_FULL_ACCESS=1 \
-  --env AI_BRIDGE_CODEX_WRITE_NETWORK=1 \
-  --env AI_BRIDGE_RESOURCE_PROFILE=off \
   --env AI_BRIDGE_MAX_CONCURRENT_JOBS=16 \
-  --env AI_BRIDGE_MAX_RPC_INFLIGHT=32 \
-  --env AI_BRIDGE_MAX_DIAG_BYTES=67108864 \
-  --env AI_BRIDGE_MAX_ANSWER_BYTES=67108864 \
-  --env AI_BRIDGE_MAX_DIGEST_BYTES=4294967296 \
-  --env AI_BRIDGE_MAX_RAW_MANIFEST_BYTES=8589934592 \
-  --env AI_BRIDGE_MAX_RAW_MANIFEST_FILES=1000000 \
-  --env AI_BRIDGE_MAX_ALLOWED_PATHS=1024 \
-  --env AI_BRIDGE_MAX_LAND_CANDIDATES=128 \
-  --env AI_BRIDGE_MAX_TIMEOUT_SEC=28800 \
-  --env AI_BRIDGE_MAX_READ_TIMEOUT_SEC=7200 \
-  --env AI_BRIDGE_MAX_ASK_TIMEOUT_SEC=3600 \
+  --env AI_BRIDGE_REWORK_CAP=3 \
   ai-codex -- python3 "$HOME/.local/share/go-work/mcp/ai-bridge-mcp/server.py" --mode codex
 ```
 
-- **Windows**：将 `AI_BRIDGE_WORKTREE_ROOT` 设到 `%LOCALAPPDATA%` 和 `%TEMP%` 之外的仓外目录（如 `D:\gw-wt`）以兼容 Codex Windows 沙箱，启动命令改用 `py -3 "$env:LOCALAPPDATA\go-work\mcp\ai-bridge-mcp\server.py"`。
-- **OpenCode / 自定义包装脚本**：改用 `ai-opencode` 与 `--mode opencode` 注册，在 `config.json` 中设 `mcp_bridge: "ai-opencode"`、`host_integrator: "auto"` 与 `provider/model` 格式的 `worker_model`，并将 Codex 权限项替换为 `AI_BRIDGE_ALLOW_OPENCODE_APP_POLICY=1` 和 `AI_BRIDGE_ALLOW_UNSANDBOXED_WRITE=1`（按需配 `AI_BRIDGE_OPENCODE_BIN` / `AI_BRIDGE_OPENCODE_MODEL`；`mcp-full` 仅支持 Codex 和 Claude）。
-- **无人值守启动**：每次需要自动跑完全程时输入 `/go-work auto`（仅当次会话生效，不写入配置）。全部参数上下界与风险说明见[可选环境变量](mcp/ai-bridge-mcp/README.md#optional-environment-variables)与[全权限宿主落地说明](mcp/ai-bridge-mcp/README.md#optional-full-access-host-landing-dangerous-off-by-default)。
+| 环境变量 | 定位 | 作用说明 |
+|---|---|---|
+| `AI_BRIDGE_WORKTREE_ROOT` | **核心必配** | 仓外私有工作树目录（POSIX 设 `chmod 700`），避免并行 worktree 干扰主仓扫描与构建 |
+| `AI_BRIDGE_ALLOW_FULL_ACCESS=1` | **核心必配** | 解锁 `candidate_approve` 与 `<e>_land_full_access`（仅 Codex / Claude；需与 `"host_integrator": "mcp-full"` 双开关齐全） |
+| `AI_BRIDGE_MAX_CONCURRENT_JOBS=16` | **推荐** | 将并发槽位从默认 `8` 翻倍到 `16`（上限 `32`，含 Worker / 评审 / Host） |
+| `AI_BRIDGE_REWORK_CAP=3` | **推荐** | 按单切片独立计数的防无限返工硬熔断：第 3 次返工告警，第 4 次代码硬阻断（除非显式授权并填理由） |
+| `AI_BRIDGE_CODEX_WRITE_NETWORK=1` | *按需可选* | 仅当沙箱内 Codex 单测需要本地回环端口时开启（注意会同时允许沙箱内出网，默认关闭） |
+
+**使用其他宿主 CLI 或 Windows？**
+- **Claude Code / Codex CLI / OpenCode**：把 `agy mcp add` 替换为 `claude mcp add --scope user`、`codex mcp add` 或 `opencode mcp add --global`（后端仍用 `ai-codex` + `--mode codex`；如需用 Claude 当后端，则注册 `ai-claude` + `--mode claude`，并在 `config.json` 同步将 `"mcp_bridge"` 改为 `"ai-claude"`、`"worker_model"` 改为 `"claude-opus-5-5"`）。
+- **Windows（PowerShell）**：在 **`%LOCALAPPDATA%` 和 `%TEMP%` 之外**建一个当前用户私有的仓外目录（如 `D:\gw-wt`，私有 ACL、不含目录联接）以兼容 Codex Windows 沙箱，传入同样 4 个环境变量并改用 `py -3 "$env:LOCALAPPDATA\go-work\mcp\ai-bridge-mcp\server.py" --mode codex` —— 完整命令见 [Windows 全权限注册示例](mcp/ai-bridge-mcp/README.md#windows-powershell-install-upgrade-shims--registration)。
+
+<details>
+<summary><strong>可选：超大仓 / Monorepo 上限调优</strong>（真正撞到默认上限时再按需添加）</summary>
+
+所有参数均带 `AI_BRIDGE_` 前缀，默认值与合法边界见[运行限额](mcp/ai-bridge-mcp/README.md#operator-limits)与[可选环境变量](mcp/ai-bridge-mcp/README.md#optional-environment-variables)：
+
+| 超大仓遇到的问题 | 对应调大的环境变量 |
+|---|---|
+| 单次变更体积太大导致摘要扫描超限 | `AI_BRIDGE_MAX_DIGEST_BYTES`（如 `4294967296`） |
+| 仓库跟踪文件数极大 | `AI_BRIDGE_MAX_RAW_MANIFEST_BYTES`、`AI_BRIDGE_MAX_RAW_MANIFEST_FILES` |
+| 单测日志或审校正文超长 | `AI_BRIDGE_MAX_DIAG_BYTES`、`AI_BRIDGE_MAX_ANSWER_BYTES` |
+| 跨模块大范围切片或大合批落地 | `AI_BRIDGE_MAX_ALLOWED_PATHS`（默认 `256`）、`AI_BRIDGE_MAX_LAND_CANDIDATES`（默认 `32`） |
+| 耗时数小时的大型构建或全量审校 | `AI_BRIDGE_MAX_TIMEOUT_SEC`、`AI_BRIDGE_MAX_READ_TIMEOUT_SEC`、`AI_BRIDGE_MAX_ASK_TIMEOUT_SEC` |
+| 多路并行时 CPU / 内存吃紧 | `AI_BRIDGE_RESOURCE_PROFILE=balanced`（或 `low-impact`，默认 `off`） |
 
 </details>
 
----
+### 第 3 步 · 重启自检并开跑
 
-## 两种模式，一套工作流
-
-Git Mode A、Git Mode B 和 SVN 分别加载各自的协议。SVN 另读原生执行 §1，已配置的常规运行跳过 Setup。Mode A 要求桥接服务与 v2 协议匹配。
-
-`mode` 为 `"auto"` 时自动按环境适配（也支持固定为 `"mcp"` 或 `"native"`）：
-
-| | 原生模式（Mode B） | MCP 桥接模式（Mode A · `ai-bridge-mcp`） |
-|---|---|---|
-| **安装成本** | 零安装 —— 只需 Skill | 本地零依赖 Python stdio MCP 服务 |
-| **适用场景** | 零安装即用、**SVN 仓库**、没有无头 CLI 的 IDE（Cursor、Windsurf、Copilot）、重型原生工具链（Xcode、.NET/WPF） | **跨模型协作**（如 Claude Code / Antigravity + Codex），或**单工具 Git 用户**想要桥接级防篡改、越界检测与实时看板 |
-| **接口与隔离** | 原生 Git worktree + `.owner.json` 归属记录；大型 SVN 支持 ZFS/Btrfs/APFS/XFS 写时复制克隆、单副本互斥目录 + `svn changelist` 或稀疏检出 | **每引擎 4 个异步常规工具**（`*_read` 支持非 Git `ask` 提问与 Git `review` 审查、`*_write`、`*_status`、`*_cancel`）+ 5 个共享工具（`workspace_status`、`candidate_inspect`、`worktree_prepare_patch`、`worktree_seal_patch`、`worktree_cleanup`）+ 可选全权限落地/验证；Tier 1/1.5 OS 沙箱（Tier 2 默认 fail-closed）、`allowed_paths` 与 `candidate_digest` 校验、进程组 / Windows Job Object 回收及已验证忽略 NTFS 目录联接处理 |
-| **调度与体验** | 原生子代理 / 顺序复审、公开 Git `native_idle` 检查、共享合入锁、可选 `native.py` 预检与加锁工具 | 就绪批次提前落地同时无关隔离 Worker 继续并行（保留合入锁与单仓 Host 互斥）、增量微返工（`resume_worktree` + `since_snapshot`）、零 Token `ai-bridge-wait`、交互式 `ai-bridge-watch` 与可选 `doctor.py` 离线诊断 |
-
-> 快速安装会自动创建 `ai-bridge-watch` 和 `ai-bridge-wait` 命令；`doctor.py`（离线状态诊断）与 `native.py`（Mode B Git 预检与锁包装器）是可选的本地 Python 入口，用法见[本地辅助工具说明](mcp/ai-bridge-mcp/README.md#optional-local-utilities)。完整的 Mode A 工具 Schema、v2 能力边界与 `tools/list` 核对清单见 [`mcp/ai-bridge-mcp/README.md`](mcp/ai-bridge-mcp/README.md#exposed-tools-per-enabled-engine-e)。
+1. **重启 AI 会话**一次，确认 `initialize` 返回 `serverInfo.version == "2.0.0"`，且 `tools/list` 已暴露 `worktree_prepare_patch`、`worktree_seal_patch`、`candidate_approve` 与 `codex_land_full_access`（Claude 后端为 `claude_land_full_access`）。
+2. **输入 `/go-work auto <你的需求>`**（在受信任本地 Git 仓库的命名分支上，确保 `local/` 已被 git 忽略且零跟踪文件）。托管落地时 Skill 会自动带上 `auto_cleanup_merged=true`，无需额外环境变量。
 
 ---
 
@@ -320,49 +339,34 @@ Git Mode A、Git Mode B 和 SVN 分别加载各自的协议。SVN 另读原生�
 | **OpenCode (`opencode`)** | `opencode` | `anthropic/claude-opus-5-5`（`high`） | Tier 2 —— 默认 fail-closed；只读为应用层策略，写任务需显式开启**无 OS 内核文件系统沙箱**权限 |
 | **DeepSeek Harness (`deepseek`)** | `dsh` | `deepseek-flash-max`（`high`） | Tier 2 —— 默认 fail-closed；隔离能力取决于操作者显式配置的已验证只读/写 Profile |
 
-常规 Worker 推荐最低 `gpt-6.1-sol medium`（合格 medium 无警告），内置默认仍为 `gpt-6.1-sol high`。主控保留旗舰 high/xhigh 警告及风险确认；Primary/Delta/Milestone Final 独立评审严格旗舰 high/xhigh，不能降级；无合格评审则保留候选并交接。
-
-> **强模型要求**：主控（Leader）与独立评审应使用 `high` / `xhigh` 推理强度的旗舰模型；弱模型与低强度预警细则见[强模型配置指南](skills/go-work/references/setup.md#strong-model-requirement--weak-model-warning)。
+常规 Worker 推荐最低 `gpt-6.1-sol medium`（合格 medium 无警告），内置默认仍为 `gpt-6.1-sol high`。主控保留旗舰 high/xhigh 警告及风险确认；Primary / Delta / Milestone Final 独立评审严格旗舰 high/xhigh，不能降级；详见[强模型配置指南](skills/go-work/references/setup.md#strong-model-requirement--weak-model-warning)。
 
 ---
 
 ## 核心工程护栏
 
-- **4 项核心记录 + 可选 Tier-R Hosts**：按任务复杂度记录，避免多余文档。长期规则记在 `AGENTS.md`，派单与摘要记在被忽略的 `local/` 交接文档（已结算波次自动归档以维持约 20 KB），里程碑验收绑定在 `local/<phase>-criteria.json`，全仓共用一份回归矩阵（`docs/REGRESSION-MATRIX.md` 或 `local/regression-matrix.md`）；仅远端/多机/真机项目启用 Tier-R Hosts。
-- **按风险自动切档与热修复通道**：综合行为影响、可逆性、契约/安全边界与测试覆盖分流。低风险直改须通过空闲与加锁校验；紧急单点中高风险修复可走首次干净通过仅 3 次调用的隔离热修复通道，绝不跳过独立旗舰评审与审批门禁。
-- **收敛纪律与预算硬上限**：每轮任务受单一累计硬上限 `call_cap` 约束，绝不自行加额；确认的 P0/P1 缺陷打包增量返工（绝不返工 P2 吹毛求疵）；任何外部操作失败或回滚均立即停止、零重试。
-- **供应链与工作区安全**：纯 Python 标准库零三方依赖；Skill 绝不替你下载外部代码、装包或修改 MCP 配置；陌生仓库默认只读，写 `local/` 前强制反泄漏校验，Tier 2 引擎默认 fail-closed，外部或特权动作须经人工明确授权（`mcp-full` 每次调用均须当轮授权）。
-- **诚实验证与简明收尾**：本地单测/集成、契约校验与真实外部协议验证分列报告；关键 UI/用户流支持需求优先盲测；用你的语言给出直奔主题的总结，最终里程碑签收始终交给你决定。
-
----
-
-## `v2.0.0` 核心更新
-
-1. **Leader 补丁与独立审查。** `worktree_prepare_patch` 创建持久化补丁租约，`worktree_seal_patch` 支持封存（`seal`）、放弃（`abandon`）和恢复（`recover`）。桥接服务将审批绑定到当前快照的独立审查 GO 记录 `review_job_id`，仅允许符合严格条件的纯文档改动使用 `docs_only_exempt`。审计记录写入成功后才发布审批。
-2. **合入后清理与双速验证。** 启用 `auto_cleanup_merged` 后，桥接服务先保存 `landing_confirmed` 崩溃恢复检查点，再持托管锁清理已合并候选。`cleanup_status` 单独报告清理结果。Skill 的双速验证门禁按 `last_full_base`、`verified_base` 和 `fast_since_full` 确定执行快测还是全量验证。
-3. **审查收敛。** `review_mode: primary|delta` 区分全量初审和增量复审。审查协议防止将提示词回显误判为结论，服务递归严格校验输入。`triage_overrides` 最多记录 32 条 P2 或已驳回的问题，不能抵消阻塞项。
-
-**不兼容变更。** `state/v2` 使用全新状态目录。移除 `sync-reviews`、旧版 `doctor.py` 隔离流程和 `legacy-bridge.md` 后，Skill 共 11 个文件。Git Mode A 常规读取量减少约 19%，降至 75,899 字节（上限 76 KB）。
-
-详见 [Mode A 工具与 Schema 核对清单](mcp/ai-bridge-mcp/README.md#exposed-tools-per-enabled-engine-e)和[完整版本记录](CHANGELOG.md)。
+- **4 项核心记录 + 可选 Tier-R Hosts**：长期规则记在 `AGENTS.md`，活跃交接通过历史波次归档保持约 20 KB 存在被忽略的 `local/`，不可篡改验收绑定在 `local/<phase>-criteria.json`，全仓共用一份回归矩阵；仅远端/多机/真机项目启用 Tier-R Hosts。
+- **收敛纪律与预算硬上限**：每轮受单一累计硬上限 `call_cap` 约束，绝不自行加额；纯 P2 吹毛求疵绝不开返工轮；同一核心机制连续 2 轮未收敛即停手重写 Design Brief；任何外部操作失败或回滚均立即停止、零重试。
+- **供应链与工作区安全**：纯 Python 标准库零三方依赖；Skill 绝不自行下载外部代码、装包或修改 MCP 配置；陌生仓库默认只读且仅限封闭 Tier 1 Codex/Claude 桥接或封闭原生只读代理（严禁使用 `agy`）；写 `local/` 前强制反泄漏校验；外部或特权动作须当轮人工明确授权。
+- **诚实验证与人工终签**：本地单测/集成、契约校验与真实外部验证分列报告；关键 UI/用户流支持需求优先盲测；最终里程碑签收始终交给你决定。
 
 ---
 
 ## 文档导航
 
-Skill 共 11 个文件，UTF-8 总计 132,416 字节。测试检查 138,000 字节的包体预算、单文件上限和 7 种读取集合的上限。
+Skill 共 11 个文件，UTF-8 总计 132,416 字节（Git Mode A 常规热读集 75,899 字节）。测试强制校验 138,000 字节包体预算、单文件上限与 7 种读取集合上限。
 
 | 文档 | 内容说明 |
 |---|---|
 | [skills/go-work/SKILL.md](skills/go-work/SKILL.md) | 条件路由入口与共享工作流（UTF-8 ≤15,000 字节） |
-| [mcp/ai-bridge-mcp/README.md](mcp/ai-bridge-mcp/README.md) | MCP 桥接完整手册：5 引擎配置、工具 Schema、环境变量、本地辅助工具、安全边界与测试 |
-| [skills/go-work/references/setup.md](skills/go-work/references/setup.md) | 冷路径：首次引导、配置 Schema、强模型规则与模式中立故障兜底 |
-| [skills/go-work/references/handoff-and-tables.md](skills/go-work/references/handoff-and-tables.md) | 4 项核心记录、波次归档、条件式 Design Brief、评审严重性分级、不可篡改验收标准与收尾 |
-| [skills/go-work/references/mode-a-bridge.md](skills/go-work/references/mode-a-bridge.md) | Mode A：实时 Schema、工作树、独立评审、审批与托管 Host 契约 |
+| [mcp/ai-bridge-mcp/README.md](mcp/ai-bridge-mcp/README.md) | MCP 桥接完整手册：5 引擎配置、工具 Schema、环境变量、`doctor.py`/`native.py` 工具、安全边界与测试 |
+| [skills/go-work/references/setup.md](skills/go-work/references/setup.md) | 冷路径：首次引导、配置 Schema、强模型规则与故障兜底 |
+| [skills/go-work/references/handoff-and-tables.md](skills/go-work/references/handoff-and-tables.md) | 4 项核心记录、波次归档、Design Brief、评审严重性分级、不可篡改验收标准与收尾 |
+| [skills/go-work/references/mode-a-bridge.md](skills/go-work/references/mode-a-bridge.md) | Mode A：实时 v2 Schema、Patch Lease、工作树、独立评审绑定、审批与托管自动清理 |
 | [skills/go-work/references/mode-b-native.md](skills/go-work/references/mode-b-native.md) | Mode B：通用原生 CLI 执行与 Git 隔离 |
 | [skills/go-work/references/vcs-svn.md](skills/go-work/references/vcs-svn.md) | 仅 SVN：隔离、合入、验证与发布边界 |
-| [skills/go-work/references/host-local.md](skills/go-work/references/host-local.md) · [host-remote.md](skills/go-work/references/host-remote.md) | 本地 Host 落地、Step 0 预检、分片并行验证、需求优先盲评与可选 Tier-R 远端/真机验收 |
-| [skills/go-work/references/host-windows.md](skills/go-work/references/host-windows.md) | 仅限 Windows 主机，涵盖 PowerShell、NTFS 目录联接、缓存与诊断 |
+| [skills/go-work/references/host-local.md](skills/go-work/references/host-local.md) · [host-remote.md](skills/go-work/references/host-remote.md) | 本地 Host 落地、Step 0 预检、双速验证、分片并行、需求优先盲测与 Tier-R 远端/真机验收 |
+| [skills/go-work/references/host-windows.md](skills/go-work/references/host-windows.md) | 仅限 Windows 主机，涵盖 PowerShell、私有 ACL、NTFS 目录联接、缓存与诊断 |
 | [skills/go-work/references/regress.md](skills/go-work/references/regress.md) · [retro.md](skills/go-work/references/retro.md) | `/go-work regress` 回归矩阵与 `/go-work retro` 工程复盘手册 |
 | [CHANGELOG.md](CHANGELOG.md) | 版本变更日志 |
 

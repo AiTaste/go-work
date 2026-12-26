@@ -10,7 +10,7 @@
 2. **Landing and verification.** With `auto_cleanup_merged` enabled, the bridge saves a `landing_confirmed` crash checkpoint before cleaning up merged candidates under the managed lock. Check `cleanup_status` separately from the landing outcome. The Skill’s deterministic Two-Speed Verification Gate chooses fast checks or a full run from the last fully tested base (`last_full_base`), the latest verified base (`verified_base`) and the count of fast runs since the full run (`fast_since_full`).
 3. **Review convergence.** `review_mode: primary|delta` selects full or incremental review. Echo-safe contracts and strict recursive schema validation protect the verdict. Up to 32 `triage_overrides` may document P2 or dismissed findings. They cannot overrule a blocker.
 
-**Breaking change.** `state/v2` starts fresh. We removed `sync-reviews`, the legacy `doctor.py` quarantine workflow and `legacy-bridge.md`. The Skill now has 11 files. The Git Mode A hot read set shrank about 19% to 75,994 bytes (≤76 KB).
+**Breaking change.** `state/v2` starts fresh. We removed `sync-reviews`, the legacy `doctor.py` quarantine workflow and `legacy-bridge.md`. The Skill now has 11 files. The Git Mode A hot read set shrank about 19% to 75,899 bytes (≤76 KB).
 
 This zero-dependency stdio JSON-RPC 2.0 MCP server connects **5 mainstream CLI coding agents** to isolated Git worktrees. It supports detached workers, process-tree cleanup, cross-model review and a live terminal dashboard. It runs on macOS, Linux (POSIX), and native Windows (no WSL2) using only the Python 3.9+ standard library, including `ctypes` for Win32 calls.
 
