@@ -21,6 +21,22 @@ import worktree
 import test_bridge
 
 
+class ReviewVerdictTests(unittest.TestCase):
+    def test_unfenced_primary_contract_echo_across_upgrade(self):
+        # Freeze the v2.0.0 text as it appears in persisted review receipts.
+        legacy = (
+            'Bridge primary review. Perform a static full-scope review of all changes from the original baseline, '
+            'including new files, affected contracts, consumers and tests. '
+            'For every blocking P0/P1 include location, violated invariant, introduced_or_preexisting, '
+            'production_reachability (cover real CLI, install/upgrade, test gates, CI, Windows and crash recovery), '
+            'concrete_failure_mode and disposition (confirmed | needs_evidence | dismissed). '
+            'Mark insufficient evidence needs_evidence, never downgrade it to P2. Confirmed blockers or unresolved '
+            'needs_evidence require NO-GO. End with exactly one standalone verdict line: GATE: GO or GATE: NO-GO.')
+        for version, contract in (('v2.0.0', legacy), ('v2.0.1', server.REVIEW_PRIMARY_CONTRACT)):
+            with self.subTest(version=version):
+                self.assertEqual(jobs._review_verdict(dict(ok=True, review=contract + '\nGATE: GO')), 'GO')
+
+
 class Fixture(unittest.TestCase):
     def setUp(self):
         test_bridge.BridgeTests.setUp(self)
@@ -613,6 +629,42 @@ class PatchLeaseTests(Fixture):
         self.assertEqual((row['patch_origin'], row['patch_generation'], row['resume_count']), ('leader_patch', 0, 1))
         self.assertTrue(row['requires_independent_review'])
         self.assertEqual({k for k in row if k.startswith('patch_')}, {'patch_origin', 'patch_generation'})
+
+    def test_candidate_operations_share_scans_and_recheck_external_edits(self):
+        self.prepare(dict(self.create, allowed_paths=['original.txt', 'other']))
+        file = self.path / 'original.txt'
+        file.write_bytes(b'first\n')
+        sealed = jobs.seal_patch(self.finish)
+        resumed = self.prepare(dict(self.target, expected_digest=sealed['candidate_digest'],
+                                    expected_resume_count=0, allowed_paths=['original.txt']))
+        file.write_bytes(b'second\n')
+        inspect = dict(self.target, since_snapshot=resumed['snapshot_ref'], list_limit=1)
+
+        def check_scans(operation, *args):
+            with mock.patch.object(worktree, 'candidate_digest', wraps=worktree.candidate_digest) as digest, \
+                    mock.patch.object(worktree, '_base_tree_raw_drifts', wraps=worktree._base_tree_raw_drifts) as base, \
+                    mock.patch.object(worktree, '_scan_raw_manifest', wraps=worktree._scan_raw_manifest) as live:
+                result = operation(*args)
+            self.assertEqual((digest.call_count, base.call_count), (2, 2), operation.__name__)
+            live.assert_called_once()
+            return result['candidate_digest']
+
+        expected = check_scans(jobs.inspect_candidate, inspect)
+        scope = jobs._resume_scope
+
+        def edit_after_scope(*args, **kwargs):
+            result = scope(*args, **kwargs)
+            file.write_bytes(b'concurrent edit\n')
+            return result
+
+        with mock.patch.object(jobs, '_resume_scope', side_effect=edit_after_scope), \
+                self.assertRaisesRegex(runner.BridgeError, 'mutated'):
+            jobs.seal_patch(self.finish)
+        self.assertEqual(worktree._read_manifest_file(self.mp)['status'], 'patching')
+        file.write_bytes(b'second\n')
+        self.assertEqual(check_scans(jobs.seal_patch, self.finish), expected)
+        record = worktree.owned_manifest(str(self.source), str(self.path))
+        self.assertEqual(check_scans(jobs._candidate_snapshot, str(self.path), record), expected)
 
     def test_patch_cas_narrowing_and_abandon_preserves_generation(self):
         lease = self.prepare(dict(self.create, allowed_paths=['src', 'original.txt']))

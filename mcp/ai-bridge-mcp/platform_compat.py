@@ -117,8 +117,13 @@ def default_system_path(home=None, env=None) -> str:
                        (local, r'Programs\Git\bin'), (source.get('APPDATA', ''), 'npm')])
     paths = {}
     for base, sub in candidates:
-        path = ntpath.normpath(ntpath.join(base, sub))
-        if is_abs_path(path) and ';' not in path and os.path.isdir(path):
+        if not base:
+            continue
+        raw = ntpath.join(base, sub)
+        if not is_local_absolute_path(raw):
+            continue
+        path = ntpath.normpath(raw)
+        if is_local_absolute_path(path) and ';' not in path and os.path.isdir(path):
             paths.setdefault(normalize_path_key(path), path)
     return ';'.join(paths.values())
 
@@ -1690,9 +1695,18 @@ def _spawn_nice_posix(argv, kwargs, nice, timeout):
         os.close(reader)
 
 
+def validate_umask(umask) -> int | None:
+    if umask is None:
+        return None
+    if type(umask) is not int or not 0 <= umask <= 0o777:
+        raise ValueError('invalid umask')
+    return umask
+
+
 def spawn_isolated_popen(argv, *, cwd, env, stdin, stdout, stderr, job_name: str | None = None,
                          kill_on_close: bool = True, nice: int = 0, startup_timeout: float = 5,
-                         **kwargs) -> tuple[subprocess.Popen, int | None]:
+                         umask: int | None = None, **kwargs) -> tuple[subprocess.Popen, int | None]:
+    umask = validate_umask(umask)
     if kwargs.get('shell') or kwargs.get('executable') is not None:
         raise ValueError('isolated commands require direct execution')
     if type(nice) is not int or not 0 <= nice <= 19:
@@ -1700,6 +1714,9 @@ def spawn_isolated_popen(argv, *, cwd, env, stdin, stdout, stderr, job_name: str
     kwargs.update(cwd=cwd, env=env, stdin=stdin, stdout=stdout, stderr=stderr, close_fds=True)
     if not IS_WINDOWS:
         kwargs['start_new_session'] = True
+        if umask is not None:
+            # Popen applies this in the child. The nice helper preserves it across execv.
+            kwargs['umask'] = umask
         if nice:
             if not os.path.isabs(sys.executable) or not os.path.isabs(argv[0]):
                 raise ValueError('priority adjustment requires absolute executable paths')

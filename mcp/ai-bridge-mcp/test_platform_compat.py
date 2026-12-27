@@ -49,6 +49,57 @@ class UsernameTests(unittest.TestCase):
                 self.assertIsNone(pc.current_posix_username())
 
 
+class SpawnUmaskTests(unittest.TestCase):
+    def test_invalid_umask_rejected_before_platform_dispatch(self):
+        for windows in (False, True):
+            for mask in (True, -1, 0o1000, '022', 1.0):
+                with self.subTest(windows=windows, mask=mask), mock.patch.object(pc, 'IS_WINDOWS', windows), \
+                        self.assertRaisesRegex(ValueError, '^invalid umask$'):
+                    pc.spawn_isolated_popen(['fixture'], cwd=None, env={}, stdin=None, stdout=None,
+                                            stderr=None, umask=mask)
+
+    @unittest.skipIf(pc.IS_WINDOWS, 'POSIX umask')
+    def test_child_umask_with_and_without_nice(self):
+        script = """
+import os, sys
+open(sys.argv[1], 'x').close()
+print(os.umask(0o077), os.getenv('TEST_NICE', '0'))
+"""
+        # Some sandboxes deny even positive nice adjustments. Keep the real exec handshake.
+        helper = """
+import os
+def try_nice(adjustment, nice=os.nice):
+    os.environ['TEST_NICE'] = str(adjustment)
+    try:
+        return nice(adjustment)
+    except PermissionError:
+        pass
+os.nice = try_nice
+""" + pc._NICE_EXEC
+        with tempfile.TemporaryDirectory() as tmp, mock.patch.object(pc, '_NICE_EXEC', helper):
+            original = os.umask(0o077)
+            try:
+                for nice in (0, 1):
+                    for mask in (0o022, 0o077, None):
+                        with self.subTest(nice=nice, mask=mask):
+                            path = Path(tmp) / f'child-{nice}-{mask}'
+                            with mock.patch.object(os, 'umask', wraps=os.umask) as parent_umask:
+                                proc, _ = pc.spawn_isolated_popen(
+                                    [sys.executable, '-I', '-S', '-c', script, str(path)], cwd=tmp,
+                                    env={}, stdin=subprocess.DEVNULL, stdout=subprocess.PIPE,
+                                    stderr=subprocess.PIPE, nice=nice, umask=mask)
+                            with proc:
+                                stdout, stderr = proc.communicate(timeout=10)
+                            parent_umask.assert_not_called()
+                            self.assertEqual(os.umask(0o077), 0o077)
+                            self.assertEqual(proc.returncode, 0, stderr)
+                            expected = 0o077 if mask is None else mask
+                            self.assertEqual(tuple(map(int, stdout.split())), (expected, nice))
+                            self.assertEqual(stat.S_IMODE(path.stat().st_mode), 0o666 & ~expected)
+            finally:
+                os.umask(original)
+
+
 class ScaleLimits(unittest.TestCase):
     def test_operator_limits_and_redaction(self):
         bounds = {
@@ -421,6 +472,15 @@ class WindowsLogic(unittest.TestCase):
                                           admin_owner_risk=risk, win_session_id=7))
             self.security.GetSidSubAuthority.assert_called_with(25, 0)
 
+    def test_windows_omits_valid_umask(self):
+        with mock.patch.object(subprocess, 'CREATE_NEW_PROCESS_GROUP', 512, create=True), \
+                mock.patch.object(subprocess, 'CREATE_NO_WINDOW', 0x08000000, create=True), \
+                mock.patch.object(pc, 'create_job_object'), mock.patch.object(pc, 'assign_process_to_job'), \
+                mock.patch.object(pc, '_resume_primary_thread'), mock.patch.object(pc, '_isolated_popen') as spawn:
+            pc.spawn_isolated_popen([r'C:\fixture.exe'], cwd=None, env={}, stdin=None, stdout=None,
+                                    stderr=None, umask=0o027)
+            self.assertNotIn('umask', spawn.call_args.kwargs)
+
     def test_environment(self):
         home = Path('profile')
         env = {'LocalAppData': 'local', 'SystemRoot': r'C:\Windows', 'Temp': 't',
@@ -429,14 +489,19 @@ class WindowsLogic(unittest.TestCase):
         self.assertEqual(pc.default_state_dir(env, home), Path('local') / 'ai-bridge-mcp/v2')
         self.assertEqual(pc.default_state_dir({}, home), home / 'AppData/Local/ai-bridge-mcp/v2')
         self.assertEqual(pc.default_state_dir(dict(env, ai_bridge_state_dir='exact'), home), Path('exact') / 'v2')
-        with mock.patch.object(os.path, 'isdir', return_value=True):
-            paths = pc.default_system_path(r'C:\Work', dict(env, **{'ProgramFiles(x86)': r'c:\program files'}))
+        with mock.patch.object(os.path, 'isdir', return_value=True) as isdir:
+            paths = pc.default_system_path(r'\\fileserver\users\alice', dict(
+                env, **{'ProgramFiles(x86)': r'c:\program files', 'APPDATA': r'\\fileserver\users\alice\AppData'}))
         dirs = paths.split(';')
         self.assertIn(r'C:\Windows\System32', dirs)
         self.assertIn(r'C:\Program Files\Git\cmd', dirs)
-        self.assertIn(r'C:\Work\.local\bin', dirs)
+        self.assertFalse(any(d.startswith('\\\\') for d in dirs))
+        self.assertFalse(any(call.args[0].startswith('\\\\') for call in isdir.call_args_list))
         self.assertEqual(len(dirs), len(set(map(str.lower, dirs))))
-        self.assertTrue(all(map(pc.is_abs_path, dirs)))
+        self.assertTrue(all(map(pc.is_local_absolute_path, dirs)))
+        with mock.patch.object(os.path, 'isdir', return_value=True):
+            local_paths = pc.default_system_path(r'C:\Work', dict(env, **{'ProgramFiles(x86)': r'c:\program files'}))
+        self.assertIn(r'C:\Work\.local\bin', local_paths.split(';'))
 
 
     @staticmethod

@@ -3,6 +3,9 @@ import io
 import itertools
 import json
 import os
+import runpy
+import signal
+import sys
 import threading
 import unittest
 from unittest import mock
@@ -12,6 +15,7 @@ import platform_compat as pc
 import runner
 import server
 import test_bridge
+import wait
 import worktree
 
 
@@ -28,6 +32,56 @@ class ApiTests(unittest.TestCase):
             patch = mock.patch.object(jobs, name)
             self.entry[name] = patch.start()
             self.addCleanup(patch.stop)
+
+    def test_startup_captures_operator_umask_once(self):
+        for mask in (0o027, 0o077):
+            with self.subTest(mask=mask), mock.patch.object(jobs, '_HOST_CHILD_UMASK', None), \
+                    mock.patch.object(os, 'umask', return_value=mask) as tighten, \
+                    mock.patch.object(signal, 'signal'), \
+                    mock.patch.object(sys, 'argv', [server.__file__, '--mode', 'both']), \
+                    mock.patch.object(sys, 'stdin', buffer=io.BytesIO()), \
+                    mock.patch.object(sys, 'stdout', buffer=io.BytesIO()):
+                runpy.run_path(server.__file__, run_name='__main__')
+                if pc.IS_WINDOWS:
+                    tighten.assert_not_called()
+                    self.assertIsNone(jobs._HOST_CHILD_UMASK)
+                else:
+                    tighten.assert_called_once_with(0o077)
+                    self.assertEqual(jobs._HOST_CHILD_UMASK, mask)
+
+    def test_static_wait_hint(self):
+        hint = jobs.wait_hint('codex')
+        self.assertIn('ai-bridge-wait --job-id <job_id> --mode any', hint)
+        self.assertIn('--timeout-sec N or --timeout N', hint)
+        self.assertNotRegex(hint, r'--timeout(?:-sec)?\s+\d')
+        self.assertIn('without cancelling the job', hint)
+        self.assertIn('codex_status(wait_sec=0)', hint)
+        self.assertIn('codex_cancel(job_id=<job_id>)', hint)
+        self.assertNotIn('_task_', hint)
+
+    def test_started_wait_hint_parses_with_live_limits(self):
+        jid = 'a' * 32
+        capped = dict(AI_BRIDGE_MAX_TIMEOUT_SEC='600')
+        floor = dict(AI_BRIDGE_MIN_TIMEOUT_SEC='120')
+        for limits, timeout, expected in (({}, 600, 600), ({}, 3600, 1800), ({}, 0.25, 0.25),
+                                          (capped, 600, 600), (capped, 3600, 600),
+                                          (floor, 300, 300), (floor, 60, 120)):
+            with self.subTest(limits=limits, timeout=timeout), mock.patch.dict(os.environ, limits, clear=True):
+                hint = jobs.wait_hint('codex', jid, timeout_sec=timeout)
+                data = dict(engine='codex', job_id=jid, timeout_sec=timeout)
+                self.assertEqual(jobs._started(data)['wait_hint'], hint)
+                command = hint.split(' (', 1)[0]
+                self.assertEqual(command, f'Prefer ai-bridge-wait --job-id {jid} --mode any --timeout-sec {expected}')
+                self.assertEqual(wait.parse_args(command.split()[2:]).timeout_sec, expected)
+
+    def test_started_read_keeps_status_fallback_when_wait_limits_are_invalid(self):
+        data = dict(engine='codex', job_id='a' * 32, timeout_sec=300)
+        for maximum in ('60', 'invalid'):
+            with self.subTest(maximum=maximum), mock.patch.dict(
+                    os.environ, AI_BRIDGE_MAX_TIMEOUT_SEC=maximum, AI_BRIDGE_MIN_TIMEOUT_SEC='120'):
+                hint = jobs._started(data)['wait_hint']
+                self.assertNotIn('--timeout-sec', hint)
+                self.assertIn('codex_status(wait_sec=90..120)', hint)
 
     def test_exact_surface_and_flat_schemas(self):
         shared = {'workspace_status', 'candidate_inspect', 'worktree_cleanup',

@@ -3,6 +3,7 @@ import ast
 import contextlib
 from concurrent.futures import ThreadPoolExecutor
 import hashlib
+import ntpath
 import os
 from pathlib import Path
 import stat
@@ -148,6 +149,294 @@ class WorktreeTests(unittest.TestCase):
             self.assertEqual(set(manifest), {b'base.txt', *files})
             self.assertEqual(manifest[b'large'], 'file:' + fp)
             self.assertEqual(manifest[b'base.txt'], 'file:' + fp)
+
+    def test_windows_pin_prefix_reuse_and_guards(self):
+        deep = self.repo / 'src' / 'deep' / 'first'
+        deep.mkdir(parents=True)
+        for i in range(12):
+            (deep / str(i)).write_bytes(bytes([i]))
+        (deep.parent / 'next').mkdir()
+        (deep.parent / 'nested' / '.git').mkdir(parents=True)
+        pins = []
+        open_subdir = pc.PinnedDir.open_subdir
+
+        def remember(pin, name):
+            child = open_subdir(pin, name)
+            pins.append(child)
+            return child
+
+        def closed(pin):
+            return pin.fd is None and pin.handle is None
+
+        with self.windows_git() as platform, mock.patch.object(pc.PinnedDir, 'open_subdir', remember):
+            with wt._WindowsDirCache(self.repo) as dirs:
+                root = dirs.root
+                for i in range(12):
+                    with dirs.entry(['src', 'deep', 'first', str(i)]) as (kind, fd, size):
+                        self.assertEqual((kind, size, os.read(fd, 1)), ('file', 1, bytes([i])))
+                    with self.assertRaises(OSError):
+                        os.fstat(fd)
+                platform.open_pinned_dir.assert_called_once_with(self.repo)
+                self.assertEqual(len(pins), 3)
+                with dirs.entry(['src', 'deep', 'next', 'absent']) as entry:
+                    self.assertEqual(entry, ('missing', None, 0))
+                    self.assertTrue(closed(pins[2]))
+                    self.assertFalse(closed(pins[1]))
+                with self.assertRaisesRegex(wt.BridgeError, 'nested git'), \
+                        dirs.entry(['src', 'deep', 'nested', 'file']):
+                    self.fail('accepted a nested repository')
+                platform.is_reparse_point.side_effect = lambda path: Path(path).name == 'next'
+                with self.assertRaisesRegex(wt.BridgeError, 'traverses symlink or junction'), \
+                        dirs.entry(['src', 'deep', 'next', 'file']):
+                    self.fail('accepted a reparse parent')
+                with mock.patch.object(os, 'fstat', return_value=mock.Mock(st_mode=stat.S_IFREG, st_size=2)), \
+                        self.assertRaisesRegex(wt.BridgeError, 'file changed'), \
+                        dirs.entry(['src', 'deep', 'first', '0']):
+                    self.fail('accepted a size change')
+            self.assertTrue(all(closed(pin) for pin in [root, *pins]))
+
+    def test_windows_batched_ignore_prunes_except_cleanup(self):
+        rec = self.create()
+        path = Path(rec['worktree_path'])
+        (path / '.gitignore').write_bytes(b'cache*/\n')
+        for name in ('cache one', 'cache-two'):
+            (path / name / 'deep' / 'nested' / '.git').mkdir(parents=True)
+        (path / 'visible').mkdir()
+        real_run = subprocess.run
+        with self.windows_git() as platform, mock.patch.object(subprocess, 'run', wraps=real_run) as run:
+            wt._check_worktree_dirs(path, protected_paths=set(), prune_ignored_dirs=True)
+            queries = [call for call in run.call_args_list if 'check-ignore' in call.args[0]]
+            self.assertEqual(len(queries), 1)
+            self.assertEqual(queries[0].args[0][-3:], ['check-ignore', '--stdin', '-z'])
+            self.assertCountEqual(queries[0].kwargs['input'].split(b'\0'),
+                                  [b'cache one', b'cache-two', b'visible', b''])
+            manifest = wt._raw_worktree_manifest(path, base_sha=self.base)
+            self.assertEqual(set(manifest), {b'base.txt', b'.gitignore'})
+            with wt._snapshot_tree_env(path, read_only=True, base_sha=self.base) as (tree, _):
+                self.assertTrue(tree)
+            with self.assertRaisesRegex(wt.BridgeError, r'nested \.git'):
+                wt._check_worktree_dirs(path, protected_paths=set(), cleanup=True)
+
+            def replace_after_check(*args, **kwargs):
+                result = real_run(*args, **kwargs)
+                platform.is_reparse_point.side_effect = lambda p: Path(p).name == 'cache-two'
+                return result
+
+            run.side_effect = replace_after_check
+            with self.assertRaisesRegex(wt.BridgeError, 'ignored directory changed'):
+                wt._check_worktree_dirs(path, protected_paths=set(), prune_ignored_dirs=True)
+
+    def test_windows_batched_ignore_preserves_sibling_case(self):
+        # Simulate a case-sensitive directory even on case-insensitive hosts.
+        with self.windows_git() as platform, mock.patch.object(subprocess, 'run') as run:
+            platform.normalize_path_key.side_effect = ntpath.normcase
+            pin = mock.Mock(final_path=str(self.repo))
+            platform.open_pinned_dir.side_effect = None
+            platform.open_pinned_dir.return_value = contextlib.nullcontext(pin)
+            pin.listdir.return_value = ['Build', 'build']
+            pin.lstat.return_value = mock.Mock(st_mode=stat.S_IFDIR, st_file_attributes=0)
+            child = mock.Mock()
+            child.listdir.return_value = []
+            pin.open_subdir.return_value = contextlib.nullcontext(child)
+            run.return_value = mock.Mock(returncode=0, stdout=b'build\0')
+            platform.is_reparse_point.return_value = False
+            wt._check_worktree_dirs(self.repo, protected_paths=set(), prune_ignored_dirs=True)
+            self.assertEqual(run.call_args.kwargs['input'], b'Build\0build\0')
+            with self.subTest(kind='ordinary'):
+                pin.open_subdir.assert_called_once_with('Build')
+
+            platform.is_reparse_point.side_effect = lambda p: p.name == 'Build'
+            platform.inspect_directory_junction.return_value = True
+            with self.assertRaisesRegex(wt.BridgeError, 'unsupported symlink or junction'):
+                wt._check_worktree_dirs(self.repo, protected_paths=set(), prune_ignored_dirs=True)
+
+    def test_observation_shares_raw_scan_and_resets(self):
+        rec = self.create()
+        path = Path(rec['worktree_path'])
+        before = wt.candidate_digest(path, ref=self.base)
+        snap = wt.prepare_resume(str(self.repo), str(path), before['candidate_digest'])
+        (path / 'base.txt').write_bytes(b'changed\n')
+        (path / 'src').mkdir()
+        (path / 'src' / 'new').write_bytes(b'\x00untracked')
+        with self.windows_git():
+            candidate = wt.candidate_digest(path, ref=self.base)
+            content = wt.content_digest(path, self.base)
+            files = wt.changed_files(path, self.base)
+            manifest = wt._raw_worktree_manifest(path, base_sha=self.base)
+            delta = wt._live_delta_bytes(path, snap['snapshot_ref'])
+            with mock.patch.object(wt, 'git_config_args', wraps=wt.git_config_args) as probe, \
+                    mock.patch.object(wt, '_TrackedState', wraps=wt._TrackedState) as listings, \
+                    mock.patch.object(wt, '_hash_file', wraps=wt._hash_file) as hashed, \
+                    wt.observe_worktree(path, self.base):
+                self.assertEqual(wt.candidate_digest(path, ref=self.base), candidate)
+                self.assertEqual(wt.content_digest(path, self.base), content)
+                self.assertEqual(wt.changed_files(path, self.base), files)
+                before_plumbing = probe.call_count
+                self.assertEqual(wt._raw_worktree_manifest(path, base_sha=self.base), manifest)
+                self.assertEqual(wt._live_delta_bytes(path, snap['snapshot_ref']), delta)
+                self.assertEqual(probe.call_count, before_plumbing)
+                self.assertEqual(wt.stats(rec, verify_after=False)['changed_files'], files)
+                raw = [c for c in hashed.call_args_list if c.args[4] == 'RAW_MANIFEST_BYTES']
+                self.assertEqual(len(raw), 2)
+                self.assertEqual([h.name for h in raw[0].args[5:]], ['sha1', 'sha256'])
+                listings.assert_called_once()
+                self.assertGreater(probe.call_count, before_plumbing)
+            (path / 'base.txt').write_bytes(b'another\n')
+            self.assertNotEqual(wt._raw_worktree_manifest(path), manifest)
+            self.assertNotEqual(wt.candidate_digest(path, ref=self.base), candidate)
+
+    def test_scoped_git_config_reprobes_filter_capable_commands(self):
+        rec = self.create()
+        path = Path(rec['worktree_path'])
+        marker = self.root / 'filter-ran'
+        py = Path(sys.executable).as_posix()
+        sentinel = (f'"{py}" -c "import pathlib,sys; '
+                    f'pathlib.Path(sys.argv[1]).write_text(\'ran\'); sys.exit(1)" "{marker.as_posix()}"')
+        (path / '.gitattributes').write_bytes(b'base.txt filter=late diff=late\n')
+        (path / 'base.txt').write_bytes(b'modified\n')
+        with wt.observe_worktree(path, self.base):
+            self.assertTrue(wt._raw_worktree_manifest(path, base_sha=self.base))
+            config_file = Path(wt.git(self.repo, 'rev-parse', '--git-common-dir'))
+            if not config_file.is_absolute():
+                config_file = (self.repo / config_file).resolve()
+            with (config_file / 'config').open('a', encoding='utf-8') as handle:
+                handle.write(f'\n[filter "late"]\n\tclean = {sentinel}\n\trequired = true\n'
+                             f'[diff "late"]\n\ttextconv = {sentinel}\n')
+            self.assertTrue(wt.git(path, 'status', '--short'))
+            self.assertTrue(wt.git(path, 'diff', '--no-ext-diff', '--no-textconv', self.base, '--'))
+            self.assertTrue(wt.candidate_digest(path, ref=self.base)['candidate_digest'])
+            with wt._snapshot_tree_env(path, read_only=True, base_sha=self.base) as (tree, _):
+                self.assertTrue(tree)
+        self.assertFalse(marker.exists())
+
+    def test_observation_separate_base_and_manifest_limits(self):
+        (self.repo / '.gitignore').write_bytes(b'base.txt\n')
+        wt.git(self.repo, 'add', '.gitignore')
+        base = advance_head(self.repo, self.base)
+        wt.git(self.repo, 'update-index', '--force-remove', 'base.txt')
+        (self.repo / 'other').write_bytes(b'other')
+        with self.windows_git(), mock.patch.object(wt, 'max_raw_manifest_files', return_value=2), \
+                mock.patch.object(wt, 'max_raw_manifest_bytes', return_value=14):
+            # base.txt is still on disk, ignored and staged for deletion. Only the base pays for it.
+            expected = wt._raw_worktree_manifest(self.repo, base_sha=base)
+            self.assertEqual(set(expected), {b'.gitignore', b'other'})
+            with wt.observe_worktree(self.repo, base):
+                wt.candidate_digest(self.repo, ref=base)
+                self.assertEqual(wt._raw_worktree_manifest(self.repo, base_sha=base), expected)
+
+    def test_candidate_defers_live_manifest_limits_and_reuses_base_reads(self):
+        payloads = {b'base\n'}
+        for i in range(99):
+            data = f'tracked-{i}'.encode()
+            (self.repo / f'file-{i}').write_bytes(data)
+            payloads.add(data)
+        wt.git(self.repo, 'add', '.')
+        base = advance_head(self.repo, self.base)
+        # Charge the untracked file first so the last cached entry crosses the byte limit.
+        (self.repo / 'aaa').write_bytes(b'x' * (1048577 - sum(map(len, payloads))))
+        for files, size, error in [('100', '1048577', 'RAW_MANIFEST_FILES'),
+                                   ('101', '1048576', 'RAW_MANIFEST_BYTES')]:
+            with self.subTest(error=error), self.windows_git(), mock.patch.dict(
+                    os.environ, AI_BRIDGE_MAX_RAW_MANIFEST_FILES=files, AI_BRIDGE_MAX_RAW_MANIFEST_BYTES=size), \
+                    wt.observe_worktree(self.repo, base):
+                wt.candidate_digest(self.repo, ref=base)
+                with self.assertRaisesRegex(wt.BridgeError, error):
+                    wt._raw_worktree_manifest(self.repo, base_sha=base)
+
+        reads = []
+        read = os.read
+
+        def count_payloads(fd, size):
+            chunk = read(fd, size)
+            if chunk in payloads:
+                reads.append(chunk)
+            return chunk
+
+        with self.windows_git(), mock.patch.dict(os.environ, AI_BRIDGE_MAX_RAW_MANIFEST_FILES='101',
+                                                  AI_BRIDGE_MAX_RAW_MANIFEST_BYTES='1048577'), \
+                mock.patch.object(os, 'read', count_payloads), wt.observe_worktree(self.repo, base):
+            wt.candidate_digest(self.repo, ref=base)
+            self.assertEqual(len(wt._raw_worktree_manifest(self.repo, base_sha=base)), 101)
+            self.assertCountEqual(reads, payloads)
+
+    def test_snapshot_rechecks_dirs_and_config_inside_observation(self):
+        real_run = subprocess.run
+
+        def mutate_after_update_index(*args, **kwargs):
+            result = real_run(*args, **kwargs)
+            cmd = args[0] if args else ()
+            if 'update-index' in cmd:
+                real_run([wt._git_binary(), '-C', str(self.repo), 'config', 'filter.mid.required', 'true'],
+                         check=True, env=wt.safe_git_env(), stdin=subprocess.DEVNULL,
+                         stdout=subprocess.PIPE, stderr=subprocess.PIPE, timeout=10)
+            return result
+
+        with self.windows_git(), wt.observe_worktree(self.repo, self.base) as obs:
+            wt.candidate_digest(self.repo, ref=self.base)
+            wt._raw_worktree_manifest(self.repo, base_sha=self.base)
+            wt.git(self.repo, 'config', 'filter.late.required', 'true')
+            with mock.patch.object(wt, '_check_worktree_dirs', wraps=wt._check_worktree_dirs) as walk, \
+                    mock.patch.object(wt, 'git_config_args', wraps=wt.git_config_args) as probe, \
+                    mock.patch.object(subprocess, 'run', side_effect=mutate_after_update_index) as run, \
+                    wt._snapshot_tree_env(self.repo, read_only=True, base_sha=self.base):
+                with self.subTest(check='directories'):
+                    walk.assert_called_once_with(self.repo, protected_paths=obs.state.protected_paths(self.repo),
+                                                 prune_ignored_dirs=True)
+                self.assertEqual(probe.call_count, 2)
+                staging = [c.args[0] for c in run.call_args_list if 'GIT_INDEX_FILE' in c.kwargs['env']]
+                self.assertTrue(staging)
+                for command in staging:
+                    self.assertIn('filter.late.required=false', command)
+                add_cmds = [command for command in staging if 'add' in command]
+                self.assertEqual(len(add_cmds), 1)
+                self.assertIn('filter.mid.required=false', add_cmds[0])
+
+    def test_stats_and_resume_recheck_after_observation(self):
+        rec = self.create()
+        path = Path(rec['worktree_path'])
+        tracked = path / 'base.txt'
+        original = tracked.read_bytes()
+        (path / '.gitattributes').write_bytes(b'*.txt text eol=lf\n')
+        capture = wt.capture_snapshot
+
+        def mutate(*args, **kwargs):
+            # Git normalizes this edit away. Only a new raw scan can see it.
+            tracked.write_bytes(b'base\r\n')
+            self.assertEqual(wt.git(path, 'diff', '--name-only', self.base, '--'), '')
+            return []
+
+        def mutate_after_snapshot(*args, **kwargs):
+            result = capture(*args, **kwargs)
+            mutate()
+            return result
+
+        with self.windows_git(), wt.observe_worktree(path, self.base):
+            with mock.patch.object(wt, 'ignored_new_entries', side_effect=mutate), \
+                    self.assertRaisesRegex(wt.BridgeError, 'worktree mutated while computing stats'):
+                wt.stats(rec)
+            tracked.write_bytes(original)
+            digest = wt.candidate_digest(path, ref=self.base)['candidate_digest']
+            with mock.patch.object(wt, 'capture_snapshot', side_effect=mutate_after_snapshot), \
+                    self.assertRaisesRegex(wt.BridgeError, 'candidate mutated while preparing resume'):
+                wt.prepare_resume(str(self.repo), str(path), digest)
+
+    def test_observation_detects_mid_scan_drift_between_base_and_content_digest(self):
+        rec = self.create()
+        path = Path(rec['worktree_path'])
+        tracked = path / 'base.txt'
+        tracked.write_bytes(b'modified\n')
+        real_drifts = wt._base_tree_raw_drifts
+
+        def mutate_after_base_scan(*args, **kwargs):
+            result = real_drifts(*args, **kwargs)
+            tracked.write_bytes(b'modified\r\n')
+            return result
+
+        with mock.patch.object(wt, '_base_tree_raw_drifts', side_effect=mutate_after_base_scan), \
+                wt.observe_worktree(path, self.base), \
+                self.assertRaisesRegex(wt.BridgeError, 'worktree mutated during observation'):
+            wt.candidate_digest(path, ref=self.base)
+            self.assertFalse(wt.git(path, 'for-each-ref', wt.SNAPSHOT_REF_PREFIX))
 
     def test_scale_errors_report_budget_and_need(self):
         with mock.patch.dict(os.environ, AI_BRIDGE_MAX_DIGEST_BYTES='1048576',

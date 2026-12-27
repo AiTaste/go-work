@@ -32,7 +32,8 @@ _REVIEW_FINDINGS = (
     'needs_evidence require NO-GO. End with exactly one standalone verdict line: GATE: GO or GATE: NO-GO.')
 REVIEW_PRIMARY_CONTRACT = (
     'Bridge primary review. Perform a static full-scope review of all changes from the original baseline, '
-    'including new files, affected contracts, consumers and tests. ' + _REVIEW_FINDINGS)
+    'including new files, affected contracts, consumers and tests. ' + _REVIEW_FINDINGS
+    + ' Exhaust closely related sibling paths and variants of each confirmed defect in this pass, before follow-up.')
 REVIEW_DELTA_CONTRACT = (
     'Bridge delta review. Perform a focused static delta review. Verify prior blocker closures, incremental '
     'impact and new regressions. Do not reopen unchanged settled contracts without new concrete evidence '
@@ -47,8 +48,9 @@ RECEIPT_CONTRACT = ('Finish with one structured receipt block, fenced or unfence
                     'up to 80 lines and 16 KiB, no conflicting duplicate keys). Core fields are required and '
                     'semantically validated. Use landing_status landed/blocked/rolled_back/remote_failed, '
                     'acceptance_verdict pass/partial/fail/n/a, block_cause candidate/harness/env/n/a, '
-                    'run_kind landing/verify, candidates_restored yes/no/n/a. Blocked requires block_cause '
-                    'candidate/harness/env. Verify allows only landed or blocked. Both verify and blocked require '
+                    'run_kind landing/verify, candidates_restored yes/no/n/a. A landing_status of blocked forbids '
+                    'acceptance_verdict: pass and requires block_cause candidate/harness/env. Verify allows only landed or '
+                    'blocked and requires merged_tracks: n/a and candidates_restored: n/a. Both verify and blocked require '
                     'remote_side_effects: none. Never report pass for rolled_back or remote_failed. '
                     'Use only these 16 canonical fields: ' + ', '.join(RECEIPT_FIELDS)
                     + '. You may omit these metadata fields when inapplicable: ' + ', '.join(RECEIPT_OPTIONAL_FIELDS)
@@ -66,8 +68,10 @@ HOST_LOCAL_CONTRACT = (
     'For local-only runs (authorized_actions: []), honor explicit user prohibitions. No remote hosts, real '
     'repository remotes or credential access. You may use owned disposable temp-directory fixtures (including bare Git '
     'repos targeting only temp paths) and ephemeral loopback endpoints (127.0.0.1 or ::1) in a clean child environment. Keep these '
-    'outside the target repository for verify. Close fixtures and sockets before completion. Read-only observation '
-    'of explicitly targeted local application, loopback or IPC state is allowed when demonstrably local. '
+    'outside the target repository for verify. For loopback tests, clear or isolate inherited proxy variables '
+    'only in the test subprocess to preserve outer CLI API connectivity. Close fixtures and sockets before completion. '
+    'Read-only observation of explicitly targeted local application, loopback or IPC state is allowed '
+    'when demonstrably local. '
     'Do not probe, discover or connect to external LAN hosts or devices, including through multicast, mDNS or '
     'link-local discovery. Do not use remote-read to authorize external LAN device discovery. '
     'Permit canonical repository local unit/integration tests whose libraries open ephemeral loopback or default '
@@ -85,6 +89,10 @@ HOST_LOCAL_CONTRACT = (
     'Prefer canonical repository gate and test entry points over ad-hoc stdout or JSON parsers. Before any remote '
     'side effect, if a harness bug breaks your own disposable wrapper, preserve its first failure log, fix only '
     'that wrapper in place and rerun the gate before judging the outcome. ')
+_FIRST_FAILURE = (
+    'On any failure, block or partial gap, start the summary with a concise sanitized first-failure excerpt '
+    'so it survives compaction. Include gate or suite ID, failing test or operation, expected vs observed, '
+    'classification and restoration status. Exclude secrets and raw credential streams. ')
 LAND_CONTRACT = ('FULL-ACCESS HOST LANDING (NO SANDBOX, operator opt-in). ' + ACTION_CONTRACT + HOST_LOCAL_CONTRACT +
                  'Use native Git to verify the worktree path, branch, base ancestry and HEAD of each candidate '
                  'against the listing before merging. Do not recreate internal bridge digests. The bridge verifies them. '
@@ -93,14 +101,19 @@ LAND_CONTRACT = ('FULL-ACCESS HOST LANDING (NO SANDBOX, operator opt-in). ' + AC
                  'integrity and isolation boundaries. Preserve local/ and artifacts/. Check Python/venv, Git hooks, '
                  'caches/build outputs or DB/PG only when active gates depend on them. Fail fast with '
                  'landing_status: blocked and block_cause: env if any check fails. '
-                 'Merge exactly the reviewed candidate worktrees below into the target branch, update any deferred shared '
-                 'manifests, run post-merge joint verification, then leave clean, already-merged bridge worktrees intact '
-                 'for the Leader to remove via worktree_cleanup(..., merged_only=True) after this landing settles with '
-                 'landing_status: landed (at AI_BRIDGE_DEPTH=0, under a reacquired landing lock), or remove clean, '
-                 'already-merged non-bridge worktrees via git worktree remove '
-                 'plus git branch -d. Never read or mutate private bridge state files or invoke bridge tools under '
-                 'AI_BRIDGE_DEPTH=1. Do not edit candidates except to resolve merge conflicts, and report every '
-                 'integration edit. Check explicit grants for pushes, remote reads and deploys, load tests, '
+                 'Land only the listed candidates into the target branch. To support auto_cleanup_merged, '
+                 'merge the exact approved tip of each clean committed candidate. '
+                 'For reviewed uncommitted edits at base_sha with an initially clean index and proven rollback, '
+                 'commit only reviewed paths and content on the candidate branch at merge time under the managed lock. '
+                 'Verify the tree, parent and content, then merge --no-ff. For all other uncommitted edits, including '
+                 'mixed committed and uncommitted changes or uncertain rollback, land from an integration copy and '
+                 'preserve the original candidate. Make no other candidate changes. Resolve conflicts in the target '
+                 'and report every integration edit. '
+                 'Update deferred shared manifests and run post-merge joint verification. Leave bridge worktrees '
+                 'for managed cleanup or Leader worktree_cleanup(..., merged_only=True) after landing_status: landed '
+                 'at AI_BRIDGE_DEPTH=0 under a reacquired landing lock. Remove only clean, already-merged non-bridge worktrees '
+                 'via git worktree remove plus git branch -d. Never read or mutate private bridge state files or invoke '
+                 'bridge tools under AI_BRIDGE_DEPTH=1. Check explicit grants for pushes, remote reads and deploys, load tests, '
                  'physical-device changes and credentialed operations. '
                  'If a pre-merge or landing gate fails before any remote side effect, stop with '
                  'landing_status: blocked (remote_side_effects: none), restore the target branch and candidate state, '
@@ -108,7 +121,7 @@ LAND_CONTRACT = ('FULL-ACCESS HOST LANDING (NO SANDBOX, operator opt-in). ' + AC
                  'effects, run cleanup, roll back when possible, and report landing_status: rolled_back or '
                  'remote_failed. Whether local or remote, once code has landed cleanly with healthy services, a missed '
                  'acceptance target (load, latency, device scenario) is landing_status: landed with '
-                 'acceptance_verdict: fail (never blocked or rolled_back). ' + RECEIPT_CONTRACT)
+                 'acceptance_verdict: fail (never blocked or rolled_back). ' + _FIRST_FAILURE + RECEIPT_CONTRACT)
 VERIFY_CONTRACT = ('FULL-ACCESS HOST VERIFY-ONLY (NO SANDBOX, operator opt-in). Run verification against the '
                    'existing repository HEAD and tracked working tree. Zero candidates and zero approvals are '
                    'required. Do not merge, commit, change branches, or modify tracked files or index flags; '
@@ -123,8 +136,9 @@ VERIFY_CONTRACT = ('FULL-ACCESS HOST VERIFY-ONLY (NO SANDBOX, operator opt-in). 
                    'quota/grant mutation, or service restart) are strictly forbidden. Only read-only or diagnostic '
                    'external actions are eligible. ' + ACTION_CONTRACT + HOST_LOCAL_CONTRACT +
                    'Honor AI_BRIDGE_PAUSE_FILE by stopping at a safe boundary; publish structured stages to '
-                   'AI_BRIDGE_PROGRESS_FILE. Report run_kind: verify and docs_updated: local/ only; '
-                   'keep all documentation updates untracked or ignored, with zero tracked writes. ' + RECEIPT_CONTRACT)
+                   'AI_BRIDGE_PROGRESS_FILE. Report run_kind: verify, merged_tracks: n/a, candidates_restored: n/a '
+                   'and docs_updated: local/ only. Keep documentation updates untracked or ignored. ' +
+                   _FIRST_FAILURE + RECEIPT_CONTRACT)
 
 
 def prop(kind, **extra):
@@ -477,7 +491,7 @@ def execute(name, a, cancel=None):
     runner.depth()
     spec = next((t for t in TOOLS if t['name'] == name), None)
     if spec is None:
-        raise runner.BridgeError('unknown tool for bridge v2.0.0')
+        raise runner.BridgeError('unknown tool for bridge v2.0.1')
     validate(spec, a)
     if name == 'worktree_prepare_patch':
         return jobs.prepare_patch(a, cancel=cancel)
@@ -697,7 +711,7 @@ class Server:
                                        'offered': params['protocolVersion'], 'negotiated': version}
             self.initialized = True
             self.reply(rid, {'protocolVersion': version, 'capabilities': {'tools': {'listChanged': False}},
-                             'serverInfo': {'name': 'ai-bridge-mcp', 'version': '2.0.0'},
+                             'serverInfo': {'name': 'ai-bridge-mcp', 'version': '2.0.1'},
                              'instructions': 'Local isolated multi-agent bridge. Never invoke recursively. '
                                              'Drain jobs before upgrading. Do not share state across versions.'})
         elif method == 'server/discover':
@@ -720,7 +734,7 @@ class Server:
                 self.error(rid, -32000, 'invalid bridge configuration: ' + str(exc))
                 return
             if name not in available:
-                self.error(rid, -32602, 'tool unavailable in this mode or bridge version (v2.0.0)')
+                self.error(rid, -32602, 'tool unavailable in this mode or bridge version (v2.0.1)')
                 return
             with self.lock:
                 control = name.endswith(('_status', '_cancel')) or name == 'candidate_inspect'
@@ -769,7 +783,7 @@ if __name__ == '__main__':
     options = parser.parse_args()
     parse_mode(options.mode)
     if not pc.IS_WINDOWS:
-        os.umask(0o077)
+        jobs.set_host_child_umask(os.umask(0o077))
     if runner.full_access_enabled():
         sys.stderr.write('ai-bridge-mcp WARNING: ' + runner.FULL_ACCESS_ENV + '=1 exposes NO-SANDBOX '
                          '<engine>_land_full_access tools that can run arbitrary commands with your user privileges.\n')

@@ -529,6 +529,7 @@ Path('seen').touch()
 
         with contextlib.ExitStack() as stack:
             # Sandbox ps may be unavailable. The child, Git, fixture CLI and lock I/O are real.
+            stack.enter_context(mock.patch.object(jobs, '_HOST_CHILD_UMASK', 0o027))
             if not pc.IS_WINDOWS and not jobs.identity(os.getpid()):
                 stack.enter_context(mock.patch.object(jobs, 'identity', return_value='fixture'))
             stack.enter_context(mock.patch.object(jobs, '_reap_host', side_effect=wait_only))
@@ -540,6 +541,8 @@ Path('seen').touch()
         final = jobs.status(jid)
         self.assertEqual(result['statuses'][jid], 'done', final)
         self.assertTrue((repo / 'seen').exists())
+        if not pc.IS_WINDOWS:
+            self.assertEqual((repo / 'seen').stat().st_mode & 0o777, 0o640)
         self.assertEqual(final['landing_lock_state'], 'released')
         self.assertFalse(list((repo / 'local/locks').iterdir()))
 
@@ -1509,6 +1512,47 @@ class StageVerifyTests(_Fixture):
         patch.start()
         self.addCleanup(patch.stop)
 
+    def test_private_host_child_umask(self):
+        for invalid in (True, -1, 0o1000, '027'):
+            with self.assertRaisesRegex(runner.BridgeError, 'invalid child_umask'):
+                jobs.set_host_child_umask(invalid)
+        repo, _ = self.repo()
+        args = dict(repo_path=str(repo), prompt='check', run_kind='verify')
+        for mask in (0, None):
+            with self.subTest(mask=mask), mock.patch.object(jobs, '_HOST_CHILD_UMASK', None), \
+                    mock.patch.object(jobs, '_launch_worker') as launch:
+                self.assertEqual(jobs.set_host_child_umask(mask), mask)
+                started = jobs.start_land('codex', args, '')
+                jid, data, payload, _ = launch.call_args.args
+                expected = mock.sentinel.absent if pc.IS_WINDOWS or mask is None else mask
+                self.assertEqual(payload.get('child_umask', mock.sentinel.absent), expected)
+                if pc.IS_WINDOWS:
+                    payload['child_umask'] = mask  # Ignore even a supplied mask on Windows.
+                jobs.atomic(jobs.job_path(jid), dict(data, worker_pid=12345, worker_identity='fixture'))
+                with mock.patch.object(jobs, 'cli_group_state', return_value='dead'), \
+                        mock.patch.object(runner, 'run_engine', return_value=dict(ok=True, answer='verified')) as engine:
+                    jobs.land_worker(jid, payload, threading.Event())
+                engine.assert_called_once()
+                options = engine.call_args.kwargs
+                self.assertTrue(options['full_access'])
+                self.assertEqual(options.get('child_umask', mock.sentinel.absent), expected)
+                row = jobs.view(jobs.load(jid))
+                self.assertEqual(row['status'], 'done', row)
+                self.assertNotIn('child_umask', json.dumps([started, data, row]))
+                for entry in runner.STATE.rglob('*.json'):
+                    self.assertNotIn(b'child_umask', entry.read_bytes())
+
+    @unittest.skipIf(pc.IS_WINDOWS, 'POSIX private payload')
+    def test_invalid_host_child_umask_stops_before_launch(self):
+        repo, _ = self.repo()
+        self.receipt(repo_path=str(repo), worktree_path=str(repo), pre_verify_snapshot=jobs.tracked_tree_snapshot(repo))
+        payload = dict(mode='verify', repo_path=str(repo), prompt='fixture', child_umask=False)
+        with mock.patch.object(jobs, 'cli_group_state', return_value='dead'), \
+                mock.patch.object(runner, 'run_engine') as engine:
+            jobs.land_worker(self.jid, payload, threading.Event())
+        engine.assert_not_called()
+        self.assertEqual(jobs.view(jobs.load(self.jid))['error'], 'invalid child_umask')
+
     def test_progress_paths_and_valid_fields(self):
         self.assertEqual(jobs.progress_path(self.jid), runner.STATE / 'progress' / self.jid / 'progress.json')
         self.assertEqual(jobs.pause_path(self.jid).name, self.jid + '.pause')
@@ -1970,7 +2014,7 @@ block_cause: 'n/a'
 remote_side_effects: "none"
 run_kind: `verify`
 new_base_sha: unchanged
-merged_tracks: #11
+merged_tracks: n/a
 candidates_restored: n/a
 checks:
   - "a=pass"
@@ -1985,7 +2029,7 @@ blockers_or_anomalies: none""".replace('\n', '\r\n')
         self.assertTrue(parsed['receipt_valid'], parsed)
         self.assertEqual(raw[start:end], block)
         self.assertEqual(receipt['checks'], 'a=pass; b=pass')
-        self.assertEqual(receipt['merged_tracks'], '#11')
+        self.assertEqual(receipt['merged_tracks'], 'n/a')
         self.assertEqual(receipt['artifact_paths'], 'a#1 b#2')
         compact = jobs.compact_result(dict(summary=raw, receipt_valid=True))
         self.assertIn(block, compact['summary'])
@@ -2026,6 +2070,7 @@ blockers_or_anomalies: none""".replace('\n', '\r\n')
                 self.assertTrue(ok['receipt_valid'], ok)
                 self.assertTrue(jobs.parse_host_receipt(block + f'\nNote\nmissing_authorization: {benign}')['receipt_valid'])
         blocked = block.replace('"landed"', 'blocked').replace("block_cause: 'n/a'", 'block_cause: env')
+        blocked = blocked.replace('acceptance_verdict`: pass', 'acceptance_verdict`: n/a')
         for key in ('missing_authorization', '- **missing_authorization**', '* `missing_authorization`'):
             with self.subTest(auxiliary_key=key):
                 complete = blocked.replace('remote_side_effects:', key + ': credentialed\r\n'
@@ -2043,8 +2088,8 @@ blockers_or_anomalies: none""".replace('\n', '\r\n')
             self.assertIn('run_kind', final['receipt_missing_fields'])
         for old, new, key in (
                 ('a=pass; b=pass', 'a=pass', 'checks'),
-                ('#11', '""', 'merged_tracks'),
-                ('#11', '', 'merged_tracks'),
+                ('merged_tracks: n/a', 'merged_tracks: ""', 'merged_tracks'),
+                ('merged_tracks: n/a', 'merged_tracks:', 'merged_tracks'),
                 ('"landed"', '"landed\'', 'landing_status'),
                 ('`verify`', 'verify\n  extra', 'run_kind'),
                 ('"none"', 'none\n  - push', 'remote_side_effects')):
@@ -2083,14 +2128,19 @@ blockers_or_anomalies: none""".replace('\n', '\r\n')
     def test_host_receipt_and_tracked_limits(self):
         values = dict(landing_status='landed', acceptance_verdict='pass', block_cause='n/a',
                       remote_side_effects='none', run_kind='verify', new_base_sha='unchanged',
-                      merged_tracks='none', candidates_restored='n/a', checks='ok', blockers_or_anomalies='none')
+                      merged_tracks='n/a', candidates_restored='n/a', checks='ok', blockers_or_anomalies='none')
         block = '\n\n\n'.join(k + ': ' + v for k, v in values.items())
         def parse(**changes):
             return jobs.parse_host_receipt('\n'.join(k + ': ' + v for k, v in dict(values, **changes).items()))
 
         for changes, invalid in (
                 (dict(run_kind='landing', landing_status='blocked', remote_side_effects='push'),
-                 ['block_cause', 'remote_side_effects']),
+                 ['acceptance_verdict', 'block_cause', 'remote_side_effects']),
+                (dict(landing_status='blocked', block_cause='env'), ['acceptance_verdict']),
+                (dict(merged_tracks='#11'), ['merged_tracks']),
+                (dict(merged_tracks='none'), ['merged_tracks']),
+                (dict(candidates_restored='yes'), ['candidates_restored']),
+                (dict(candidates_restored='no'), ['candidates_restored']),
                 (dict(landing_status='rolled_back'), ['acceptance_verdict', 'landing_status']),
                 (dict(run_kind='landing', landing_status='remote_failed'), ['acceptance_verdict']),
                 (dict(remote_side_effects='push'), ['remote_side_effects']),
@@ -2102,8 +2152,12 @@ blockers_or_anomalies: none""".replace('\n', '\r\n')
             self.assertEqual(parsed['receipt_invalid_fields'], invalid)
         for sha in ('abc1234', 'unchanged', 'n/a'):
             self.assertTrue(parse(new_base_sha=sha)['receipt_valid'])
-        self.assertTrue(parse(landing_status='blocked', block_cause='env', remote_side_effects=' NONE ')['receipt_valid'])
-        self.assertTrue(parse(run_kind='landing', acceptance_verdict='fail')['receipt_valid'])
+        for verdict in ('fail', 'partial', 'n/a'):
+            self.assertTrue(parse(landing_status='blocked', acceptance_verdict=verdict,
+                                  block_cause='env', remote_side_effects=' NONE ')['receipt_valid'])
+        self.assertTrue(parse(merged_tracks=' N/A ', candidates_restored='n/a')['receipt_valid'])
+        self.assertTrue(parse(run_kind='landing', acceptance_verdict='fail', merged_tracks='#11',
+                              candidates_restored='yes')['receipt_valid'])
         raw = 'run_kind: landing\n' + 'x' * 50000 + '\n```text\n' + block + '\n```\nClosing note.'
         row = self.run_verify(runner_result=dict(ok=True, answer=raw))
         self.assertTrue(row['summary_truncated'] and row['receipt_valid'])

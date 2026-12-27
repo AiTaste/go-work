@@ -26,6 +26,48 @@ except ModuleNotFoundError as exc:
 
 class RunnerPlatformTests(unittest.TestCase):
 
+    def test_child_umask_requires_full_access_and_valid_bits(self):
+        with mock.patch.dict(os.environ, {'AI_BRIDGE_ALLOW_FULL_ACCESS': '1'}, clear=True), \
+                mock.patch.object(runner, 'resolve_binary') as resolve:
+            for fn, prefix in ((runner.run_engine, ('codex',)), (runner.codex_exec, ()), (runner.claude_exec, ())):
+                args = (*prefix, 'question', os.getcwd(), 5)
+                with self.subTest(entry=fn.__name__), self.assertRaisesRegex(
+                        runner.BridgeError, '^child_umask is only valid for full-access runs$'):
+                    fn(*args, write=True, child_umask=0)
+                for mask in (True, -1, 0o1000):
+                    with self.subTest(entry=fn.__name__, mask=mask), \
+                            self.assertRaisesRegex(runner.BridgeError, '^invalid child_umask$'):
+                        fn(*args, write=True, full_access=True, child_umask=mask)
+            resolve.assert_not_called()
+
+    def test_cli_and_execute_validate_child_umask_before_spawn(self):
+        entries = ((runner.run_cli, ('claude', [], os.getcwd(), 5)),
+                   (runner._execute, (['fixture'], os.getcwd(), 5, {})))
+        with mock.patch.dict(os.environ, {}, clear=True), \
+                mock.patch.object(runner, 'resolve_binary') as resolve, \
+                mock.patch.object(pc, 'spawn_isolated_popen') as spawn:
+            for fn, args in entries:
+                with self.subTest(entry=fn.__name__, enabled=False), self.assertRaisesRegex(
+                        runner.BridgeError, '^child_umask is only valid for full-access runs$'):
+                    fn(*args, full_access=True, child_umask=0o027)
+            os.environ['AI_BRIDGE_ALLOW_FULL_ACCESS'] = '1'
+            for fn, args in entries:
+                with self.subTest(entry=fn.__name__, full_access=False), self.assertRaisesRegex(
+                        runner.BridgeError, '^child_umask is only valid for full-access runs$'):
+                    fn(*args, child_umask=0)
+                for mask in (False, 0o1000, '022', 1.0):
+                    with self.subTest(entry=fn.__name__, mask=mask), \
+                            self.assertRaisesRegex(runner.BridgeError, '^invalid child_umask$'):
+                        fn(*args, full_access=True, child_umask=mask)
+            resolve.assert_not_called()
+            spawn.assert_not_called()
+
+    def test_run_engine_omits_unset_child_umask(self):
+        for engine in ('codex', 'claude'):
+            with self.subTest(engine=engine), mock.patch.object(runner, engine + '_exec') as execute:
+                runner.run_engine(engine, 'question', os.getcwd(), 5, write=True, child_umask=None)
+                self.assertNotIn('child_umask', execute.call_args.kwargs)
+
     def test_empty_stdin_immediate_eof(self):
         command = [sys.executable, '-I', '-c', 'import sys; print(sys.stdin.buffer.read(1) == b"")']
         env = {key: os.environ[key] for key in ('SYSTEMROOT', 'WINDIR') if key in os.environ}

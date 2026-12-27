@@ -76,6 +76,45 @@ class DoctorTests(unittest.TestCase):
                      ('--check-env', '--apply', 'x')):
             self.cli(*args, code=2)
 
+    def test_wait_cli_discovery_is_informational(self):
+        command = 'ai-bridge-wait.cmd' if pc.IS_WINDOWS else 'ai-bridge-wait'
+        shim = self.base / command
+        shim.write_text('@echo ' + PRIVATE if pc.IS_WINDOWS else '#!/bin/sh\necho ' + PRIVATE)
+        shim.chmod(0o700)
+        self.env['PATH'] = str(self.base)
+        report = self.environment()
+        self.assertEqual(report['wait_cli'], dict(command=command, found=True, path=str(shim)))
+
+        self.env['AI_BRIDGE_PATH'] = str(self.repo)
+        report = self.environment()
+        self.assertTrue(report['ok'])
+        self.assertFalse(report['wait_cli']['found'])
+        self.assertIsNone(report['wait_cli']['path'])
+        self.assertTrue(report['wait_cli']['hint'])
+        self.assertFalse(self.state.exists())
+
+    def test_wait_cli_filters_relative_and_unc_entries(self):
+        with mock.patch.dict(os.environ, AI_BRIDGE_PATH=os.pathsep.join(
+                ('.', '', 'bin', '//server/share/bin', r'\\server\share\bin', '/usr/../bin'))), \
+                mock.patch.object(pc, 'default_system_path', return_value=str(self.base)), \
+                mock.patch.object(pc, 'find_executable', return_value=None) as find:
+            doctor._wait_cli()
+            self.assertEqual({call.args[1] for call in find.call_args_list}, {str(self.base)})
+        with mock.patch.object(pc, 'IS_WINDOWS', True), \
+                mock.patch.object(os, 'pathsep', ';'), \
+                mock.patch.dict(os.environ, AI_BRIDGE_PATH=';'.join(
+                    (r'\\server\share\bin', '//server/share/bin', r'C:\ok\..\bad', r'C:\valid\bin'))), \
+                mock.patch.object(pc, 'find_executable', return_value=None) as find:
+            doctor._wait_cli()
+            self.assertEqual({call.args[1] for call in find.call_args_list}, {r'C:\valid\bin'})
+        with mock.patch.object(pc, 'IS_WINDOWS', True), \
+                mock.patch.object(os, 'pathsep', ';'), \
+                mock.patch.dict(os.environ, AI_BRIDGE_PATH=r'\\server\share\bin'), \
+                mock.patch.object(pc, 'default_system_path', return_value=r'\\fileserver\share\npm;C:\Windows\System32'), \
+                mock.patch.object(pc, 'find_executable', return_value=None) as find:
+            doctor._wait_cli()
+            self.assertEqual({call.args[1] for call in find.call_args_list}, {r'C:\Windows\System32'})
+
     def test_profile_and_bounded_read_only_scratch(self):
         local = self.repo / 'local'
         local.mkdir(mode=0o700)
@@ -142,10 +181,12 @@ class DoctorTests(unittest.TestCase):
 
     def test_deadline_and_windows_tool_inventory(self):
         with mock.patch.object(doctor.time, 'monotonic', side_effect=[1] + [4] * 10), \
-                mock.patch.object(pc, 'windows_process_context', side_effect=AssertionError):
+                mock.patch.object(pc, 'windows_process_context', side_effect=AssertionError), \
+                mock.patch.object(pc, 'find_executable', side_effect=AssertionError):
             report = doctor.check_env(repo=str(self.repo))
             self.assertTrue(report['truncated'])
             self.assertEqual(report['coverage'], 'partial')
+            self.assertIsNone(report['wait_cli'])
         env = dict(GOPATH=os.pathsep.join(('first', 'second')), GOMODCACHE='modules')
         with mock.patch.dict(os.environ, env):
             paths = {path.name: kind for path, kind in doctor._tool_paths()}

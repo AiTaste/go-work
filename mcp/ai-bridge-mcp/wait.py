@@ -107,7 +107,7 @@ def parse_args(argv=None):
         raise WaitError('invalid timeout configuration') from None
     if minimum and minimum > maximum:
         raise WaitError('invalid timeout configuration')
-    parser.add_argument('--timeout-sec', default=min(3600.0, maximum),
+    parser.add_argument('--timeout-sec', '--timeout', dest='timeout_sec', default=min(3600.0, maximum),
                         type=lambda value: _number(value, minimum or 0, maximum, minimum is None))
     parser.add_argument('--poll-interval', default=0.25,
                         type=lambda value: _number(value, 0.05, 0.5))

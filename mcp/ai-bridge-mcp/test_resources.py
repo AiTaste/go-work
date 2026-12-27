@@ -1,5 +1,7 @@
 """Dynamic resource policy and detached worker handoff with synthetic settings."""
 import os
+from pathlib import Path
+import tempfile
 import unittest
 from unittest import mock
 
@@ -15,6 +17,25 @@ class ResourceProfileTests(unittest.TestCase):
         env.start()
         self.addCleanup(env.stop)
 
+
+    def test_host_umask_reaches_engine_spawn_with_resource_controls(self):
+        os.environ.update(AI_BRIDGE_ALLOW_FULL_ACCESS='1', AI_BRIDGE_NICE='1')
+        with tempfile.TemporaryDirectory() as tmp, \
+                mock.patch.object(runner, 'STATE', Path(tmp).resolve() / 'state'), \
+                mock.patch.object(runner, 'resolve_binary', return_value='fixture'), \
+                mock.patch.object(pc, 'spawn_isolated_popen', side_effect=OSError('stop at spawn')) as spawn:
+            for engine in ('codex', 'claude'):
+                for full_access, mask in ((True, 0o027), (True, 0), (True, None), (False, None)):
+                    with self.subTest(engine=engine, full_access=full_access, mask=mask):
+                        with self.assertRaisesRegex(OSError, 'stop at spawn'):
+                            runner.run_engine(engine, 'question', tmp, 5, write=True,
+                                              full_access=full_access, child_umask=mask)
+                        kwargs = spawn.call_args.kwargs
+                        self.assertEqual(kwargs['nice'], 1)
+                        if mask is None:
+                            self.assertNotIn('umask', kwargs)
+                        else:
+                            self.assertEqual(kwargs['umask'], mask)
 
     def test_cpu_budget_rounding_and_bounds(self):
         for cpus, slots, active, balanced, low in (

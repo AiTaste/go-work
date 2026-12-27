@@ -138,15 +138,35 @@ class WaitTests(unittest.TestCase):
         self.assertEqual(self.status(), 'failed')
         self.worker.assert_not_called()
 
+    def test_timeout_alias_and_bounds(self):
+        with mock.patch.dict(os.environ, AI_BRIDGE_MIN_TIMEOUT_SEC='30', AI_BRIDGE_MAX_TIMEOUT_SEC='60'):
+            canonical = self.args('--timeout-sec', '30')
+            self.assertEqual(canonical.timeout_sec, 30.0)
+            self.assertEqual(self.args('--timeout', '30'), canonical)
+            self.assertEqual(self.args('--timeout=30'), canonical)
+            self.assertEqual(self.args('--timeout', '60').timeout_sec, 60.0)
+            for flag in ('--timeout-sec', '--timeout'):
+                for value in ('29', '61'):
+                    with self.subTest(flag=flag, value=value), self.assertRaisesRegex(
+                            wait.WaitError, '^invalid arguments$'):
+                        self.args(flag, value)
+
+    def test_timeout_alias_rejects_invalid_arguments(self):
+        for option in (('--timeout', '0'), ('--timeout', '-1'), ('--timeout', 'nan'), ('--time', '30')):
+            with self.subTest(option=option):
+                code, out, err = self.invoke(['--job-id', JID, *option])
+                self.assertEqual((code, out), (2, ''))
+                self.assertEqual(json.loads(err), dict(ok=False, error='invalid arguments'))
+
     def test_any_and_all_and_timeout_contract(self):
         self.receipt(status='done')
         self.receipt(OTHER)
-        for mode, expected in (('any', 0), ('all', 124)):
-            with self.subTest(mode=mode):
-                code, out, err = self.invoke(['--job-id', JID, OTHER, '--mode', mode,
-                                              '--timeout-sec', '0.07'])
-                result = json.loads(out)
+        modes = (('any', 0), ('all', 124))
+        for flag, (mode, expected) in itertools.product(('--timeout-sec', '--timeout'), modes):
+            with self.subTest(flag=flag, mode=mode):
+                code, out, err = self.invoke(['--job-id', JID, OTHER, '--mode', mode, flag, '0.07'])
                 self.assertEqual((code, err), (expected, ''))
+                result = json.loads(out)
                 self.assertEqual(set(result), OUTPUT_KEYS)
                 self.assertEqual(result['mode'], mode)
                 self.assertEqual(result['completed_job_ids'], [JID])

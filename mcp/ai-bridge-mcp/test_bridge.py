@@ -204,8 +204,19 @@ class BridgeTests(unittest.TestCase):
         for version in ('2025-11-25', '2025-06-18'):
             s, sink = self.handshake(version=version)
             self.assertEqual(json.loads(sink.getvalue())['result']['protocolVersion'], version)
-            self.assertEqual(json.loads(sink.getvalue())['result']['serverInfo']['version'], '2.0.0')
+            self.assertEqual(json.loads(sink.getvalue())['result']['serverInfo']['version'], '2.0.1')
             self.assertTrue(s.ready)
+
+    def test_contracts_are_single_line_and_strip_cleanly(self):
+        for name, contract in vars(server).items():
+            if name.endswith('CONTRACT'):
+                with self.subTest(name=name):
+                    self.assertNotIn('\n', contract)
+        for contract in (server.CONTRACT, server.REVIEW_PRIMARY_CONTRACT, server.REVIEW_DELTA_CONTRACT,
+                         server.LAND_CONTRACT, server.VERIFY_CONTRACT):
+            with self.subTest(prefix=contract[:30]):
+                cleaned = runner._strip_contract_spans(contract.rstrip() + '\nfixture diagnostic')
+                self.assertEqual(cleaned, '\nfixture diagnostic')
 
 
     def test_preflight_aggregates_errors_without_consuming_handshake(self):

@@ -186,13 +186,89 @@ def git_config_args(repo=None):
     return args
 
 
-_convergence_config = contextvars.ContextVar('convergence_config', default=None)
+_git_configs = contextvars.ContextVar('git_configs', default={})
 
 
-def _read_config_args(repo):
-    # Only the bounded, read-only convergence scan shares a probe, scoped to this repository and call.
-    cached = _convergence_config.get()
-    return cached[1] if cached and cached[0] == str(repo) else git_config_args(repo)
+@contextlib.contextmanager
+def scoped_git_config(repo):
+    """Share a config probe only within this call and repository context."""
+    configs = _git_configs.get()
+    key = pc.normalize_path_key(repo)
+    if key in configs:
+        yield
+        return
+    token = _git_configs.set({**configs, key: git_config_args(repo)})
+    try:
+        yield
+    finally:
+        _git_configs.reset(token)
+
+
+_STATIC_CONFIG_PLUMBING = frozenset({
+    'branch', 'check-ignore', 'check-ref-format', 'commit-tree', 'for-each-ref',
+    'ls-files', 'ls-tree', 'merge-base', 'mktree', 'rev-list', 'rev-parse',
+    'show-ref', 'symbolic-ref', 'update-ref', 'version', 'write-tree',
+})
+
+
+def _git_subcommand(args):
+    i = 0
+    while i < len(args):
+        token = args[i]
+        if token == '-c':
+            i += 2
+            continue
+        if isinstance(token, str) and not token.startswith('-'):
+            return token, args[i + 1:]
+        return None, ()
+    return None, ()
+
+
+def _can_reuse_git_config(args):
+    """Allow scoped config reuse only for non-filter object/ref/index plumbing."""
+    if not args:
+        return False
+    cmd, rest = _git_subcommand(args)
+    if cmd in _STATIC_CONFIG_PLUMBING:
+        return True
+    opts = []
+    for arg in rest:
+        if not isinstance(arg, str):
+            return False
+        if arg == '--':
+            break
+        opts.append(arg)
+    if cmd == 'cat-file':
+        return bool(opts) and opts[0] in ('-t', '-s', 'blob') and all(
+            not a.startswith('-') or a in ('-t', '-s') for a in opts)
+    if cmd == 'diff-tree':
+        return '--name-only' in opts and all(
+            not a.startswith('-') or a in ('-r', '--name-only', '--no-commit-id', '--no-renames', '-z',
+                                           '--ignore-submodules=none') for a in opts)
+    if cmd == 'diff-index':
+        return '--cached' in opts and '--name-only' in opts and all(
+            not a.startswith('-') or a in ('--cached', '--no-renames', '--name-only', '-z') for a in opts)
+    if cmd == 'show':
+        return ('-s' in opts or '--no-patch' in opts) and all(
+            not a.startswith('-') or a in ('-s', '--no-patch') or a.startswith('--format=') for a in opts)
+    if cmd == 'log':
+        return all(not a.startswith('-') or a in ('-m', '--raw', '--root', '--no-renames', '--no-abbrev', '-z')
+                   or a.startswith('--format=') for a in opts)
+    if cmd == 'hash-object':
+        return bool(opts) and all(a in ('-w', '--stdin') for a in opts)
+    if cmd == 'read-tree':
+        return all(a == '--empty' or not a.startswith('-') for a in opts)
+    if cmd == 'update-index':
+        return '--index-info' in opts and all(a in ('-z', '--index-info') for a in opts)
+    return False
+
+
+def _read_config_args(repo, args=None):
+    if _can_reuse_git_config(args):
+        cached = _git_configs.get().get(pc.normalize_path_key(repo))
+        if cached is not None:
+            return cached
+    return git_config_args(repo)
 
 
 class _RemovalLockError(BridgeError):
@@ -200,7 +276,7 @@ class _RemovalLockError(BridgeError):
 
 
 def git(repo, *args):
-    result = subprocess.run([_git_binary(), *_read_config_args(repo), '-C', str(repo)] + list(args),
+    result = subprocess.run([_git_binary(), *_read_config_args(repo, args), '-C', str(repo)] + list(args),
                             text=True, encoding='utf-8' if pc.IS_WINDOWS else None,
                             stdin=subprocess.DEVNULL, stdout=subprocess.PIPE, stderr=subprocess.PIPE,
                             env=safe_git_env(), timeout=30)
@@ -945,7 +1021,7 @@ def path_in_allowed(rel_path, allowed_paths):
 
 
 def _git_bytes(repo, args, timeout=30, env=None):
-    result = subprocess.run([_git_binary(), *_read_config_args(repo), '-C', str(repo)] + list(args),
+    result = subprocess.run([_git_binary(), *_read_config_args(repo, args), '-C', str(repo)] + list(args),
                             stdin=subprocess.DEVNULL, stdout=subprocess.PIPE, stderr=subprocess.PIPE,
                             env=env if env is not None else safe_git_env(), timeout=timeout)
     if result.returncode:
@@ -981,9 +1057,9 @@ def _hash_file(fd, size, used, limit, name, *hashers):
     return used + written
 
 
-def _hash_content(fd, size, used, limit, hasher):
+def _hash_content(fd, size, used, limit, hasher, *extra_hashers):
     hasher.update(b'content\x00')
-    total = _hash_file(fd, size, used, limit, 'DIGEST_BYTES', hasher)
+    total = _hash_file(fd, size, used, limit, 'DIGEST_BYTES', hasher, *extra_hashers)
     hasher.update(b'\x00len=' + str(size).encode('ascii') + b'\x00')
     return total
 
@@ -992,7 +1068,7 @@ def _stream_git_into_hash(repo, args, tag, hasher, budget, timeout=30):
     """Stream raw bytes from a local git command into hasher under bounded memory and timeout."""
     limit = max_digest_bytes()
     proc, job = pc.spawn_isolated_popen(
-        [_git_binary(), *git_config_args(repo), '-C', str(repo)] + list(args),
+        [_git_binary(), *_read_config_args(repo, args), '-C', str(repo)] + list(args),
         cwd=None, env=safe_git_env(), stdin=subprocess.DEVNULL,
         stdout=subprocess.PIPE, stderr=subprocess.DEVNULL, bufsize=0)
     deadline = time.monotonic() + timeout
@@ -1196,34 +1272,71 @@ def _open_pinned_fd(parent, leaf):
     return pc._to_fd(handle, os.O_RDONLY)
 
 
-@contextlib.contextmanager
-def _windows_entry(root, parts, *, gitlink=False):
-    """Read through a pinned chain. A missing parent may represent a tracked deletion."""
-    try:
-        with contextlib.ExitStack() as stack:
-            parent = stack.enter_context(pc.open_pinned_dir(Path(root)))
-            for part in parts[:-1]:
-                try:
-                    st = parent.lstat(part)
-                except FileNotFoundError:
-                    if gitlink:
-                        raise
-                    yield 'missing', None, 0
-                    return
-                if pc.is_reparse_point(Path(parent.final_path) / part):
-                    raise BridgeError('untracked path traverses symlink or junction')
-                if stat.S_ISREG(st.st_mode):
-                    if gitlink:
-                        raise BridgeError('unsafe gitlink parent directory')
-                    yield 'missing', None, 0
-                    return
-                parent = stack.enter_context(parent.open_subdir(part))
-                try:
-                    parent.lstat('.git')
-                except FileNotFoundError:
-                    pass
-                else:
-                    raise BridgeError('nested git repository unsupported')
+class _WindowsDirCache:
+    """Keep just the pinned directory chain shared by consecutive Git paths."""
+
+    def __init__(self, root_path):
+        self.root_path = Path(root_path)
+        self.prefix = []
+
+    def __enter__(self):
+        try:
+            self.root = pc.open_pinned_dir(self.root_path)
+        except (OSError, ValueError) as exc:
+            raise BridgeError('unsafe or inaccessible path during digest computation') from exc
+        return self
+
+    def _trim(self, length):
+        while len(self.prefix) > length:
+            self.prefix.pop()[1].close()
+
+    def __exit__(self, *args):
+        try:
+            self._trim(0)
+        finally:
+            self.root.close()
+
+    def _parent(self, parts, gitlink):
+        common = 0
+        for part, (name, _) in zip(parts, self.prefix):
+            if part != name:
+                break
+            common += 1
+        self._trim(common)
+        parent = self.prefix[-1][1] if common else self.root
+        for part in parts[common:]:
+            try:
+                st = parent.lstat(part)
+            except FileNotFoundError:
+                if gitlink:
+                    raise
+                return None
+            if pc.is_reparse_point(Path(parent.final_path) / part):
+                raise BridgeError('untracked path traverses symlink or junction')
+            if stat.S_ISREG(st.st_mode):
+                if gitlink:
+                    raise BridgeError('unsafe gitlink parent directory')
+                return None
+            parent = parent.open_subdir(part)
+            try:
+                parent.lstat('.git')
+            except FileNotFoundError:
+                self.prefix.append((part, parent))
+            except BaseException:
+                parent.close()
+                raise
+            else:
+                parent.close()
+                raise BridgeError('nested git repository unsupported')
+        return parent
+
+    @contextlib.contextmanager
+    def entry(self, parts, *, gitlink=False):
+        try:
+            parent = self._parent(parts[:-1], gitlink)
+            if parent is None:
+                yield 'missing', None, 0
+                return
             leaf = parts[-1]
             try:
                 st = parent.lstat(leaf)
@@ -1252,10 +1365,53 @@ def _windows_entry(root, parts, *, gitlink=False):
                 yield 'file', fd, fst.st_size
             finally:
                 os.close(fd)
-    except BridgeError:
-        raise
-    except (OSError, ValueError) as exc:
-        raise BridgeError('unsafe or inaccessible path during digest computation') from exc
+        except BridgeError:
+            raise
+        except (OSError, ValueError) as exc:
+            raise BridgeError('unsafe or inaccessible path during digest computation') from exc
+
+
+def _windows_dirs(root):
+    return _WindowsDirCache(root) if pc.IS_WINDOWS else contextlib.nullcontext()
+
+
+@contextlib.contextmanager
+def _windows_entry(root, parts, *, gitlink=False):
+    with _WindowsDirCache(root) as dirs, dirs.entry(parts, gitlink=gitlink) as entry:
+        yield entry
+
+
+def _ignored_directory_paths(root, paths):
+    """Bound both input bytes and path count for each NUL-framed ignore query."""
+    ignored = set()
+
+    def check(data):
+        result = subprocess.run([_git_binary(), *SAFE_GIT_CONFIG, '-C', str(root),
+                                 'check-ignore', '--stdin', '-z'],
+                                input=bytes(data), stdout=subprocess.PIPE, stderr=subprocess.DEVNULL,
+                                env=safe_git_env(), timeout=10)
+        if result.returncode not in (0, 1) or (result.stdout and not result.stdout.endswith(b'\0')):
+            raise BridgeError('unable to verify ignored worktree directory')
+        for raw in result.stdout.split(b'\0'):
+            if raw:
+                # An ignore result applies only to the spelling Git returned.
+                ignored.add(raw.decode('utf-8').replace('\\', '/'))
+
+    data = bytearray()
+    count = 0
+    for rel in paths:
+        item = rel.encode('utf-8') + b'\0'
+        if len(item) > 65536:
+            raise BridgeError('unable to verify ignored worktree directory')
+        if count == 500 or len(data) + len(item) > 65536:
+            check(data)
+            data.clear()
+            count = 0
+        data.extend(item)
+        count += 1
+    if data:
+        check(data)
+    return ignored
 
 
 def _check_worktree_dirs(root, *, protected_paths=None, prune_ignored_dirs=False, cleanup=False):
@@ -1292,6 +1448,8 @@ def _check_worktree_dirs(root, *, protected_paths=None, prune_ignored_dirs=False
             if cleanup and str(exc) == 'cleanup entry limit exceeded':
                 _check_limit('CLEANUP_ENTRIES', entries, entries + 1)
             raise
+        children = []
+        queries = []
         for name in names:
             if cleanup:
                 remaining -= 1
@@ -1315,17 +1473,35 @@ def _check_worktree_dirs(root, *, protected_paths=None, prune_ignored_dirs=False
                 if not stat.S_ISDIR(info.st_mode):
                     continue
             rel = prefix + name
-            can_prune = protected_paths is not None and pc.normalize_path_key(rel) not in protected_paths
+            key = pc.normalize_path_key(rel)
+            can_prune = protected_paths is not None and key not in protected_paths
             if reparse:
                 options = {'for_removal': True} if cleanup else {}
-                if not (can_prune and pc.inspect_directory_junction(pin, name, **options) and ignored(rel)):
+                if not (can_prune and pc.inspect_directory_junction(pin, name, **options)):
                     raise BridgeError('worktree contains unsupported symlink or junction')
-                if cleanup:
+            if cleanup:
+                if reparse:
+                    if not ignored(rel):
+                        raise BridgeError('worktree contains unsupported symlink or junction')
                     _check_limit('CLEANUP_JUNCTIONS', junction_limit, len(junctions) + 1)
                     junctions.append(tuple(rel.split('/')))
+                else:
+                    with pin.open_subdir(name) as sub:
+                        walk(sub, rel + '/', depth + 1)
                 continue
-            if not cleanup and prune_ignored_dirs and can_prune and ignored(rel):
-                if pc.is_reparse_point(path):
+            query = can_prune and (reparse or prune_ignored_dirs)
+            if query:
+                queries.append(rel)
+            children.append((name, rel, reparse, query))
+
+        ignored_paths = _ignored_directory_paths(root, queries) if queries else set()
+        for name, rel, reparse, query in children:
+            if reparse:
+                if rel not in ignored_paths:
+                    raise BridgeError('worktree contains unsupported symlink or junction')
+                continue
+            if query and rel in ignored_paths:
+                if pc.is_reparse_point(Path(pin.final_path) / name):
                     raise BridgeError('ignored directory changed to a symlink or junction')
                 continue
             with pin.open_subdir(name) as sub:
@@ -1392,10 +1568,86 @@ def _assert_no_unsupported_gitlinks(root, base_sha, state, changed_names=None, t
             os.close(dfd)
 
 
+def _untracked_paths(root, timeout=15):
+    raw = _git_bytes(root, ['ls-files', '--others', '--exclude-standard', '-z'], timeout=timeout)
+    return sorted(p for p in raw.split(b'\0') if p)
+
+
+class _WorktreeObservation:
+    """Lazy, validated listings and raw fingerprints for one root and base."""
+    def __init__(self, root, base_sha):
+        self.root = root
+        self.key = pc.normalize_path_key(root)
+        self.base_sha = base_sha
+        self._base_live_entries = {}
+
+    @functools.cached_property
+    def head_sha(self):
+        return git(self.root, 'rev-parse', '--verify', 'HEAD^{commit}')
+
+    @functools.cached_property
+    def state(self):
+        state = _check_digest_paths(self.root, base_sha=self.base_sha, head_sha=self.head_sha)
+        _assert_no_unsupported_gitlinks(self.root, self.base_sha, state)
+        return state
+
+    @functools.cached_property
+    def index_modes(self):
+        return _windows_index_modes(self.root, self.state.staged) if pc.IS_WINDOWS else None
+
+    @functools.cached_property
+    def untracked(self):
+        return _untracked_paths(self.root)
+
+    @functools.cached_property
+    def base_raw_drifts(self):
+        entries = {}
+        drifts = _base_tree_raw_drifts(self.root, self.base_sha, self.state.base,
+                                       index_modes=self.index_modes, live_entries=entries)
+        self._base_live_entries = entries
+        return drifts
+
+    @functools.cached_property
+    def raw_manifest(self):
+        # Windows already walked the protected paths when validating state.
+        if not pc.IS_WINDOWS:
+            _check_worktree_dirs(Path(self.root), prune_ignored_dirs=True)
+        return _scan_raw_manifest(self.root, self.index_modes, set(_index_paths(self.state.index)),
+                                  self.untracked, self._base_live_entries)
+
+
+_observation = contextvars.ContextVar('worktree_observation', default=None)
+
+
+def _matching_observation(root, base_sha=None):
+    current = _observation.get()
+    if current is not None and current.key == pc.normalize_path_key(root):
+        # Base-independent readers (live delta and manifest) inherit the active base.
+        if base_sha is None or current.base_sha == base_sha:
+            return current
+    return None
+
+
+@contextlib.contextmanager
+def observe_worktree(path, base_sha):
+    with scoped_git_config(path):
+        current = _WorktreeObservation(path, base_sha)
+        token = _observation.set(current)
+        try:
+            yield current
+        finally:
+            _observation.reset(token)
+
+
 def _changed_files_at_root(root, base_sha, timeout=15):
     """Return sorted repo-relative paths covering committed, staged, unstaged, deleted, and untracked changes."""
-    state = _check_digest_paths(root, base_sha=base_sha, timeout=timeout)
-    raw_diff_names = set()
+    with scoped_git_config(root):
+        return _changed_paths(root, base_sha, timeout)
+
+
+def _changed_paths(root, base_sha, timeout):
+    obs = _matching_observation(root, base_sha)
+    state = obs.state if obs else _check_digest_paths(root, base_sha=base_sha, timeout=timeout)
     names = set()
     diff_cmds = (
         ['-c', _FILE_MODE, '-c', 'core.autocrlf=false', '-c', 'core.safecrlf=false', 'diff', '--ignore-submodules=none', '--no-ext-diff', '--no-textconv', '--no-renames', '--name-only', '-z', base_sha, '--'],
@@ -1406,15 +1658,15 @@ def _changed_files_at_root(root, base_sha, timeout=15):
         out = _git_bytes(root, cmd, timeout=timeout)
         for entry in out.split(b'\x00'):
             if entry:
-                raw_diff_names.add(entry)
                 names.add(entry)
-    _assert_no_unsupported_gitlinks(root, base_sha, state, changed_names=raw_diff_names, timeout=timeout)
-    modes = _windows_index_modes(root, state.staged) if pc.IS_WINDOWS else None
-    names.update(_base_tree_raw_drifts(root, base_sha, base_raw=state.base, index_modes=modes))
-    out = _git_bytes(root, ['ls-files', '--others', '--exclude-standard', '-z'], timeout=timeout)
-    for entry in out.split(b'\x00'):
-        if entry:
-            names.add(entry)
+    if obs:
+        names.update(obs.base_raw_drifts)
+        names.update(obs.untracked)
+    else:
+        _assert_no_unsupported_gitlinks(root, base_sha, state, changed_names=names, timeout=timeout)
+        modes = _windows_index_modes(root, state.staged) if pc.IS_WINDOWS else None
+        names.update(_base_tree_raw_drifts(root, base_sha, base_raw=state.base, index_modes=modes))
+        names.update(_untracked_paths(root, timeout))
     return sorted(names)
 
 
@@ -1424,9 +1676,19 @@ def _git_root(cwd):
     return git(cwd, 'rev-parse', '--show-toplevel')
 
 
+@contextlib.contextmanager
+def _scoped_git_root(cwd):
+    if pc.IS_WINDOWS:
+        _reject_symlink_components(cwd)
+    with scoped_git_config(cwd):
+        root = git(cwd, 'rev-parse', '--show-toplevel')
+        with scoped_git_config(root):
+            yield root
+
+
 def _changed_files_bytes(cwd, base_sha, timeout=15):
-    root = _git_root(cwd)
-    return _changed_files_at_root(root, base_sha, timeout=timeout)
+    with _scoped_git_root(cwd) as root:
+        return _changed_files_at_root(root, base_sha, timeout=timeout)
 
 
 def changed_files(cwd, base_sha, timeout=15):
@@ -1478,7 +1740,7 @@ def _open_untracked_parent_dir(root_path, dir_parts, allow_missing=False):
         raise
 
 
-def _hash_untracked_entry(root_path, rel_bytes, hasher, budget, limit=None):
+def _hash_untracked_entry(root_path, rel_bytes, hasher, budget, limit=None, *, dirs=None):
     if limit is None:
         limit = max_digest_bytes()
     rel_str = os.fsdecode(rel_bytes)
@@ -1490,7 +1752,8 @@ def _hash_untracked_entry(root_path, rel_bytes, hasher, budget, limit=None):
     if not parts or any(p == '..' for p in parts):
         raise BridgeError('unsafe untracked path traversal')
     if pc.IS_WINDOWS:
-        with _windows_entry(root_path, parts) as (kind, fd, size):
+        entry = dirs.entry(parts) if dirs is not None else _windows_entry(root_path, parts)
+        with entry as (kind, fd, size):
             if kind != 'file':
                 raise BridgeError('untracked directory or missing file during digest computation')
             _hash_record(hasher, b'untracked-file', rel_bytes)
@@ -1620,7 +1883,7 @@ def delta_lines_changed(wt_path, base_or_snap_ref):
                     return None, True
                 previous = _git_bytes(root, ['cat-file', 'blob', blob])
                 comparison = subprocess.run(
-                    [_git_binary(), *_read_config_args(root), '-C', root, 'diff', '--no-index',
+                    [_git_binary(), *git_config_args(root), '-C', root, 'diff', '--no-index',
                      *options, '--', '-', './' + os.fsdecode(rel)], input=previous, env=safe_git_env(),
                     stdout=subprocess.PIPE, stderr=subprocess.PIPE, timeout=30)
                 if comparison.returncode not in (0, 1):
@@ -1676,110 +1939,159 @@ def _load_checkout_raw_digests(root, base_sha):
         return {}
 
 
-def _base_tree_raw_drifts(root, base_sha, base_raw=None, *, baseline_digests=None, capture_digests=False, index_modes=None):
-    """Detect any tracked working-tree byte/mode/type drift vs base_sha bypassing Git text/stat normalization.
+@contextlib.contextmanager
+def _digest_entry(root, rel, dirs, modes, *, allow_missing, check_directory=True):
+    """Yield kind, descriptor or symlink target, size and Git mode under no-follow pins."""
+    parts = os.fsdecode(rel).split('/')
+    if any(p in ('', '.', '..') for p in parts):
+        raise BridgeError('unsafe path returned by git during content digest')
+    if dirs is not None:
+        with dirs.entry(parts) as (kind, fd, size):
+            yield kind, fd, size, modes.get(rel, b'100644')
+        return
+    dfd = _open_untracked_parent_dir(root, parts[:-1], allow_missing=allow_missing)
+    if dfd is None:
+        yield 'missing', None, 0, None
+        return
+    try:
+        leaf = parts[-1]
+        try:
+            st = os.lstat(leaf, dir_fd=dfd)
+        except (FileNotFoundError, NotADirectoryError):
+            yield 'missing', None, 0, None
+            return
+        if stat.S_ISDIR(st.st_mode):
+            if check_directory:
+                flags = os.O_RDONLY | getattr(os, 'O_DIRECTORY', 0) | os.O_NOFOLLOW
+                sub_fd = os.open(leaf, flags, dir_fd=dfd)
+                try:
+                    try:
+                        os.lstat(b'.git', dir_fd=sub_fd)
+                    except FileNotFoundError:
+                        pass
+                    else:
+                        raise BridgeError('nested git repository unsupported')
+                finally:
+                    os.close(sub_fd)
+            yield 'dir', None, 0, None
+        elif stat.S_ISLNK(st.st_mode):
+            target = os.fsencode(os.readlink(leaf, dir_fd=dfd))
+            yield 'symlink', target, len(target), b'120000'
+        elif stat.S_ISREG(st.st_mode):
+            fd = os.open(leaf, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK, dir_fd=dfd)
+            try:
+                fst = os.fstat(fd)
+                if stat.S_ISREG(fst.st_mode):
+                    mode = b'100755' if fst.st_mode & 0o100 else b'100644'
+                    yield 'file', fd, fst.st_size, mode
+                else:
+                    yield 'special:' + oct(fst.st_mode), None, 0, None
+            finally:
+                os.close(fd)
+        else:
+            yield 'special:' + oct(st.st_mode), None, 0, None
+    except OSError as exc:
+        raise BridgeError('path changed or inaccessible during content digest') from exc
+    finally:
+        os.close(dfd)
 
-    Files whose clean checkout bytes differ from base_sha's blob solely due to Git checkout filters
-    (e.g. `*.bat text eol=crlf`) are matched against `checkout_raw_digests` recorded at clean checkout so
-    untouched files never fail scope while any subsequent byte/mode edit is still caught.
-    """
-    raw = _git_bytes(root, ['ls-tree', '-r', '-z', base_sha], timeout=15) if base_raw is None else base_raw
+
+def _raw_file_fingerprint(mode, digest):
+    return ('1:' if mode == b'100755' else '0:') + digest.hexdigest()
+
+
+def _raw_nonfile_value(kind, data):
+    return 'symlink:' + hashlib.sha256(data).hexdigest() if kind == 'symlink' else kind
+
+
+def _base_tree_raw_drifts(root, base_sha, base_raw=None, *, baseline_digests=None, capture_digests=False,
+                          index_modes=None, live_entries=None):
+    """Compare base blobs to checkout bytes, optionally saving fingerprints for a later manifest."""
+    if base_raw is None:
+        base_raw = _git_bytes(root, ['ls-tree', '-r', '-z', base_sha], timeout=15)
     if capture_digests:
-        baseline = {}
-        captured = {}
-    else:
-        baseline = _load_checkout_raw_digests(root, base_sha) if baseline_digests is None else baseline_digests
-        captured = None
+        baseline_digests = {}
+    elif baseline_digests is None:
+        baseline_digests = _load_checkout_raw_digests(root, base_sha)
     if pc.IS_WINDOWS and index_modes is None:
         index_modes = _windows_index_modes(root)
-    drifts = set()
-    root_path = Path(root)
     byte_limit = max_raw_manifest_bytes()
     file_limit = max_raw_manifest_files()
-    scan_bytes = 0
-    scan_files = 0
-
-    def check_file(fd, size, mode, rel, base_mode, base_oid):
-        nonlocal scan_bytes
-        key = encode_path_json(rel) if capture_digests or baseline else None
-        # Git's blob OID and the raw checkout fingerprint cover the same bytes.
-        blob = hashlib.sha1(b'blob %d\x00' % size)
-        fingerprint = hashlib.sha256() if capture_digests or key in baseline else None
-        hashers = (blob, fingerprint) if fingerprint is not None else (blob,)
-        scan_bytes = _hash_file(fd, size, scan_bytes, byte_limit, 'RAW_MANIFEST_BYTES', *hashers)
-        if capture_digests or key not in baseline:
-            if mode == base_mode and blob.hexdigest().encode('ascii') == base_oid:
-                return
-            if not capture_digests:
-                drifts.add(rel)
-                return
-        fp = ('1:' if mode == b'100755' else '0:') + fingerprint.hexdigest()
-        if capture_digests:
-            captured[key] = fp
-        elif baseline[key] != fp:
-            drifts.add(rel)
-
-    for entry in raw.split(b'\x00'):
-        if not entry or b'\t' not in entry:
+    base_items = []
+    for entry in base_raw.split(b'\0'):
+        meta, sep, rel = entry.partition(b'\t')
+        fields = meta.split()
+        if not sep or len(fields) < 3 or fields[0] == b'160000' or fields[1] != b'blob':
             continue
-        meta_b, rel = entry.split(b'\t', 1)
-        parts_meta = meta_b.split()
-        if len(parts_meta) < 3:
-            continue
-        mode_b, kind_b, oid_b = parts_meta[0], parts_meta[1], parts_meta[2]
-        if mode_b == b'160000' or kind_b != b'blob':
-            continue
-        scan_files += 1
-        _check_limit('RAW_MANIFEST_FILES', file_limit, scan_files)
-        parts = os.fsdecode(rel).split('/')
-        if not all(parts) or any(p in ('.', '..') for p in parts):
-            raise BridgeError('unsafe path returned by git during content digest')
-        if pc.IS_WINDOWS:
-            with _windows_entry(root_path, parts) as (kind, fd, size):
-                if kind != 'file':
-                    drifts.add(rel)
-                else:
-                    check_file(fd, size, index_modes.get(rel, b'100644'), rel, mode_b, oid_b)
-            continue
-        dfd = _open_untracked_parent_dir(root_path, parts[:-1], allow_missing=True)
-        if dfd is None:
-            drifts.add(rel)
-            continue
-        try:
-            leaf = parts[-1]
-            try:
-                st = os.lstat(leaf, dir_fd=dfd)
-            except (FileNotFoundError, NotADirectoryError):
-                drifts.add(rel)
-                continue
-            if stat.S_ISLNK(st.st_mode):
-                if mode_b != b'120000':
-                    drifts.add(rel)
+        base_items.append((fields[0], fields[2], rel))
+        _check_limit('RAW_MANIFEST_FILES', file_limit, len(base_items))
+    base_bytes = 0
+    drifts = set()
+    captured = {}
+    with _windows_dirs(root) as dirs:
+        for base_mode, base_oid, rel in base_items:
+            with _digest_entry(root, rel, dirs, index_modes, allow_missing=True) as (kind, data, size, mode):
+                if kind == 'file':
+                    key = encode_path_json(rel) if capture_digests or baseline_digests else None
+                    blob = hashlib.sha1(b'blob %d\0' % size)
+                    need_fp = live_entries is not None or capture_digests or key in baseline_digests
+                    fp = hashlib.sha256() if need_fp else None
+                    hashers = (blob, fp) if need_fp else (blob,)
+                    base_bytes = _hash_file(data, size, base_bytes, byte_limit, 'RAW_MANIFEST_BYTES', *hashers)
+                    if need_fp:
+                        fingerprint = _raw_file_fingerprint(mode, fp)
+                    if live_entries is not None:
+                        live_entries[rel] = ('file:' + fingerprint, size)
+                    # Prefer the recorded clean checkout for Git-filtered bytes.
+                    if key in baseline_digests:
+                        if baseline_digests[key] != fingerprint:
+                            drifts.add(rel)
+                    elif mode != base_mode or blob.hexdigest().encode('ascii') != base_oid:
+                        if capture_digests:
+                            captured[key] = fingerprint
+                        else:
+                            drifts.add(rel)
                     continue
-                target = os.fsencode(os.readlink(leaf, dir_fd=dfd))
-                scan_bytes += len(target)
-                _check_limit('RAW_MANIFEST_BYTES', byte_limit, scan_bytes)
-                blob_sha = hashlib.sha1(b'blob %d\x00' % len(target) + target).hexdigest().encode('ascii')
-                if blob_sha != oid_b:
-                    drifts.add(rel)
-            elif stat.S_ISREG(st.st_mode):
-                fd = os.open(leaf, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK, dir_fd=dfd)
-                try:
-                    fst = os.fstat(fd)
-                    if not stat.S_ISREG(fst.st_mode):
-                        drifts.add(rel)
+                if live_entries is not None:
+                    live_entries[rel] = (_raw_nonfile_value(kind, data), size)
+                if kind == 'symlink' and base_mode == b'120000':
+                    base_bytes += size
+                    _check_limit('RAW_MANIFEST_BYTES', byte_limit, base_bytes)
+                    if hashlib.sha1(b'blob %d\0' % size + data).hexdigest().encode('ascii') == base_oid:
                         continue
-                    mode = b'100755' if fst.st_mode & 0o100 else b'100644'
-                    check_file(fd, fst.st_size, mode, rel, mode_b, oid_b)
-                finally:
-                    os.close(fd)
-            else:
                 drifts.add(rel)
-        except OSError:
-            raise BridgeError('path changed or inaccessible during content digest')
-        finally:
-            os.close(dfd)
     return captured if capture_digests else drifts
+
+
+def _scan_raw_manifest(root, modes, tracked, untracked, base_entries):
+    """Charge only live paths, including bytes already hashed during the base scan."""
+    live = tracked.union(untracked)
+    _check_limit('RAW_MANIFEST_FILES', max_raw_manifest_files(), len(live))
+    byte_limit = max_raw_manifest_bytes()
+    live_bytes = 0
+    manifest = {}
+    with _windows_dirs(root) as dirs:
+        for rel in sorted(live):
+            if rel in base_entries:
+                value, size = base_entries[rel]
+                # A staged deletion can reappear as untracked. A missing POSIX
+                # parent was allowed for the base, but must fail for that path.
+                if dirs is None and rel not in tracked and value == 'missing' and b'/' in rel:
+                    os.close(_open_untracked_parent_dir(root, os.fsdecode(rel).split('/')[:-1]))
+                live_bytes += size
+                _check_limit('RAW_MANIFEST_BYTES', byte_limit, live_bytes)
+                manifest[rel] = value
+                continue
+            with _digest_entry(root, rel, dirs, modes, allow_missing=rel in tracked) as (kind, data, size, mode):
+                if kind == 'file':
+                    fp = hashlib.sha256()
+                    live_bytes = _hash_file(data, size, live_bytes, byte_limit, 'RAW_MANIFEST_BYTES', fp)
+                    manifest[rel] = 'file:' + _raw_file_fingerprint(mode, fp)
+                else:
+                    live_bytes += size
+                    _check_limit('RAW_MANIFEST_BYTES', byte_limit, live_bytes)
+                    manifest[rel] = _raw_nonfile_value(kind, data)
+    return manifest
 
 
 def record_checkout_baseline(worktree_path, base_sha):
@@ -1797,7 +2109,15 @@ def record_checkout_baseline(worktree_path, base_sha):
 
 def _compute_content_digest(root, base_sha, *, state=None, untracked=None):
     """Internal raw-byte content digest relative to base_sha, immune to Git text/stat normalization."""
-    if state is None:
+    with scoped_git_config(root):
+        return _content_at_root(root, base_sha, state, untracked)
+
+
+def _content_at_root(root, base_sha, state, untracked):
+    obs = _matching_observation(root, base_sha)
+    if obs:
+        state = obs.state
+    elif state is None:
         state = _check_digest_paths(root, base_sha=base_sha)
         _assert_no_unsupported_gitlinks(root, base_sha, state)
     h = hashlib.sha256(b'ai-bridge-content-v1\x00')
@@ -1807,89 +2127,53 @@ def _compute_content_digest(root, base_sha, *, state=None, untracked=None):
                             '--ignore-submodules=none', '--no-ext-diff', '--no-textconv',
                             '--no-renames', base_sha, '--'], timeout=15)
     diff_paths = {entry for entry in raw.split(b'\x00') if entry}
-    modes = _windows_index_modes(root, state.staged) if pc.IS_WINDOWS else None
-    diff_paths.update(_base_tree_raw_drifts(root, base_sha, base_raw=state.base, index_modes=modes))
-    if untracked is None:
-        raw = _git_bytes(root, ['ls-files', '--others', '--exclude-standard', '-z'], timeout=15)
-        new_paths = {entry for entry in raw.split(b'\x00') if entry}
+    if obs:
+        modes = obs.index_modes
+        diff_paths.update(obs.base_raw_drifts)
+        new_paths = set(obs.untracked)
     else:
-        new_paths = set(untracked)
+        modes = _windows_index_modes(root, state.staged) if pc.IS_WINDOWS else None
+        diff_paths.update(_base_tree_raw_drifts(root, base_sha, base_raw=state.base, index_modes=modes))
+        new_paths = set(_untracked_paths(root) if untracked is None else untracked)
     limit = max_digest_bytes()
     budget = 0
-    for rel in sorted(diff_paths | new_paths):
-        parts = os.fsdecode(rel).split('/')
-        if not all(parts) or any(p in ('.', '..') for p in parts):
-            raise BridgeError('unsafe path returned by git during content digest')
-        _hash_record(h, b'path', rel)
-        if pc.IS_WINDOWS:
-            with _windows_entry(root, parts) as (kind, fd, size):
-                if kind != 'file':
+    with _windows_dirs(root) as dirs:
+        for rel in sorted(diff_paths | new_paths):
+            _hash_record(h, b'path', rel)
+            expected = obs._base_live_entries.get(rel) if obs else None
+            with _digest_entry(root, rel, dirs, modes, allow_missing=rel in diff_paths) as (kind, data, size, mode):
+                if kind in ('missing', 'dir'):
                     if rel not in diff_paths:
                         raise BridgeError('new directory or missing file during content digest')
+                    observed = (kind, 0)
                     _hash_record(h, b'kind', b'deleted')
-                    continue
-                _hash_record(h, b'kind', b'file')
-                _hash_record(h, b'executable', b'1' if modes.get(rel) == b'100755' else b'0')
-                budget = _hash_content(fd, size, budget, limit, h)
-            continue
-        dfd = _open_untracked_parent_dir(root, parts[:-1], allow_missing=(rel in diff_paths))
-        if dfd is None:
-            _hash_record(h, b'kind', b'deleted')
-            continue
-        try:
-            leaf = parts[-1]
-            try:
-                st = os.lstat(leaf, dir_fd=dfd)
-            except (FileNotFoundError, NotADirectoryError):
-                if rel not in diff_paths:
-                    raise BridgeError('new file disappeared during content digest')
-                _hash_record(h, b'kind', b'deleted')
-                continue
-            if stat.S_ISDIR(st.st_mode):
-                if rel not in diff_paths:
-                    raise BridgeError('new directory unsupported for content digest')
-                flags = os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW
-                sub_fd = os.open(leaf, flags, dir_fd=dfd)
-                try:
-                    try:
-                        os.lstat(b'.git', dir_fd=sub_fd)
-                    except FileNotFoundError:
-                        pass
-                    else:
-                        raise BridgeError('nested git repository unsupported')
-                finally:
-                    os.close(sub_fd)
-                _hash_record(h, b'kind', b'deleted')
-            elif stat.S_ISLNK(st.st_mode):
-                target = os.fsencode(os.readlink(leaf, dir_fd=dfd))
-                budget += len(target)
-                _check_limit('DIGEST_BYTES', limit, budget)
-                _hash_record(h, b'kind', b'symlink')
-                _hash_record(h, b'target', target)
-            elif stat.S_ISREG(st.st_mode):
-                fd = os.open(leaf, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK, dir_fd=dfd)
-                try:
-                    fst = os.fstat(fd)
-                    if not stat.S_ISREG(fst.st_mode):
-                        raise BridgeError('special file unsupported for content digest')
+                elif kind == 'file':
                     _hash_record(h, b'kind', b'file')
-                    _hash_record(h, b'executable', b'1' if fst.st_mode & 0o100 else b'0')
-                    budget = _hash_content(fd, fst.st_size, budget, limit, h)
-                finally:
-                    os.close(fd)
-            else:
-                raise BridgeError('special file unsupported for content digest')
-        except OSError:
-            raise BridgeError('path changed or inaccessible during content digest')
-        finally:
-            os.close(dfd)
+                    _hash_record(h, b'executable', b'1' if mode == b'100755' else b'0')
+                    if expected is not None:
+                        fp = hashlib.sha256()
+                        budget = _hash_content(data, size, budget, limit, h, fp)
+                        observed = ('file:' + _raw_file_fingerprint(mode, fp), size)
+                    else:
+                        budget = _hash_content(data, size, budget, limit, h)
+                        observed = None
+                elif kind == 'symlink':
+                    budget += size
+                    _check_limit('DIGEST_BYTES', limit, budget)
+                    observed = (_raw_nonfile_value(kind, data), size)
+                    _hash_record(h, b'kind', b'symlink')
+                    _hash_record(h, b'target', data)
+                else:
+                    raise BridgeError('special file unsupported for content digest')
+            if expected is not None and observed != expected:
+                raise BridgeError('worktree mutated during observation')
     return 'sha256:' + h.hexdigest()
 
 
 def content_digest(cwd, base_sha):
     """Fingerprint final changed content relative to base, independent of HEAD/index state."""
-    root = _git_root(cwd)
-    return _compute_content_digest(root, base_sha)
+    with _scoped_git_root(cwd) as root:
+        return _compute_content_digest(root, base_sha)
 
 
 _ORIG_CONTENT_DIGEST = content_digest
@@ -1897,7 +2181,11 @@ _ORIG_CONTENT_DIGEST = content_digest
 
 def candidate_digest(cwd, target='base', ref=None):
     """Compute a deterministic SHA-256 fingerprint covering the full candidate surface."""
-    root = _git_root(cwd)
+    with _scoped_git_root(cwd) as root:
+        return _candidate_at_root(root, target, ref)
+
+
+def _candidate_at_root(root, target, ref):
     h = hashlib.sha256(b'ai-bridge-candidate-v1\x00')
     budget = [0]
     if target == 'commit':
@@ -1915,11 +2203,21 @@ def candidate_digest(cwd, target='base', ref=None):
         }
     if target not in ('base', 'uncommitted'):
         raise BridgeError('invalid candidate digest target')
-    head_sha = git(root, 'rev-parse', '--verify', 'HEAD^{commit}')
-    base_sha = head_sha if target == 'uncommitted' else git(
-        root, 'rev-parse', '--verify', '--end-of-options', ref + '^{commit}')
-    state = _check_digest_paths(root, base_sha=base_sha, head_sha=head_sha)
-    _assert_no_unsupported_gitlinks(root, base_sha, state)
+    if target == 'uncommitted':
+        base_sha = git(root, 'rev-parse', '--verify', 'HEAD^{commit}')
+    else:
+        base_sha = git(root, 'rev-parse', '--verify', '--end-of-options', ref + '^{commit}')
+        current = _matching_observation(root, base_sha)
+        if current:
+            return _worktree_candidate(root, target, current, h, budget)
+    with observe_worktree(root, base_sha) as obs:
+        if target == 'uncommitted':
+            obs.head_sha = base_sha
+        return _worktree_candidate(root, target, obs, h, budget)
+
+
+def _worktree_candidate(root, target, obs, h, budget):
+    base_sha, head_sha, state = obs.base_sha, obs.head_sha, obs.state
     _hash_record(h, b'mode', b'worktree')
     _hash_record(h, b'base', base_sha.encode('ascii'))
     _hash_record(h, b'head', head_sha.encode('ascii'))
@@ -1929,12 +2227,12 @@ def candidate_digest(cwd, target='base', ref=None):
     _stream_git_into_hash(root, ['-c', _FILE_MODE, '-c', 'core.autocrlf=false', '-c', 'core.safecrlf=false',
                                  'diff', '--cached', '--ignore-submodules=none', '--binary', '--no-ext-diff', '--no-textconv',
                                  '--no-renames', base_sha, '--'], b'diff-idx', h, budget)
-    untracked_raw = _git_bytes(root, ['ls-files', '--others', '--exclude-standard', '-z'], timeout=15)
-    untracked = sorted(entry for entry in untracked_raw.split(b'\x00') if entry)
+    untracked = obs.untracked
     root_path = Path(root)
     limit = max_digest_bytes()
-    for rel_bytes in untracked:
-        _hash_untracked_entry(root_path, rel_bytes, h, budget, limit)
+    with _windows_dirs(root) as dirs:
+        for rel_bytes in untracked:
+            _hash_untracked_entry(root_path, rel_bytes, h, budget, limit, dirs=dirs)
     raw_c = _compute_content_digest(root, base_sha, state=state, untracked=untracked)
     _hash_record(h, b'raw-content', raw_c.encode('ascii'))
     c_digest = raw_c if content_digest is _ORIG_CONTENT_DIGEST else content_digest(root, base_sha)
@@ -1956,8 +2254,8 @@ def validate_snapshot_ref(value):
 
 def _assert_not_symbolic_ref(repo_root, ref):
     # symbolic-ref also detects dangling symrefs omitted by for-each-ref.
-    proc = subprocess.run([_git_binary(), *_read_config_args(repo_root), '-C', str(repo_root),
-                           'symbolic-ref', '--quiet', ref], env=safe_git_env(),
+    proc = subprocess.run([_git_binary(), *_read_config_args(repo_root, ('symbolic-ref', '--quiet', ref)),
+                           '-C', str(repo_root), 'symbolic-ref', '--quiet', ref], env=safe_git_env(),
                           stdin=subprocess.DEVNULL, stdout=subprocess.PIPE, stderr=subprocess.PIPE, timeout=30)
     if proc.returncode == 0:
         raise BridgeError('symbolic snapshot ref is forbidden')
@@ -2225,8 +2523,8 @@ def _validate_cleanup_snapshots(repo, record):
     pending = []
     for ref in refs:
         _assert_not_symbolic_ref(repo, ref)
-        proc = subprocess.run([_git_binary(), *git_config_args(repo), '-C', repo, 'rev-parse', '--verify',
-                               '--quiet', '--end-of-options', ref], env=safe_git_env(),
+        proc = subprocess.run([_git_binary(), *_read_config_args(repo, ('rev-parse', '--verify')), '-C', repo,
+                               'rev-parse', '--verify', '--quiet', '--end-of-options', ref], env=safe_git_env(),
                               stdin=subprocess.DEVNULL, stdout=subprocess.PIPE, stderr=subprocess.PIPE, timeout=30)
         if proc.returncode == 1:
             continue
@@ -2250,87 +2548,27 @@ def remove_snapshot_ref(repo_root, ref, expected_oid=None):
     git(repo_root, 'update-ref', '--no-deref', '-d', ref, *([expected_oid] if expected_oid else []))
 
 
+def _snapshot_tracked_state(root, base_sha, obs=None):
+    ref = base_sha if pc.IS_WINDOWS and base_sha else 'HEAD'
+    state = obs.state if obs else _TrackedState(root, ref)
+    # Staging must walk again even if hashing validated these paths earlier.
+    _check_worktree_dirs(root, protected_paths=state.protected_paths(root), prune_ignored_dirs=True)
+    if not obs:
+        _assert_no_unsupported_gitlinks(root, ref, state)
+    return state
+
+
 def _raw_worktree_manifest(path, *, base_sha=None):
     """Compute exact raw working-file fingerprints independent of Git CRLF/text/filter normalization."""
-    root = Path(_git_root(path))
-    ref = base_sha if pc.IS_WINDOWS and base_sha else 'HEAD'
-    state = _TrackedState(root, ref)
-    _check_worktree_dirs(root, protected_paths=state.protected_paths(root))
-    _assert_no_unsupported_gitlinks(root, ref, state)
-    modes = _windows_index_modes(root, state.staged) if pc.IS_WINDOWS else None
-    tracked = set(_index_paths(state.index))
-    untracked = {p for p in _git_bytes(root, ['ls-files', '--others', '--exclude-standard', '-z']).split(b'\x00') if p}
-    all_paths = sorted(tracked | untracked)
-    _check_limit('RAW_MANIFEST_FILES', max_raw_manifest_files(), len(all_paths))
-    byte_limit = max_raw_manifest_bytes()
-    manifest = {}
-    budget = 0
-    for rel in all_paths:
-        rel_str = os.fsdecode(rel)
-        if rel_str.startswith('/') or '\x00' in rel_str:
-            raise BridgeError('invalid path returned by git during raw manifest scan')
-        parts = [p for p in rel_str.split('/') if p]
-        if not parts or any(p in ('.', '..') for p in parts):
-            raise BridgeError('unsafe path traversal during raw manifest scan')
-        if pc.IS_WINDOWS:
-            with _windows_entry(root, parts) as (kind, fd, size):
-                if kind == 'file':
-                    h = hashlib.sha256()
-                    budget = _hash_file(fd, size, budget, byte_limit, 'RAW_MANIFEST_BYTES', h)
-                    exec_bit = '1' if modes.get(rel) == b'100755' else '0'
-                    manifest[rel] = 'file:' + exec_bit + ':' + h.hexdigest()
-                else:
-                    manifest[rel] = kind
-            continue
-        dfd = _open_untracked_parent_dir(root, parts[:-1], allow_missing=(rel in tracked))
-        if dfd is None:
-            manifest[rel] = 'missing'
-            continue
-        try:
-            leaf = parts[-1]
-            try:
-                st = os.lstat(leaf, dir_fd=dfd)
-            except (FileNotFoundError, NotADirectoryError):
-                manifest[rel] = 'missing'
-                continue
-            if stat.S_ISDIR(st.st_mode):
-                flags = os.O_RDONLY | getattr(os, 'O_DIRECTORY', 0) | os.O_NOFOLLOW
-                sub_fd = os.open(leaf, flags, dir_fd=dfd)
-                try:
-                    try:
-                        os.lstat(b'.git', dir_fd=sub_fd)
-                    except FileNotFoundError:
-                        pass
-                    else:
-                        raise BridgeError('nested git repository unsupported')
-                finally:
-                    os.close(sub_fd)
-                manifest[rel] = 'dir'
-            elif stat.S_ISLNK(st.st_mode):
-                target = os.fsencode(os.readlink(leaf, dir_fd=dfd))
-                budget += len(target)
-                _check_limit('RAW_MANIFEST_BYTES', byte_limit, budget)
-                manifest[rel] = 'symlink:' + hashlib.sha256(target).hexdigest()
-            elif stat.S_ISREG(st.st_mode):
-                fd = os.open(leaf, os.O_RDONLY | os.O_NOFOLLOW | getattr(os, 'O_NONBLOCK', 0), dir_fd=dfd)
-                try:
-                    fst = os.fstat(fd)
-                    if not stat.S_ISREG(fst.st_mode):
-                        manifest[rel] = 'special:' + oct(fst.st_mode)
-                        continue
-                    h = hashlib.sha256()
-                    budget = _hash_file(fd, fst.st_size, budget, byte_limit, 'RAW_MANIFEST_BYTES', h)
-                    exec_bit = '1' if fst.st_mode & 0o100 else '0'
-                    manifest[rel] = 'file:' + exec_bit + ':' + h.hexdigest()
-                finally:
-                    os.close(fd)
-            else:
-                manifest[rel] = 'special:' + oct(st.st_mode)
-        except OSError as exc:
-            raise BridgeError('path changed or inaccessible during raw manifest scan') from exc
-        finally:
-            os.close(dfd)
-    return manifest
+    with _scoped_git_root(path) as root:
+        root = Path(root)
+        obs = _matching_observation(root, base_sha)
+        if obs:
+            return obs.raw_manifest
+        state = _snapshot_tracked_state(root, base_sha)
+        modes = _windows_index_modes(root, state.staged) if pc.IS_WINDOWS else None
+        return _scan_raw_manifest(root, modes, set(_index_paths(state.index)),
+                                  _untracked_paths(root, timeout=30), {})
 
 
 def _serialize_raw_manifest(manifest):
@@ -2390,11 +2628,15 @@ def _repo_objects_dir(path):
 @contextlib.contextmanager
 def _snapshot_tree_env(path, *, read_only=False, base_sha=None):
     """Snapshot working tree with a disposable index (and disposable object DB when read_only=True)."""
-    path = Path(_git_root(path))
-    ref = base_sha if pc.IS_WINDOWS and base_sha else 'HEAD'
-    state = _TrackedState(path, ref)
-    _check_worktree_dirs(path, protected_paths=state.protected_paths(path))
-    _assert_no_unsupported_gitlinks(path, ref, state)
+    with _scoped_git_root(path) as root:
+        path = Path(root)
+        state = _snapshot_tracked_state(path, base_sha, _matching_observation(path, base_sha))
+        with _snapshot_index_env(path, state, read_only) as result:
+            yield result
+
+
+@contextlib.contextmanager
+def _snapshot_index_env(path, state, read_only):
     real_obj = _repo_objects_dir(path) if read_only else None
     with tempfile.TemporaryDirectory(prefix='ai-bridge-index-') as tmp:
         env = dict(safe_git_env(), GIT_INDEX_FILE=str(Path(tmp) / 'index'), GIT_LITERAL_PATHSPECS='1')
@@ -2406,9 +2648,13 @@ def _snapshot_tree_env(path, *, read_only=False, base_sha=None):
             escaped_alt = str(real_obj).replace('\\', '\\\\').replace('"', '\\"')
             env['GIT_ALTERNATE_OBJECT_DIRECTORIES'] = '"' + escaped_alt + '"'
 
+        # Filters may have changed since the read-only observation began.
+        config_args = git_config_args(path)
+
         # input=None would inherit the busy MCP stdin pipe on Windows.
-        def index_git(*args, input_bytes=b''):
-            proc = subprocess.run([_git_binary(), *git_config_args(path), '-C', str(path), *args],
+        def index_git(*args, input_bytes=b'', fresh_config=False):
+            cfg = git_config_args(path) if fresh_config else config_args
+            proc = subprocess.run([_git_binary(), *cfg, '-C', str(path), *args],
                                   env=env, input=input_bytes, stdout=subprocess.PIPE, stderr=subprocess.PIPE, timeout=30)
             if proc.returncode:
                 raise BridgeError('snapshot git operation failed')
@@ -2419,11 +2665,12 @@ def _snapshot_tree_env(path, *, read_only=False, base_sha=None):
             # modes without copying stat data or passing long path lists to CRT.
             index_git('read-tree', '--empty')
             index_git('update-index', '-z', '--index-info', input_bytes=state.staged)
-            index_git('-c', _FILE_MODE, '-c', 'core.safecrlf=false', 'add', '-A', '--', '.')
+            index_git('-c', _FILE_MODE, '-c', 'core.safecrlf=false', 'add', '-A', '--', '.', fresh_config=True)
             yield index_git('write-tree'), env
             return
         index_git('read-tree', 'HEAD')
-        index_git('-c', _FILE_MODE, '-c', 'core.autocrlf=false', '-c', 'core.safecrlf=false', 'add', '-A', '--', '.')
+        index_git('-c', _FILE_MODE, '-c', 'core.autocrlf=false', '-c', 'core.safecrlf=false',
+                  'add', '-A', '--', '.', fresh_config=True)
         # Include staged additions that are ignored by the ordinary add -A above.
         # Bound argv size while preserving arbitrary filesystem path bytes.
         tracked = list(_index_paths(state.index))
@@ -2432,7 +2679,7 @@ def _snapshot_tree_env(path, *, read_only=False, base_sha=None):
                      if p and os.path.lexists(os.path.join(str(path), os.fsdecode(p)))]
             if paths:
                 index_git('-c', _FILE_MODE, '-c', 'core.autocrlf=false', '-c', 'core.safecrlf=false',
-                          'add', '-f', '--', *paths)
+                          'add', '-f', '--', *paths, fresh_config=True)
         yield index_git('write-tree'), env
 
 
@@ -2459,12 +2706,13 @@ def _index_tree(worktree_path):
             with real_idx.open('rb') as source, tmp_idx.open('wb') as dest:
                 shutil.copyfileobj(source, dest, length=65536)
         else:
-            proc = subprocess.run([_git_binary(), *git_config_args(path), '-C', str(path), 'read-tree', '--empty'],
+            proc = subprocess.run([_git_binary(), *_read_config_args(path, ('read-tree', '--empty')),
+                                   '-C', str(path), 'read-tree', '--empty'],
                                   env=env, stdin=subprocess.DEVNULL,
                                   stdout=subprocess.PIPE, stderr=subprocess.PIPE, timeout=30)
             if proc.returncode:
                 raise BridgeError('snapshot index read-tree failed')
-        proc = subprocess.run([_git_binary(), *git_config_args(path), '-C', str(path), 'write-tree'],
+        proc = subprocess.run([_git_binary(), *_read_config_args(path, ('write-tree',)), '-C', str(path), 'write-tree'],
                               env=env, stdin=subprocess.DEVNULL,
                               stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True, timeout=30)
         if proc.returncode:
@@ -2477,33 +2725,36 @@ def capture_snapshot(repo_root, worktree_path, snap_key, seq, scope_id=None, *,
                      publish_ref=True):
     ref = validate_snapshot_ref(SNAPSHOT_REF_PREFIX + str(snap_key) + '/' + str(seq))
     _assert_not_symbolic_ref(repo_root, ref)
-    head_sha = git(worktree_path, 'rev-parse', '--verify', 'HEAD')
+    obs = _matching_observation(worktree_path, base_sha)
+    head_sha = obs.head_sha if obs else git(worktree_path, 'rev-parse', '--verify', 'HEAD')
     env = dict(safe_git_env(), GIT_AUTHOR_NAME='AI Bridge', GIT_AUTHOR_EMAIL='bridge@localhost',
                GIT_COMMITTER_NAME='AI Bridge', GIT_COMMITTER_EMAIL='bridge@localhost',
                GIT_AUTHOR_DATE='2000-01-01T00:00:00 +0000', GIT_COMMITTER_DATE='2000-01-01T00:00:00 +0000')
     idx_tree = _index_tree(worktree_path)
-    idx_proc = subprocess.run([_git_binary(), *git_config_args(worktree_path), '-C', str(worktree_path),
-                               '-c', 'commit.gpgsign=false', 'commit-tree', idx_tree, '-m', 'AI Bridge index snapshot'],
+    idx_proc = subprocess.run([_git_binary(), *_read_config_args(worktree_path, ('commit-tree',)),
+                               '-C', str(worktree_path), '-c', 'commit.gpgsign=false', 'commit-tree', idx_tree,
+                               '-m', 'AI Bridge index snapshot'],
                               env=env, stdin=subprocess.DEVNULL,
                               stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True, timeout=30)
     if idx_proc.returncode:
         raise BridgeError('snapshot index commit failed')
     idx_oid = idx_proc.stdout.strip()
     raw_bytes = _serialize_raw_manifest(_raw_worktree_manifest(worktree_path, base_sha=base_sha))
-    blob_proc = subprocess.run([_git_binary(), *git_config_args(worktree_path), '-C', str(worktree_path),
-                                'hash-object', '-w', '--stdin'],
+    blob_proc = subprocess.run([_git_binary(), *_read_config_args(worktree_path, ('hash-object', '-w', '--stdin')),
+                                '-C', str(worktree_path), 'hash-object', '-w', '--stdin'],
                                input=raw_bytes, env=env, stdout=subprocess.PIPE, stderr=subprocess.PIPE, timeout=30)
     if blob_proc.returncode:
         raise BridgeError('snapshot raw manifest blob failed')
     raw_blob_oid = blob_proc.stdout.decode('ascii').strip()
-    mktree_proc = subprocess.run([_git_binary(), *git_config_args(worktree_path), '-C', str(worktree_path), 'mktree'],
+    mktree_proc = subprocess.run([_git_binary(), *_read_config_args(worktree_path, ('mktree',)),
+                                  '-C', str(worktree_path), 'mktree'],
                                  input=f'100644 blob {raw_blob_oid}\traw-manifest\n'.encode('ascii'),
                                  env=env, stdout=subprocess.PIPE, stderr=subprocess.PIPE, timeout=30)
     if mktree_proc.returncode:
         raise BridgeError('snapshot raw manifest tree failed')
     raw_tree_oid = mktree_proc.stdout.decode('ascii').strip()
-    raw_commit_proc = subprocess.run([_git_binary(), *git_config_args(worktree_path), '-C', str(worktree_path),
-                                      '-c', 'commit.gpgsign=false', 'commit-tree', raw_tree_oid,
+    raw_commit_proc = subprocess.run([_git_binary(), *_read_config_args(worktree_path, ('commit-tree',)),
+                                      '-C', str(worktree_path), '-c', 'commit.gpgsign=false', 'commit-tree', raw_tree_oid,
                                       '-m', 'AI Bridge raw manifest snapshot'],
                                      env=env, stdin=subprocess.DEVNULL,
                                      stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True, timeout=30)
@@ -2524,9 +2775,9 @@ def capture_snapshot(repo_root, worktree_path, snap_key, seq, scope_id=None, *,
         f'nonce: {uuid.uuid4().hex}',
     ])
     with _snapshot_tree(worktree_path, base_sha=base_sha) as tree:
-        proc = subprocess.run([_git_binary(), *git_config_args(worktree_path), '-C', str(worktree_path),
-                               '-c', 'commit.gpgsign=false', 'commit-tree', tree, '-p', idx_oid,
-                               '-p', raw_commit_oid, '-m', snap_msg],
+        proc = subprocess.run([_git_binary(), *_read_config_args(worktree_path, ('commit-tree',)),
+                               '-C', str(worktree_path), '-c', 'commit.gpgsign=false', 'commit-tree', tree,
+                               '-p', idx_oid, '-p', raw_commit_oid, '-m', snap_msg],
                               env=env, stdin=subprocess.DEVNULL,
                               stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True, timeout=30)
         if proc.returncode:
@@ -2642,45 +2893,46 @@ def prepare_resume(repo_path, worktree_path, expected_digest, allowed_paths=None
     repo = repository(repo_path)
     record = owned_manifest(repo, worktree_path)
     path = record['worktree_path']
-    before = candidate_digest(path, target='base', ref=record['base_sha'])
-    if (not isinstance(expected_digest, str) or not DIGEST_PATTERN.fullmatch(expected_digest)
-            or before['candidate_digest'] != expected_digest):
-        raise BridgeError('candidate_digest mismatch before resume')
-    allowed = normalize_allowed_paths(allowed_paths)
-    prior_allowed = normalize_allowed_paths(record.get('allowed_paths'))
-    previous = prior_allowed
-    if inherit_narrowed_scope:
-        narrowed = normalize_allowed_paths(record.get('resume_allowed_paths'))
-        previous = narrowed or prior_allowed
-        if allowed is None:
-            allowed = narrowed
-    if previous and allowed is not None and any(not path_in_allowed(p, previous) for p in allowed):
-        raise BridgeError('allowed_paths cannot widen on resume')
-    sid = _scope_id(allowed) if allowed is not None else None
-    cand_sid = _scope_id(prior_allowed) if prior_allowed is not None else None
-    meta = verify_snapshot_history(repo, record)
-    if expected_resume_count is not None and (
-            type(expected_resume_count) is not int or expected_resume_count != len(meta['refs'])):
-        raise BridgeError('expected_resume_count mismatch before resume')
-    prev_oid = meta['oids'][meta['refs'][-1]] if meta['refs'] else None
-    if (expected_resume_count is not None or expected_latest_snapshot_oid is not None) and (
-            expected_latest_snapshot_oid != prev_oid):
-        raise BridgeError('expected_latest_snapshot_oid mismatch before resume')
-    table = dict(record.get('scope_table', {}))
-    scopes = dict(record.get('snapshot_scopes', {}))
-    seq = len(meta['refs']) + 1
-    cap = rework_cap_limit()
-    override_active = cap is not None and seq > cap
-    if override_active and not allow_extra_rework:
-        raise BridgeError(
-            f'rework cap exceeded (current resume_count={len(meta["refs"])}, hard cap={cap}); '
-            'escalate or stop rework loop, or pass allow_extra_rework=true with extra_rework_reason'
-        )
-    key = _snapshot_key(record)
-    snap = capture_snapshot(repo, path, key, seq, scope_id=sid,
-                            prev_oid=prev_oid, base_sha=record['base_sha'],
-                            candidate_scope_id=cand_sid, pre_digest=before['candidate_digest'],
-                            publish_ref=False)
+    with observe_worktree(path, record['base_sha']), scoped_git_config(repo):
+        before = candidate_digest(path, target='base', ref=record['base_sha'])
+        if (not isinstance(expected_digest, str) or not DIGEST_PATTERN.fullmatch(expected_digest)
+                or before['candidate_digest'] != expected_digest):
+            raise BridgeError('candidate_digest mismatch before resume')
+        allowed = normalize_allowed_paths(allowed_paths)
+        prior_allowed = normalize_allowed_paths(record.get('allowed_paths'))
+        previous = prior_allowed
+        if inherit_narrowed_scope:
+            narrowed = normalize_allowed_paths(record.get('resume_allowed_paths'))
+            previous = narrowed or prior_allowed
+            if allowed is None:
+                allowed = narrowed
+        if previous and allowed is not None and any(not path_in_allowed(p, previous) for p in allowed):
+            raise BridgeError('allowed_paths cannot widen on resume')
+        sid = _scope_id(allowed) if allowed is not None else None
+        cand_sid = _scope_id(prior_allowed) if prior_allowed is not None else None
+        meta = verify_snapshot_history(repo, record)
+        if expected_resume_count is not None and (
+                type(expected_resume_count) is not int or expected_resume_count != len(meta['refs'])):
+            raise BridgeError('expected_resume_count mismatch before resume')
+        prev_oid = meta['oids'][meta['refs'][-1]] if meta['refs'] else None
+        if (expected_resume_count is not None or expected_latest_snapshot_oid is not None) and (
+                expected_latest_snapshot_oid != prev_oid):
+            raise BridgeError('expected_latest_snapshot_oid mismatch before resume')
+        table = dict(record.get('scope_table', {}))
+        scopes = dict(record.get('snapshot_scopes', {}))
+        seq = len(meta['refs']) + 1
+        cap = rework_cap_limit()
+        override_active = cap is not None and seq > cap
+        if override_active and not allow_extra_rework:
+            raise BridgeError(
+                f'rework cap exceeded (current resume_count={len(meta["refs"])}, hard cap={cap}); '
+                'escalate or stop rework loop, or pass allow_extra_rework=true with extra_rework_reason'
+            )
+        key = _snapshot_key(record)
+        snap = capture_snapshot(repo, path, key, seq, scope_id=sid,
+                                prev_oid=prev_oid, base_sha=record['base_sha'],
+                                candidate_scope_id=cand_sid, pre_digest=before['candidate_digest'],
+                                publish_ref=False)
     ref = snap['snapshot_ref']
     if allowed is not None:
         table[sid] = allowed
@@ -2704,7 +2956,7 @@ def prepare_resume(repo_path, worktree_path, expected_digest, allowed_paths=None
     validate_snapshot_metadata(record)
     if len(_encode_manifest(record)) > MAX_RESUME_MANIFEST_BYTES:
         raise BridgeError('ownership manifest exceeds resume headroom limit')
-    after = candidate_digest(path, target='base', ref=record['base_sha'])
+    after = _fresh_candidate_digest(path, record['base_sha'])
     if after != before:
         raise BridgeError('candidate mutated while preparing resume')
     check_patch_cancelled(cancel)
@@ -2898,8 +3150,18 @@ def _live_delta_bytes(worktree_path, snapshot_ref, expected_oid=None, pre_head=N
                       snapshot_cache=None):
     """Compute reporting and scope deltas from the same live scan."""
     validate_snapshot_ref(snapshot_ref)
+    with scoped_git_config(worktree_path):
+        return _live_delta_at_root(worktree_path, snapshot_ref, expected_oid, pre_head, check_scope, snapshot_cache)
+
+
+def _live_delta_at_root(worktree_path, snapshot_ref, expected_oid, pre_head, check_scope, snapshot_cache):
     _assert_not_symbolic_ref(worktree_path, snapshot_ref)
-    _assert_clean_index_flags(worktree_path)
+    obs = _matching_observation(worktree_path)
+    if obs is None:
+        _assert_clean_index_flags(worktree_path)
+    else:
+        # Force validation before diff-index, even when this is the first observation reader.
+        _ = obs.state
     sha = git(worktree_path, 'rev-parse', '--verify', '--end-of-options', snapshot_ref)
     if expected_oid is not None and sha != expected_oid:
         raise BridgeError('snapshot ref changed')
@@ -2911,7 +3173,9 @@ def _live_delta_bytes(worktree_path, snapshot_ref, expected_oid=None, pre_head=N
         if not re.fullmatch('[0-9a-f]{40}', bound_head or '') or pre_head not in (None, bound_head):
             raise BridgeError('snapshot HEAD binding mismatch')
         pre_head = bound_head
-    cur_head = git(worktree_path, 'rev-parse', '--verify', 'HEAD') if pre_head else None
+    cur_head = None
+    if pre_head:
+        cur_head = obs.head_sha if obs else git(worktree_path, 'rev-parse', '--verify', 'HEAD')
     head_raw = _committed_delta_bytes(worktree_path, pre_head, cur_head)
     raw_b = _raw_worktree_manifest(worktree_path)
     raw_changed = _diff_raw_manifests(raw_a, raw_b)
@@ -2927,8 +3191,7 @@ def rework_convergence(worktree_path, record, *, meta=None, latest_raw_delta=Non
     """Intersect consecutive reporting deltas, newest first, independently of scope or display limits."""
     if len(meta['refs'] if meta is not None else record.get('snapshot_refs', [])) < 2:
         return {}
-    token = _convergence_config.set((str(worktree_path), git_config_args(worktree_path)))
-    try:
+    with scoped_git_config(worktree_path):
         if meta is None:
             meta = verify_snapshot_history(worktree_path, record)
         refs, oids, heads = meta['refs'], meta['oids'], meta['heads']
@@ -2951,8 +3214,6 @@ def rework_convergence(worktree_path, record, *, meta=None, latest_raw_delta=Non
                 break
             overlap = common
             streak += 1
-    finally:
-        _convergence_config.reset(token)
 
     capped = streak == window and window < len(refs)
     hotspots = sorted(overlap) if streak >= 2 else []
@@ -3270,18 +3531,31 @@ def _rollback_unused_allocation_locked(repo, record, *, expected_state='active',
             _unlink_checkout_sidecar(mp)
 
 
-def stats(record, list_offset=None, list_limit=None):
+def _fresh_candidate_digest(path, base):
+    """End-of-call verification must also be independent of any caller's outer scope."""
+    observation = _observation.set(None)
+    configs = _git_configs.set({})
+    try:
+        return candidate_digest(path, target='base', ref=base)
+    finally:
+        _git_configs.reset(configs)
+        _observation.reset(observation)
+
+
+def stats(record, list_offset=None, list_limit=None, *, verify_after=True):
     path = record['worktree_path']
     base = record['base_sha']
-    before = candidate_digest(path, target='base', ref=base)
-    head = git(path, 'rev-parse', 'HEAD')
-    commits = git(path, 'log', '--format=%H %s', base + '..' + head).splitlines()
-    raw_files = _changed_files_bytes(path, base)
-    files = [encode_path_json(p) for p in raw_files]
-    ignored = ignored_new_entries(path)
-    diff_stat = git(path, '-c', _FILE_MODE, 'diff', '--ignore-submodules=none', '--no-ext-diff', '--no-textconv', '--stat', base, '--')
-    status_short = git(path, 'status', '--short')
-    after = candidate_digest(path, target='base', ref=base)
+    active = _matching_observation(path, base)
+    with (contextlib.nullcontext(active) if active else observe_worktree(path, base)) as obs:
+        before = candidate_digest(path, target='base', ref=base)
+        head = obs.head_sha
+        commits = git(path, 'log', '--format=%H %s', base + '..' + head).splitlines()
+        raw_files = _changed_files_bytes(path, base)
+        files = [encode_path_json(p) for p in raw_files]
+        ignored = ignored_new_entries(path)
+        diff_stat = git(path, '-c', _FILE_MODE, 'diff', '--ignore-submodules=none', '--no-ext-diff', '--no-textconv', '--stat', base, '--')
+        status_short = git(path, 'status', '--short')
+    after = _fresh_candidate_digest(path, base) if verify_after else before
     if any(after[key] != before[key] for key in ('candidate_digest', 'content_digest')):
         raise BridgeError('worktree mutated while computing stats and digests; '
                           'content_digest_before=' + before['content_digest'] + '; '
@@ -3485,7 +3759,7 @@ def _branch_and_snapshots_absent(repo, name, record):
     for ref in refs:
         validate_snapshot_ref(ref)
         for args in (('symbolic-ref', '--quiet'), ('rev-parse', '--verify', '--quiet', '--end-of-options')):
-            probe = subprocess.run([_git_binary(), *git_config_args(repo), '-C', str(repo), *args, ref],
+            probe = subprocess.run([_git_binary(), *_read_config_args(repo, args), '-C', str(repo), *args, ref],
                                    env=safe_git_env(), stdin=subprocess.DEVNULL,
                                    stdout=subprocess.PIPE, stderr=subprocess.PIPE, timeout=30)
             if probe.returncode == 0:

@@ -262,10 +262,28 @@ def _tools(scan):
     return rows
 
 
+def _wait_cli():
+    sep = ';' if pc.IS_WINDOWS else os.pathsep
+    raw = os.environ.get('AI_BRIDGE_PATH') or os.environ.get('PATH', '')
+    cleaned = sep.join(entry for entry in raw.split(sep) if entry and pc.is_local_absolute_path(entry))
+    search_path = cleaned or sep.join(
+        entry for entry in pc.default_system_path().split(sep)
+        if entry and pc.is_local_absolute_path(entry)
+    )
+    command = 'ai-bridge-wait.cmd' if pc.IS_WINDOWS else 'ai-bridge-wait'
+    found = pc.find_executable(command, search_path) if search_path else None
+    if not found and pc.IS_WINDOWS and search_path:
+        found = pc.find_executable('ai-bridge-wait', search_path)
+    result = dict(command=command, found=bool(found), path=found)
+    if not found:
+        result['hint'] = 'Install the ai-bridge-wait shim onto PATH to avoid status polling.'
+    return result
+
+
 def check_env(repo=None, worktree_root=None, scratch_root=None):
     scan = _Scan()
     result = dict(ok=True, mode='check-env', process={}, state_tree=[], repo_and_locks=None,
-                  worktree_and_scratch={}, tool_state=[])
+                  worktree_and_scratch={}, tool_state=[], wait_cli=None)
     if scan.available():
         try:
             context = result['process'] = pc.windows_process_context()
@@ -293,6 +311,8 @@ def check_env(repo=None, worktree_root=None, scratch_root=None):
         result['worktree_and_scratch'] = _roots(config_repo, worktree_root, scratch_root, scan)
     if scan.available():
         result['tool_state'] = _tools(scan)
+    if scan.available():
+        result['wait_cli'] = _wait_cli()
     if time.monotonic() >= scan.deadline:
         scan.stop()
     guidance = dict(owner_template='<sid>', private_acl_sddl='O:<sid>D:P(A;OICI;FA;;;<sid>)(A;OICI;FA;;;SY)',

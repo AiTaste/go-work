@@ -59,6 +59,7 @@ LAND_ACTIONS = ('push', 'remote-deploy', 'load-test', 'physical-device', 'creden
 VERIFY_FORBIDDEN_ACTIONS = ('push', 'remote-deploy')
 LAND_MAX_TIMEOUT = 7200
 LAND_MAX_CANDIDATES = 32
+_HOST_CHILD_UMASK = None
 APPROVAL_TTL = 24 * 3600
 APPROVAL_NOTE_LIMIT = 1000
 STAGE_RE = re.compile(r'^[a-z0-9_:-]{1,40}$')
@@ -87,6 +88,19 @@ _CLEANUP_REASONS = {'candidate_not_idle', 'candidate_dirty', 'candidate_has_igno
 HOST_RECEIPT_FIELDS = ('receipt', 'receipt_invalid_fields', 'receipt_valid', 'receipt_missing_fields', 'receipt_fields_present',
                        'summary_truncated', 'receipt_truncated')
 LOCK_OWNER_TOKEN_RE = re.compile(r'^[A-Za-z0-9._:@/+-]{1,256}\Z')
+
+
+def _validate_host_child_umask(mask):
+    try:
+        return pc.validate_umask(mask)
+    except ValueError:
+        raise runner.BridgeError('invalid child_umask') from None
+
+
+def set_host_child_umask(mask):
+    global _HOST_CHILD_UMASK
+    _HOST_CHILD_UMASK = _validate_host_child_umask(mask)
+    return _HOST_CHILD_UMASK
 
 
 def max_land_candidates():
@@ -1333,10 +1347,28 @@ def _assert_no_conflicting_writer(targets, exclude_job_id=None, *, unowned=False
             raise runner.BridgeError('worktree has active or unsettled job ' + active + '; wait or cancel first')
 
 
-def wait_hint(engine, job_id='<job_id>'):
-    return (f'Prefer ai-bridge-wait --job-id {job_id}, then call {engine}_status(wait_sec=0) once '
-            f'for the completed job. If ai-bridge-wait is unavailable, use {engine}_status(wait_sec=90..120). '
-            f'To stop, call {engine}_cancel(job_id={job_id}).')
+def wait_hint(engine, job_id='<job_id>', timeout_sec=None):
+    fallback = f'{engine}_status(wait_sec=90..120). To stop, call {engine}_cancel(job_id={job_id}).'
+    if timeout_sec is None:
+        options = '(optional --timeout-sec N or --timeout N; timeout ends waiting without cancelling the job)'
+    else:
+        # Reads can already be running under separate limits when the wait configuration is invalid.
+        try:
+            maximum = max_task_timeout()
+            minimum = min_timeout_sec()
+        except runner.BridgeError:
+            return f'Invalid wait timeout configuration. Use {fallback}'
+        if minimum and minimum > maximum:
+            return f'Invalid wait timeout configuration. Use {fallback}'
+        wait_timeout = min(timeout_sec, 1800, maximum)
+        if minimum:
+            wait_timeout = max(minimum, wait_timeout)
+        value = int(wait_timeout) if wait_timeout == int(wait_timeout) else wait_timeout
+        options = (f'--timeout-sec {value} (timeout ends waiting without cancelling the job; '
+                   '--timeout alias also accepted)')
+    return (f'Prefer ai-bridge-wait --job-id {job_id} --mode any {options}, '
+            f'then call {engine}_status(wait_sec=0) once for each completed job. '
+            f'If ai-bridge-wait is unavailable, use {fallback}')
 
 
 def start_ask(engine, args, contract):
@@ -1420,7 +1452,7 @@ def _start_read(mode, engine, args, contract):
 
 
 def _started(data, *keys):
-    return dict(ok=True, wait_hint=wait_hint(data['engine'], data['job_id']),
+    return dict(ok=True, wait_hint=wait_hint(data['engine'], data['job_id'], timeout_sec=data.get('timeout_sec')),
                 **{key: data[key] for key in JOB_FIELDS + keys if key in data})
 
 
@@ -1741,17 +1773,18 @@ def seal_patch(arguments):
             result.update(cleaned=False, preserved=True, resume_count=count)
         else:
             worktree.normalize_allowed_paths(record.get('allowed_paths'))
-            snapshot = worktree.stats(record)
-            if recover and snapshot['candidate_digest'] != arguments['expected_digest']:
-                raise runner.BridgeError('candidate_digest mismatch before patch recovery')
-            resume = _resume_scope(path, record, include_latest_delta=True)
-            if recover:
-                result.update(recovered=True, cleaned=False, preserved=True,
-                              scope_ok=snapshot.get('scope_ok', True), resume_scope_ok=resume.get('resume_scope_ok', True))
-            elif not snapshot.get('scope_ok', True) or not resume.get('resume_scope_ok', True):
-                raise runner.BridgeError('candidate has out-of-scope edits; correct them before sealing')
-            result.update(repo_path=repo, base_sha=record['base_sha'], resume_count=count,
-                          requires_independent_review=True, **_delta_metrics(path, record, snapshot, resume))
+            with worktree.observe_worktree(path, record['base_sha']):
+                snapshot = worktree.stats(record, verify_after=False)
+                if recover and snapshot['candidate_digest'] != arguments['expected_digest']:
+                    raise runner.BridgeError('candidate_digest mismatch before patch recovery')
+                resume = _resume_scope(path, record, include_latest_delta=True)
+                if recover:
+                    result.update(recovered=True, cleaned=False, preserved=True,
+                                  scope_ok=snapshot.get('scope_ok', True), resume_scope_ok=resume.get('resume_scope_ok', True))
+                elif not snapshot.get('scope_ok', True) or not resume.get('resume_scope_ok', True):
+                    raise runner.BridgeError('candidate has out-of-scope edits; correct them before sealing')
+                result.update(repo_path=repo, base_sha=record['base_sha'], resume_count=count,
+                              requires_independent_review=True, **_delta_metrics(path, record, snapshot, resume))
             for key in ('head_sha', 'candidate_digest', 'content_digest', 'scope_ok'):
                 if key in snapshot:
                     result[key] = snapshot[key]
@@ -1897,7 +1930,7 @@ def _launch_worker(job_id, data, payload, engine, *, snapshots=None):
                 atomic(job_path(job_id), data)
                 receipt_written = True
             options = (dict(creationflags=subprocess.CREATE_NEW_PROCESS_GROUP | subprocess.CREATE_NO_WINDOW)
-                       if pc.IS_WINDOWS else dict(start_new_session=True))
+                       if pc.IS_WINDOWS else dict(start_new_session=True, umask=0o077))
             env = worker_env(engine, job_id=job_id, active_jobs=data.get('active_jobs'))
             if pc.IS_WINDOWS:
                 stdin = _payload_fd(payload)
@@ -3292,43 +3325,44 @@ def inspect_candidate(arguments):
     worktree.owned_manifest(repo, arguments['worktree_path'], create=False, allow_patching=True)
     with worktree.hold_ancestor_leases(arguments['worktree_path'], exclusive=False, readonly=True):
         path, record = _load_owned_candidate(repo, arguments['worktree_path'], readonly=True)
-        snapshot = (worktree.stats(record, list_offset=list_offset, list_limit=list_limit)
-                    if paginated else worktree.stats(record))
-        inputs = {}
-        resume = _resume_scope(path, record, list_offset=list_offset, list_limit=list_limit,
-                               include_latest_delta=(since_snapshot is None), convergence_inputs=inputs)
-        meta = inputs['meta']
-        if since_snapshot is not None:
-            if since_snapshot not in meta['refs']:
-                raise runner.BridgeError('since_snapshot does not belong to this candidate worktree')
-            delta_lim = worktree.MAX_REPORTED_FILES if list_limit is None else list_limit
-            sha, names, scope_names = worktree._live_delta_bytes(
-                path, since_snapshot, expected_oid=meta['oids'][since_snapshot], pre_head=meta['heads'][since_snapshot])
-            if since_snapshot == meta['refs'][-1]:
-                inputs['latest_raw_delta'] = names
-            hist_delta = worktree._delta_report(sha, names, scope_names, None, list_offset, delta_lim)
-            resume['since_snapshot'] = since_snapshot
-            resume['snapshot_sha'] = hist_delta['snapshot_sha']
-            resume['delta_files'] = hist_delta['delta_files']
-            resume['delta_files_count'] = hist_delta['delta_files_count']
-            if hist_delta.get('delta_files_truncated'):
-                resume['delta_files_truncated'] = True
-            else:
-                resume.pop('delta_files_truncated', None)
-        if len(meta['refs']) >= 2:
-            try:
-                telemetry = worktree.rework_convergence(path, record, **inputs)
-                if 'rework_hotspot_files' in telemetry:
-                    telemetry['rework_hotspot_files'], truncated = _compact_path_list(
-                        telemetry['rework_hotspot_files'], worktree.MAX_HOTSPOT_FILES)
-                    if truncated:
-                        telemetry['rework_hotspot_files_truncated'] = True
-                if 'rework_pingpong_warning' in telemetry:
-                    telemetry['rework_pingpong_warning'] = telemetry['rework_pingpong_warning'][:500]
-                resume.update(telemetry)
-            except Exception:
-                pass  # Advisory only. Still recheck both digests after the scan.
-        resume.update(_delta_metrics(path, record, snapshot, resume, since_snapshot))
+        with worktree.observe_worktree(path, record['base_sha']):
+            snapshot = worktree.stats(record, list_offset=list_offset if paginated else None,
+                                      list_limit=list_limit, verify_after=False)
+            inputs = {}
+            resume = _resume_scope(path, record, list_offset=list_offset, list_limit=list_limit,
+                                   include_latest_delta=(since_snapshot is None), convergence_inputs=inputs)
+            meta = inputs['meta']
+            if since_snapshot is not None:
+                if since_snapshot not in meta['refs']:
+                    raise runner.BridgeError('since_snapshot does not belong to this candidate worktree')
+                delta_lim = worktree.MAX_REPORTED_FILES if list_limit is None else list_limit
+                sha, names, scope_names = worktree._live_delta_bytes(
+                    path, since_snapshot, expected_oid=meta['oids'][since_snapshot], pre_head=meta['heads'][since_snapshot])
+                if since_snapshot == meta['refs'][-1]:
+                    inputs['latest_raw_delta'] = names
+                hist_delta = worktree._delta_report(sha, names, scope_names, None, list_offset, delta_lim)
+                resume['since_snapshot'] = since_snapshot
+                resume['snapshot_sha'] = hist_delta['snapshot_sha']
+                resume['delta_files'] = hist_delta['delta_files']
+                resume['delta_files_count'] = hist_delta['delta_files_count']
+                if hist_delta.get('delta_files_truncated'):
+                    resume['delta_files_truncated'] = True
+                else:
+                    resume.pop('delta_files_truncated', None)
+            if len(meta['refs']) >= 2:
+                try:
+                    telemetry = worktree.rework_convergence(path, record, **inputs)
+                    if 'rework_hotspot_files' in telemetry:
+                        telemetry['rework_hotspot_files'], truncated = _compact_path_list(
+                            telemetry['rework_hotspot_files'], worktree.MAX_HOTSPOT_FILES)
+                        if truncated:
+                            telemetry['rework_hotspot_files_truncated'] = True
+                    if 'rework_pingpong_warning' in telemetry:
+                        telemetry['rework_pingpong_warning'] = telemetry['rework_pingpong_warning'][:500]
+                    resume.update(telemetry)
+                except Exception:
+                    pass  # Advisory only. Still recheck both digests after the scan.
+            resume.update(_delta_metrics(path, record, snapshot, resume, since_snapshot))
         _check_snapshot_identity(path, record, snapshot, snapshot['head_sha'], allow_patching=True)
     fields = ('head_sha', 'candidate_digest', 'content_digest', 'changed_files',
               'changed_files_count', 'changed_files_truncated', 'ignored_new_entries',
@@ -3356,7 +3390,7 @@ def inspect_candidate(arguments):
 
 def _check_snapshot_identity(path, record, before, head, *, allow_patching=False):
     # Leases serialize bridge writers but cannot exclude external edits during scope replay.
-    after = worktree.candidate_digest(path, target='base', ref=record['base_sha'])
+    after = worktree._fresh_candidate_digest(path, record['base_sha'])
     if any(after[key] != before[key] for key in ('candidate_digest', 'content_digest')):
         raise runner.BridgeError('candidate mutated during inspection or snapshot verification')
     repo = worktree._registration_repo(record, path)
@@ -3366,15 +3400,16 @@ def _check_snapshot_identity(path, record, before, head, *, allow_patching=False
 
 
 def _candidate_snapshot(path, record):
-    before = worktree.candidate_digest(path, target='base', ref=record['base_sha'])
-    if not _resume_scope(path, record).get('resume_scope_ok', True):
-        raise runner.BridgeError('candidate has out-of-scope edits from narrowed resume; fix or re-resume before approval')
-    if record.get('allowed_paths') is not None:
-        allowed = worktree.normalize_allowed_paths(record['allowed_paths'])
-        outside = [worktree.encode_path_json(f) for f in worktree._changed_files_bytes(path, record['base_sha'])
-                   if not worktree.path_in_allowed_bytes(f, allowed)]
-        if outside:
-            raise runner.BridgeError('candidate has out-of-scope edits: ' + ', '.join(outside))
+    with worktree.observe_worktree(path, record['base_sha']):
+        before = worktree.candidate_digest(path, target='base', ref=record['base_sha'])
+        if not _resume_scope(path, record).get('resume_scope_ok', True):
+            raise runner.BridgeError('candidate has out-of-scope edits from narrowed resume; fix or re-resume before approval')
+        if record.get('allowed_paths') is not None:
+            allowed = worktree.normalize_allowed_paths(record['allowed_paths'])
+            outside = [worktree.encode_path_json(f) for f in worktree._changed_files_bytes(path, record['base_sha'])
+                       if not worktree.path_in_allowed_bytes(f, allowed)]
+            if outside:
+                raise runner.BridgeError('candidate has out-of-scope edits: ' + ', '.join(outside))
     _check_snapshot_identity(path, record, before, before['candidate_head_sha'])
     return before
 
@@ -4161,6 +4196,8 @@ def start_land(engine, arguments, contract):
             prompt = _land_prompt(contract, arguments['prompt'], candidates, actions, repo, branch,
                                   lock_reason=reason, required=required if 'required_actions' in arguments else None)
             payload = dict(mode=mode, repo_path=repo, candidates=candidates, prompt=prompt)
+            if not pc.IS_WINDOWS and _HOST_CHILD_UMASK is not None:
+                payload['child_umask'] = _HOST_CHILD_UMASK
             data['repo_hash'] = _repo_hash(repo)
             if not verify:
                 _preflight_landing(data, prompt)
@@ -4593,11 +4630,14 @@ def _parse_host_receipt_detail(summary, fields=None, expected_run_kind=None):
         invalid.add('block_cause')
     if (verify or status == 'blocked') and 'remote_side_effects' in seen and seen['remote_side_effects'].strip().lower() != 'none':
         invalid.add('remote_side_effects')
-    if status in ('rolled_back', 'remote_failed'):
-        if seen.get('acceptance_verdict') == 'pass':
-            invalid.add('acceptance_verdict')
-        if verify:
+    if status in ('blocked', 'rolled_back', 'remote_failed') and seen.get('acceptance_verdict') == 'pass':
+        invalid.add('acceptance_verdict')
+    if verify:
+        if status in ('rolled_back', 'remote_failed'):
             invalid.add('landing_status')
+        for key in ('merged_tracks', 'candidates_restored'):
+            if key in seen and seen[key].strip().lower() != 'n/a':
+                invalid.add(key)
     missing = [key for key in fields if key not in optional and key not in seen]
     receipt = {key: seen.get(key, 'n/a') for key in fields if key in seen or key in optional}
     pub = dict(receipt=receipt, receipt_valid=not missing and not invalid,
@@ -5504,6 +5544,10 @@ def land_worker(job_id, payload, stop):
     thread = threading.Thread(target=monitor, daemon=True)
     started = time.monotonic()
     try:
+        child_umask = None if pc.IS_WINDOWS else payload.get('child_umask')
+        engine_options = _job_options(job_id)
+        if child_umask is not None:
+            engine_options['child_umask'] = _validate_host_child_umask(child_umask)
         if data.get('run_kind', 'landing') != ('verify' if verify else 'landing'):
             raise runner.BridgeError('host run_kind does not match job mode')
         if data.get('landing_lock_managed'):
@@ -5603,7 +5647,7 @@ def land_worker(job_id, payload, stop):
                             model=data.get('model'), effort=data['reasoning_effort'], write=True, full_access=True,
                             extra_env={'PYTHONDONTWRITEBYTECODE': '1'} if verify else None,
                             cancel=stop, progress=Progress(emit, lambda **fields: update(job_id, **fields))
-                            if engine == 'codex' else None, on_spawn=record_cli_pid, **_job_options(job_id))
+                            if engine == 'codex' else None, on_spawn=record_cli_pid, **engine_options)
                     except (runner.BridgeError, OSError) as exc:
                         if isinstance(exc, OSError) and not getattr(exc, 'isolated_popen_failed', False):
                             raise
@@ -6414,8 +6458,6 @@ def _hard_cancel(job_id, engine):
 
 
 if __name__ == '__main__':
-    if not pc.IS_WINDOWS:
-        os.umask(0o077)
     stop = threading.Event()
     if not pc.IS_WINDOWS:
         signal.signal(signal.SIGTERM, lambda *_: stop.set())

@@ -10,7 +10,7 @@
    - New features, cross-module refactors (`worktree.py` + `jobs.py` + `server.py` + `runner.py` + `skills/go-work/`), or multi-wave release work use `/go-work` vertical slicing, isolated worktrees, and Host-Integrator landing. Workers/micro-rework run only slice-targeted tests and fast static checks, leaving the clean full run and focused synthetic run for verification/landing.
 3. **Independent MCP GPT adversarial audit**
    - Require a strict, static, independent `ai-codex` audit for all code, feature, refactor and release work, including direct edits. Only trivial docs-only corrections with no change to contracts, commands, safety, workflow or release content may skip this gate. Review the full diff with `codex_read(kind="review", cwd=...)` (default 1200s, default maximum 1800s). Split Python and Skill/docs passes when needed for complete coverage.
-   - Check the v2.0.0 tool contracts in [live v2 schema](skills/go-work/references/mode-a-bridge.md#live-v2-schema) first. Wait for each detached audit and reconcile via `codex_status`. An ask, a launch receipt or incomplete coverage cannot establish GO. Stop on version mismatch or unavailable review.
+   - Check the v2.0.1 tool contracts in [live v2 schema](skills/go-work/references/mode-a-bridge.md#live-v2-schema) first. Wait for each detached audit and reconcile via `codex_status`. An ask, a launch receipt or incomplete coverage cannot establish GO. Stop on version mismatch or unavailable review.
    - **Evaluate GPT findings rationally (anti-nitpick triage)**: GPT frequently nitpicks contrived, purely synthetic edge cases that virtually never occur in real CLI/Git/MCP usage (e.g., extreme synthetic fuzz inputs or microsecond mutations injected inside mock callbacks). Fix every **confirmed, practically triggerable P0 and P1** directly (security/sandbox holes, credential leaks, real races, contract regressions) and re-run the affected pass(es); do **not** blindly follow GPT down endless patch rabbit holes for theoretical scenarios that will not happen in practice — explicitly log them as dismissed/P2 Won't Fix with brief rationale.
    - **Never** tag, `git push`, sync `~/.agents/skills/go-work/`, or upgrade `~/.local/share/go-work` before all passes have **0 real P0 / 0 real P1** and `GATE: GO` (with any dismissed theoretical nitpicks explicitly accounted for).
 
@@ -52,6 +52,22 @@ Optional fast Skill, documentation and shell checks, also covered by clean disco
 ```
 
 ## 3. Repository Redlines
+
+### v2+ Evolution Restraint & Six-Question Pre-Change Gate
+
+`go-work` v2+ already has a strong quality baseline. Keep features, protocol changes
+and refactors strictly restrained. Before proposing or implementing any non-trivial
+change, explicitly evaluate all six questions. Reject or redesign any change that
+compromises quality.
+
+1. **Skill bloat?** Does it grow `SKILL.md` or hot read sets in `references/*.md`? Prefer net-zero or negative byte growth through deduplication.
+2. **Cognitive complexity?** Does it add concepts, modes, `run_kind` values, receipt schemas or mental bookkeeping?
+3. **Configuration sprawl?** How many config keys, environment variables or flags does it add? Aim for zero.
+4. **Quality regression?** Could it weaken security, isolation, digest binding, independent review or acceptance gates? Any weakening is a hard veto.
+5. **Development speed?** Does it add mandatory round trips, ceremony or wall-clock latency to routine slices?
+6. **Concurrency?** Does it narrow parallelism, serialize independent tracks or increase lock contention?
+
+### Distribution and release
 
 - Keep `gpt-6.1-sol` as the repository's built-in Codex default in `runner.py`, `setup.md`, and READMEs; personal model overrides live only in machine-local configs outside Git.
 - Keep `skills/go-work/SKILL.md` concise, within a 15,000-byte budget; each `references/*.md` must stay within 32,000 bytes. Wrap for readability.

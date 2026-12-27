@@ -176,6 +176,17 @@ def _validated_extra_env(extra_env, full_access):
     return defaults
 
 
+def _validated_child_umask(child_umask, full_access):
+    if child_umask is None:
+        return None
+    if not full_access or not full_access_enabled():
+        raise BridgeError('child_umask is only valid for full-access runs')
+    try:
+        return pc.validate_umask(child_umask)
+    except ValueError:
+        raise BridgeError('invalid child_umask') from None
+
+
 def require_full_access(engine, write=True):
     if not full_access_enabled():
         raise BridgeError('full-access landing is disabled; the machine owner must set '
@@ -558,17 +569,19 @@ def stop_group(proc, grace=3, *, job_handle=None, identity=None):
 
 
 def _execute(argv, cwd, timeout, env, stdin='', cancel=None, progress=None, on_spawn=None, job_name=None,
-             *, nice=0, stdout_observer=None, check_banners=False):
+             *, nice=0, stdout_observer=None, check_banners=False, full_access=False, child_umask=None):
     """Internal seam for tests; public callers execute only validated engine binaries."""
+    child_umask = _validated_child_umask(child_umask, full_access)
     if cancel is not None and cancel.is_set():
         return dict(ok=False, exit_code=None, timed_out=False, error='request cancelled'), {'stdout': '', 'stderr': ''}
     if timeout <= 0:
         return dict(ok=False, exit_code=None, timed_out=True, error='timed out before execution'), {'stdout': '', 'stderr': ''}
     diag_limit = max_diag_bytes()
     start = time.monotonic()
+    spawn_options = {} if child_umask is None else {'umask': child_umask}
     proc, job_handle = pc.spawn_isolated_popen(
         argv, cwd=cwd, env=env, stdin=subprocess.PIPE if stdin else subprocess.DEVNULL, stdout=subprocess.PIPE,
-        stderr=subprocess.PIPE, job_name=job_name, nice=nice, startup_timeout=min(timeout, 5))
+        stderr=subprocess.PIPE, job_name=job_name, nice=nice, startup_timeout=min(timeout, 5), **spawn_options)
     pipes_started = False
     try:
         identity = pc.process_identity(proc.pid)[1] if pc.IS_WINDOWS else None
@@ -840,12 +853,15 @@ def minimal_env(next_depth, engine=None, extra=None, active_jobs=None):
     return env
 
 
-def _spawn_kwargs(on_spawn, job_name):
+def _spawn_kwargs(on_spawn, job_name, *, full_access=False, child_umask=None):
     kw = {}
     if on_spawn is not None:
         kw['on_spawn'] = on_spawn
     if job_name is not None:
         kw['job_name'] = job_name
+    if child_umask is not None:
+        kw['full_access'] = full_access
+        kw['child_umask'] = child_umask
     return kw
 
 
@@ -922,8 +938,10 @@ def resource_controls(active_jobs=None):
 
 
 def run_cli(engine, args, cwd, timeout, stdin='', cancel=None, progress=None, extra_env=None,
-            on_spawn=None, job_name=None, *, stdin_text=None, active_jobs=None, stdout_observer=None):
+            on_spawn=None, job_name=None, *, stdin_text=None, active_jobs=None, stdout_observer=None,
+            full_access=False, child_umask=None):
     current_depth = depth()
+    child_umask = _validated_child_umask(child_umask, full_access)
     nice, jobs = resource_controls(active_jobs=active_jobs)
     max_diag_bytes()
     max_answer_bytes()
@@ -931,7 +949,7 @@ def run_cli(engine, args, cwd, timeout, stdin='', cancel=None, progress=None, ex
     cwd = cwd_path(cwd)
     check_required_process()
     env = minimal_env(current_depth + 1, engine=engine, extra=extra_env, active_jobs=active_jobs)
-    kw = _spawn_kwargs(on_spawn, job_name)
+    kw = _spawn_kwargs(on_spawn, job_name, full_access=full_access, child_umask=child_umask)
     # Apply only to the engine, after full-access extras. Supervisors also use minimal_env.
     for key in ('AI_BRIDGE_RESOURCE_PROFILE', 'AI_BRIDGE_MAX_CONCURRENT_JOBS',
                 'AI_BRIDGE_NICE', 'AI_BRIDGE_BUILD_JOBS', 'AI_BRIDGE_MAX_DIAG_BYTES', 'AI_BRIDGE_MAX_ANSWER_BYTES'):
@@ -2419,10 +2437,12 @@ def _stdout_has_terminal_failure(raw, prompt=None, *, prompt_seqs=None, allow_un
 
 
 def codex_exec(prompt, cwd, timeout, model=None, reasoning_effort=None, write=False,
-               cancel=None, progress=None, on_spawn=None, full_access=False, job_name=None, extra_env=None):
+               cancel=None, progress=None, on_spawn=None, full_access=False, job_name=None, extra_env=None,
+               *, child_umask=None):
     depth()
     if full_access:
         require_full_access('codex', write)
+    child_umask = _validated_child_umask(child_umask, full_access)
     extra_env = _validated_extra_env(extra_env, full_access)
     model, effort = selection('codex', model, reasoning_effort)
     prompt_seqs = _prompt_token_sequences(prompt)
@@ -2448,7 +2468,7 @@ def codex_exec(prompt, cwd, timeout, model=None, reasoning_effort=None, write=Fa
             args += ['--json']
         args += codex_options(model, effort)
         args += ['-']
-        kw = _spawn_kwargs(on_spawn, job_name)
+        kw = _spawn_kwargs(on_spawn, job_name, full_access=full_access, child_umask=child_umask)
         if observer is not None:
             kw['progress'] = observer
         else:
@@ -2966,11 +2986,12 @@ def agy_exec(prompt, cwd, timeout, model=None, effort=None, write=False, cancel=
 
 
 def claude_exec(prompt, cwd, timeout, model=None, effort=None, write=False, cancel=None, on_spawn=None,
-                full_access=False, job_name=None, extra_env=None):
+                full_access=False, job_name=None, extra_env=None, *, child_umask=None):
     """Run Claude Code with inherited MCPs, hooks, plugins, and user settings sealed off."""
     depth()
     if full_access:
         require_full_access('claude', write)
+    child_umask = _validated_child_umask(child_umask, full_access)
     extra_env = _validated_extra_env(extra_env, full_access)
     model, effort = selection('claude', model, effort)
     args = ['-p', '--output-format', 'json', '--no-session-persistence',
@@ -2997,7 +3018,7 @@ def claude_exec(prompt, cwd, timeout, model=None, effort=None, write=False, canc
         pdir = _validated_progress_dir()
         if pdir is not None:
             args += ['--add-dir', str(pdir)]
-    kw = _spawn_kwargs(on_spawn, job_name)
+    kw = _spawn_kwargs(on_spawn, job_name, full_access=full_access, child_umask=child_umask)
     if full_access:
         kw['extra_env'] = {**(extra_env or {}), **full_access_env_extra()}
     stream = _EngineStream('claude')
@@ -3157,14 +3178,18 @@ def deepseek_exec(prompt, cwd, timeout, model=None, effort=None, write=False, ca
 
 
 def run_engine(engine, prompt, cwd, timeout, model=None, effort=None, write=False,
-               cancel=None, progress=None, on_spawn=None, full_access=False, job_name=None, extra_env=None):
+               cancel=None, progress=None, on_spawn=None, full_access=False, job_name=None, extra_env=None,
+               *, child_umask=None):
     if engine not in ENGINES:
         raise BridgeError('unknown engine')
     if full_access:
         require_full_access(engine, write)
+    child_umask = _validated_child_umask(child_umask, full_access)
     kw = dict(model=model, write=write, cancel=cancel, **_spawn_kwargs(on_spawn, job_name))
     if full_access:
         kw['full_access'] = True
+        if child_umask is not None:
+            kw['child_umask'] = child_umask
     if extra_env is not None:
         kw['extra_env'] = _validated_extra_env(extra_env, full_access)
     if engine == 'codex':

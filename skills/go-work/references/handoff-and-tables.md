@@ -48,35 +48,21 @@ before each landing. Host owns receipts, criteria and Matrix during integration.
 Leader buffers updates until settlement unless A-01 exclusions and both writers'
 canonical file locks are proven. Re-read under lock and preserve unrelated rows.
 
-For each batch record prior refs and count, track IDs, dependency closure,
-gate and reason, suite IDs, runner revision, environment, outcomes, receipt
-and resulting target. Apply [Host gate selection](./host-local.md#two-speed-verification-gate).
-Reconcile each settled batch exactly once against all five advancement proofs.
-Never count an interim merge, failed gate or replayed receipt.
+Use [Host gate selection](./host-local.md#two-speed-verification-gate) for
+triggers and stages. Record prior refs/count, tracks, dependency closure, gate,
+reason, suite IDs, runner revision, environment, outcomes, receipt and target.
+Reconcile each settled batch once against all five advancement proofs. Never
+count interim merges, failures or replays. Verify never adds a landing.
 
-- **Rolling Fast Gate** requires an intermediate, local, low-coupling, reversible
-  landing, complete closure, `fast_since_full < 3` and no Full trigger. Record
-  Stage 0 (<10s), Stage 1 merge/build, Stage 1.5 impacted-package and reverse-importer
-  fast tests plus static/contract checks. Increment once per Fast landing.
-  Advance `verified_base` for downstream work only. Leave `last_full_base`
-  unchanged. NEVER mark full-suite or live `criteria.json` items `passing` from Fast.
-- **Mandatory Full Heavy Gate** runs the full Stage 2/3 suite on the fourth landing
-  after three Fast, first cross-track integration, milestone final, blind Verify
-  or `AGENTS.md` mandate. Also require Full for shared contracts, security/auth/
-  sandbox, filter/policy, config, process/locks, persistence/migrations, build/
-  codegen/CI/test-harness, shared UI, cross-platform infrastructure, integration
-  edits, uncertain closure or broken ledger continuity.
-- Only a proven Full pass sets `last_full_base` to its tested ref and resets
-  `fast_since_full=0`. Verify never fabricates a landing. Missing history means
-  Full. Restarts, session switches, model changes, batch splits and compaction
-  NEVER reset this counter. Keep the three fields hot across handoffs.
+Keep all three fields hot across handoffs. Missing history requires Full.
+Only Full pass updates `last_full_base` and resets `fast_since_full`.
+Fast increments once and advances `verified_base` for dependencies only.
 
-For example, a Full pass on R0 followed by Fast landings on R1, R2 and R3
-leaves `last_full_base=R0`, `verified_base=R3` and `fast_since_full=3`.
-If mandatory Full fails on R4, keep those values for history only. Immediately
-freeze downstream dispatch from R3, record the first failure and invalidate
-affected dependent evidence. Carry the freeze across restarts until Full
-passes. A successful Full landing on R4 advances both refs and resets the count.
+Full R0 → Fast R1–R3 leaves `last_full_base=R0`, `verified_base=R3` and
+`fast_since_full=3`. On Full failure at R4 keep these for history only.
+Immediately freeze downstream dispatch from R3 across restarts, record first
+failure and invalidate affected evidence until Full passes. A Full landing
+pass at R4 advances both refs and resets the count.
 
 ### Historical wave compaction
 

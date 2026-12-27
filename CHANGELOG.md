@@ -4,6 +4,26 @@ All notable changes to `go-work` (`skills/go-work/` and `mcp/ai-bridge-mcp/`) ar
 
 ---
 
+## v2.0.1 — 2026-12-27
+
+### Bridge (`ai-bridge-mcp`)
+
+- **Windows NTFS.** `worktree.py` reduces repeated filesystem observations during digest computation. Digest, raw-manifest and snapshot scans prune eligible ordinary ignored directories after protection, exact-case ignore and reparse checks. Two-phase cleanup still traverses them to find nested junctions and reject nested `.git` entries.
+- **POSIX permissions.** `mcp-full` Host children restore the operator’s startup umask. The server, supervisor, private state and sandboxed workers keep `0o077`.
+- **Host receipts.** Validation rejects `blocked` with `pass`. Verify requires `merged_tracks: n/a` and `candidates_restored: n/a`. Host instructions put sanitized first-failure evidence before the final receipt.
+- **Waiting.** `wait.py` accepts `--timeout` as an alias for `--timeout-sec`. A timeout ends the wait without cancelling jobs. The `wait_cli` check in `doctor.py --check-env` reports whether `ai-bridge-wait` is on PATH.
+
+### Skill (`go-work`)
+
+- The handoff ledger now points to one set of Fast and Full rules. Git A hot drops from 75,899 to **74,742 bytes** (75,000-byte limit). The 11-file package totals **131,259 UTF-8 bytes**.
+- For `auto_cleanup_merged`, commit reviewed edits at merge under lock if the candidate remains at its original base with a clean initial index and safe rollback. Verify parent, tree and content before `merge --no-ff`. Use an integration copy for staged or mixed states or uncertain rollback.
+- Prioritize a targeted Host compile or smoke check early in approved Landing Stage 1 when a sandbox lacks the SDK. Isolated leaf tests can qualify for Fast. Shared fixtures, harnesses and CI require Full. Primary review covers closely related variants in one pass.
+- Raw tool and status calls are free. Each detached model or Host launch counts once per launch ID. Only `run_kind: landing` with `landing_status: landed` consumes a cycle.
+
+**Upgrade from `v2.0.0`.** Drain jobs, then upgrade in place with `state/v2` and unchanged tool schemas. Verify `serverInfo.version == "2.0.1"`. No tools or parameters were added. Pre-tag instructions require an independently verified `GO_WORK_SHA`.
+
+---
+
 ## v2.0.0 — 2026-12-26
 
 ### Bridge (`ai-bridge-mcp`)
