@@ -62,6 +62,9 @@ LAND_MAX_CANDIDATES = 32
 _HOST_CHILD_UMASK = None
 APPROVAL_TTL = 24 * 3600
 APPROVAL_NOTE_LIMIT = 1000
+APPROVAL_REVIEW_EFFORTS = ('high', 'xhigh')
+_ANON_COMMAND = object()
+_MAX_ACTIVE_COMMANDS = 32
 STAGE_RE = re.compile(r'^[a-z0-9_:-]{1,40}$')
 PROGRESS_FILE_MAX_BYTES = 4096
 COMMAND_CATEGORIES = {
@@ -3438,7 +3441,7 @@ def _settled_review(job_id, meta):
     return result
 
 
-def _require_primary_chain(record, ref):
+def _require_primary_chain(record, ref, *, for_approval=False):
     """One inventory pass. Each delta edge goes strictly backwards to its pre-resume generation."""
     refs = record.get('snapshot_refs', [])
     if ref not in refs:
@@ -3453,6 +3456,7 @@ def _require_primary_chain(record, ref):
         k = meta.get('candidate_generation')
         if (type(k) is not int or not 0 <= k <= target or meta.get('mode') != 'review'
                 or meta.get('review_mode') not in ('primary', 'delta') or meta['status'] != 'done'
+                or (for_approval and meta.get('reasoning_effort') not in APPROVAL_REVIEW_EFFORTS)
                 or meta.get('reviewed_worktree_path') != record['worktree_path']
                 or meta.get('reviewed_base_sha') != record['base_sha']
                 or meta.get('reviewed_candidate_digest') != record['snapshot_pre_digests'][refs[k]]):
@@ -3480,6 +3484,10 @@ def _verify_review_binding(job_id, path, record, digest):
     result = _settled_review(job_id, meta)
     if result['review_verdict'] != 'GO':
         raise runner.BridgeError('independent review must have a GO verdict')
+    if meta.get('review_mode') not in ('primary', 'delta'):
+        raise runner.BridgeError('independent review requires primary or delta review_mode')
+    if meta.get('reasoning_effort') not in APPROVAL_REVIEW_EFFORTS:
+        raise runner.BridgeError('independent review requires high or xhigh reasoning effort')
     expected = dict(reviewed_worktree_path=path, reviewed_base_sha=record['base_sha'],
                     reviewed_candidate_digest=digest['candidate_digest'],
                     reviewed_content_digest=digest['content_digest'],
@@ -3488,8 +3496,8 @@ def _verify_review_binding(job_id, path, record, digest):
                     reviewed_snapshot_oid=_latest_snapshot_oid(record))
     if any(result.get(key) != value for key, value in expected.items()):
         raise runner.BridgeError('review_job_id does not match the current candidate snapshot')
-    if result.get('review_mode') == 'delta' or 'since_snapshot' in result:
-        _require_primary_chain(record, result.get('since_snapshot'))
+    if meta['review_mode'] == 'delta' or 'since_snapshot' in result:
+        _require_primary_chain(record, result.get('since_snapshot'), for_approval=True)
     return meta, result
 
 
@@ -4225,11 +4233,42 @@ class Progress:
     def __init__(self, emit, metadata=None):
         self.emit, self.buffer, self.discarding = emit, bytearray(), False
         self.metadata = metadata
+        self._active_commands = {}
+        self._reported_command = (None, None)
+
+    def _publish_command(self):
+        current = next(reversed(self._active_commands.values())) if self._active_commands else (None, None)
+        if self.metadata and current != self._reported_command:
+            self._reported_command = current
+            self.metadata(command_category=current[0], command_started_epoch=current[1])
+
+    def _clear_commands(self):
+        self._active_commands.clear()
+        self._publish_command()
+
+    def _command_key(self, item):
+        item_id = item.get('id')
+        return item_id if isinstance(item_id, str) and item_id else _ANON_COMMAND
+
+    def _start_command(self, item):
+        key = self._command_key(item)
+        self._active_commands.pop(key, None)
+        if len(self._active_commands) >= _MAX_ACTIVE_COMMANDS:
+            self._active_commands.pop(next(iter(self._active_commands)))
+        self._active_commands[key] = (classify_command_category(item.get('command') or ''), time.time())
+        self._publish_command()
+
+    def _finish_command(self, item):
+        key = self._command_key(item)
+        if key in self._active_commands:
+            self._active_commands.pop(key)
+        elif key is _ANON_COMMAND and len(self._active_commands) == 1:
+            self._active_commands.clear()
+        self._publish_command()
 
     def report(self, phase, label, command=None):
-        if self.metadata:
-            self.metadata(command_category=classify_command_category(command) if command is not None else None,
-                          command_started_epoch=time.time() if command is not None else None)
+        if command is not None:
+            self._start_command({'command': command})
         self.emit(phase, label)
 
     def __call__(self, chunk):
@@ -4251,15 +4290,21 @@ class Progress:
                 self.discarding = False
 
     def event(self, event):
+        if not isinstance(event, dict):
+            return
         kind = event.get('type')
         if kind in ('thread.started', 'turn.started'):
-            self.report('thinking', 'thinking')
+            self.emit('thinking', 'thinking')
         elif kind in ('error', 'turn.failed'):
-            self.report('failed', 'model reported error (details suppressed)')
+            self._clear_commands()
+            self.emit('failed', 'model reported error (details suppressed)')
         elif kind == 'turn.completed':
-            self.report('finishing', 'model completed, finalizing')
+            self._clear_commands()
+            self.emit('finishing', 'model completed, finalizing')
         elif kind in ('item.started', 'item.completed', 'item.updated'):
-            item = event.get('item', {})
+            item = event.get('item')
+            if not isinstance(item, dict):
+                return
             labels = {'reasoning': ('thinking', 'thinking'),
                       'command_execution': ('command', 'command finished' if kind == 'item.completed' else 'running command'),
                       'file_change': ('files', 'editing files'),
@@ -4267,12 +4312,12 @@ class Progress:
                       'web_search': ('command', 'searching web'),
                       'agent_message': ('thinking', 'drafting response')}
             if item.get('type') in labels:
-                command = ((item.get('command') or '') if item['type'] == 'command_execution'
-                           and kind == 'item.started' else None)
-                if item['type'] == 'command_execution' and kind == 'item.updated':
-                    self.emit(*labels[item['type']])
-                else:
-                    self.report(*labels[item['type']], command=command)
+                if item['type'] == 'command_execution':
+                    if kind == 'item.started':
+                        self._start_command(item)
+                    elif kind == 'item.completed':
+                        self._finish_command(item)
+                self.emit(*labels[item['type']])
 
 
 def _live_changed_count(record, timeout=2):
@@ -5815,6 +5860,7 @@ def _settle_dead_job(data, terminal):
     if data['status'] == 'unsettled':
         data['settled_from_unsettled'] = True
     data.update(status=terminal, phase=terminal, launch_pending=False,
+                command_category=None, command_started_epoch=None,
                 finished_epoch=time.time(), updated_at=time.time())
     _queue_landing_release(data)
     if (data.get('mode') not in (*READ_MODES, 'land', 'verify') and not data.get('full_access')

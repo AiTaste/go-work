@@ -1,4 +1,4 @@
-# Mode A — Bridge Protocol 2.0.1
+# Mode A — Bridge Protocol 2.0.2
 
 Git only. Apply kernel and HL. No bridge recursion at `AI_BRIDGE_DEPTH=1`.
 
@@ -11,7 +11,7 @@ Recheck schema after restart.
 
 ### Live v2 schema
 
-Require `serverInfo.version == "2.0.1"` and live `tools/list` per engine `<e>`
+Require `serverInfo.version == "2.0.2"` and live `tools/list` per engine `<e>`
 on the same service. Keeps v2.0.0 `state/v2` and tool schemas. No new
 tools or parameters. Check names, requiredness, types, bounds, enums and
 exclusions. Deduplicate shared tools. Stop on missing, hidden, malformed,
@@ -249,27 +249,24 @@ block review. Drift requires reinspection and new review. `candidate_mutated`
 or `invalidated_review` is diagnostic only, never delta ancestry. Truncation or
 partial coverage requires restored independent coverage before mandatory GO.
 
-For each blocking P0/P1 cite location, violated invariant and all three elements.
-
-1. `introduced_or_preexisting` compares the reviewed change with the baseline.
-2. `production_reachability` traces supported inputs and execution including
-   CLI, install/upgrade, test gates, CI, Windows and crash-recovery paths.
-3. `concrete_failure_mode` identifies observable harm and evidence.
-
-Use `confirmed | needs_evidence | dismissed`. Missing proof means
-`needs_evidence`. Clarify and re-check before disposition, never auto-downgrade
-to P2. Fix confirmed blockers. Record dismissal evidence against the contract.
+Apply Handoff finding rubric (`location`, invariant, `introduced_or_preexisting`,
+`production_reachability`, `concrete_failure_mode`, `confirmed | needs_evidence |
+dismissed`). Missing proof means `needs_evidence`, never auto-downgraded to P2.
+Fix confirmed blockers; record dismissal evidence against the contract.
 
 ### Zero self-review and machine binding
 
 Every `leader_patch` requires independent review even after Worker rework.
-Call `candidate_approve` per eligible candidate with current inspected digest,
-note and independent `review_job_id`. At approval, reservation and Host launch
-the bridge checks `status=done`, `ok=True`, `candidate_mutated!=True`,
-`review_truncated!=True` and explicit `GATE: GO`. It verifies that the digest,
-`reviewed_base_sha`, snapshot OID and generation match.
-For `delta` it checks the primary chain covers the prior generation. Bridge
-audits before publishing; notes/Leader verdicts never replace proof.
+Call `candidate_approve` per eligible candidate with inspected digest, note and
+independent `review_job_id`. At approval, reservation and Host launch the bridge
+checks `status=done`, `ok=True`, `candidate_mutated!=True`, `review_truncated!=True`,
+`GATE: GO`, `review_mode` (`primary|delta`), metadata `reasoning_effort` (`high|xhigh`;
+rejects `low`/`medium`/`none` or modeless diagnostic reviews while diagnostic runs
+still execute), and exact digest, `reviewed_base_sha`, snapshot OID and generation
+match. For `delta`, every primary-chain node (preserving valid `NO-GO` history)
+must also be `high|xhigh`. Checks CLI-selected effort only (not wrapper overrides)
+when `review_job_id` is supplied/required; pre-upgrade noncompliant bound approvals
+fail revalidation. Bridge audits before publishing; prose never replaces proof.
 
 `docs_only_exempt=true` needs explicit repo policy AND only non-executable
 `.md` at root or `doc/`/`docs/` (no code/tests/fixtures/hidden/reserved policy
@@ -302,10 +299,7 @@ approval and cleanup stay stricter. Inspection never proves idleness.
 Run HL Step 0 under lock every attempt. Preserve ownership, scope, base,
 digests, review and approvals even with native Host. Never reconstruct bindings
 or transfer frozen work. Send ordered candidates, matching digests and joint
-gate. Verify has no candidates or approvals. For uncommitted work at base with
-clean initial index and safe rollback, commit reviewed paths on candidate at
-merge under lock. Verify parent/tree/content then `merge --no-ff`. Apply HL §1.3
-copy rules for staged/mixed states or uncertain rollback.
+gate; Verify uses none. Apply HL §1.3 for clean-index commit-at-merge vs copy.
 
 Approvals expire in 24h. Reserve for one job, revalidate, consume at launch
 (`available -> reserved -> consumed`). Only bridge may release matching unused
@@ -342,9 +336,12 @@ job variables separately. Pass only authorized credential env or SSH_AUTH_SOCK.
 Interactive auth/proxy needs separate native consent outside Auto.
 No AI delegation.
 
-First line declares managed ownership. Child never locks/unlocks it. Exclude
-echoed preamble from evidence. Preserve HOME and first failures. Only HL's
-one-shot harness fix applies. Action arrays bind prompts without OS enforcement.
+First line declares managed ownership; child never locks/unlocks it. Exclude
+echoed preamble from evidence. Preserve HOME and first failures; apply HL's
+one-shot harness triage. Landing and Verify both write lowercase stage/progress
+to `AI_BRIDGE_PROGRESS_FILE` at gate transitions, long-suite units and recovery,
+and read `AI_BRIDGE_PAUSE_FILE` at safe boundaries (sole exceptions to no private
+bridge state access at depth 1). Action arrays bind prompts without OS enforcement.
 Missing grants pre-dispatch return `job_started=false`, `missing_actions` and
 `missing_authorization`, no charge or consumption. Host checks commands before
 costly work. Late gap blocks without remote effects, charges call and consumes
@@ -408,10 +405,9 @@ directories. Reject volume mounts, UNC targets, directory symlinks, complex
 nested layouts, read-only junctions and uncertain identity. Bridge owns removal.
 Preserve DACLs including OWNER RIGHTS.
 
-Tier-R uses both action arrays and shared stop/restore rules. Observe
-`AI_BRIDGE_PAUSE_FILE` at safe boundaries. `<e>_cancel(job_id,graceful=True,drain_sec=N)`
-drains before SIGTERM then SIGKILL after 3s. Check `graceful_cancel` and
-`graceful_drained`. Pause never guarantees remote cleanup. `AI_BRIDGE_PROGRESS_FILE`
-is a regular file <=4096 bytes with O_NOFOLLOW. JSON stage matches
-`^[a-z0-9_:-]{1,40}$`, optional integer progress 0..100. Report only stage,
-`stage_progress` and allowlisted `command_category` without paths or secrets.
+Tier-R uses both action arrays and shared stop/restore rules. `<e>_cancel(job_id,
+graceful=True,drain_sec=N)` drains before SIGTERM then SIGKILL after 3s; check
+`graceful_cancel` and `graceful_drained` (pause never guarantees remote cleanup).
+`AI_BRIDGE_PROGRESS_FILE` is a regular <=4096B file (`O_NOFOLLOW`) accepting
+`^[a-z0-9_:-]{1,40}$` stage and optional integer progress 0..100. Expose only
+stage, `stage_progress` and allowlisted `command_category` (no paths or secrets).

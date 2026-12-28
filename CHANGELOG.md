@@ -4,6 +4,23 @@ All notable changes to `go-work` (`skills/go-work/` and `mcp/ai-bridge-mcp/`) ar
 
 ---
 
+## v2.0.2 — 2026-12-28
+
+### Bridge (`ai-bridge-mcp`)
+
+- **Host contracts & fail-fast.** `HOST_LOCAL_CONTRACT` unifies `AI_BRIDGE_PROGRESS_FILE` and `AI_BRIDGE_PAUSE_FILE` reporting across both Landing and Verify as the sole depth-1 exceptions to private bridge state restrictions. `LAND_CONTRACT` orders Full verification as prior known failures, changed packages, direct consumers and fast checks before full heavy suites, stops dispatching remaining heavy suites on confirmed independent product blockers, separates release packaging/archives/signatures after `landing_status: landed`, and bars rerunning passed full suites after wrapper fixes when an independent product failure already blocks.
+- **Progress telemetry.** `jobs.Progress` tracks bounded active commands by item ID so interleaved `reasoning`, `item.updated` and parallel command completion preserve active `command_category` and `command_started_epoch`, clearing on turn completion/failure. `_settle_dead_job()` clears both fields on abnormal termination so `ai-bridge-watch` never shows stale `[cmd:...]` tags.
+- **Review binding gate.** Approval binding (`_verify_review_binding` and `_require_primary_chain(..., for_approval=True)`) now requires `review_mode` in `primary|delta` and persisted `reasoning_effort` in `high|xhigh` on the bound review and every node in its `delta` primary chain (preserving valid `NO-GO` history). Diagnostic reviews (including lower efforts and OpenCode variantless `effort='none'`) continue to run normally; pre-upgrade noncompliant bound approvals fail revalidation.
+
+### Skill (`go-work`)
+
+- **Faster failure & leaner hot set.** `SKILL.md`, `host-local.md` and `mode-a-bridge.md` codify cost-aware batching on heavy-gate repos, cheap sandbox-safe direct consumer tests in Workers, prior-failure-first Stage 1.5 ordering (with Blind Verify freeze isolation intact), controlled Full fail-fast, harness fix triage, landing vs release-packaging separation, and Stage 2 bounded concurrency via verified `canonical_gate_runner_id` alongside `verify_shards`.
+- The 11-file Skill shrinks to **131,239 UTF-8 bytes** (`-20 B` vs `v2.0.1`), and the Git Mode A hot read set drops to **74,722 bytes** (`-20 B`, 75,000-byte limit).
+
+**Upgrade from `v2.0.0` / `v2.0.1`.** Drain jobs, then upgrade in place with `state/v2` and unchanged tool schemas. Verify `serverInfo.version == "2.0.2"`. Pre-upgrade approvals bound to noncompliant (`low`/`medium`/`none` or modeless) reviews fail revalidation and require a qualified independent review. Pre-tag instructions require an independently verified `GO_WORK_SHA`.
+
+---
+
 ## v2.0.1 — 2026-12-27
 
 ### Bridge (`ai-bridge-mcp`)

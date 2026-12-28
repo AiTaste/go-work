@@ -204,7 +204,7 @@ class BridgeTests(unittest.TestCase):
         for version in ('2025-11-25', '2025-06-18'):
             s, sink = self.handshake(version=version)
             self.assertEqual(json.loads(sink.getvalue())['result']['protocolVersion'], version)
-            self.assertEqual(json.loads(sink.getvalue())['result']['serverInfo']['version'], '2.0.1')
+            self.assertEqual(json.loads(sink.getvalue())['result']['serverInfo']['version'], '2.0.2')
             self.assertTrue(s.ready)
 
     def test_contracts_are_single_line_and_strip_cleanly(self):
@@ -212,11 +212,80 @@ class BridgeTests(unittest.TestCase):
             if name.endswith('CONTRACT'):
                 with self.subTest(name=name):
                     self.assertNotIn('\n', contract)
+                    self.assertNotIn('{', contract)
+                    self.assertNotIn('}', contract)
         for contract in (server.CONTRACT, server.REVIEW_PRIMARY_CONTRACT, server.REVIEW_DELTA_CONTRACT,
                          server.LAND_CONTRACT, server.VERIFY_CONTRACT):
             with self.subTest(prefix=contract[:30]):
                 cleaned = runner._strip_contract_spans(contract.rstrip() + '\nfixture diagnostic')
                 self.assertEqual(cleaned, '\nfixture diagnostic')
+        assembled = jobs._land_prompt(server.LAND_CONTRACT, 'run gates', [], [], '/tmp/r', 'main',
+                                      required=[], lock_reason='managed')
+        stripped = runner._strip_contract_spans(assembled + '\nreal gate failure')
+        self.assertIn('real gate failure', stripped)
+        self.assertNotIn('FULL-ACCESS HOST LANDING', stripped)
+
+    def test_progress_active_commands_and_dead_job_settlement(self):
+        import watch
+        events = []
+        meta_calls = []
+
+        def emit(phase, label):
+            events.append((phase, label))
+
+        def meta(**fields):
+            meta_calls.append(fields)
+
+        times = iter([100.0, 105.0, 110.0, 115.0, 120.0])
+        with mock.patch.object(jobs.time, 'time', side_effect=times):
+            progress = jobs.Progress(emit, meta)
+            # Command start sets active telemetry; interleaved reasoning & updated do not clear or rewrite metadata.
+            progress.event({'type': 'item.started', 'item': {'id': 'c1', 'type': 'command_execution', 'command': 'go test ./...'}})
+            self.assertEqual(meta_calls[-1], {'command_category': 'go', 'command_started_epoch': 100.0})
+            before = len(meta_calls)
+            progress.event({'type': 'item.started', 'item': {'id': 'r1', 'type': 'reasoning'}})
+            progress.event({'type': 'item.updated', 'item': {'id': 'c1', 'type': 'command_execution'}})
+            progress.event({'type': 'item.completed', 'item': {'id': 'r1', 'type': 'reasoning'}})
+            self.assertEqual(len(meta_calls), before)
+            # Parallel second command supersedes display; its completion restores c1's original start epoch.
+            progress.event({'type': 'item.started', 'item': {'id': 'c2', 'type': 'command_execution', 'command': 'git status'}})
+            self.assertEqual(meta_calls[-1], {'command_category': 'git', 'command_started_epoch': 105.0})
+            progress.event({'type': 'item.completed', 'item': {'id': 'c2', 'type': 'command_execution'}})
+            self.assertEqual(meta_calls[-1], {'command_category': 'go', 'command_started_epoch': 100.0})
+            # Anonymous completion when multiple named commands exist does not guess; when one exists it clears.
+            progress.event({'type': 'item.started', 'item': {'id': 'c3', 'type': 'command_execution', 'command': 'pytest -q'}})
+            self.assertEqual(meta_calls[-1], {'command_category': 'test', 'command_started_epoch': 110.0})
+            count_before_anon = len(meta_calls)
+            progress.event({'type': 'item.completed', 'item': {'type': 'command_execution'}})
+            self.assertEqual(len(meta_calls), count_before_anon)
+            progress.event({'type': 'item.completed', 'item': {'id': 'c3', 'type': 'command_execution'}})
+            self.assertEqual(meta_calls[-1], {'command_category': 'go', 'command_started_epoch': 100.0})
+            progress.event({'type': 'item.completed', 'item': {'type': 'command_execution'}})
+            self.assertEqual(meta_calls[-1], {'command_category': None, 'command_started_epoch': None})
+            # Anonymous start/finish works cleanly.
+            progress.event({'type': 'item.started', 'item': {'type': 'command_execution', 'command': 'python3 -m unittest'}})
+            self.assertEqual(meta_calls[-1], {'command_category': 'python', 'command_started_epoch': 115.0})
+            progress.event({'type': 'item.completed', 'item': {'type': 'command_execution'}})
+            self.assertEqual(meta_calls[-1], {'command_category': None, 'command_started_epoch': None})
+            # Oversized item.completed (>65536B) discarded by decoder is still cleared on turn.completed.
+            progress.event({'type': 'item.started', 'item': {'id': 'c4', 'type': 'command_execution', 'command': 'make all'}})
+            self.assertEqual(meta_calls[-1], {'command_category': 'build', 'command_started_epoch': 120.0})
+            oversized = json.dumps({'type': 'item.completed', 'item': {'id': 'c4', 'type': 'command_execution', 'output': 'x' * 70000}}).encode() + b'\n'
+            progress(oversized)
+            self.assertEqual(meta_calls[-1]['command_category'], 'build')
+            progress(b'{"type":"turn.completed"}\n')
+            self.assertEqual(meta_calls[-1], {'command_category': None, 'command_started_epoch': None})
+
+        # Abnormal termination via _settle_dead_job clears stale command tags so watch never displays [cmd:...].
+        dead = {
+            'job_id': 'a' * 32, 'engine': 'codex', 'mode': 'task', 'status': 'running', 'phase': 'command',
+            'command_category': 'go', 'command_started_epoch': 100.0, 'launch_pending': False,
+        }
+        jobs._settle_dead_job(dead, 'failed')
+        self.assertEqual(dead['status'], 'failed')
+        self.assertIsNone(dead['command_category'])
+        self.assertIsNone(dead['command_started_epoch'])
+        self.assertNotIn('[cmd:', watch.heartbeat(dead))
 
 
     def test_preflight_aggregates_errors_without_consuming_handshake(self):

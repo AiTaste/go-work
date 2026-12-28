@@ -95,26 +95,43 @@ class PatchLeaseTests(Fixture):
         self.mp = worktree.manifest_path(self.path)
         return result
 
-    def review(self, text='GATE: GO', snapshot=None, **output):
-        args = dict(cwd=str(self.path), review_mode='primary')
+    def review(self, text='GATE: GO', snapshot=None, *, review_mode='primary', effort=None,
+               engine='codex', model=None, instructions=None, **output):
+        args = dict(cwd=str(self.path))
         if snapshot:
-            args.update(review_mode='delta', since_snapshot=snapshot)
+            if review_mode is not None:
+                args['review_mode'] = 'delta' if review_mode == 'primary' else review_mode
+            args['since_snapshot'] = snapshot
+        elif review_mode is not None:
+            args['review_mode'] = review_mode
+        if model is not None:
+            args['model'] = model
+        if effort is not None:
+            args['reasoning_effort' if engine == 'codex' else 'effort'] = effort
+        if instructions is not None:
+            args['instructions'] = instructions
         with mock.patch.object(jobs, '_launch_worker') as launch:
-            jid = jobs.start_review('codex', args, server.CONTRACT)['job_id']
+            jid = jobs.start_review(engine, args, server.CONTRACT)['job_id']
         _, meta, payload, _ = launch.call_args.args
         self.assertNotIn('resume_count', meta)
         self.assertNotIn('resumed', meta)
-        with mock.patch.object(runner, 'codex_review_exec') as native, \
-                mock.patch.object(runner, 'run_engine', return_value=dict(ok=True, answer=text, **output)) as engine:
+        with mock.patch.object(runner, 'codex_review_exec', return_value=dict(ok=True, review=text, **output)) as native, \
+                mock.patch.object(runner, 'run_engine', return_value=dict(ok=True, answer=text, **output)) as eng:
             result = jobs.run_review(payload['context'], server.CONTRACT, revalidate=True)
-        native.assert_not_called()
-        self.assertIn(server.REVIEW_DELTA_CONTRACT if snapshot else server.REVIEW_PRIMARY_CONTRACT,
-                      engine.call_args.args[1])
+        if args.get('review_mode') == 'delta':
+            native.assert_not_called()
+            self.assertIn(server.REVIEW_DELTA_CONTRACT, eng.call_args.args[1])
+        elif args.get('review_mode') == 'primary':
+            native.assert_not_called()
+            self.assertIn(server.REVIEW_PRIMARY_CONTRACT, eng.call_args.args[1])
         jobs.atomic(jobs.job_path(jid), meta)
         jobs._finish(jid, result, 'done', threading.Event())
         row = jobs.view(jobs.load(jid))
         self.assertTrue(row['ok'], row)
-        for key in jobs.REVIEW_BINDING_FIELDS + ('review_mode', 'review_verdict'):
+        expected_keys = jobs.REVIEW_BINDING_FIELDS + ('review_verdict',)
+        if args.get('review_mode'):
+            expected_keys += ('review_mode',)
+        for key in expected_keys:
             self.assertEqual(row[key], result[key])
         return jid
 
@@ -158,6 +175,63 @@ class PatchLeaseTests(Fixture):
             jobs.approve_candidate(args)
         with self.assertRaisesRegex(runner.BridgeError, 'primary review chain'):
             jobs.prepare_review('codex', dict(cwd=path, review_mode='delta', since_snapshot=ref))
+
+    @mock.patch.dict(os.environ, AI_BRIDGE_ALLOW_FULL_ACCESS='1', AI_BRIDGE_ALLOW_OPENCODE_APP_POLICY='1')
+    def test_review_effort_and_mode_approval_gate(self):
+        args = self.patch_for_review()
+        # Lower effort, variantless OpenCode (effort='none') and modeless diagnostic reviews still run,
+        # but cannot satisfy approval binding.
+        for label, kw, pattern in (
+            ('medium', dict(effort='medium'), 'high or xhigh'),
+            ('low', dict(effort='low'), 'high or xhigh'),
+            ('opencode-none', dict(engine='opencode', model='anthropic/claude-opus-5-5#'), 'high or xhigh'),
+            ('modeless-high', dict(review_mode=None, effort='high'), 'primary or delta'),
+        ):
+            with self.subTest(case=label):
+                jid = self.review(**kw)
+                if label == 'opencode-none':
+                    self.assertEqual(jobs.load(jid)['reasoning_effort'], 'none')
+                with self.assertRaisesRegex(runner.BridgeError, pattern):
+                    jobs.approve_candidate(dict(args, review_job_id=jid))
+        # Qualified xhigh primary GO approves cleanly.
+        xhigh_go = self.review(effort='xhigh')
+        self.assertTrue(jobs.approve_candidate(dict(args, review_job_id=xhigh_go))['approved'])
+
+        # Primary(medium) NO-GO -> Delta(high) GO: diagnostic delta dispatch succeeds, approval fails.
+        self.patch_for_review('other.py')
+        med_primary = self.review('GATE: NO-GO', effort='medium')
+        self.assertEqual(jobs.load(med_primary)['reasoning_effort'], 'medium')
+        snap1 = self.resumed(self.target_record())
+        (self.path / 'other.py').write_text('reworked')
+        delta_after_med = self.review(snapshot=snap1['snapshot_ref'], effort='high')
+        with self.assertRaisesRegex(runner.BridgeError, 'primary review chain'):
+            jobs.approve_candidate(dict(self.target, expected_digest=self.digest(snap1),
+                                        note='GO', review_job_id=delta_after_med))
+
+        # Primary(high) NO-GO -> Delta(medium) NO-GO -> Delta(high) GO: middle medium node blocks approval.
+        self.patch_for_review('chain.py')
+        self.review('GATE: NO-GO', effort='high')
+        snap_a = self.resumed(self.target_record())
+        (self.path / 'chain.py').write_text('mid')
+        self.review('GATE: NO-GO', snapshot=snap_a['snapshot_ref'], effort='medium')
+        snap_b = self.resumed(self.target_record())
+        (self.path / 'chain.py').write_text('final')
+        delta_final = self.review(snapshot=snap_b['snapshot_ref'], effort='high')
+        with self.assertRaisesRegex(runner.BridgeError, 'primary review chain'):
+            jobs.approve_candidate(dict(self.target, expected_digest=self.digest(snap_b),
+                                        note='GO', review_job_id=delta_final))
+
+        # Genuine qualified chain Primary(high) NO-GO -> Delta(high) NO-GO -> Delta(high) GO approves cleanly.
+        self.patch_for_review('good_chain.py')
+        self.review('GATE: NO-GO', effort='high')
+        good_a = self.resumed(self.target_record())
+        (self.path / 'good_chain.py').write_text('mid-good')
+        self.review('GATE: NO-GO', snapshot=good_a['snapshot_ref'], effort='high')
+        good_b = self.resumed(self.target_record())
+        (self.path / 'good_chain.py').write_text('final-good')
+        good_go = self.review(snapshot=good_b['snapshot_ref'], effort='high')
+        self.assertTrue(jobs.approve_candidate(dict(self.target, expected_digest=self.digest(good_b),
+                                                    note='GO', review_job_id=good_go))['approved'])
 
     def target_record(self):
         return worktree.owned_manifest(str(self.source), str(self.path))

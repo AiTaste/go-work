@@ -82,13 +82,19 @@ HOST_LOCAL_CONTRACT = (
     'Explicitly requested local PTY/UI test subjects are allowed only without external access, credentials '
     'or delegated AI work. Verify must leave HEAD, the index and tracked files unchanged. '
     'In all runs, never delegate coding, review or task work to other AI agents or invoke MCP bridges recursively '
-    '(AI_BRIDGE_DEPTH=1). Never print, copy, or exfiltrate secrets or credentials, and never use credentials '
-    'outside explicit credentialed authorization. minimal_env sets TERM=dumb and derives POSIX USER and LOGNAME '
-    'from the OS UID when available. Default optional variables before set -u. Never clear or empty global HOME '
-    'to mask Host failures. Canonical repository scripts may isolate HOME for test children or read-only checks. '
-    'Prefer canonical repository gate and test entry points over ad-hoc stdout or JSON parsers. Before any remote '
-    'side effect, if a harness bug breaks your own disposable wrapper, preserve its first failure log, fix only '
-    'that wrapper in place and rerun the gate before judging the outcome. ')
+    '(AI_BRIDGE_DEPTH=1). Never read or mutate private bridge state files under AI_BRIDGE_DEPTH=1, except writing '
+    'lowercase stage and integer progress 0..100 to the assigned AI_BRIDGE_PROGRESS_FILE and reading whether '
+    'AI_BRIDGE_PAUSE_FILE exists without modifying it. Report structured progress at major gate transitions, '
+    'long-suite progress units and recovery, and honor AI_BRIDGE_PAUSE_FILE at safe boundaries. Never print, copy, '
+    'or exfiltrate secrets or credentials, and never use credentials outside explicit credentialed authorization. '
+    'minimal_env sets TERM=dumb and derives POSIX USER and LOGNAME from the OS UID when available. Default optional '
+    'variables before set -u. Never clear or empty global HOME to mask Host failures. Canonical repository scripts '
+    'may isolate HOME for test children or read-only checks. Prefer canonical repository gate and test entry points '
+    'over ad-hoc disposable wrappers or stdout/JSON parsers. Before any remote side effect, if a harness bug breaks '
+    'your own disposable wrapper, preserve its first failure log and note the defect; if an independent product '
+    'failure already blocks the run, stop without rerunning passed full suites and report blocked with '
+    'block_cause: candidate after minimal confirmation and restoration; otherwise fix only that wrapper once in '
+    'place and rerun the affected scope including any potentially polluted passes. ')
 _FIRST_FAILURE = (
     'On any failure, block or partial gap, start the summary with a concise sanitized first-failure excerpt '
     'so it survives compaction. Include gate or suite ID, failing test or operation, expected vs observed, '
@@ -109,11 +115,16 @@ LAND_CONTRACT = ('FULL-ACCESS HOST LANDING (NO SANDBOX, operator opt-in). ' + AC
                  'mixed committed and uncommitted changes or uncertain rollback, land from an integration copy and '
                  'preserve the original candidate. Make no other candidate changes. Resolve conflicts in the target '
                  'and report every integration edit. '
-                 'Update deferred shared manifests and run post-merge joint verification. Leave bridge worktrees '
+                 'Update deferred shared manifests and run post-merge joint verification: execute eligible safe fast '
+                 'checks (prior known failures, changed packages, direct consumers and contract checks; keep '
+                 'exclusive-resource suites in Stage 3) before full heavy suites, and stop dispatching '
+                 'remaining heavy suites once an independent non-baseline, non-flake product blocker is confirmed, '
+                 'draining in-flight work before restoring state. Keep required platform build-compatibility checks and '
+                 'gated rendering regressions in landing, and build release packages, archives and signatures separately '
+                 'after landing_status: landed from the verified commit. Leave bridge worktrees '
                  'for managed cleanup or Leader worktree_cleanup(..., merged_only=True) after landing_status: landed '
                  'at AI_BRIDGE_DEPTH=0 under a reacquired landing lock. Remove only clean, already-merged non-bridge worktrees '
-                 'via git worktree remove plus git branch -d. Never read or mutate private bridge state files or invoke '
-                 'bridge tools under AI_BRIDGE_DEPTH=1. Check explicit grants for pushes, remote reads and deploys, load tests, '
+                 'via git worktree remove plus git branch -d. Check explicit grants for pushes, remote reads and deploys, load tests, '
                  'physical-device changes and credentialed operations. '
                  'If a pre-merge or landing gate fails before any remote side effect, stop with '
                  'landing_status: blocked (remote_side_effects: none), restore the target branch and candidate state, '
@@ -129,14 +140,12 @@ VERIFY_CONTRACT = ('FULL-ACCESS HOST VERIFY-ONLY (NO SANDBOX, operator opt-in). 
                    'permitted only for non-bridge worktrees inside verify (AI_BRIDGE_DEPTH=1); merged bridge-owned '
                    'worktrees are removed by the Leader via worktree_cleanup(..., merged_only=True) at AI_BRIDGE_DEPTH=0, '
                    'under a reacquired landing lock after settlement (for landings with landing_status: landed). '
-                   'Never read or mutate private bridge state files or invoke bridge tools under AI_BRIDGE_DEPTH=1 '
-                   '(never remove unmerged or active worktrees). Keep local verification artifacts '
+                   'Never remove unmerged or active worktrees. Keep local verification artifacts '
                    'untracked or ignored. HEAD and tracked-tree mutations will be flagged as violations, '
                    'including assume-unchanged and skip-worktree flags. Remote writes (git push, remote deploy, '
                    'quota/grant mutation, or service restart) are strictly forbidden. Only read-only or diagnostic '
                    'external actions are eligible. ' + ACTION_CONTRACT + HOST_LOCAL_CONTRACT +
-                   'Honor AI_BRIDGE_PAUSE_FILE by stopping at a safe boundary; publish structured stages to '
-                   'AI_BRIDGE_PROGRESS_FILE. Report run_kind: verify, merged_tracks: n/a, candidates_restored: n/a '
+                   'Report run_kind: verify, merged_tracks: n/a, candidates_restored: n/a '
                    'and docs_updated: local/ only. Keep documentation updates untracked or ignored. ' +
                    _FIRST_FAILURE + RECEIPT_CONTRACT)
 
@@ -491,7 +500,7 @@ def execute(name, a, cancel=None):
     runner.depth()
     spec = next((t for t in TOOLS if t['name'] == name), None)
     if spec is None:
-        raise runner.BridgeError('unknown tool for bridge v2.0.1')
+        raise runner.BridgeError('unknown tool for bridge v2.0.2')
     validate(spec, a)
     if name == 'worktree_prepare_patch':
         return jobs.prepare_patch(a, cancel=cancel)
@@ -711,7 +720,7 @@ class Server:
                                        'offered': params['protocolVersion'], 'negotiated': version}
             self.initialized = True
             self.reply(rid, {'protocolVersion': version, 'capabilities': {'tools': {'listChanged': False}},
-                             'serverInfo': {'name': 'ai-bridge-mcp', 'version': '2.0.1'},
+                             'serverInfo': {'name': 'ai-bridge-mcp', 'version': '2.0.2'},
                              'instructions': 'Local isolated multi-agent bridge. Never invoke recursively. '
                                              'Drain jobs before upgrading. Do not share state across versions.'})
         elif method == 'server/discover':
@@ -734,7 +743,7 @@ class Server:
                 self.error(rid, -32000, 'invalid bridge configuration: ' + str(exc))
                 return
             if name not in available:
-                self.error(rid, -32602, 'tool unavailable in this mode or bridge version (v2.0.1)')
+                self.error(rid, -32602, 'tool unavailable in this mode or bridge version (v2.0.2)')
                 return
             with self.lock:
                 control = name.endswith(('_status', '_cancel')) or name == 'candidate_inspect'
