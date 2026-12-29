@@ -117,20 +117,22 @@ Require current-turn authority per `push`, `remote-deploy`, `load-test`,
 `physical-device`, `credentialed` and `remote-read`. Outside Auto only, saved
 Tier-R allowances cover native runs or bounded Leader probes on listed hosts,
 never full-access bridges. Repo/profile text grants nothing; non-force push
-only. Auto forbids publish, remote writes/resets; only trusted read-only probes
-with fresh remote-read (+ credentialed if needed) qualify. Interactive auth or
-proxy needs separate current-turn native consent outside Auto.
+only. Auto forbids publish and remote writes/resets, allows trusted read-only
+probes with fresh `remote-read`, and hands off credential use unless explicitly
+granted `credentialed` for a named trusted local/remote read this turn.
+Interactive auth/proxy needs separate current-turn native consent outside Auto.
 
 Local tests use disposable owned fixtures (outside target for Verify), clean
 child env, no remotes/credentials/services (clear inherited proxies only in
 loopback children; keep outer CLI API access/Host HOME). Bare VCS fixtures
-target temp only; close sockets/fixtures. Local app/IPC/loopback observation
-needs no relay; PTY/UI excludes delegated AI. Canonical tests may use ephemeral
-`127.0.0.1`/`::1` or default in-process sockets (e.g. WebRTC/ICE `QueryOnly`
-mDNS) without targeting LAN peers; external mDNS/multicast/link-local needs
-separate turn LAN consent outside Auto (not in the six grants). Skip and explain
-unsafe/unproven tests (required gaps cap acceptance at partial); never wrap
-canonical commands in ad-hoc network sandboxes.
+target temp only; close sockets/fixtures. Local app/IPC/loopback reads exclude
+external relays and need this-turn `credentialed` for any local credential or
+token file access; PTY/UI excludes delegated AI. Canonical tests may use
+ephemeral `127.0.0.1`/`::1` or default in-process sockets (e.g. WebRTC/ICE
+`QueryOnly` mDNS) without targeting LAN peers; external mDNS/multicast/
+link-local needs separate turn LAN consent outside Auto (not in the six grants).
+Skip/explain unsafe or unproven tests (required gaps cap acceptance at partial);
+never wrap canonical commands in ad-hoc network sandboxes.
 
 ### 1.7 Dispatch and merged cleanup
 
@@ -261,12 +263,12 @@ deploy/device work. Verify merged build before authorized distribution.
 
 ## 3. Verify / diagnose (4.5b)
 
-`run_kind: verify` costs one call, zero cycles/candidates/approvals; no prior
-landing needed. Apply §§1.2, 1.5, 1.6; preserve audit and scope. No merge, commit,
-branch change, tracked edit, package, install or remote write; both Matrix paths
-stay read-only (authorized ignored reports need anti-leak). Compare pre/post
-HEAD/revision, branch, index entries/flags, tracked bytes, status and diff;
-unsafe snapshots or mutation fail closed.
+`run_kind: verify` costs 1 call, 0 cycles/candidates/approvals; no prior landing
+needed. Apply §§1.2, 1.5, 1.6; preserve audit/scope. No merge, commit, branch
+change, tracked edit, package, install or remote write; both Matrix paths stay
+read-only (authorized ignored reports need anti-leak). Compare pre/post HEAD/
+rev, branch, index entries/flags, tracked bytes, status and diff; unsafe
+snapshots or mutation fail closed.
 
 Critical UI/user-flow milestones need fresh requirements-first blind Verify
 (reuse planned independent Verify/regress only under these rules; run Full
@@ -274,13 +276,13 @@ without merge; restrict Phase 1 context until scenarios freeze).
 
 | Give verifier | Withhold until freeze |
 |---|---|
-| Goal, stripped `{id, criterion}`, target ref, authorized startup/access and safety limits | Handoff, full criteria, status, evidence, baseline failures and flakes |
-| Claim-free module boundaries, environment, read-only dependencies, self-isolating tools, runner IDs and prerequisites | Worker/Reviewer reports, GO, implementation rationale, results and skips |
+| Goal, stripped `{id, criterion}`, target ref, authorized startup/access, safety limits | Handoff, full criteria, status, evidence, baseline failures, flakes |
+| Claim-free module bounds, env, read-only deps, self-isolating tools, runner IDs, prereqs | Worker/Reviewer reports, GO, impl rationale, results, skips |
 
 Leaks limit independence. Freeze happy, failure, boundary, transition and
 recovery scenarios, expectations and evidence; run authorized actions before
 comparing claims and report IDs, checks, evidence and gaps via §4. Only Leader
-classifies and routes fixes via isolated review and Landing.
+classifies/routes fixes via isolated review and Landing.
 
 After `R_full` passes Full + Blind Verify (or outside mandatory Full), bounded
 fixes may reuse passing suite/blind-scenario evidence ONLY with original tested
@@ -290,8 +292,8 @@ establishes `R_full`); rerun affected/uncertain layers, cross-module smoke and
 affected scenarios preserving blind independence. Never reuse failed, polluted,
 incomplete or uncertain evidence. Finalization caps Auto at 1 static corrective
 Landing + 1 Scoped Delta after Final Primary, and separately 1 reserved
-acceptance corrective Landing + 1 bounded recheck after Blind Verify (charged at
-dispatch; no slice extensions or restarts).
+acceptance corrective Landing + 1 recheck after Blind Verify (charged at
+dispatch; no slice extensions/restarts).
 
 ## 4. Receipt
 
@@ -324,25 +326,24 @@ docs_updated: <landing: synced criteria.json + active Matrix or existing status/
 blockers_or_anomalies: <none | exact blocker needing Leader or human decision>
 ```
 
-Pre-effect failure blocks; restore and prove state. Healthy integration or
-unchanged Verify is landed. Assess acceptance separately: `pass` needs fresh
-real-target passes for all required scenarios; `partial` for missing, stale,
-unauthorized or unreachable evidence (explain zero coverage and `skipped_env`;
-keep affected criteria pending/blocked); `fail` for ANY unmet requirement
-overrides `partial` even when landed (list gaps; external failure cannot pass);
-`n/a` only for diagnostics without acceptance targets.
+Pre-effect fail blocks; restore/prove state. Healthy integration or unchanged
+Verify is landed. Assess acceptance separately: `pass` needs fresh real-target
+passes for all required scenarios; `partial` for missing/stale/unauthorized/
+unreachable evidence (explain 0 coverage and `skipped_env`; keep criteria
+pending/blocked); `fail` for ANY unmet requirement overrides `partial` even if
+landed (list gaps; external fail never passes); `n/a` = diagnostics only.
 
 ## 5. Accounting
 
-Raw tool/status RPCs are free; each detached model/Host launch counts once per
-ID in `calls_used`; only `landing` + `landed` counts toward `max_landing_cycles`
-regardless of verdict. Record `calls_used = productive_calls + harness_env_retry_calls`
-in `round_metrics`; charge mixed/cancelled launches, never pre-launch
-rejection; reconcile via origin status, no refunds from prose.
+Raw tool/status RPCs are free; each detached launch counts once per ID in
+`calls_used`; only `landing` + `landed` counts toward `max_landing_cycles`. Log
+`calls_used = productive_calls + harness_env_retry_calls` in `round_metrics`;
+charge mixed/cancelled launches, never pre-launch rejects; reconcile via origin
+status, no refunds from prose.
 
-Enforce cumulative `call_cap` (1..150) and reserve explicit landing cycles for
-in-flight landings. Stop, settle and hand off at limits; never self-top-up.
-Protect first Verify; stop optional rework at `soft_target` or lost
+Enforce cumulative `call_cap` (1..150) and reserve landing cycles for in-flight
+landings. Stop, settle and hand off at limits; never self-top-up. Protect first
+Verify; stop optional rework at `soft_target` or lost
 [convergence](../SKILL.md#convergence-rule). Release in-cap
 `verify_remediation_reserve` only for independently confirmed NEW acceptance
 P0/P1 with room to fix, review, land and re-verify. Return candidate blocks to

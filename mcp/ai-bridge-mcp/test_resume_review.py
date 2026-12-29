@@ -519,6 +519,176 @@ class PatchLeaseTests(Fixture):
         jobs.atomic(drpath, d_orig)
         self.assertEqual(jobs.status(delta_id).get('review_blockers'), expected_good)
 
+    @mock.patch.dict(os.environ, AI_BRIDGE_ALLOW_FULL_ACCESS='1')
+    def test_blockers_optional_brackets_and_contradictory_declarations(self):
+        repo = self.source
+        rec = worktree.create(str(repo), worktree_root=str(self.root / 'trees'))
+        wpath = Path(rec['worktree_path'])
+        self.path = wpath
+        self.target = dict(repo_path=str(repo), worktree_path=str(wpath))
+
+        # GO accepts omitted [] and [] on P0=0/P1=0/NEEDS_EVIDENCE=0, plus ordinary list prose,
+        # and revalidates cleanly through reservation and consumption.
+        for idx, text in enumerate((
+            'Looks clean.\nBLOCKERS: P0=0, P1=0, NEEDS_EVIDENCE=0\nGATE: GO',
+            'Looks clean.\nBLOCKERS: P0=0, P1=0, NEEDS_EVIDENCE=0 []\nGATE: GO',
+            '- Blockers: none\n* Blockers: none observed\n* Blockers: see P1-1 above\n'
+            '> BLOCKERS: P0=1, P1=0, NEEDS_EVIDENCE=0\n'
+            '```text\nBLOCKERS: P0=1, P1=0, NEEDS_EVIDENCE=0\n```\n'
+            + server.REVIEW_PRIMARY_CONTRACT + '\nGATE: GO',
+        )):
+            with self.subTest(go_ok=idx):
+                (wpath / 'app.py').write_text(f'go_ok = {idx}\n')
+                digest = self.digest(rec)
+                rid = self.review(text, effort='high')
+                self.assertNotIn('review_blockers', jobs.status(rid))
+                approved = jobs.approve_candidate(dict(self.target, expected_digest=digest, note='GO', review_job_id=rid))
+                self.assertTrue(approved['approved'])
+                snap_row = (str(wpath), worktree.owned_manifest(str(repo), str(wpath)),
+                            jobs._candidate_snapshot(str(wpath), worktree.owned_manifest(str(repo), str(wpath))))
+                jobs._transition_approvals(str(repo), [snap_row], 'a' * 32, consume=False)
+                jobs._transition_approvals(str(repo), [snap_row], 'a' * 32, consume=True)
+
+        # GO rejects trailing junk, P1=0 with non-empty [X], nonzero counts without [], and count-shaped list/colon variants.
+        for idx, bad_go_text in enumerate((
+            'BLOCKERS: P0=0, P1=0, NEEDS_EVIDENCE=0 extra\nGATE: GO',
+            'BLOCKERS: P0=0, P1=0, NEEDS_EVIDENCE=0 [X]\nGATE: GO',
+            'BLOCKERS: P0=1, P1=0, NEEDS_EVIDENCE=0\nGATE: GO',
+            'BLOCKERS: P0=0, P1=1, NEEDS_EVIDENCE=0\nGATE: GO',
+            'BLOCKERS: P0=0, P1=0, NEEDS_EVIDENCE=1\nGATE: GO',
+            '- BLOCKERS: P0=1, P1=0, NEEDS_EVIDENCE=0\nGATE: GO',
+            '1. BLOCKERS: P0=0, P1=1, NEEDS_EVIDENCE=0 [P1-1]\nGATE: GO',
+            '- **Blockers:** _P0=1_\nGATE: GO',
+            'BLOCKERS : P0=1, P1=0, NEEDS_EVIDENCE=0\nGATE: GO',
+            '- BLOCKERS: P0=0, P1=0, NEEDS_EVIDENCE=0\nGATE: GO',
+        )):
+            with self.subTest(bad_go=idx):
+                (wpath / 'app.py').write_text(f'bad_go = {idx}\n')
+                digest = self.digest(rec)
+                rid = self.review(bad_go_text, effort='high')
+                with self.assertRaisesRegex(runner.BridgeError, r'active or malformed BLOCKERS.*optional \[\]'):
+                    jobs.approve_candidate(dict(self.target, expected_digest=digest, note='GO', review_job_id=rid))
+
+        # NO-GO with P1=0 (P0>0 or NEEDS_EVIDENCE>0) and omitted [] derives review_blockers while dismissal stays blocked.
+        for idx, (nogo_text, expected, err_re) in enumerate((
+            ('P0-1 crash\nBLOCKERS: P0=1, P1=0, NEEDS_EVIDENCE=0\nGATE: NO-GO',
+             {'p0': 1, 'p1': 0, 'needs_evidence': 0, 'p1_ids': []}, 'cannot dismiss P0'),
+            ('Evidence missing\nBLOCKERS: P0=0, P1=0, NEEDS_EVIDENCE=1\nGATE: NO-GO',
+             {'p0': 0, 'p1': 0, 'needs_evidence': 1, 'p1_ids': []}, 'needs_evidence'),
+        )):
+            with self.subTest(nogo_ok=idx):
+                (wpath / 'app.py').write_text(f'nogo_ok = {idx}\n')
+                digest = self.digest(rec)
+                rid = self.review(nogo_text, effort='high')
+                self.assertEqual(jobs.status(rid).get('review_blockers'), expected)
+                with self.assertRaisesRegex(runner.BridgeError, err_re):
+                    jobs.approve_candidate(dict(self.target, expected_digest=digest, note='GO', review_job_id=rid,
+                                                triage_overrides=[dict(review_job_id=rid, finding_ref='P1-1',
+                                                                       severity='dismissed', disposition='dismissed_contrived',
+                                                                       rationale='cannot dismiss')]))
+
+        # NO-GO with P1>0 omitting [] or preceded by a contradictory list declaration omits review_blockers and blocks dismissal.
+        for idx, (bad_nogo, err_re) in enumerate((
+            ('P1-1 bug\nBLOCKERS: P0=0, P1=1, NEEDS_EVIDENCE=0\nGATE: NO-GO', 'malformed BLOCKERS'),
+            ('P1-1 bug\n- BLOCKERS: P0=1, P1=0, NEEDS_EVIDENCE=0\nBLOCKERS: P0=0, P1=1, NEEDS_EVIDENCE=0 [P1-1]\nGATE: NO-GO',
+             'adjacent terminal BLOCKERS'),
+        )):
+            with self.subTest(bad_nogo=idx):
+                (wpath / 'app.py').write_text(f'bad_nogo = {idx}\n')
+                digest = self.digest(rec)
+                rid = self.review(bad_nogo, effort='high')
+                self.assertNotIn('review_blockers', jobs.status(rid))
+                with self.assertRaisesRegex(runner.BridgeError, err_re):
+                    jobs.approve_candidate(dict(self.target, expected_digest=digest, note='GO', review_job_id=rid,
+                                                triage_overrides=[dict(review_job_id=rid, finding_ref='P1-1',
+                                                                       severity='dismissed', disposition='dismissed_contrived',
+                                                                       rationale='malformed')]))
+
+    @mock.patch.dict(os.environ, AI_BRIDGE_ALLOW_FULL_ACCESS='1')
+    def test_ignored_new_advisory_across_seal_recover_inspect_and_approve(self):
+        # Clean seal, inspect and approve emit no ignored_new_warning (and seal/approve omit count=0).
+        self.prepare(dict(self.create, allowed_paths=['original.txt']))
+        (self.path / 'original.txt').write_text('clean\n')
+        sealed_clean = jobs.seal_patch(self.finish)
+        self.assertNotIn('ignored_new_count', sealed_clean)
+        self.assertNotIn('ignored_new_warning', sealed_clean)
+        insp_clean = jobs.inspect_candidate(self.target)
+        self.assertEqual(insp_clean['ignored_new_count'], 0)
+        self.assertNotIn('ignored_new_warning', insp_clean)
+        go_clean = self.review('GATE: GO', effort='high')
+        appr_clean = jobs.approve_candidate(dict(self.target, expected_digest=sealed_clean['candidate_digest'],
+                                                 note='GO', review_job_id=go_clean))
+        self.assertNotIn('ignored_new_count', appr_clean)
+        self.assertNotIn('ignored_new_warning', appr_clean)
+
+        # Late-arriving ignored artifact after clean seal/review triggers approve warning without changing digests
+        # or persisting advisory fields into approval receipt or audit log.
+        (self.path / 'ignored').mkdir()
+        (self.path / 'ignored' / 'late.log').write_text('artifact\n')
+        call_order = []
+        real_ignored = worktree.ignored_new_entries
+        real_snap = jobs._candidate_snapshot
+
+        def tracked_ignored(cwd, timeout=15):
+            call_order.append(('ignored', timeout))
+            return real_ignored(cwd, timeout=timeout)
+
+        def tracked_snap(*a, **kw):
+            call_order.append(('snapshot', None))
+            return real_snap(*a, **kw)
+
+        with mock.patch.object(worktree, 'ignored_new_entries', side_effect=tracked_ignored), \
+                mock.patch.object(jobs, '_candidate_snapshot', side_effect=tracked_snap):
+            appr_late = jobs.approve_candidate(dict(self.target, expected_digest=sealed_clean['candidate_digest'],
+                                                    note='GO', review_job_id=go_clean))
+        self.assertEqual(call_order, [('ignored', 5), ('snapshot', None)])
+        self.assertEqual(appr_late['ignored_new_count'], 1)
+        self.assertIn('automatic merged cleanup', appr_late['ignored_new_warning'])
+        self.assertNotIn('late.log', appr_late['ignored_new_warning'])
+        self.assertEqual(appr_late['candidate_digest'], sealed_clean['candidate_digest'])
+        ap_data = worktree.read_state_json(jobs._approval_path(self.path))
+        self.assertNotIn('ignored_new_count', ap_data)
+        self.assertNotIn('ignored_new_warning', ap_data)
+        for audit_file in (runner.STATE / 'logs').glob('*candidate-approval*.json'):
+            audit = worktree.read_state_json(audit_file)
+            self.assertNotIn('ignored_new_count', audit)
+            self.assertNotIn('ignored_new_warning', audit)
+
+        # Advisory scan failures (TimeoutExpired, BridgeError, OSError) never block approval or fake count=0.
+        for exc in (subprocess.TimeoutExpired(['git'], 5), runner.BridgeError('secret /tmp/x'), OSError('disk err')):
+            with self.subTest(exc=type(exc).__name__), \
+                    mock.patch.object(worktree, 'ignored_new_entries', side_effect=exc):
+                appr_err = jobs.approve_candidate(dict(self.target, expected_digest=sealed_clean['candidate_digest'],
+                                                       note='GO', review_job_id=go_clean))
+            self.assertTrue(appr_err['approved'])
+            self.assertNotIn('ignored_new_count', appr_err)
+            self.assertEqual(appr_err['ignored_new_warning'], jobs._IGNORED_CHECK_FAILED_WARNING)
+            self.assertNotIn('secret', appr_err['ignored_new_warning'])
+
+        # Seal, paginated inspect (empty page with positive total) and recover all expose positive warning without persistence.
+        self.prepare(dict(self.target, expected_digest=sealed_clean['candidate_digest'], expected_resume_count=0))
+        (self.path / 'original.txt').write_text('second\n')
+        sealed_dirty = jobs.seal_patch(self.finish)
+        self.assertEqual(sealed_dirty['ignored_new_count'], 1)
+        self.assertEqual(sealed_dirty['ignored_new_warning'], jobs._IGNORED_NEW_WARNING)
+        paged = jobs.inspect_candidate(dict(self.target, list_offset=10, list_limit=1))
+        self.assertEqual(paged['ignored_new_entries'], [])
+        self.assertEqual(paged['ignored_new_count'], 1)
+        self.assertEqual(paged['ignored_new_warning'], jobs._IGNORED_NEW_WARNING)
+
+        lease2 = self.prepare(dict(self.target, expected_digest=sealed_dirty['candidate_digest'],
+                                   expected_resume_count=1,
+                                   expected_latest_snapshot_oid=worktree.owned_manifest(str(self.source), str(self.path))['snapshot_oids'][
+                                       worktree.owned_manifest(str(self.source), str(self.path))['latest_snapshot_ref']]))
+        live = jobs.inspect_candidate(self.target)
+        recovered = jobs.seal_patch(dict(self.target, action='recover', expected_patch_id=live['patch_id'],
+                                         expected_digest=live['candidate_digest'], recovery_reason='recover test'))
+        self.assertEqual(recovered['ignored_new_count'], 1)
+        self.assertEqual(recovered['ignored_new_warning'], jobs._IGNORED_NEW_WARNING)
+        manifest = worktree.owned_manifest(str(self.source), str(self.path))
+        self.assertNotIn('ignored_new_warning', manifest)
+        self.assertTrue(lease2['patch_id'])
+
     def target_record(self):
         return worktree.owned_manifest(str(self.source), str(self.path))
 

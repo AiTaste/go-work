@@ -1792,6 +1792,7 @@ def seal_patch(arguments):
             for key in ('head_sha', 'candidate_digest', 'content_digest', 'scope_ok'):
                 if key in snapshot:
                     result[key] = snapshot[key]
+            result.update(_ignored_new_advisory(snapshot.get('ignored_new_count', 0)))
             result.update(resume)
             _check_snapshot_identity(path, record, snapshot, snapshot['head_sha'], allow_patching=True)
         idle = worktree._without_patch_lease(record)
@@ -3402,6 +3403,7 @@ def inspect_candidate(arguments):
     cap_warn = worktree.rework_cap_warning(rc)
     if cap_warn:
         out['rework_cap_warning'] = cap_warn
+    out.update(_ignored_new_advisory(snapshot.get('ignored_new_count', 0), include_count=False))
     if paginated:
         out['list_offset'] = list_offset
         out['list_limit'] = list_limit if list_limit is not None else worktree.MAX_REPORTED_FILES
@@ -3441,13 +3443,38 @@ def _latest_snapshot_oid(record):
     return record['snapshot_oids'][record['latest_snapshot_ref']]
 
 
+_IGNORED_NEW_WARNING = (
+    'Ignored entries are outside both digests and will prevent automatic merged cleanup if still present. '
+    'Inspect them before landing and preserve unrelated assets.')
+_IGNORED_CHECK_FAILED_WARNING = (
+    'Ignored entries could not be checked. Inspect the candidate before merged cleanup.')
+
+
+def _ignored_new_advisory(count, *, include_count=True):
+    if type(count) is not int or count <= 0:
+        return {}
+    out = {'ignored_new_warning': _IGNORED_NEW_WARNING}
+    if include_count:
+        out['ignored_new_count'] = count
+    return out
+
+
 _BLOCKERS_STRICT_RE = re.compile(
     r'^BLOCKERS:[ \t]+P0=(0|[1-9][0-9]{0,2}),[ \t]+P1=(0|[1-9][0-9]{0,2}),'
-    r'[ \t]+NEEDS_EVIDENCE=(0|[1-9][0-9]{0,2})[ \t]+\[([^\]]*)\]\Z')
-_BLOCKERS_ANY_RE = re.compile(r'^(?:#{1,6}[ \t]+)?(?:[*_`]{0,3})BLOCKERS(?:[*_`]{0,3}):', re.IGNORECASE)
+    r'[ \t]+NEEDS_EVIDENCE=(0|[1-9][0-9]{0,2})(?:[ \t]+\[([^\]]*)\])?\Z')
+_BLOCKERS_LABEL = r'(?:#{1,6}[ \t]+)?(?:[*_`]{0,3})BLOCKERS(?:[*_`]{0,3})[ \t]*:'
+_BLOCKERS_ANY_RE = re.compile(r'^' + _BLOCKERS_LABEL, re.IGNORECASE)
+_BLOCKERS_LIST_COUNT_RE = re.compile(
+    r'^(?:[-*+]|[0-9]+[.)])[ \t]+' + _BLOCKERS_LABEL
+    + r'.*(?<!\w)[*_`]{0,3}(?:P0|P1|NEEDS_EVIDENCE)[*_`]{0,3}[ \t]*=',
+    re.IGNORECASE)
 _GATE_ANY_RE = re.compile(r'\bGATE:\s*(?:GO|NO-GO)\b', re.IGNORECASE)
 _BLOCKING_ID_RE = re.compile(r'[A-Za-z0-9][A-Za-z0-9._-]{0,39}\Z')
 _P0_ID_RE = re.compile(r'^p0', re.IGNORECASE)
+
+
+def _is_blockers_declaration(line):
+    return bool(_BLOCKERS_ANY_RE.match(line) or _BLOCKERS_LIST_COUNT_RE.match(line))
 
 
 def _active_review_lines(text):
@@ -3469,7 +3496,7 @@ def _parse_blockers_line(line):
     if not match:
         return None
     p0, p1, needs_ev = int(match[1]), int(match[2]), int(match[3])
-    raw_ids = match[4].strip(' \t')
+    raw_ids = (match[4] or '').strip(' \t')
     ids = [part.strip(' \t') for part in raw_ids.split(',')] if raw_ids else []
     if len(ids) != p1 or len(set(ids)) != p1:
         return None
@@ -3481,11 +3508,13 @@ def _parse_blockers_line(line):
 def _verify_go_footer(text):
     """Reject GO reviews that also contain active blocking declarations."""
     for line in _active_review_lines(text):
-        if not _BLOCKERS_ANY_RE.match(line):
+        if not _is_blockers_declaration(line):
             continue
         parsed = _parse_blockers_line(line)
         if parsed is None or parsed[0] or parsed[1] or parsed[2]:
-            raise runner.BridgeError('GO review contains active or malformed BLOCKERS declarations')
+            raise runner.BridgeError(
+                'GO review contains active or malformed BLOCKERS declarations '
+                '(omit BLOCKERS on GO or use BLOCKERS: P0=0, P1=0, NEEDS_EVIDENCE=0 with optional [])')
 
 
 def _parse_nogo_footer(text):
@@ -3496,7 +3525,7 @@ def _parse_nogo_footer(text):
     verdict_indices = []
     blocker_indices = []
     for idx, line in enumerate(active):
-        if _BLOCKERS_ANY_RE.match(line):
+        if _is_blockers_declaration(line):
             blocker_indices.append(idx)
         stripped = re.sub(r'^#{1,6}[ \t]+', '', line)
         plain = re.sub(r'[*_`]', '', stripped)
@@ -3787,7 +3816,14 @@ def approve_candidate(arguments):
         except (OSError, ValueError, RecursionError) as exc:
             raise runner.BridgeError('unreadable approval receipt') from exc
         path, record = _load_owned_candidate(repo, path)
-        digest = _candidate_snapshot(path, record)
+        with worktree.scoped_git_config(path):
+            try:
+                ignored_count = len(worktree.ignored_new_entries(path, timeout=5))
+            except _STATE_ERRORS:
+                advisory = {'ignored_new_warning': _IGNORED_CHECK_FAILED_WARNING}
+            else:
+                advisory = _ignored_new_advisory(ignored_count)
+            digest = _candidate_snapshot(path, record)
         if digest['candidate_digest'] != arguments['expected_digest']:
             raise runner.BridgeError('candidate_digest mismatch; approve only the snapshot that was reviewed')
         receipt = dict(repo_path=repo, worktree_path=path, branch_name=record['branch_name'],
@@ -3808,7 +3844,8 @@ def approve_candidate(arguments):
         atomic(ap, receipt)
     return dict(ok=True, approved=True, expires_in_sec=APPROVAL_TTL,
                 **{k: receipt[k] for k in ('worktree_path', 'branch_name', 'base_sha', 'head_sha',
-                                           'candidate_digest', 'content_digest')})
+                                           'candidate_digest', 'content_digest')},
+                **advisory)
 
 
 def _check_approval(repo, path, record, digest, *, reserved_by=None):
@@ -6452,6 +6489,11 @@ def view(data):
             if not _scope_blocked(data, _execution_scope(data)) and worker_state(data) == 'dead':
                 result['recovery_hint'] = ('Call ' + data['engine'] + '_cancel(job_id) to complete pending '
                                            'landing-lock recovery.')
+    result.pop('ignored_new_warning', None)
+    if (mode == 'task' and has_receipt and pair_ok and data['status'] in TERMINAL
+            and not _pending_recovery(data) and receipt.get('cleaned') is not True
+            and bool(result.get('worktree_path'))):
+        result.update(_ignored_new_advisory(receipt.get('ignored_new_count'), include_count=False))
     if mode == 'task' and 'model_launch_entered' in data:
         result['model_launch_entered'] = data['model_launch_entered']
     result.update({key: data[key] for key in JOB_FIELDS if key in data}, mode=mode)

@@ -2225,6 +2225,72 @@ blockers_or_anomalies: none""".replace('\n', '\r\n')
         with self.assertRaises(runner.BridgeError):
             jobs.tracked_tree_snapshot(repo)
 
+    def test_task_view_ignored_new_warning_and_local_credentialed_action_matrix(self):
+        # Terminal retained task view derives ignored_new_warning from verified receipt count > 0, never stored warning.
+        self.receipt()
+        jid = self.jid
+        meta = jobs.load(jid)
+        meta.update(mode='task', status='done', phase='done', ok=True, worktree_path='/tmp/wt', branch_name='ai-bridge/t',
+                    timeout_sec=300)
+        res = dict(job_id=jid, engine='codex', mode='task', terminal_status='done', ok=True,
+                   timeout_sec=300, ignored_new_count=2, cleaned=False)
+        jobs.atomic(jobs.job_path(jid), meta)
+        jobs.atomic(jobs.job_path(jid).with_suffix('.result.json'), res)
+        self.assertEqual(jobs.view(meta).get('ignored_new_warning'), jobs._IGNORED_NEW_WARNING)
+
+        # Zero, bool True, cleaned, running, unsettled, non-task, and forged stored warnings must NOT emit warning.
+        for label, meta_patch, res_patch in (
+            ('zero', {}, {'ignored_new_count': 0, 'ignored_new_warning': 'FORGED'}),
+            ('bool_true', {}, {'ignored_new_count': True, 'ignored_new_warning': 'FORGED'}),
+            ('cleaned', {}, {'ignored_new_count': 2, 'cleaned': True, 'ignored_new_warning': 'FORGED'}),
+            ('running', {'status': 'running', 'phase': 'running'}, {'ignored_new_count': 2, 'ignored_new_warning': 'FORGED'}),
+            ('unsettled', {'status': 'unsettled', 'phase': 'unsettled'}, {'ignored_new_count': 2, 'ignored_new_warning': 'FORGED'}),
+            ('non_task', {'mode': 'ask', 'cwd': str(self.root)},
+             {'mode': 'ask', 'answer': 'hi', 'ignored_new_count': 2, 'ignored_new_warning': 'FORGED'}),
+        ):
+            with self.subTest(case=label):
+                m = dict(meta, **meta_patch)
+                r = dict(res, **res_patch)
+                jobs.atomic(jobs.job_path(jid), m)
+                jobs.atomic(jobs.job_path(jid).with_suffix('.result.json'), r)
+                self.assertNotIn('ignored_new_warning', jobs.view(m))
+        jobs.job_path(jid).unlink(missing_ok=True)
+        jobs.job_path(jid).with_suffix('.result.json').unlink(missing_ok=True)
+
+        # Action matrix for verify: local credentialed IPC needs ['credentialed'] without fabricating remote-read.
+        repo, _ = self.repo()
+        with mock.patch.dict(os.environ, AI_BRIDGE_ALLOW_FULL_ACCESS='1'), \
+                mock.patch.object(jobs, '_launch_worker') as launch, \
+                mock.patch.object(runner, 'preflight_engine'):
+            for req, auth, ok_expected, missing in (
+                ([], [], True, None),
+                (['credentialed'], ['credentialed'], True, None),
+                (['credentialed'], [], False, ['credentialed']),
+                (['remote-read'], ['remote-read'], True, None),
+                (['remote-read', 'credentialed'], ['remote-read', 'credentialed'], True, None),
+                (['remote-read', 'credentialed'], ['remote-read'], False, ['credentialed']),
+            ):
+                with self.subTest(req=req, auth=auth):
+                    launch.reset_mock()
+                    out = server.execute('codex_land_full_access', dict(
+                        repo_path=str(repo), prompt='verify', run_kind='verify',
+                        required_actions=req, authorized_actions=auth))
+                    if ok_expected:
+                        self.assertTrue(out['ok'])
+                        self.assertEqual(launch.call_count, 1)
+                        self.assertEqual(set(out['authorized_actions']), set(auth))
+                        self.assertEqual(set(launch.call_args.args[1]['authorized_actions']), set(auth))
+                    else:
+                        self.assertFalse(out['ok'])
+                        self.assertEqual(out['error_code'], 'missing_authorization')
+                        self.assertEqual(out['missing_actions'], missing)
+                        self.assertEqual(launch.call_count, 0)
+            for forbidden in ('push', 'remote-deploy'):
+                with self.subTest(forbidden=forbidden), self.assertRaisesRegex(runner.BridgeError, 'forbids'):
+                    server.execute('codex_land_full_access', dict(
+                        repo_path=str(repo), prompt='verify', run_kind='verify',
+                        required_actions=[forbidden], authorized_actions=[forbidden]))
+
 
 if __name__ == '__main__':
     unittest.main()

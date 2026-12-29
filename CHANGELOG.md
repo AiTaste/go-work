@@ -4,6 +4,23 @@ All notable changes to `go-work` (`skills/go-work/` and `mcp/ai-bridge-mcp/`) ar
 
 ---
 
+## v2.1.2 — 2026-12-29
+
+### Bridge (`ai-bridge-mcp`)
+
+- **Tolerate omitted empty `[]` in `BLOCKERS:` when `P1=0` & harden contradictory declaration detection.** Updated `_BLOCKERS_STRICT_RE` and `_parse_blockers_line()` in `jobs.py` to accept omitted trailing brackets strictly when `P1=0` (while keeping `[]` valid and still failing closed when `P1>0` omits `[...]`, `P1=0` includes `[X]`, or trailing text is present). This prevents false rejections of valid `GO` reviews emitting `BLOCKERS: P0=0, P1=0, NEEDS_EVIDENCE=0` and allows `review_blockers` derivation on `NO-GO` reviews with `P0>0, P1=0` or `NEEDS_EVIDENCE>0, P1=0` omitting `[]`, without relaxing any `NO-GO` dismissal guard. Added `_is_blockers_declaration()` to reject space-before-colon (`BLOCKERS :`) and count-shaped Markdown list declarations (e.g. `- BLOCKERS: P0=1...`, `- **Blockers:** _P0=1_`) without rejecting ordinary prose like `- Blockers: none`, and clarified `_verify_go_footer()` diagnostics. Kept `REVIEW_PRIMARY_CONTRACT` and `REVIEW_DELTA_CONTRACT` byte-identical to `v2.1.0`/`v2.1.1`.
+- **Early non-blocking `ignored_new_warning` visibility.** Added a shared non-blocking advisory helper (`ignored_new_warning`, zero path leakage, never persisted in receipts/audits/manifests) surfaced whenever `ignored_new_count > 0` on `worktree_seal_patch` (`seal`/`recover`), `candidate_inspect`, verified retained terminal `task` `view()` replies (0 extra scans), and `candidate_approve` (one bounded 5s `ignored_new_entries` check inside `scoped_git_config` before `_candidate_snapshot`, catching `_STATE_ERRORS` so advisory scan failures return a sanitized warning without faking `0` or failing approval). Preserved `auto_cleanup_merged` fail-closed behavior (`cleanup_status=pending`, zero `--force`).
+- **Action schema clarity.** Updated `required_actions` / `authorized_actions` tool descriptions in `server.py` to distinguish remote reads (`remote-read`) from any credential access including local token/IPC reads (`credentialed`).
+
+### Skill (`go-work`)
+
+- **Clear `BLOCKERS:` & local credentialed loopback contracts.** Updated `mode-a-bridge.md` §1/§4, `host-local.md` §1.6 and `SKILL.md` to document `GO`/`NO-GO` `BLOCKERS:` syntax (`P1=0` allows `[]` or omission), non-blocking `ignored_new_warning` semantics, and explicit `credentialed` declarations for `127.0.0.1` loopback IPC reading local app credential/token files (without fabricating `remote-read` or silently expanding Auto authority). Restored `concurrent` before `equal/ancestor overlaps` in `SKILL.md`, and locked `ignored_new_count` / `ignored_new_entries` / `ignored_new_warning` into Mode A isolation tests (`CURRENT_A_ONLY`).
+- The 11-file Skill trims further to **127,632 UTF-8 bytes** (`-8 B` vs `v2.1.1`), and the Git Mode A hot read set drops to **71,115 bytes** (`-8 B`, 75,000-byte limit).
+
+**Upgrade from `v2.1.x` / `v2.0.x` & downgrade note.** Drain jobs and pending releases, then upgrade all components together in place with `state/v2` and verify `serverInfo.version == "2.1.2"` (persisted receipt format and review contract strings remain unchanged from `v2.1.0`/`v2.1.1`). Before rolling back from `v2.1.2` to `v2.1.0`/`v2.1.1`, settle any pending approvals bound to bracketless all-zero `GO` reviews (older `v2.1.0`/`v2.1.1` bridges reject omitted `[]` during approval evidence revalidation). Downgrading from `v2.1.x` to `v2.0.2` still requires a preserved separate compatible state directory. Pre-tag instructions require an independently verified `GO_WORK_SHA`.
+
+---
+
 ## v2.1.1 — 2026-12-29
 
 ### Bridge (`ai-bridge-mcp`)

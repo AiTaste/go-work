@@ -13,7 +13,7 @@ Load only active and triggered references.
 
 | Condition | Load |
 |---|---|
-| Git + Mode A | [mode-a-bridge.md](./references/mode-a-bridge.md) for the 2.1.1 contract |
+| Git + Mode A | [mode-a-bridge.md](./references/mode-a-bridge.md) for the 2.1.2 contract |
 | Mode B | [mode-b-native.md](./references/mode-b-native.md#1-generic-native-execution-and-cli-capability-matrix) §1 generic; Git only: §2 |
 | SVN only | [vcs-svn.md](./references/vcs-svn.md) plus native §1 only; never §2 |
 
@@ -54,8 +54,9 @@ confirmation.
 
 Auto needs explicit `/go-work auto`, `/go-work regress auto`, `/go-work retro auto`
 or equivalent; stop without goal/unfinished handoff. Local only except trusted
-read-only probes with turn remote-read (+ credentialed if needed); no saved
-grants or remote writes/resets. Hand off publish, deploy, load, device,
+read-only probes with turn `remote-read`; hand off credential use unless
+explicitly granted `credentialed` for a named trusted read this turn (no saved
+grants/remote writes/resets). Hand off publish, deploy, load, device,
 privileged and irreversible work.
 
 ## Pre-Flight
@@ -105,24 +106,24 @@ default, unsupported on OpenCode; case-insensitive, never lexical order; respect
 
 ### Compaction recovery
 
-Restore authority/identity; reconcile header with baseline, config, criteria and
+Restore authority/identity; reconcile header with baseline, config, criteria,
 ledgers; repeat live origin gates. Post-outage native work leaves prior
 candidates FROZEN (`direct_edit_inhibited=true`; no takeover/merge/cleanup/
 re-approval; resettle in original context). Reconcile jobs, locks, releases,
-spend, reserves, gates, findings, first failures and turn grants.
+spend, reserves, gates, findings, failures and turn grants.
 
 ### Standalone Direct Edit
 
 Require idle trusted owned local target, write permission, low risk,
-reversibility and reliable checks (exclude candidates, test sync, explicit
-pipeline, manual Host, shared contracts, cross-module, security, concurrency,
-process, persistence, external effects, uncertainty). Ask offers direct vs
-isolated; Auto skips prompt (no exclusivity); Full isolates.
+reversibility and checks (exclude candidates, test sync, explicit pipeline,
+manual Host, shared contracts, cross-module, security, concurrency, process,
+persistence, external effects, uncertainty). Ask offers direct vs isolated; Auto
+skips prompt (no exclusivity); Full isolates.
 
 Require protocol proof, clean target, no pending candidates/jobs, frozen work or
 Host mutex. Acquire HL manual lock, recheck ALL guards under lock, hold through
-edit, full diff (incl. new files), targeted checks and authorized commit. Keep
-drift; stop on surprises; record without landing/new ledgers.
+edit, full diff (incl. new files), checks and authorized commit. Keep drift;
+stop on surprises; record without landing/ledgers.
 
 ## Step 1 — Bootstrap
 
@@ -134,22 +135,22 @@ separate topic (Auto separates).
 ## Step 2 — Plan
 
 Clarify goals/product choices (Auto logs reversible ones). Freeze a five-line
-Design Brief for shared contracts, invariants and costly decisions binding
-producer/consumer fields, types, defaults, errors and acceptance. Reproduce
-bugs, batch compatible fixes/assertion sync per slice, avoid frequent Full
-landings on heavy-gate repos.
+Design Brief for shared contracts, invariants and costly choices binding
+producer/consumer fields, types, defaults, errors, acceptance. Reproduce bugs,
+batch compatible fixes/assertion sync per slice, avoid frequent Full landings on
+heavy-gate repos.
 
 ### Dispatch and review
 
 1. Assign unique IDs, deps, allowed paths; reject missing/self/cyclic edges and
-   equal/ancestor overlaps (`.` covers repo; disjoint paths alone prove no
-   independence). With >=3 slices list ready work, deps, capacity.
+   concurrent equal/ancestor overlaps (`.` covers repo; disjoint paths alone
+   prove no independence). With >=3 slices list ready work, deps, capacity.
 2. Dispatch only on verified landed deps; pin pre-landing base during overlap.
    Apply HL A-01 to siblings/artifacts; backfill within slots, CPU, scope and
    cumulative limits.
 3. Inline goal, base, scope, Worker Environment, sandbox gaps, frozen contracts,
-   invariants and acceptance per brief. Pause on conflicts; preserve tests,
-   builds, lockfiles.
+   invariants and acceptance per brief. Pause on conflicts; keep tests, builds,
+   lockfiles.
 4. Reuse settled, owned, idle, unmerged same-goal candidates with proven
    identity/scope/base/evidence (never widen scope). Keep GO work; carry
    findings, attempts, spend across replacement/discard.
@@ -158,8 +159,8 @@ landings on heavy-gate repos.
 
 Ask once for `call_cap` (1..150) or use explicit cap/HL Auto estimate; announce
 plan, cost, decisions, shortfall. Protect mandatory gates and first Verify;
-reserve explicit landing cycles for in-flight landings and recheck after launch.
-No self-top-up/resets across switches/outages/replacements.
+reserve landing cycles for in-flight landings and recheck after launch. No
+self-top-up/resets across switches/outages/replacements.
 
 ### Convergence rule
 
@@ -187,9 +188,9 @@ archive waves and compaction (exhaustion never becomes GO):
   acceptance corrective Landing + 1 recheck (charged at dispatch, no slice
   extensions/restarts; HL §§2–3). On local exhaustion in Auto, mark slice
   `blocked` (keep candidate/evidence/spend), hold transitive deps and coupled or
-  uncertain peers, continue independent GO landings/ready work, and adjudicate
-  when runnable work ends; global authority/safety/shared-contract/rollback/
-  external/budget failures stop immediately.
+  uncertain peers, continue independent GO landings/ready work, adjudicate when
+  runnable work ends; global authority/safety/shared-contract/rollback/external/
+  budget failures stop immediately.
 
 ## Step 3 — Execution
 
@@ -204,8 +205,8 @@ Run slice-targeted, sandbox-safe direct-consumer and static/contract checks in
 isolated fixtures (bounded isolated parallelism for large slices within CPU/slot
 caps). Self-audit full diff (incl. new files/consumers); classify counts,
 deferred suites, first failures as [real-regression], [pre-existing],
-[unclassified] or [sandbox-boundary] (proven denial only). No forbidden commit
-retry; reconcile via public status only.
+[unclassified] or [sandbox-boundary] (proven denial only). No commit retry;
+reconcile via public status only.
 
 ## Step 4 — Review
 
@@ -213,15 +214,15 @@ Low-risk Worker edits need Leader full review + green tests; medium/high risk
 and Leader patches need independent Primary/Delta review (only repo-authorized
 pure non-contract docs exempt, never code/tests). Apply Handoff rubric/triage:
 fix real P0/P1 only, inline ledger/closures/counterevidence/non-goals + exact
-ID preservation into Delta instructions, check eligible contrived-P1 dismissal
-before contraction, and dismiss contrived non-P0 P1s with rationale only when
-zero real P0/P1 remain (never dismiss real P0s or drop mandatory bindings after
+ID preservation in Delta instructions, check eligible contrived-P1 dismissal
+before contraction, and dismiss contrived non-P0 P1s with rationale only when 0
+real P0/P1 remain (never dismiss real P0s or drop mandatory bindings after
 NO-GO). Leader patches need independent GO; deltas check closures/regressions.
 
 GO needs correctness, security, resource, concurrency, compat and test review
 across consumers/repo tests; block weakened tests and explain missing fields
 both ways. PTY/UI/state machines need contract/real-stream proof across states/
-recovery. Launch/static GO never proves acceptance; UI/live needs real target proof.
+recovery. Launch/static GO never proves acceptance; UI/live needs target proof.
 
 ## Step 4.5 — Host-Integrator
 
@@ -235,8 +236,8 @@ Full updates `last_full_base` and resets `fast_since_full=0`.
 ## Step 5 — Closeout
 
 Settle jobs, locks, receipts, spend, scratch and criteria per Handoff; log
-outcomes, first failures, risks and next step in Block 1. Separate source,
-checks, packaging, deploy and acceptance (gaps = partial; failures win). Block 2
-= privileged work; Block 3 = active unfinished handoff only. Suggest retro once,
+outcomes, failures, risks and next step in Block 1. Separate source, checks,
+packaging, deploy and acceptance (gaps = partial; failures win). Block 2 =
+privileged work; Block 3 = active unfinished handoff only. Suggest retro once,
 never auto-run. Human sign-off and Milestone Scratch GC with metrics precede
-clean archival.
+archival.

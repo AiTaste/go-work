@@ -326,10 +326,11 @@ for _engine in runner.ENGINES:
                                                 items=prop('string', minLength=71, maxLength=71,
                                                            pattern=r'^sha256:[a-f0-9]{64}$'),
                                                 description='candidate_digest per candidate, same order; any byte change refuses landing'),
-                       'authorized_actions': dict(ACTION_LIST, description='External actions explicitly authorized '
+                       'authorized_actions': dict(ACTION_LIST, description='Actions explicitly authorized '
                                                   'by the user this turn (prompt contract without OS enforcement).'),
                        'required_actions': dict(ACTION_LIST, uniqueItems=True, description='Optional preflight list. Missing grants '
-                                                'block launch. Authenticated reads require remote-read and credentialed.'),
+                                                'block launch. Remote reads require remote-read and any credential access, '
+                                                'including local token reads, requires credentialed.'),
                        'title': prop('string', minLength=1, maxLength=200),
                        'timeout_sec': prop('number', exclusiveMinimum=0, maximum=jobs.LAND_MAX_TIMEOUT, default=3600)}
         TOOLS.append(tool(
@@ -527,7 +528,7 @@ def execute(name, a, cancel=None):
     runner.depth()
     spec = next((t for t in TOOLS if t['name'] == name), None)
     if spec is None:
-        raise runner.BridgeError('unknown tool for bridge v2.1.1')
+        raise runner.BridgeError('unknown tool for bridge v2.1.2')
     validate(spec, a)
     if name == 'worktree_prepare_patch':
         return jobs.prepare_patch(a, cancel=cancel)
@@ -747,7 +748,7 @@ class Server:
                                        'offered': params['protocolVersion'], 'negotiated': version}
             self.initialized = True
             self.reply(rid, {'protocolVersion': version, 'capabilities': {'tools': {'listChanged': False}},
-                             'serverInfo': {'name': 'ai-bridge-mcp', 'version': '2.1.1'},
+                             'serverInfo': {'name': 'ai-bridge-mcp', 'version': '2.1.2'},
                              'instructions': 'Local isolated multi-agent bridge. Never invoke recursively. '
                                              'Drain jobs before upgrading. Do not share state across versions.'})
         elif method == 'server/discover':
@@ -770,7 +771,7 @@ class Server:
                 self.error(rid, -32000, 'invalid bridge configuration: ' + str(exc))
                 return
             if name not in available:
-                self.error(rid, -32602, 'tool unavailable in this mode or bridge version (v2.1.1)')
+                self.error(rid, -32602, 'tool unavailable in this mode or bridge version (v2.1.2)')
                 return
             with self.lock:
                 control = name.endswith(('_status', '_cancel')) or name == 'candidate_inspect'
