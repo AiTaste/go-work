@@ -27,7 +27,7 @@ Reconcile this active header against reality before dispatch or recovery.
 | `owned_scratch_roots` | Exact owned run paths, repo outputs absent from baseline and pending GC |
 | `effective_mode`, `host_integrator`, `fallback_reason` | Resolution and session-only pivot |
 | `direct_edit_inhibited` | True with frozen or unsettled work |
-| Budget & fuses | `calls_used`, productive/retry split, cap, soft target, reserve, cycles, frozen Round-1 baseline churn, logical review/rework counts, dismissed non-goals |
+| Budget & fuses | `calls_used`, productive/retry split, cap, soft target, reserve, cycles, frozen baseline churn, contraction count & post-Delta-#1 churn, dismissed non-goals |
 | Reminders | Actions needing fresh authorization. Never save grants or Auto activation |
 
 Record each `logical_track_id`, `depends_on`, `allowed_paths`, `candidate_origin`
@@ -58,25 +58,25 @@ evidence until Full passes.
 
 ### Historical wave compaction
 
-Target <=20 KB UTF-8; measure after each landed settlement and depth-0 cleanup,
-compacting immediately above 25 KB without truncating evidence. Keep goal,
-header, artifacts baseline, ownership, active/blocked tracks, deps, open
-reviews, approvals, failures, flakes, gate history, accounting, acceptance,
-decisions, constraints, counters, index and next action hot. Move settled
-chronology, verbose reviews, superseded generations and repetitive receipts to
-an exclusive new `local/archive/<topic>-YYYYMMDD-waveN.md` indexed by track and
-decision; verify cold contents under anti-leak and canonical locks before
-atomic hot replacement (preserve original on failure; rotation needs sign-off).
+Target <=20 KB UTF-8; measure after landed settlement/depth-0 cleanup, compacting
+immediately >25 KB without dropping evidence. Keep goal, header, artifacts
+baseline, ownership, active/blocked tracks, deps, open reviews, approvals,
+failures, flakes, gates, accounting, acceptance, decisions, constraints,
+counters, index and next action hot. Move settled chronology, verbose reviews,
+superseded generations and repeat receipts to an exclusive
+`local/archive/<topic>-YYYYMMDD-waveN.md` indexed by track/decision; verify cold
+contents under anti-leak/canonical locks before atomic hot replace (preserve
+original on failure; rotation needs sign-off).
 
 ### Regression Matrix placement
 
 Prefer tracked `docs/REGRESSION-MATRIX.md`, else ignored
-`local/regression-matrix.md` (flag duplicates and leave local untouched; record
+`local/regression-matrix.md` (flag duplicates, leave local untouched, record
 active path). Ask before new tracked Matrix/AGENTS; Auto creates tracked files
-only for trusted owned ongoing work through normal review/landing (never during
-Verify, audits or Direct Edit). Concurrent init locks docs then local, re-reads
-both, reuses winner or creates one, releases in reverse; routine writers lock
-active path, preserve unrelated rows byte-for-byte and atomically replace.
+only for trusted owned ongoing work via review/landing (never Verify, audits or
+Direct Edit). Concurrent init locks docs then local, re-reads both, reuses
+winner or creates one, releases in reverse; routine writers lock active path,
+preserve unrelated rows byte-for-byte and atomically replace.
 
 ### Optional Tier-R Hosts
 
@@ -180,14 +180,16 @@ consumers and repo-wide tests; name gaps.
   speculative doubts or unavailable runtime tests, and never auto-dismissed
   before decisive counterevidence.
 
-Leader rational triage (Worker code only; Leader patches need strict
-independent GO): fix confirmed real P0/P1 only, never bundle P2 into rework,
-inline finding ledger/closures/counterevidence/frozen non-goals into Round 2,
-and audit dismissed contrived P1s in handoff and Block 1. Deltas check closures
-and cumulative-delta regressions (narrow exception only for newly demonstrated
-realistic blockers). Enforce the kernel's 2-round, 1-rework-small, bloat-churn
-and Design Brief fuses across replacements, landings and compaction; pause Auto
-on exhaustion (never convert exhaustion into GO).
+Leader rational triage (Worker only; Leader patches need strict independent GO):
+fix confirmed real P0/P1 only, never bundle P2, inline ledger/closures/
+counterevidence/non-goals plus: "Preserve each surviving finding's exact ID and
+assign every new finding a fresh ID never used in this logical track" into every
+Delta (incl. native/standalone). Evaluate eligible contrived-P1 dismissal BEFORE
+contraction (never subtract disputed IDs from raw sets) and audit dismissals in
+handoff/Block 1. Deltas check closures/delta regressions; renumbering, ID reuse
+for a different defect or incomplete prior coverage denies extension. Freeze
+test-exclusive rules pre-review (mixed/harness/config = non-test); apply kernel
+contraction, 100/300 churn, bloat, Brief and local `blocked` fuses.
 
 ### Cold-Start Initializer
 
@@ -219,29 +221,29 @@ Auto without weakening it. Inline criteria retain evidence/waiver rules.
 ```
 
 - **Statuses**: `pending`, `passing`, `blocked`, `waived`. Unblocked:
-  `blocked → pending | passing`; regression/stale evidence immediately demotes
+  `blocked → pending | passing`; regression/stale evidence demotes
   `passing → pending | blocked`.
-- **Evidence-bound passing**: exact `ref`, `env` (sandbox/host/device), `command`,
-  `result`, ISO-8601 UTC `verified_at`; relevant input/chain/effective config/shipped
-  artifact/target in evidence or linked report, no secrets. Changed inputs/code/
-  config/artifact/environment/deployment invalidate affected evidence even at same ref.
-- Each rolling advance: inspect intervening diff/dependencies. Keep original tested
-  ref plus reuse proof (e.g. unrelated docs); paths alone insufficient. Pending and
-  reverify affected/uncertain results. No approval transfer to changed bytes.
-- **Waivers**: human-approved `waived` + reason, never passing. Never delete/weaken
-  `criterion` without user approval.
+- **Evidence-bound passing**: exact `ref`, `env`, `command`, `result`, ISO-8601
+  UTC `verified_at`; relevant input/chain/config/artifact/target in evidence or
+  linked report, no secrets. Changed inputs/code/config/artifact/env/deploy
+  invalidate affected evidence even at same ref.
+- Rolling advance: inspect intervening diff/deps; keep original tested ref +
+  reuse proof (paths alone insufficient); reverify affected/uncertain items. No
+  approval transfer to changed bytes.
+- **Waivers**: human-approved `waived` + reason, never passing; never delete or
+  weaken `criterion` without user approval.
 
-- **Rotation & termination — HARD GATE**: fresh `passing`/`waived` items permit a
-  **Milestone Sign-Off Proposal**, never auto-sign-off. Upon **human sign-off**,
-  alongside archiving `criteria.json` and Tier-R pointers, Depth-0 Leader executes
+- **Rotation & termination — HARD GATE**: fresh `passing`/`waived` items permit
+  a **Milestone Sign-Off Proposal**, never auto-sign-off. On **human sign-off**,
+  while archiving `criteria.json` and Tier-R pointers, Depth-0 Leader runs
   **Milestone Scratch GC**: delete ALL remaining files/dirs under
-  `<cache_and_temp_root>/runs/<topic>/`, remove the empty topic dir, and prune repo
-  test artifacts ONLY by Bootstrap baseline/ownership. Keep/prune bounded
-  `shared-cache` per recorded policy. Verify `owned_scratch_roots`: report before/after
-  file count & MB, files/MB reclaimed, 0 orphan `runs/<topic>/` dirs, and remaining
-  `cache_and_temp_root` footprint (files & MB). No "clean closeout" before GC and
-  metrics complete; failures keep ownership/blockers hot. Then open the next
-  authorized milestone or record `No active milestone — awaiting new goal` and stop.
+  `<cache_and_temp_root>/runs/<topic>/`, remove empty topic dir, prune repo test
+  artifacts ONLY by Bootstrap baseline/ownership (keep/prune `shared-cache` per
+  policy), and verify `owned_scratch_roots`: report before/after file count/MB,
+  files/MB reclaimed, 0 orphan `runs/<topic>/` dirs and remaining
+  `cache_and_temp_root` footprint. No clean closeout before GC/metrics complete;
+  failures keep blockers hot. Then open next milestone or record
+  `No active milestone — awaiting new goal` and stop.
 
 For new work before sign-off offer archive with human confirmation or keep
 the milestone open and start a separate topic. Auto always separates.

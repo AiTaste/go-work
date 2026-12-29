@@ -1,14 +1,14 @@
 # ai-bridge-mcp
 
-[![Release](https://img.shields.io/badge/release-v2.1.0-blue)](../../CHANGELOG.md)
+[![Release](https://img.shields.io/badge/release-v2.1.1-blue)](../../CHANGELOG.md)
 
-## What's New in `v2.1.0`
+## What's New in `v2.1.1`
 
-- **Evidence-gated review contracts & audited Worker `NO-GO` dismissal.** Rewrote review contracts to require realistic threat-model reachability, proportional consequences and a terminal `BLOCKERS: P0=<n>, P1=<m>, NEEDS_EVIDENCE=<k> [ids]` line on `NO-GO` (preserving all three legacy `v2.0.0`–`v2.0.2` review contracts for echo stripping). Added `dismissed_contrived` to `candidate_approve.triage_overrides[].disposition`: Worker candidates (never `leader_patch` or `docs_only_exempt`) may approve a settled `high`/`xhigh` `NO-GO` review only when `P0=0`, `NEEDS_EVIDENCE=0`, and `triage_overrides` covers every listed P1 ID 1-to-1; unresolved qualified `NO-GO` reviews block omitting `review_job_id`, switching to `docs_only_exempt`, or cherry-picking concurrent/earlier sibling `GO` reviews.
-- **Multi-resume delta chains & Linux `mcp-full` runtime.** Separated `reviewed_snapshot_ref`/`reviewed_snapshot_oid` (`latest_snapshot_ref`) from delta `since_snapshot`/`snapshot_sha` with backward `k -> j` reachability in `_require_primary_chain`. Gated full-access env forwarding strictly to Host `land`/`verify` supervisors and auto-forwarded verified canonical UID-owned `0700` `/run/user/<uid>` (`XDG_RUNTIME_DIR`) and pinned UID-owned `unix:path=/run/user/<uid>/bus` (`DBUS_SESSION_BUS_ADDRESS`) on Linux `mcp-full`.
-- **Anti-cat-and-mouse Skill & proportional verification.** Added logical 2-round review caps, cumulative churn bloat fuses, cumulative `last_full_base..HEAD` affected-layer Full scoping, post-Verify suite/scenario reuse and external authoritative gate handoff (`auto_cleanup_merged=false` until external confirmation). The 11-file Skill trims to 127,759 UTF-8 bytes and Git Mode A hot drops to 71,242 bytes (75,000-byte limit).
+- **Derived read-only `review_blockers` on settled `NO-GO` reviews.** `jobs.view()` derives an optional read-only `review_blockers` object (`{"p0", "p1", "needs_evidence", "p1_ids"}`) via the shared strict footer parser exclusively for verified, completed, unmutated, untruncated `NO-GO` reviews with valid adjacent `BLOCKERS:` + `GATE: NO-GO` footers and matching body IDs (omitted on `GO`, malformed/contradictory footers or invalid receipts; never trusted from persisted receipt JSON). Keeps MCP tools, input schemas, persisted receipts and `REVIEW_PRIMARY_CONTRACT` / `REVIEW_DELTA_CONTRACT` byte-identical to `v2.1.0`.
+- **Measurable contraction closure & local `blocked` containment.** Replaces the blunt 2-round slice halt in Auto with an objective contraction rule (`<=2` extensions, max 4 reviews / 3 repairs, expiring at first Landing, requiring `P0=0`, `needs_evidence=0`, `C ⊆ P`, `0 < |C| ≤ |F|`, >=1 real P1 left and shared `<=100` non-test / `<=300` total post-Delta-#1 churn), work-conserving local `blocked` containment for independent DAG tracks, and separate caps for Milestone Final Review and Blind Verify.
+- **Even leaner Skill.** Preserves all `v2.1.0` capabilities while trimming the 11-file Skill further to 127,640 UTF-8 bytes and Git Mode A hot to 71,123 bytes (75,000-byte limit).
 
-Drain jobs before upgrading in place from `v2.0.x` with `state/v2` (`candidate_approve.triage_overrides[].disposition` adds `dismissed_contrived`; no new tools or top-level parameters). Downgrading from `v2.1.0` to `v2.0.2` requires restoring a preserved separate compatible state directory because `v2.0.2` rejects both non-adjacent delta receipts and unfamiliar `v2.1.0` review contract echoes. For `v1.11` state, follow the [breaking upgrade procedure](#register-as-an-mcp-server).
+Drain jobs before upgrading in place from `v2.1.0` or `v2.0.x` with `state/v2` (`review_blockers` is optional and derived read-only on `status`; no new tools, top-level parameters, persisted receipt fields or review contract string changes vs `v2.1.0`). Downgrading from `v2.1.x` back to `v2.0.2` still requires restoring a preserved separate compatible state directory because `v2.0.2` rejects non-adjacent delta receipts and `v2.1.x` review contract echoes. For `v1.11` state, follow the [breaking upgrade procedure](#register-as-an-mcp-server).
 
 This zero-dependency stdio JSON-RPC 2.0 MCP server connects **5 mainstream CLI coding agents** to isolated Git worktrees. It supports detached workers, process-tree cleanup, cross-model review and a live terminal dashboard. It runs on macOS, Linux (POSIX), and native Windows (no WSL2) using only the Python 3.9+ standard library, including `ctypes` for Win32 calls.
 
@@ -46,9 +46,9 @@ Routine execution recommends at least `gpt-6.1-sol medium`; qualified medium nee
 
 ### Register as an MCP Server
 
-Step 1 — These commands pin the `v2.1.0` release commit `ff4dcd512f5cb7f70b762bc87e3db817e02f17d7`. Only the unpinned instructions in the tag require exporting `GO_WORK_SHA` in Bash or zsh, or setting `$env:GO_WORK_SHA` in PowerShell, from an independent trusted source. The scripts verify the tag against that SHA before checkout. Choose the fresh install or upgrade block for [POSIX](#macos-and-linux-posix) or [Windows](#windows-powershell-install-upgrade-shims--registration).
+Step 1 — Export `GO_WORK_SHA` in Bash or zsh, or set `$env:GO_WORK_SHA` in PowerShell, to the verified `v2.1.1` release commit SHA from an independent trusted source. The scripts verify the tag against that SHA before checkout. Choose the fresh install or upgrade block for [POSIX](#macos-and-linux-posix) or [Windows](#windows-powershell-install-upgrade-shims--registration).
 
-**From `v2.0.x`.** Stop dispatch, drain jobs and settle pending releases. Stop the server and helpers, keep the existing `state/v2` directory and follow steps 3–4 below. To downgrade from `v2.1.0` back to `v2.0.2`, restore a preserved separate `v2.0.2`-compatible state directory (draining alone is insufficient because `v2.0.2` rejects both non-adjacent delta receipts and unfamiliar `v2.1.0` review contract echoes).
+**From `v2.1.0` / `v2.0.x`.** Stop dispatch, drain jobs and settle pending releases. Stop the server and helpers, keep the existing `state/v2` directory and follow steps 3–4 below. To downgrade from `v2.1.x` back to `v2.0.2`, restore a preserved separate `v2.0.2`-compatible state directory (draining alone is insufficient because `v2.0.2` rejects non-adjacent delta receipts and `v2.1.x` review contract echoes).
 
 **Breaking upgrade from `state/v1.11` to `state/v2`.** Never run v1.11 and v2 concurrently on the same repository. Their separate state directories cannot coordinate active jobs or leases.
 
@@ -59,15 +59,15 @@ Step 1 — These commands pin the `v2.1.0` release commit `ff4dcd512f5cb7f70b762
 
 #### macOS and Linux (POSIX)
 
-Fresh install in Bash or zsh (pinned to `v2.1.0` commit `ff4dcd512f5cb7f70b762bc87e3db817e02f17d7`).
+Fresh install in Bash or zsh (export `GO_WORK_SHA` to the verified `v2.1.1` release commit SHA first).
 
 ```bash
 ( set -euo pipefail
-  EXPECTED_SHA="ff4dcd512f5cb7f70b762bc87e3db817e02f17d7"
+  EXPECTED_SHA="${GO_WORK_SHA:?Set GO_WORK_SHA to the verified v2.1.1 release commit SHA}"
   test "${#EXPECTED_SHA}" -eq 40
   test -z "${EXPECTED_SHA//[0123456789abcdef]/}"
-  git clone --no-checkout --branch v2.1.0 --depth 1 https://github.com/AiTaste/go-work.git "$HOME/.local/share/go-work"
-  test "$(git -C "$HOME/.local/share/go-work" rev-parse 'v2.1.0^{commit}')" = "$EXPECTED_SHA"
+  git clone --no-checkout --branch v2.1.1 --depth 1 https://github.com/AiTaste/go-work.git "$HOME/.local/share/go-work"
+  test "$(git -C "$HOME/.local/share/go-work" rev-parse 'v2.1.1^{commit}')" = "$EXPECTED_SHA"
   git -C "$HOME/.local/share/go-work" checkout --detach "$EXPECTED_SHA"
   mkdir -p "$HOME/.local/bin"
   chmod +x "$HOME/.local/share/go-work/mcp/ai-bridge-mcp/watch.py" "$HOME/.local/share/go-work/mcp/ai-bridge-mcp/wait.py"
@@ -76,17 +76,17 @@ Fresh install in Bash or zsh (pinned to `v2.1.0` commit `ff4dcd512f5cb7f70b762bc
 )
 ```
 
-To upgrade a clean checkout to `v2.1.0` (`ff4dcd512f5cb7f70b762bc87e3db817e02f17d7`), run this block.
+To upgrade a clean checkout to `v2.1.1`, export `GO_WORK_SHA` first and run this block.
 
 ```bash
 ( set -euo pipefail
-  EXPECTED_SHA="ff4dcd512f5cb7f70b762bc87e3db817e02f17d7"
+  EXPECTED_SHA="${GO_WORK_SHA:?Set GO_WORK_SHA to the verified v2.1.1 release commit SHA}"
   test "${#EXPECTED_SHA}" -eq 40
   test -z "${EXPECTED_SHA//[0123456789abcdef]/}"
   dirty="$(git -C "$HOME/.local/share/go-work" status --short)"
   test -z "$dirty"
-  git -C "$HOME/.local/share/go-work" fetch --tags --depth 1 origin tag v2.1.0
-  test "$(git -C "$HOME/.local/share/go-work" rev-parse 'v2.1.0^{commit}')" = "$EXPECTED_SHA"
+  git -C "$HOME/.local/share/go-work" fetch --tags --depth 1 origin tag v2.1.1
+  test "$(git -C "$HOME/.local/share/go-work" rev-parse 'v2.1.1^{commit}')" = "$EXPECTED_SHA"
   git -C "$HOME/.local/share/go-work" checkout --detach "$EXPECTED_SHA"
   mkdir -p "$HOME/.local/bin"
   chmod +x "$HOME/.local/share/go-work/mcp/ai-bridge-mcp/watch.py" "$HOME/.local/share/go-work/mcp/ai-bridge-mcp/wait.py"
@@ -147,18 +147,19 @@ python3 "$HOME/.local/share/go-work/mcp/ai-bridge-mcp/server.py" --mode all
 
 #### Windows (PowerShell) Install, Upgrade, Shims & Registration
 
-**Step 1 — Fresh install.** Pins the `v2.1.0` release commit `ff4dcd512f5cb7f70b762bc87e3db817e02f17d7`. This creates two relocatable shims and excludes only those generated files in the local clone so future upgrades can check for a clean tree.
+**Step 1 — Fresh install.** Set `$env:GO_WORK_SHA` to the verified `v2.1.1` release commit SHA first. This creates two relocatable shims and excludes only those generated files in the local clone so future upgrades can check for a clean tree.
 
 ```powershell
 & {
     $ErrorActionPreference = 'Stop'
-    $expectedSha = 'ff4dcd512f5cb7f70b762bc87e3db817e02f17d7'
-    if ($expectedSha -cnotmatch '\A[0-9a-f]{40}\z') { throw 'Invalid pinned v2.1.0 release commit SHA' }
+    $expectedSha = [string]$env:GO_WORK_SHA
+    if (-not $expectedSha) { throw 'Set GO_WORK_SHA to the verified v2.1.1 release commit SHA' }
+    if ($expectedSha -cnotmatch '\A[0-9a-f]{40}\z') { throw 'Invalid v2.1.1 release commit SHA' }
     if (-not $env:LOCALAPPDATA) { throw 'LOCALAPPDATA is required' }
     $repo = "$env:LOCALAPPDATA\go-work"
-    git clone -c core.autocrlf=false --no-checkout --branch v2.1.0 --depth 1 https://github.com/AiTaste/go-work.git "$env:LOCALAPPDATA\go-work"
+    git clone -c core.autocrlf=false --no-checkout --branch v2.1.1 --depth 1 https://github.com/AiTaste/go-work.git "$env:LOCALAPPDATA\go-work"
     if ($LASTEXITCODE -ne 0) { throw 'Clone failed' }
-    $actualSha = git -C $repo rev-parse 'v2.1.0^{commit}'
+    $actualSha = git -C $repo rev-parse 'v2.1.1^{commit}'
     if ($LASTEXITCODE -ne 0 -or $actualSha -cne $expectedSha) { throw 'Release SHA mismatch' }
     git -C $repo -c core.autocrlf=false checkout --detach $expectedSha
     if ($LASTEXITCODE -ne 0) { throw 'Checkout failed' }
@@ -176,21 +177,22 @@ python3 "$HOME/.local/share/go-work/mcp/ai-bridge-mcp/server.py" --mode all
 }
 ```
 
-**Step 1 — Upgrade.** Pins the `v2.1.0` release commit `ff4dcd512f5cb7f70b762bc87e3db817e02f17d7`. The script stops if Git cannot confirm a clean checkout and refreshes both shims after verification.
+**Step 1 — Upgrade.** Set `$env:GO_WORK_SHA` to the verified `v2.1.1` release commit SHA first. The script stops if Git cannot confirm a clean checkout and refreshes both shims after verification.
 
 ```powershell
 & {
     $ErrorActionPreference = 'Stop'
-    $expectedSha = 'ff4dcd512f5cb7f70b762bc87e3db817e02f17d7'
-    if ($expectedSha -cnotmatch '\A[0-9a-f]{40}\z') { throw 'Invalid pinned v2.1.0 release commit SHA' }
+    $expectedSha = [string]$env:GO_WORK_SHA
+    if (-not $expectedSha) { throw 'Set GO_WORK_SHA to the verified v2.1.1 release commit SHA' }
+    if ($expectedSha -cnotmatch '\A[0-9a-f]{40}\z') { throw 'Invalid v2.1.1 release commit SHA' }
     if (-not $env:LOCALAPPDATA) { throw 'LOCALAPPDATA is required' }
     $repo = "$env:LOCALAPPDATA\go-work"
     if (-not (Test-Path -LiteralPath "$repo\.git" -PathType Container)) { throw 'Missing go-work checkout' }
     $dirty = git -C $repo status --short
     if ($LASTEXITCODE -ne 0 -or $dirty) { throw 'A clean checkout is required' }
-    git -C $repo fetch --tags --depth 1 origin tag v2.1.0
+    git -C $repo fetch --tags --depth 1 origin tag v2.1.1
     if ($LASTEXITCODE -ne 0) { throw 'Fetch failed' }
-    $actualSha = git -C $repo rev-parse 'v2.1.0^{commit}'
+    $actualSha = git -C $repo rev-parse 'v2.1.1^{commit}'
     if ($LASTEXITCODE -ne 0 -or $actualSha -cne $expectedSha) { throw 'Release SHA mismatch' }
     git -C $repo -c core.autocrlf=false checkout --detach $expectedSha
     if ($LASTEXITCODE -ne 0) { throw 'Checkout failed' }
@@ -228,7 +230,7 @@ Add `"$env:LOCALAPPDATA\go-work\bin"` to your user `PATH` and restart your AI se
 
 The [4 Core Ledgers + Optional Tier-R Hosts](../../skills/go-work/references/handoff-and-tables.md) guide explains where to save bridge receipts. Keep dispatches, review digests and outcomes in the ignored handoff. Bind milestone evidence in the local criteria file. Use one repo-wide Regression Matrix (`docs/REGRESSION-MATRIX.md` or ignored `local/regression-matrix.md`). Verify leaves the matrix unchanged and queues updates in the handoff. Saved Tier-R Hosts permissions never authorize `mcp-full` `authorized_actions`. Require explicit user authorization this turn.
 
-Check `serverInfo.version` for `2.1.0` and compare the live `tools/list` schemas with the table below. Each single-engine registration exposes nine standard tools, four per engine and five shared across engines. Confirm `workspace_status.lock_owner_token`, `candidate_inspect.since_snapshot`, `worktree_prepare_patch.allowed_paths`, all three `worktree_seal_patch.action` values and `worktree_cleanup.merged_only`.
+Check `serverInfo.version` for `2.1.1` and compare the live `tools/list` schemas with the table below. Each single-engine registration exposes nine standard tools, four per engine and five shared across engines. Confirm `workspace_status.lock_owner_token`, `candidate_inspect.since_snapshot`, `worktree_prepare_patch.allowed_paths`, all three `worktree_seal_patch.action` values and `worktree_cleanup.merged_only`.
 
 - `<engine>_read` requires `kind` (both `ask` and `review` must be available) and `cwd`. Check `prompt` for ask and `review_mode` (`primary` or `delta`), `instructions`, `expected_digest`, `uncommitted`, `base`, `commit` and `since_snapshot` for review.
 - `<engine>_write` requires `prompt` and `repo_path`. Check `base_ref`, `branch_name`, `worktree_root`, `keep_worktree`, `allowed_paths`, `resume_worktree`, `expected_digest`, `allow_extra_rework` and `extra_rework_reason`. Both start tools support `model`, `reasoning_effort` (Codex) or `effort` (other engines), `title` and `timeout_sec`.
@@ -311,7 +313,7 @@ For an orphaned `state='active'` manifest, check ownership and all five disappea
 
 If any proof is missing or uncertain, preserve the record for investigation. With all five proofs, explicit `worktree_cleanup` with `merged_only=false` reconciles the vanished candidate's manifest to `removed` and removes its `.checkout` sidecar. With `merged_only=true`, cleanup fails closed when the branch is absent because merged ancestry cannot be verified. Never edit private bridge state by hand.
 
-### Tool Parameters & v2.1.0 Micro-Rework
+### Tool Parameters & v2.1.1 Micro-Rework
 
 All tools reject unknown arguments and validate nested arrays and objects recursively. Input directories `repo_path`, `cwd`, `worktree_path`, and `resume_worktree` must already exist and be absolute (except `worktree_cleanup` when reconciling an orphaned vanished `state='active'` manifest). `worktree_root` must be absolute but is created privately (`0700` on POSIX) if absent, subject to the existing ownership/placement checks. POSIX paths use lossless JSON-safe serialization (`non-utf8:hex:...` for non-UTF-8 paths); `allowed_paths` scope matching uses strict raw bytes, never lossy replacement decoding. Detached receipts never slice inside an individual path entry; when bounded by producer item caps (200 paths / 20 ignored) or the aggregate serialized-byte budget, whole entries are omitted with explicit `<field>_truncated: true` indicators while preserving exact `*_count` totals (including `allowed_paths_count` / `resume_allowed_paths_count` when scope lists exceed byte limits), and `candidate_inspect(..., since_snapshot=..., list_offset=..., list_limit=...)` provides complete lossless pagination over every current candidate inventory (plus `delta_files` from an owned `since_snapshot` to the current worktree state; it does not reconstruct earlier historical receipts after subsequent resumes). Engine calls accept `model` and `reasoning_effort` (Codex) or `effort` (other engines), using the configured engine defaults above; effort values are `low`/`medium`/`high`/`xhigh`. Timeout values below are positive seconds. The table shows shipped limits. Check live schemas and the [operator limits](#operator-limits) before dispatch.
 
@@ -592,7 +594,7 @@ For long unattended runs, a Leader can delegate post-review landing (native test
 
 Observe explicitly targeted app, loopback or IPC state read-only after confirming it is local. Use local PTY/UI test subjects only when explicitly requested. No external access, real repository remotes, credentials, delegated AI work or recursive bridge calls. The six `LAND_ACTIONS` are unchanged. None authorizes probing, discovering or connecting to external LAN devices via multicast, mDNS or link-local; `remote-read` does not authorize discovery. Canonical repository unit/integration tests using ephemeral loopback or default in-process local test sockets (e.g. WebRTC/ICE `QueryOnly` mDNS) without targeting external peers are permitted; close test sockets. For this boundary, only tests requiring real external LAN peers/devices are `skipped_env` in local-only runs.
 
-For each v2.1.0 `mcp-full` run, inspect the loaded tool schema for both arrays and the action names you need. If the bridge lacks a required capability, stop the affected operation. Do not strip fields to make a request fit an older bridge.
+For each v2.1.1 `mcp-full` run, inspect the loaded tool schema for both arrays and the action names you need. If the bridge lacks a required capability, stop the affected operation. Do not strip fields to make a request fit an older bridge.
 
 - `required_actions` lists the job's needs. Use `[]` for local-only checks. Although optional on the wire, always pass this array in the workflow. Omission does not declare local-only work. Require `required_actions` to be a subset of `authorized_actions` before dispatch. Duplicate requirements are invalid.
 - `authorized_actions` lists only external actions explicitly authorized by the user this turn. Declaring a need cannot grant permission. The bridge deduplicates repeated grants. Each list accepts at most six entries before deduplication.
@@ -647,7 +649,7 @@ The [Host receipt](../../skills/go-work/references/host-local.md#4-receipt) requ
 - Hidden from `tools/list` and refused by `execute` unless `AI_BRIDGE_ALLOW_FULL_ACCESS=1`; repository files, `config.json`, and tool arguments cannot enable it. The server prints a warning on startup.
 - **Landing (`run_kind="landing"`, default)** accepts 1..32 `candidate_worktrees` by default and the same number of `expected_digests`, in matching order. After Step 4 review, the Leader calls `candidate_approve` for each candidate with `repo_path`, `worktree_path`, `expected_digest`, `note` and the applicable review evidence. The bridge re-verifies ownership, registered branch, and both digests, then stores a private receipt (`0600` on POSIX) bound to repo, worktree, branch, base, `HEAD`, `candidate_digest`, `content_digest`, resume count and latest snapshot OID.
 - **Review binding & unresolved `NO-GO` guard.** Leader patches require a settled, complete GO `review_job_id` matching the worktree, base, generation, snapshot and both digests. Any review bound to `candidate_approve` must have `review_mode` in `primary|delta` and persisted `reasoning_effort` in `high|xhigh`, and for `delta` every node in its backward `k -> j` (`j < k`) primary review chain (preserving valid `NO-GO` history) must also have `high|xhigh` effort (diagnostic reviews with lower effort, missing `review_mode`, or OpenCode variantless `effort='none'` still execute normally; pre-upgrade noncompliant bound approvals fail revalidation and require a new qualified review). `GO` reviews with active `BLOCKERS` declarations are rejected. An unresolved qualified independent `NO-GO` on exact `(worktree_path, base_sha, content_digest)` (even across zero-edit Resumes) blocks omitting `review_job_id`, switching to `docs_only_exempt`, or cherry-picking a concurrent/earlier sibling `GO`. The bridge writes the approval audit before publishing the receipt, then checks the evidence again at reservation and consumption. `docs_only_exempt=true` is restricted to non-executable `.md` files at repository root or under `doc/`/`docs/` (excluding dot/underscore-prefixed segments and reserved/policy/release/install/setup/security/license/regression/test/spec/fixture/snapshot/mock/script/Skill/workflow/contract/CI/vendor/dependency tokens in any subdirectory or filename), and forbids both `review_job_id` and `triage_overrides`. Policy still requires independent review for all release content regardless of filename.
-- **Triage & audited Worker `NO-GO` dismissal.** Each override needs the same `review_job_id`, a unique `finding_ref` (1..120 characters), `severity` (`p2` or `dismissed`), `disposition` (`p2_style_nitpick`, `dismissed_by_review`, `deferred_nonblocking`, or `dismissed_contrived`) and a printable `rationale` (1..500 characters). `dismissed_contrived` requires `severity="dismissed"`, is forbidden on `GO` reviews, `docs_only_exempt` and `leader_patch`, and is the sole audited path to approve a Worker candidate's settled `NO-GO` review—only when the review ends with one literal adjacent terminal `BLOCKERS: P0=0, P1=<m>, NEEDS_EVIDENCE=0 [ids]` + `GATE: NO-GO` pair, every listed ID appears in the body (no `P0*` IDs), and `triage_overrides` matches every listed P1 ID exactly 1-to-1 while preserving `review_verdict="NO-GO"` on the review receipt.
+- **Triage & audited Worker `NO-GO` dismissal.** Each override needs the same `review_job_id`, a unique `finding_ref` (1..120 characters), `severity` (`p2` or `dismissed`), `disposition` (`p2_style_nitpick`, `dismissed_by_review`, `deferred_nonblocking`, or `dismissed_contrived`) and a printable `rationale` (1..500 characters). `dismissed_contrived` requires `severity="dismissed"`, is forbidden on `GO` reviews, `docs_only_exempt` and `leader_patch`, and is the sole audited path to approve a Worker candidate's settled `NO-GO` review—only when the review ends with one literal adjacent terminal `BLOCKERS: P0=0, P1=<m>, NEEDS_EVIDENCE=0 [ids]` + `GATE: NO-GO` pair, every listed ID appears in the body (no `P0*` IDs), and `triage_overrides` matches every listed P1 ID exactly 1-to-1 while preserving `review_verdict="NO-GO"` on the review receipt. Settled, verified, unmutated, untruncated `NO-GO` review `status` replies also derive an optional read-only `review_blockers` object (`p0`, `p1`, `needs_evidence`, `p1_ids`) from the same strict footer parser (omitted on `GO` or invalid footers; never copied from persisted receipt files).
 - **Approval lifecycle** — Each approval has a 24-hour TTL. Dispatch changes `available` to `reserved` for one job. After revalidation under leases the launch gate changes it to `consumed` before invoking the CLI. Only the bridge can release a reservation after proven non-launch, returning an unexpired matching snapshot to `available` or marking an unverifiable one `invalidated`. Reconcile pending releases. Consumed approvals always require fresh approval, even if the Host reports no side effects. Never infer reuse from Host prose.
 - Lands only owned, idle `ai-bridge-*` candidate worktrees that are still checked out on their registered branch (detached `HEAD` or a switched branch is refused), whose current `candidate_digest` matches `expected_digests`, and whose current `candidate_digest` and `content_digest` both match the approval receipt; any raw-byte change, unowned path, busy worktree, or second landing on the same repository is refused before launch.
 - Exclusive candidate leases are held from verification until the landing job record is published, so `worktree_cleanup` cannot race the launch; afterwards the active job blocks MCP cleanup of those worktrees.

@@ -25,11 +25,11 @@ FENCE_RE = re.compile(
     r'^[ \t]*```([\w-]*)[ \t]*\n(.*?)^[ \t]*```[ \t]*$',
     re.MULTILINE | re.DOTALL,
 )
-BASH_ENV_PIN = '${GO_WORK_SHA:?Set GO_WORK_SHA to the verified v2.1.0 release commit SHA}'
+BASH_ENV_PIN = '${GO_WORK_SHA:?Set GO_WORK_SHA to the verified v2.1.1 release commit SHA}'
 POWERSHELL_ENV_PIN = '[string]$env:GO_WORK_SHA'
 RELEASE_HEADINGS = {
-    'README.md': "What's New in `v2.1.0`",
-    'README.zh-CN.md': '`v2.1.0` 核心更新',
+    'README.md': "What's New in `v2.1.1`",
+    'README.zh-CN.md': '`v2.1.1` 核心更新',
 }
 
 
@@ -59,10 +59,10 @@ SHARED_FILES = set(FILE_CAPS) - {A, B, SVN}
 MODE_FILES = {A, B, SVN}
 # Inclusive release targets supplement the strict file and read-set caps.
 RELEASE_MAX_BYTES = {
-    'SKILL.md': 12546, SETUP: 12714,
-    'references/host-local.md': 20818, 'references/handoff-and-tables.md': 16425,
+    'SKILL.md': 12530, SETUP: 12714,
+    'references/host-local.md': 20816, 'references/handoff-and-tables.md': 16362,
     WINDOWS: 6097, REMOTE: 6065, 'references/regress.md': 7019, 'references/retro.md': 6823,
-    A: 21453, B: 11290, SVN: 6509,
+    A: 21415, B: 11290, SVN: 6509,
 }
 CURRENT_A_ONLY = ('state_preflight_failed', 'landing_lock_liveness', 'landing_lock_job_id',
                   'landing_lock_engine', 'model_launch_entered', '--check-env')
@@ -72,7 +72,7 @@ EXCLUSIVE_NAMES = r'(?:mode-a-bridge|mode-b-native|vcs-svn)\.md'
 BRIDGE_OPS = (
     r'workspace_status|candidate_inspect|candidate_approve|worktree_cleanup|\bdoctor\.py\b|'
     r'worktree_prepare_patch|worktree_seal_patch|(?a:\breview_mode\b)|triage_overrides|docs_only_exempt|'
-    r'dismissed_contrived|auto_cleanup_merged|cleanup_status|landing_confirmed|expected_patch_id|recovery_reason|'
+    r'dismissed_contrived|review_blockers|auto_cleanup_merged|cleanup_status|landing_confirmed|expected_patch_id|recovery_reason|'
     r'(?<!\w)(?:<(?:e|engine)>|codex|claude|agy|opencode|deepseek|engine|e|\*)_'
     r'(?:read|write|status|cancel|land_full_access)\b|'
     r'AI_BRIDGE_[A-Z_]+|candidate_digest|content_digest|reviewed_content_digest|'
@@ -627,7 +627,7 @@ class SkillConsistencyTests(unittest.TestCase):
         # SSOT markers, not prose snapshots; the existing size/graph/isolation
         # checks independently bound every file and all seven runtime read sets.
         required = {
-            'SKILL.md': ('2.1.0', 'Milestone Scratch GC', 'artifacts/', 'scratch',
+            'SKILL.md': ('2.1.1', 'Milestone Scratch GC', 'artifacts/', 'scratch',
                          'last_full_base', 'fast_since_full'),
             'references/host-local.md': (
                 'At Bootstrap inventory repo and nested `artifacts/`',
@@ -646,12 +646,13 @@ class SkillConsistencyTests(unittest.TestCase):
                 'owned_scratch_roots', 'shared-cache', 'runs/<topic>/', 'Milestone Scratch GC',
                 'HARD GATE', 'before/after', 'files/MB reclaimed', '0 orphan',
                 'last_full_base', 'fast_since_full'),
-            A: ('2.1.0', 'state/v2', 'worktree_cleanup(merged_only=True)', 'Milestone Scratch GC',
+            A: ('2.1.1', 'state/v2', 'worktree_cleanup(merged_only=True)', 'Milestone Scratch GC',
                 'Worktree cleanup excludes scratch',
                 'Only confirmed `released` without pending work permits',
                 'owned_scratch_roots', 'require_managed_lock', 'landing_lock_managed=true', 'not_acquired',
                 'worktree_prepare_patch', 'worktree_seal_patch', 'review_mode', 'triage_overrides',
-                'dismissed_contrived', 'docs_only_exempt', 'auto_cleanup_merged', 'landing_confirmed', 'cleanup_status'),
+                'dismissed_contrived', 'review_blockers', 'docs_only_exempt', 'auto_cleanup_merged',
+                'landing_confirmed', 'cleanup_status'),
         }
         for name, markers in required.items():
             body = re.sub(r'\s+', ' ', self.documents[name])
@@ -1003,11 +1004,11 @@ print(json.dumps(dict(info=json.loads(sink.getvalue())['result']['serverInfo'],
                                    cwd=tmp, env=env, capture_output=True, timeout=15)
             self.assertEqual(probe.returncode, 0, probe.stderr)
             runtime = json.loads(probe.stdout)
-        self.assertEqual(runtime['info']['version'], '2.1.0')
+        self.assertEqual(runtime['info']['version'], '2.1.1')
         for name, heading in RELEASE_HEADINGS.items():
             self.assertIn('## ' + heading, self.readmes[name].splitlines())
-        self.assertIn('## v2.1.0 — 2026-12-29', self.changelog.splitlines())
-        self.assertIn("## What's New in `v2.1.0`", self.bridge.splitlines())
+        self.assertIn('## v2.1.1 — 2026-12-29', self.changelog.splitlines())
+        self.assertIn("## What's New in `v2.1.1`", self.bridge.splitlines())
         self.assertEqual(len(runtime['receipt_fields']), 16)
         self.assertEqual(len(runtime['optional_fields']), 6)
         self.assertLessEqual(set(runtime['optional_fields']), set(runtime['receipt_fields']))
@@ -1138,7 +1139,7 @@ print(json.dumps({t['name']: t['inputSchema'] for t in server.tools_for('all')})
     def test_install_upgrade_subshells_verify_pinned_sha_before_checkout(self):
         repo = '"$HOME/.local/share/go-work"'
         register = 'agy mcp add ai-codex -- python3 "$HOME/.local/share/go-work/mcp/ai-bridge-mcp/server.py" --mode codex'
-        check = f'''test "$(git -C {repo} rev-parse 'v2.1.0^{{commit}}')" = "$EXPECTED_SHA"'''
+        check = f'''test "$(git -C {repo} rev-parse 'v2.1.1^{{commit}}')" = "$EXPECTED_SHA"'''
         checkout = f'git -C {repo} checkout --detach "$EXPECTED_SHA"'
         pins = set()
         install_blocks = []
@@ -1176,7 +1177,7 @@ print(json.dumps({t['name']: t['inputSchema'] for t in server.tools_for('all')})
                             self.assertGreater(i, commands.index(checkout))
                         if line.startswith('git clone '):
                             actions.append('clone')
-                            self.assertRegex(line, r'--no-checkout\b.*--branch v2\.1\.0\b')
+                            self.assertRegex(line, r'--no-checkout\b.*--branch v2\.1\.1\b')
                             self.assertTrue(line.endswith(repo))
                             self.assertLess(i, commands.index(check))
                         if ' fetch ' in line:
@@ -1186,7 +1187,7 @@ print(json.dumps({t['name']: t['inputSchema'] for t in server.tools_for('all')})
                             self.assertIn('test -z "$dirty"', commands[:i])
                             self.assertLess(commands.index(f'dirty="$(git -C {repo} status --short)"'),
                                             commands.index('test -z "$dirty"'))
-                            self.assertTrue(line.endswith('origin tag v2.1.0'))
+                            self.assertTrue(line.endswith('origin tag v2.1.1'))
                             self.assertLess(i, commands.index(check))
                     self.assertEqual([c for c in commands if 'mcp add' in c],
                                      [register] if name in RELEASE_HEADINGS and not is_upgrade else [])
@@ -1244,7 +1245,7 @@ print(json.dumps({t['name']: t['inputSchema'] for t in server.tools_for('all')})
                 self.assertIsNotNone(pin, assignments[0])
                 if pin[2] is None:
                     self.assertIn("if (-not $expectedSha) { throw 'Set GO_WORK_SHA to the verified "
-                                  "v2.1.0 release commit SHA' }", lines)
+                                  "v2.1.1 release commit SHA' }", lines)
                 ordered = [
                     assignments[0],
                     r"if ($expectedSha -cnotmatch '\A[0-9a-f]{40}\z') { throw ",
@@ -1253,13 +1254,13 @@ print(json.dumps({t['name']: t['inputSchema'] for t in server.tools_for('all')})
                 if upgrade:
                     ordered += ['$dirty = git -C $repo status --short',
                                 'if ($LASTEXITCODE -ne 0 -or $dirty) { throw ',
-                                'git -C $repo fetch --tags --depth 1 origin tag v2.1.0']
+                                'git -C $repo fetch --tags --depth 1 origin tag v2.1.1']
                 else:
-                    ordered.append('git clone -c core.autocrlf=false --no-checkout --branch v2.1.0 --depth 1 '
+                    ordered.append('git clone -c core.autocrlf=false --no-checkout --branch v2.1.1 --depth 1 '
                                    r'https://github.com/AiTaste/go-work.git "$env:LOCALAPPDATA\go-work"')
                 ordered += [
                     'if ($LASTEXITCODE -ne 0) { throw ',
-                    "$actualSha = git -C $repo rev-parse 'v2.1.0^{commit}'",
+                    "$actualSha = git -C $repo rev-parse 'v2.1.1^{commit}'",
                     'if ($LASTEXITCODE -ne 0 -or $actualSha -cne $expectedSha) { throw ',
                     'git -C $repo -c core.autocrlf=false checkout --detach $expectedSha',
                     'if ($LASTEXITCODE -ne 0) { throw ',
@@ -1451,7 +1452,7 @@ $json = ConvertTo-Json -InputObject @($results) -Depth 4 -Compress
             '  printf "git %s\\n" "$*" >> "$log"\n'
             '  case "$*" in\n'
             '    *"status --short"*) [ "${STUB_STATUS_RC:-0}" -eq 0 ] || return "$STUB_STATUS_RC"; printf "%s" "${STUB_STATUS_OUT:-}"; return 0 ;;\n'
-            '    *"rev-parse v2.1.0^{commit}"*) printf "%s\\n" "${STUB_REV_SHA:-}" ; return 0 ;;\n'
+            '    *"rev-parse v2.1.1^{commit}"*) printf "%s\\n" "${STUB_REV_SHA:-}" ; return 0 ;;\n'
             '    *) return 0 ;;\n'
             '  esac\n'
             '}\n'

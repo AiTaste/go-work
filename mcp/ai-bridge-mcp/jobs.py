@@ -3447,7 +3447,7 @@ _BLOCKERS_STRICT_RE = re.compile(
 _BLOCKERS_ANY_RE = re.compile(r'^(?:#{1,6}[ \t]+)?(?:[*_`]{0,3})BLOCKERS(?:[*_`]{0,3}):', re.IGNORECASE)
 _GATE_ANY_RE = re.compile(r'\bGATE:\s*(?:GO|NO-GO)\b', re.IGNORECASE)
 _BLOCKING_ID_RE = re.compile(r'[A-Za-z0-9][A-Za-z0-9._-]{0,39}\Z')
-_P0_ID_RE = re.compile(r'^p0(?:[^a-z0-9]|$)', re.IGNORECASE)
+_P0_ID_RE = re.compile(r'^p0', re.IGNORECASE)
 
 
 def _active_review_lines(text):
@@ -3488,7 +3488,7 @@ def _verify_go_footer(text):
             raise runner.BridgeError('GO review contains active or malformed BLOCKERS declarations')
 
 
-def _parse_nogo_dismissal_ids(text):
+def _parse_nogo_footer(text):
     """Require an exact single, literal, adjacent, terminal BLOCKERS + GATE: NO-GO footer."""
     active = _active_review_lines(text)
     if len(active) < 2:
@@ -3510,19 +3510,31 @@ def _parse_nogo_dismissal_ids(text):
     if parsed is None:
         raise runner.BridgeError('malformed BLOCKERS summary line in NO-GO review')
     p0, p1, needs_ev, ids = parsed
-    if p0 > 0 or any(_P0_ID_RE.match(fid) for fid in ids):
+    if any(_P0_ID_RE.match(fid) for fid in ids):
         raise runner.BridgeError('cannot dismiss P0 blockers via dismissed_contrived')
-    if needs_ev > 0:
-        raise runner.BridgeError('cannot dismiss unresolved needs_evidence blockers via dismissed_contrived')
-    if not 1 <= p1 <= 32:
-        raise runner.BridgeError('NO-GO dismissal requires 1..32 confirmed blocking P1 IDs')
+    if p0 + p1 + needs_ev == 0:
+        raise runner.BridgeError('NO-GO BLOCKERS summary must declare at least one blocker')
+    if p1 > 32:
+        raise runner.BridgeError('BLOCKERS summary exceeds 32 confirmed blocking P1 IDs')
     body = '\n'.join(active[:-2])
     for fid in ids:
         # Allow punctuation like `P1-1. Heading` or `(P1-1).`, while rejecting longer tokens like `P1-1.2` or `P1-10`.
         if not re.search(r'(?<![A-Za-z0-9_-])(?<!\.)' + re.escape(fid)
                          + r'(?!(?:[A-Za-z0-9_-]|\.[A-Za-z0-9]))', body):
             raise runner.BridgeError('BLOCKERS finding ID missing from review body: ' + fid)
-    return ids
+    return {'p0': p0, 'p1': p1, 'needs_evidence': needs_ev, 'p1_ids': ids}
+
+
+def _parse_nogo_dismissal_ids(text):
+    """Validate strict P1-only terminal NO-GO footer for audited Worker dismissal."""
+    footer = _parse_nogo_footer(text)
+    if footer['p0'] > 0:
+        raise runner.BridgeError('cannot dismiss P0 blockers via dismissed_contrived')
+    if footer['needs_evidence'] > 0:
+        raise runner.BridgeError('cannot dismiss unresolved needs_evidence blockers via dismissed_contrived')
+    if not 1 <= footer['p1'] <= 32:
+        raise runner.BridgeError('NO-GO dismissal requires 1..32 confirmed blocking P1 IDs')
+    return footer['p1_ids']
 
 
 def _settled_review(job_id, meta):
@@ -6398,6 +6410,26 @@ def view(data):
         result['review_verdict'] = 'unknown'
         for field in ('review', 'review_full_chars', 'review_truncated', 'summary'):
             result.pop(field, None)
+    result.pop('review_blockers', None)
+    if (mode == 'review' and has_receipt and pair_ok and data['status'] == 'done'
+            and result.get('ok') is True and not _pending_recovery(data)
+            and not data.get('cancel_requested')
+            and not any(row.get('candidate_mutated') or row.get('review_truncated') for row in (data, receipt))
+            and result.get('review_verdict') == 'NO-GO'
+            and isinstance(result.get('review'), str)
+            and ('reviewed_candidate_digest' not in receipt or (
+                bool(receipt.get('reviewed_content_digest'))
+                and receipt.get('candidate_digest') == receipt.get('reviewed_candidate_digest')
+                and receipt.get('content_digest') == receipt.get('reviewed_content_digest')))
+            and ('since_snapshot' not in receipt or (
+                isinstance(receipt.get('snapshot_sha'), str)
+                and bool(re.fullmatch('[a-f0-9]{40}', receipt['snapshot_sha']))
+                and (receipt['since_snapshot'] != receipt.get('reviewed_snapshot_ref')
+                     or receipt['snapshot_sha'] == receipt.get('reviewed_snapshot_oid'))))):
+        try:
+            result['review_blockers'] = _parse_nogo_footer(result['review'])
+        except runner.BridgeError:
+            pass
     if not (mode == 'review' and pair_ok and data['status'] == 'failed'
             and receipt.get('candidate_mutated') is True):
         for field in INVALIDATED_REVIEW_FIELDS:

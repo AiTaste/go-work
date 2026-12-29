@@ -4,6 +4,22 @@ All notable changes to `go-work` (`skills/go-work/` and `mcp/ai-bridge-mcp/`) ar
 
 ---
 
+## v2.1.1 — 2026-12-29
+
+### Bridge (`ai-bridge-mcp`)
+
+- **Derived read-only `review_blockers` on settled `NO-GO` reviews.** Extracted `_parse_nogo_footer(text)` from `_parse_nogo_dismissal_ids(text)` in `jobs.py` and derived an optional read-only `review_blockers` summary (`{"p0", "p1", "needs_evidence", "p1_ids"}`) in `view()` strictly for verified, completed, unmutated, untruncated `NO-GO` reviews with an exact single adjacent terminal `BLOCKERS:` + `GATE: NO-GO` footer and matching body IDs (omitted on `GO`, malformed/contradictory footers, or invalid receipts; never trusted from persisted receipt data). Kept MCP tools, input schemas, persisted receipts and both `REVIEW_PRIMARY_CONTRACT` / `REVIEW_DELTA_CONTRACT` constants unchanged for clean bidirectional `v2.1.0` / `v2.1.1` `state/v2` compatibility.
+
+### Skill (`go-work`)
+
+- **Measurable contraction closure & shared cost bounds.** Replaced the blunt 2-round slice halt in Auto with an objective, non-gameable contraction rule for eligible unlanded medium/high-risk slices: at most 2 contraction extensions (hard cap 4 logical reviews / 3 repairs total, expiring at the first Landing attempt) ONLY when consecutive settled qualified reviews prove `P0=0`, `needs_evidence=0`, `C ⊆ P` (zero new, renamed or reopened IDs), `0 < |C| ≤ |F|` (`F` = independently verified prior P0/P1 fixes; arithmetic screen `2*|C| <= prev P0+P1`; zero credit for `NEEDS_EVIDENCE` or disputed closures), >=1 real P1 remains, and shared post-Delta-#1 edit-segment churn stays `<=100` non-test lines and `<=300` total lines (retaining all baseline bloat fuses and small/low-risk 1-rework limits). Mandatory Delta instructions require preserving surviving finding IDs and assigning fresh unused track IDs for new regressions.
+- **Work-conserving local `blocked` containment & separate finalization caps.** On local slice exhaustion in Auto, mark only that slice `blocked` (preserving candidate, evidence and spend), hold its transitive dependents and inseparable atomic-contract or uncertain peers, continue proven-independent `GO` landings and ready work, and consolidate human adjudication once runnable work exhausts. Separated milestone finalization caps into 1 static corrective Landing + 1 anchored Scoped Delta after Milestone Final Primary, and 1 reserved acceptance corrective Landing + 1 bounded recheck after Blind Verify (charged at dispatch; a first-ever failed Blind Verify never establishes an `R_full` reuse baseline).
+- The 11-file Skill trims further to **127,640 UTF-8 bytes** (`-119 B` vs `v2.1.0`), and the Git Mode A hot read set drops to **71,123 bytes** (`-119 B`, 75,000-byte limit).
+
+**Upgrade from `v2.1.0` / `v2.0.x` & downgrade note.** Drain jobs and pending releases, then upgrade all components together in place with `state/v2` and verify `serverInfo.version == "2.1.1"` (`review_blockers` is optional and derived read-only on `status`; no new tools, parameters, persisted receipt fields or review contract string changes vs `v2.1.0`). Downgrading from `v2.1.x` back to `v2.0.2` still requires restoring a preserved separate compatible state directory (`v2.0.2` rejects non-adjacent delta receipts and `v2.1.x` review contract echoes). Pre-tag instructions require an independently verified `GO_WORK_SHA`.
+
+---
+
 ## v2.1.0 — 2026-12-29
 
 ### Bridge (`ai-bridge-mcp`)

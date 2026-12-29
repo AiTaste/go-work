@@ -373,6 +373,8 @@ class PatchLeaseTests(Fixture):
             ('P0-1 real bug\nBLOCKERS: P0=1, P1=0, NEEDS_EVIDENCE=0 []\nGATE: NO-GO', ['P0-1'], 'cannot dismiss P0'),
             ('P1-1 unsure\nBLOCKERS: P0=0, P1=1, NEEDS_EVIDENCE=1 [P1-1]\nGATE: NO-GO', ['P1-1'], 'needs_evidence'),
             ('P0-1 disguised\nBLOCKERS: P0=0, P1=1, NEEDS_EVIDENCE=0 [P0-1]\nGATE: NO-GO', ['P0-1'], 'cannot dismiss P0'),
+            ('P0A disguised\nBLOCKERS: P0=0, P1=1, NEEDS_EVIDENCE=0 [P0A]\nGATE: NO-GO', ['P0A'], 'cannot dismiss P0'),
+            ('P001 disguised\nBLOCKERS: P0=0, P1=1, NEEDS_EVIDENCE=0 [P001]\nGATE: NO-GO', ['P001'], 'cannot dismiss P0'),
             ('No mention of id\nBLOCKERS: P0=0, P1=1, NEEDS_EVIDENCE=0 [P1-9]\nGATE: NO-GO', ['P1-9'], 'missing from review body'),
             ('See P1-1.2 only\nBLOCKERS: P0=0, P1=1, NEEDS_EVIDENCE=0 [P1-1]\nGATE: NO-GO', ['P1-1'], 'missing from review body'),
             ('P1-1\nGATE: NO-GO\nBLOCKERS: P0=0, P1=1, NEEDS_EVIDENCE=0 [P1-1]', ['P1-1'], 'literal terminal GATE: NO-GO'),
@@ -401,6 +403,121 @@ class PatchLeaseTests(Fixture):
             jobs.approve_candidate(dict(lp_args, review_job_id=lp_nogo, triage_overrides=[
                 dict(review_job_id=lp_nogo, finding_ref='P1-1', severity='dismissed',
                      disposition='dismissed_contrived', rationale='cannot self-dismiss')]))
+
+    def test_review_blockers_derivation_and_tamper_resistance(self):
+        # Worker candidate valid NO-GO footers derive read-only review_blockers without persisting it.
+        repo = self.source
+        rec = worktree.create(str(repo), worktree_root=str(self.root / 'trees'))
+        wpath = Path(rec['worktree_path'])
+        self.path = wpath
+        self.target = dict(repo_path=str(repo), worktree_path=str(wpath))
+        valid_cases = (
+            ('D3-P1-02 real bug\nD3-P1-04 leak\nBLOCKERS: P0=0, P1=2, NEEDS_EVIDENCE=0 [D3-P1-02, D3-P1-04]\nGATE: NO-GO',
+             {'p0': 0, 'p1': 2, 'needs_evidence': 0, 'p1_ids': ['D3-P1-02', 'D3-P1-04']}),
+            ('P0-1 crash\nP0-2 race\nP1-1. Minor\nBLOCKERS: P0=2, P1=1, NEEDS_EVIDENCE=0 [P1-1]\nGATE: NO-GO',
+             {'p0': 2, 'p1': 1, 'needs_evidence': 0, 'p1_ids': ['P1-1']}),
+            ('P0-1 security flaw\nBLOCKERS: P0=1, P1=0, NEEDS_EVIDENCE=0 []\nGATE: NO-GO',
+             {'p0': 1, 'p1': 0, 'needs_evidence': 0, 'p1_ids': []}),
+            ('P1-1 defect and missing fact\nBLOCKERS: P0=0, P1=1, NEEDS_EVIDENCE=1 [P1-1]\nGATE: NO-GO',
+             {'p0': 0, 'p1': 1, 'needs_evidence': 1, 'p1_ids': ['P1-1']}),
+            # Unchanged v2.1.0 review contract echo ahead of footer still parses cleanly.
+            (server.REVIEW_DELTA_CONTRACT + '\n\nD3-P1-02 still open\n'
+             'BLOCKERS: P0=0, P1=1, NEEDS_EVIDENCE=0 [D3-P1-02]\nGATE: NO-GO',
+             {'p0': 0, 'p1': 1, 'needs_evidence': 0, 'p1_ids': ['D3-P1-02']}),
+        )
+        for idx, (text, expected) in enumerate(valid_cases):
+            with self.subTest(valid_idx=idx):
+                (wpath / 'app.py').write_text(f'v = {idx}\n')
+                jid = self.review(text, effort='high')
+                raw_receipt = worktree.read_state_json(jobs.job_path(jid).with_suffix('.result.json'))
+                self.assertNotIn('review_blockers', raw_receipt)
+                self.assertEqual(jobs.status(jid).get('review_blockers'), expected)
+
+        # Standalone non-candidate NO-GO review also derives review_blockers cleanly.
+        standalone_id = 'b' * 32
+        sa_text = 'P1-7 standalone defect\nBLOCKERS: P0=0, P1=1, NEEDS_EVIDENCE=0 [P1-7]\nGATE: NO-GO'
+        sa_meta = dict(job_id=standalone_id, engine='codex', mode='review', cwd=str(repo), status='done',
+                       phase='done', ok=True, recent_events=['done'], started_epoch=1.0, finished_epoch=2.0,
+                       timeout_sec=300, review_mode='primary', review_verdict='NO-GO', reasoning_effort='high')
+        sa_res = jobs.compact_result(dict(job_id=standalone_id, engine='codex', mode='review', terminal_status='done',
+                                          ok=True, review_mode='primary', review=sa_text))
+        jobs.atomic(jobs.job_path(standalone_id), sa_meta)
+        jobs.atomic(jobs.job_path(standalone_id).with_suffix('.result.json'), sa_res)
+        self.assertEqual(jobs.status(standalone_id).get('review_blockers'),
+                         {'p0': 0, 'p1': 1, 'needs_evidence': 0, 'p1_ids': ['P1-7']})
+
+        # Malformed, contradictory, >32 P1, or GO reviews must omit review_blockers.
+        many_ids = [f'P1-{i}' for i in range(1, 34)]
+        invalid_cases = (
+            'Empty blockers\nBLOCKERS: P0=0, P1=0, NEEDS_EVIDENCE=0 []\nGATE: NO-GO',
+            'P0-1 disguised\nBLOCKERS: P0=0, P1=1, NEEDS_EVIDENCE=0 [P0-1]\nGATE: NO-GO',
+            'P0A disguised\nBLOCKERS: P0=0, P1=1, NEEDS_EVIDENCE=0 [P0A]\nGATE: NO-GO',
+            'P001 disguised\nBLOCKERS: P0=0, P1=1, NEEDS_EVIDENCE=0 [P001]\nGATE: NO-GO',
+            'See P1-1.2 only\nBLOCKERS: P0=0, P1=1, NEEDS_EVIDENCE=0 [P1-1]\nGATE: NO-GO',
+            'P1-1\nBLOCKERS: P0=0, P1=1, NEEDS_EVIDENCE=0 [P1-1]\nextra\nGATE: NO-GO',
+            ' '.join(many_ids) + f'\nBLOCKERS: P0=0, P1=33, NEEDS_EVIDENCE=0 [{", ".join(many_ids)}]\nGATE: NO-GO',
+            'Clean code\nGATE: GO',
+            server.REVIEW_PRIMARY_CONTRACT + '\n\nClean code\nGATE: GO',
+        )
+        for idx, text in enumerate(invalid_cases):
+            with self.subTest(invalid_idx=idx):
+                (wpath / 'app.py').write_text(f'bad = {idx}\n')
+                jid = self.review(text, effort='high')
+                self.assertNotIn('review_blockers', jobs.status(jid))
+                # Injecting forged review_blockers into persisted .result.json must be ignored.
+                rpath = jobs.job_path(jid).with_suffix('.result.json')
+                tampered = worktree.read_state_json(rpath)
+                tampered['review_blockers'] = {'p0': 0, 'p1': 1, 'needs_evidence': 0, 'p1_ids': ['FORGED']}
+                jobs.atomic(rpath, tampered)
+                self.assertNotIn('review_blockers', jobs.status(jid))
+
+        # Truncated, mutated, cancelled, pending-recovery, or digest-mismatched NO-GO receipts must never emit review_blockers,
+        # and forged stored review_blockers on a valid-footer NO-GO must be replaced by the freshly parsed footer.
+        (wpath / 'app.py').write_text('guard = 1\n')
+        good_id = self.review('P1-1 issue\nBLOCKERS: P0=0, P1=1, NEEDS_EVIDENCE=0 [P1-1]\nGATE: NO-GO', effort='high')
+        expected_good = {'p0': 0, 'p1': 1, 'needs_evidence': 0, 'p1_ids': ['P1-1']}
+        self.assertEqual(jobs.status(good_id).get('review_blockers'), expected_good)
+        rpath = jobs.job_path(good_id).with_suffix('.result.json')
+        mpath = jobs.job_path(good_id)
+        orig_res = worktree.read_state_json(rpath)
+        orig_meta = worktree.read_state_json(mpath)
+        forged_valid = dict(orig_res, review_blockers={'p0': 0, 'p1': 1, 'needs_evidence': 0, 'p1_ids': ['FORGED']})
+        jobs.atomic(rpath, forged_valid)
+        self.assertEqual(jobs.status(good_id).get('review_blockers'), expected_good)
+        for label, mutate_meta, mutate_res in (
+            ('review_truncated', None, lambda r: r.update(review_truncated=True, review_blockers=expected_good)),
+            ('candidate_mutated', None, lambda r: r.update(candidate_mutated=True, review_blockers=expected_good)),
+            ('digest_mismatch', None, lambda r: r.update(candidate_digest='sha256:' + '0' * 64, review_blockers=expected_good)),
+            ('cancel_requested', lambda m: m.update(cancel_requested=True), None),
+            ('pending_recovery', lambda m: m.update(resume_rollback_pending=True), None),
+        ):
+            with self.subTest(guard=label):
+                copy_meta, copy_res = dict(orig_meta), dict(orig_res)
+                if mutate_meta:
+                    mutate_meta(copy_meta)
+                if mutate_res:
+                    mutate_res(copy_res)
+                jobs.atomic(mpath, copy_meta)
+                jobs.atomic(rpath, copy_res)
+                self.assertNotIn('review_blockers', jobs.view(copy_meta))
+        jobs.atomic(mpath, orig_meta)
+        jobs.atomic(rpath, orig_res)
+        self.assertEqual(jobs.status(good_id).get('review_blockers'), expected_good)
+
+        # Valid delta NO-GO derives review_blockers; damaged delta missing snapshot_sha omits it.
+        delta_snap = self.resumed(worktree.owned_manifest(str(repo), str(wpath)))
+        (wpath / 'app.py').write_text('guard = 2\n')
+        delta_id = self.review('P1-1 still open\nBLOCKERS: P0=0, P1=1, NEEDS_EVIDENCE=0 [P1-1]\nGATE: NO-GO',
+                               snapshot=delta_snap['snapshot_ref'], review_mode='delta', effort='high')
+        self.assertEqual(jobs.status(delta_id).get('review_blockers'), expected_good)
+        drpath = jobs.job_path(delta_id).with_suffix('.result.json')
+        d_orig = worktree.read_state_json(drpath)
+        d_bad = dict(d_orig)
+        d_bad.pop('snapshot_sha', None)
+        jobs.atomic(drpath, d_bad)
+        self.assertNotIn('review_blockers', jobs.status(delta_id))
+        jobs.atomic(drpath, d_orig)
+        self.assertEqual(jobs.status(delta_id).get('review_blockers'), expected_good)
 
     def target_record(self):
         return worktree.owned_manifest(str(self.source), str(self.path))

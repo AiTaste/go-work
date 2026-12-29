@@ -1,24 +1,25 @@
-# Mode A — Bridge Protocol 2.1.0
+# Mode A — Bridge Protocol 2.1.1
 
 Git only. Apply kernel and HL. No bridge recursion at `AI_BRIDGE_DEPTH=1`.
 
 ## 1. Live seven-tool and version/schema gate
 
-Before v1.11→v2 drain jobs, leases and releases and resolve unmerged candidates
-on the old bridge. Never mix versions per repo. Downgrading v2.1.0→v2.0.2
-requires a separate compatible state dir (v2.0.2 rejects v2.1.0 non-adjacent
-delta receipts even after draining). User handles pinned setup and registration;
-recheck schema after restart.
+Drain jobs, leases, releases and unmerged candidates on v1.11 before v2; never
+mix versions per repo. v2.1.0→v2.1.1 keeps `state/v2` and contract strings
+unchanged (v2.1.x→v2.0.2 downgrade still needs a separate compatible state dir:
+v2.0.2 rejects non-adjacent delta receipts and v2.1.x contract echoes). User
+handles pinned setup/registration; recheck schema after restart.
 
 ### Live v2 schema
 
-Require `serverInfo.version == "2.1.0"` and live `tools/list` per engine `<e>`
-on the same service. Keeps `state/v2`, zero new tools and zero new top-level
-parameters; `candidate_approve.triage_overrides[].disposition` adds
-`dismissed_contrived`. Check names, requiredness, types, bounds, enums and
-exclusions. Deduplicate shared tools. Stop on missing, hidden, malformed,
-unknown or mismatched evidence. Never strip fields, mix services or switch
-modes to evade checks. Registered disconnects use cold outage recovery.
+Require `serverInfo.version == "2.1.1"` and live `tools/list` per `<e>` on the
+same service. Keeps `state/v2`, zero new tools/top-level params and unchanged
+persisted receipts; `triage_overrides[].disposition` includes
+`dismissed_contrived`; settled valid `NO-GO` review `status` adds optional
+derived read-only `review_blockers`. Check names, requiredness, types, bounds,
+enums, exclusions; deduplicate shared tools. Stop on missing, hidden, malformed,
+unknown or mismatched evidence; never strip fields, mix services or switch
+modes. Registered disconnects use cold outage recovery.
 
 | Tool | Inputs and checks |
 |---|---|
@@ -39,45 +40,43 @@ bounds, path limits (`allowed_paths.maxItems` default 256), candidate and job
 quotas. RPC pools add no detached capacity.
 `AI_BRIDGE_RESOURCE_PROFILE` never changes privileges or gates.
 
-Use only `state/v2`. Append `v2` to the shared base (`AI_BRIDGE_STATE_DIR`
-override). Defaults are `~/.local/state/ai-bridge-mcp/v2` (POSIX) and
-`%LOCALAPPDATA%\ai-bridge-mcp\v2` (Windows). Use only `doctor.py --check-env`
-and public v2 read-only inspection. Never read private state or import/purge
-other trees. Drain before any component change.
+Use only `state/v2` (append `v2` to `AI_BRIDGE_STATE_DIR`; defaults
+`~/.local/state/ai-bridge-mcp/v2` and `%LOCALAPPDATA%\ai-bridge-mcp\v2`). Use
+only `doctor.py --check-env` and public v2 read-only inspection; never read
+private state or import/purge other trees. Drain before component changes.
 
-On `state_preflight_failed` with `job_started=false` inspect all invalid directories
-via `doctor.py --check-env --repo <absolute-root>`, including Windows owner/ACL,
-elevation, scratch and tool state. Pre-spawn failures roll back safe unused
-allocations, deferring during active Host backfill. Check `model_launch_entered`
-on pre-engine failure. Never infer permission to repair or remove from diagnostics.
+On `state_preflight_failed` (`job_started=false`) inspect invalid dirs via
+`doctor.py --check-env --repo <abs-root>`, incl. Windows owner/ACL, elevation,
+scratch and tool state. Pre-spawn failures roll back unused allocations
+(deferring during active Host backfill). Check `model_launch_entered` on
+pre-engine failure; diagnostics never grant repair/delete authority.
 
-OS sandbox ON, write-network OFF. `AI_BRIDGE_CODEX_WRITE_NETWORK=1` requires
-operator opt-in. OpenCode/DeepSeek Tier-2 opt-ins default off. Untrusted repos
-and external PRs start read-only and allow only sealed Codex/Claude bridges
-(write-network and full access OFF) or native read-only agents (never `agy`);
-no Leader patch; require explicit session confirmation for any Host run.
+OS sandbox ON, write-network OFF. `AI_BRIDGE_CODEX_WRITE_NETWORK=1` and
+OpenCode/DeepSeek Tier-2 opt-ins require operator opt-in. Untrusted repos/PRs
+start read-only: only sealed Codex/Claude bridges (write-network/full access
+OFF) or native read-only agents (never `agy`); no Leader patch; any Host run
+needs session confirmation.
 
 ### Conditional full access
 
-Require explicit user `host_integrator:"mcp-full"`, server
-`AI_BRIDGE_ALLOW_FULL_ACCESS=1` and live gated tools. Codex/Claude only.
+Require explicit user `host_integrator:"mcp-full"`, `AI_BRIDGE_ALLOW_FULL_ACCESS=1`
+and live gated tools (Codex/Claude only).
 
-- `candidate_approve` requires `repo_path`, `worktree_path`, `expected_digest`,
-  `note`. Check §4 review binding, exemption and audit fields.
-- `<e>_land_full_access` requires `repo_path` and `prompt`. Check `run_kind`,
-  ordered `candidate_worktrees` and `expected_digests`, launch controls,
-  action arrays, `require_managed_lock` and `auto_cleanup_merged`.
-- `require_managed_lock` is optional bool default false. Named branches still
-  lock if false or omitted. Pass true for named Landing AND Verify and confirm
-  `landing_lock_managed=true`. Only detached Verify omits or passes false and
+- `candidate_approve`: `repo_path`, `worktree_path`, `expected_digest`, `note` +
+  §4 review binding, exemption and audit fields.
+- `<e>_land_full_access`: `repo_path`, `prompt`, `run_kind`, ordered
+  `candidate_worktrees`/`expected_digests`, launch controls, action arrays,
+  `require_managed_lock`, `auto_cleanup_merged`.
+- `require_managed_lock` (optional bool default false; named branches still lock
+  if false/omitted): Pass true for named Landing AND Verify and confirm
+  `landing_lock_managed=true`; only detached Verify omits/passes false and
   confirms false. Repo exclusion alone never permits merged cleanup.
-- Declare ALL needs in `required_actions` (unique items), a subset of explicit
-  this-turn grants in `authorized_actions`. Values are `push`, `remote-deploy`,
-  `load-test`, `physical-device`, `credentialed`, `remote-read`. Local-only
-  passes both `[]`. Remote reads need remote-read in BOTH arrays. Authenticated
-  reads additionally require separate credentialed consent in BOTH. No saved
-  grants. Verify forbids remote writes. Auto allows only kernel exceptions.
-  Missing authorization or capability stops dispatch. Apply HL §1.6 LAN rules.
+- Declare ALL needs in unique `required_actions` ⊆ explicit this-turn
+  `authorized_actions` (`push`, `remote-deploy`, `load-test`, `physical-device`,
+  `credentialed`, `remote-read`; local-only `[]`). Remote reads need
+  `remote-read` in BOTH; authenticated reads also need `credentialed` in BOTH.
+  No saved grants; Verify forbids remote writes; Auto allows only kernel
+  exceptions. Missing grants/capability stop dispatch; apply HL §1.6 LAN rules.
 
 ## 2. Scheduling and authorship
 
@@ -162,13 +161,13 @@ rolls back snapshot and count). Replacement generations reset to 0 while
 retaining `logical_track_id`, `candidate_generation`, findings, attempts and
 spend.
 
-`AI_BRIDGE_REWORK_CAP` (1..100 when positive; unset/0 advisory with
-`rework_cap_warning` from count 2) blocks further Resume at cap without
-`allow_extra_rework=true` and printable `extra_rework_reason` (1..500). Because
-it counts one worktree only, also enforce the kernel's logical 2-round,
-1-rework-small and bloat-churn fuses across replacements and landings. Never
-shrink `timeout_sec` below `worker_timeout_sec` on Resume, bundle P2 polish, or
-rewrite Briefs for synthetic contrivances.
+`AI_BRIDGE_REWORK_CAP` (1..100 when positive; unset/0 warns from count 2) blocks
+Resume at cap without `allow_extra_rework=true` and printable
+`extra_rework_reason` (1..500); Auto never self-authorizes `allow_extra_rework=true`
+past a configured cap. Enforce kernel contraction, 100/300 post-Delta-#1
+edit-segment churn (`delta_lines_changed`/`delta_lines_unknown`; split per-path
+only >100), bloat and local `blocked` across replacements/landings. Keep
+`timeout_sec >= worker_timeout_sec`; no P2 bundling or Brief rewrites for stunts.
 
 ## 4. Independent review and approval
 
@@ -185,16 +184,14 @@ model, effort, base, generation, coverage, elapsed time and exact job ID.
   `base=<base_sha>` (or omit/`uncommitted`, widening to original base); `commit`
   and other `base` values apply only to standalone reviews. Cover the COMPLETE
   candidate (split on identical scope/candidate counts as 1 logical round).
-- `delta` requires owned `since_snapshot=<snapshot_ref>` on a worktree and a
-  verified backward chain of settled `primary|delta` reviews (`k -> j`, `j < k`,
-  allowing multi-resume skips) back to a primary on the exact prior bytes. Omit
-  other selectors; bind new digest (`reviewed_snapshot_ref` binds current
-  `latest_snapshot_ref` while `since_snapshot` anchors delta start). Inline the
-  compact finding ledger, closures, counterevidence and frozen non-goals in
-  `instructions`. Standalone post-landing milestone Round 2 closure uses
-  `base=<round1_sha>` with verified ancestry and scoped instructions (not
-  bridge snapshot-chain enforcement); changed contracts/base or uncertain scope
-  require fresh primary (pausing Auto).
+- `delta` needs owned `since_snapshot=<snapshot_ref>` and verified backward
+  `primary|delta` ancestry (`k -> j`, `j < k`) to a primary on exact prior bytes
+  (omit other selectors; `reviewed_snapshot_ref` binds current
+  `latest_snapshot_ref`). Inline compact ledger, closures, counterevidence,
+  non-goals and: "Preserve each surviving finding's exact ID and assign every
+  new finding a fresh ID never used in this logical track." Standalone milestone
+  Round 2 closure uses `base=<round1_sha>` + ancestry/scoped instructions;
+  changed contracts/base or uncertain scope need fresh primary (no Auto extension).
 
 ### Evidence and findings
 
@@ -210,11 +207,14 @@ outputs to Host. Neither digest covers them.
 | `content_digest` | Paths, modes, symlink targets and working bytes independent of commit/stage state |
 | `reviewed_content_digest` | Content saved by valid review |
 
-Concurrent read-only reviews may share an idle candidate. Exclusive leases
-block review. Drift requires reinspection and new review. `candidate_mutated`
-or `invalidated_review` is diagnostic only, never delta ancestry. Truncation or
-partial coverage requires restored independent coverage before mandatory GO.
-Apply Handoff's evidence-gated finding rubric and Leader rational triage.
+Concurrent read-only reviews may share an idle candidate; exclusive leases block
+review; drift needs reinspection/new review. `candidate_mutated` /
+`invalidated_review` is diagnostic only, never delta ancestry. Truncation or
+partial coverage needs restored independent coverage before GO. Settled, valid,
+unmutated, untruncated `NO-GO` review `status` derives read-only
+`review_blockers` (`p0`, `p1`, `needs_evidence`, `p1_ids`; omitted on GO or
+invalid footer; never trusted from stored receipts) as the mechanical contraction
+screen (omission denies extension). Apply Handoff's rubric and rational triage.
 
 ### Zero self-review and machine binding
 
