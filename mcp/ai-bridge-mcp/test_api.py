@@ -155,10 +155,13 @@ class ApiTests(unittest.TestCase):
         item = dict(review_job_id=args['review_job_id'], finding_ref='R1', severity='p2',
                     disposition='p2_style_nitpick', rationale='keep existing style')
         server.validate(spec, dict(args, triage_overrides=[item]))
+        server.validate(spec, dict(args, triage_overrides=[dict(item, severity='dismissed',
+                                                                disposition='dismissed_contrived')]))
         with self.assertRaisesRegex(runner.BridgeError, 'docs_only_exempt'):
             server.validate_approval_options(dict(docs_only_exempt=True, triage_overrides=[]))
         bad = [[42], [{}], [item, dict(item, rationale='another reason')],
-               [dict(item, finding_ref=str(i)) for i in range(33)]]
+               [dict(item, finding_ref=str(i)) for i in range(33)],
+               [dict(item, severity='p2', disposition='dismissed_contrived')]]
         for changes in (dict(foo=1), dict(review_job_id='bad'), dict(review_job_id='2' * 32),
                         dict(severity='p0'), dict(severity='p1'), dict(disposition='needs_evidence'),
                         dict(finding_ref=' '), dict(finding_ref='x' * 121), dict(rationale=''),

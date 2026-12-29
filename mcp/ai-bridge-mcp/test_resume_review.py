@@ -23,18 +23,17 @@ import test_bridge
 
 class ReviewVerdictTests(unittest.TestCase):
     def test_unfenced_primary_contract_echo_across_upgrade(self):
-        # Freeze the v2.0.0 text as it appears in persisted review receipts.
-        legacy = (
-            'Bridge primary review. Perform a static full-scope review of all changes from the original baseline, '
-            'including new files, affected contracts, consumers and tests. '
-            'For every blocking P0/P1 include location, violated invariant, introduced_or_preexisting, '
-            'production_reachability (cover real CLI, install/upgrade, test gates, CI, Windows and crash recovery), '
-            'concrete_failure_mode and disposition (confirmed | needs_evidence | dismissed). '
-            'Mark insufficient evidence needs_evidence, never downgrade it to P2. Confirmed blockers or unresolved '
-            'needs_evidence require NO-GO. End with exactly one standalone verdict line: GATE: GO or GATE: NO-GO.')
-        for version, contract in (('v2.0.0', legacy), ('v2.0.1', server.REVIEW_PRIMARY_CONTRACT)):
-            with self.subTest(version=version):
+        # Preserve all three v2.0.0-v2.0.2 legacy review contracts plus v2.1.0 contracts.
+        for label, contract in (
+            ('v2.0.0-primary', server.LEGACY_REVIEW_CONTRACTS[0]),
+            ('v2.0.1-primary', server.LEGACY_REVIEW_CONTRACTS[1]),
+            ('v2.0.0-delta', server.LEGACY_REVIEW_CONTRACTS[2]),
+            ('v2.1.0-primary', server.REVIEW_PRIMARY_CONTRACT),
+            ('v2.1.0-delta', server.REVIEW_DELTA_CONTRACT),
+        ):
+            with self.subTest(label=label):
                 self.assertEqual(jobs._review_verdict(dict(ok=True, review=contract + '\nGATE: GO')), 'GO')
+                self.assertEqual(jobs._review_verdict(dict(ok=True, review=contract)), 'unknown')
 
 
 class Fixture(unittest.TestCase):
@@ -232,6 +231,176 @@ class PatchLeaseTests(Fixture):
         good_go = self.review(snapshot=good_b['snapshot_ref'], effort='high')
         self.assertTrue(jobs.approve_candidate(dict(self.target, expected_digest=self.digest(good_b),
                                                     note='GO', review_job_id=good_go))['approved'])
+
+    @mock.patch.dict(os.environ, AI_BRIDGE_ALLOW_FULL_ACCESS='1')
+    def test_multi_resume_non_adjacent_delta_chain_and_legacy_non_promotion(self):
+        # Reproduce Incident B: Primary(gen 0) -> Rework-1(snap/1) -> Rework-2(snap/2) -> Delta(since snap/1)
+        # -> Rework-3(snap/3) -> Delta(since snap/3) GO AND cumulative Delta(since snap/1) GO both approve.
+        self.patch_for_review('theme.js')
+        self.review('GATE: NO-GO', effort='high')
+        snap1 = self.resumed(self.target_record())
+        (self.path / 'theme.js').write_text('rework-1')
+        snap2 = self.resumed(self.target_record())
+        (self.path / 'theme.js').write_text('rework-2')
+        delta1 = self.review('GATE: NO-GO', snapshot=snap1['snapshot_ref'], effort='high')
+        meta1 = jobs.load(delta1)
+        self.assertEqual(meta1['candidate_generation'], 2)
+        self.assertEqual(meta1['reviewed_snapshot_ref'], snap2['snapshot_ref'])
+        self.assertEqual(meta1['since_snapshot'], snap1['snapshot_ref'])
+        snap3 = self.resumed(self.target_record())
+        (self.path / 'theme.js').write_text('rework-3')
+        # Chained delta from snap/3 traverses 2 -> 0 -> primary(0).
+        delta2 = self.review('GATE: GO', snapshot=snap3['snapshot_ref'], effort='high')
+        approve_args = dict(self.target, expected_digest=self.digest(snap3), note='GO', review_job_id=delta2)
+        self.assertTrue(jobs.approve_candidate(approve_args)['approved'])
+        # Cumulative jump delta directly from snap/1 at gen 3 also binds reviewed_snapshot_ref=snap/3 and approves.
+        delta_cum = self.review('GATE: GO', snapshot=snap1['snapshot_ref'], effort='high')
+        self.assertEqual(jobs.load(delta_cum)['reviewed_snapshot_ref'], snap3['snapshot_ref'])
+        self.assertTrue(jobs.approve_candidate(dict(approve_args, review_job_id=delta_cum))['approved'])
+
+        # A legacy v2.0.2 non-adjacent receipt (wrongly recording reviewed_snapshot_ref=snap/1 at gen 2)
+        # remains readable by _review_fields_valid, yet is never promoted into approval ancestry.
+        self.patch_for_review('legacy.js')
+        self.review('GATE: NO-GO', effort='high')
+        ls1 = self.resumed(self.target_record())
+        (self.path / 'legacy.js').write_text('l1')
+        ls2 = self.resumed(self.target_record())
+        (self.path / 'legacy.js').write_text('l2')
+        bad_delta = self.review('GATE: NO-GO', snapshot=ls1['snapshot_ref'], effort='high')
+        jpath = jobs.job_path(bad_delta)
+        rpath = jpath.with_suffix('.result.json')
+        m, r = jobs.load(bad_delta), worktree.read_state_json(rpath)
+        for doc in (m, r):
+            doc['reviewed_snapshot_ref'] = ls1['snapshot_ref']
+            doc['reviewed_snapshot_oid'] = ls1['snapshot_sha']
+        self.assertTrue(jobs._review_fields_valid(m))
+        self.assertTrue(jobs._review_fields_valid(r))
+        jobs.atomic(jpath, m)
+        jobs.atomic(rpath, r)
+        ls3 = self.resumed(self.target_record())
+        (self.path / 'legacy.js').write_text('l3')
+        with self.assertRaisesRegex(runner.BridgeError, 'primary review chain'):
+            jobs.prepare_review('codex', dict(cwd=str(self.path), review_mode='delta',
+                                              since_snapshot=ls3['snapshot_ref']))
+
+    @mock.patch.dict(os.environ, AI_BRIDGE_ALLOW_FULL_ACCESS='1')
+    def test_worker_nogo_dismissed_contrived_strict_footer_and_antibypass(self):
+        # Worker-created candidate (not leader_patch).
+        repo = self.source
+        rec = worktree.create(str(repo), worktree_root=str(self.root / 'trees'))
+        wpath = Path(rec['worktree_path'])
+        self.path = wpath
+        self.target = dict(repo_path=str(repo), worktree_path=str(wpath))
+        (wpath / 'notes.md').write_text('worker change\n')
+        base_args = dict(self.target, expected_digest=self.digest(rec), note='GO')
+        # Ordinary low-risk Worker candidate with ZERO NO-GO reviews still approves without review_job_id.
+        self.assertTrue(jobs.approve_candidate(base_args)['approved'])
+
+        # Strict terminal BLOCKERS footer with P0=0, NEEDS_EVIDENCE=0, P1=2 [P1-1, P1_2].
+        # Verify ordinary prose punctuation (`P1-1.` heading) matches cleanly.
+        body = (
+            'P1-1. Synthetic syntax stunt.\n'
+            'Finding (P1_2): browser localStorage hardware CAS claim.\n'
+            'BLOCKERS: P0=0, P1=2, NEEDS_EVIDENCE=0 [P1-1, P1_2]\n'
+            'GATE: NO-GO'
+        )
+        nogo_id = self.review(body, effort='high')
+        ov1 = dict(review_job_id=nogo_id, finding_ref='P1-1', severity='dismissed',
+                   disposition='dismissed_contrived', rationale='synthetic contrivance outside threat model')
+        ov2 = dict(review_job_id=nogo_id, finding_ref='P1_2', severity='dismissed',
+                   disposition='dismissed_contrived', rationale='browser storage has no hardware CAS')
+
+        # Unresolved NO-GO blocks omitting review_job_id or switching to docs_only_exempt.
+        with self.assertRaisesRegex(runner.BridgeError, 'unresolved independent NO-GO'):
+            jobs.approve_candidate(base_args)
+        with self.assertRaisesRegex(runner.BridgeError, 'unresolved independent NO-GO'):
+            jobs.approve_candidate(dict(base_args, docs_only_exempt=True))
+
+        # Reject partial, extra, whitespace-substituted, or mixed-disposition overrides.
+        for bad_overrides in (
+            [], [ov1], [ov1, ov2, dict(ov1, finding_ref='P1-3')],
+            [dict(ov1, finding_ref=' P1-1 '), ov2],
+            [ov1, dict(ov2, disposition='dismissed_by_review')],
+        ):
+            with self.subTest(bad_overrides=bad_overrides), self.assertRaises(runner.BridgeError):
+                jobs.approve_candidate(dict(base_args, review_job_id=nogo_id, triage_overrides=bad_overrides))
+
+        # Exact 1-to-1 dismissed_contrived succeeds and preserves NO-GO on the review receipt.
+        res = jobs.approve_candidate(dict(base_args, review_job_id=nogo_id, triage_overrides=[ov1, ov2]))
+        self.assertTrue(res['approved'])
+        self.assertEqual(jobs.load(nogo_id)['review_verdict'], 'NO-GO')
+        matching_audits = [
+            worktree.read_state_json(p) for p in (runner.STATE / 'logs').glob('*candidate-approval*.json')
+            if worktree.read_state_json(p).get('review_job_id') == nogo_id
+        ]
+        self.assertEqual(len(matching_audits), 1)
+        self.assertEqual(matching_audits[0]['triage_overrides'], [ov1, ov2])
+
+        # Concurrent/earlier sibling GO on identical bytes is rejected while NO-GO is unresolved.
+        sib_go = self.review('GATE: GO', effort='high')
+        sib_meta = jobs.load(sib_go)
+        sib_meta['started_epoch'] = jobs.load(nogo_id)['finished_epoch'] - 10.0
+        jobs.atomic(jobs.job_path(sib_go), sib_meta)
+        with self.assertRaisesRegex(runner.BridgeError, 'unresolved concurrent or newer'):
+            jobs.approve_candidate(dict(base_args, review_job_id=sib_go))
+
+        # Zero-edit Resume does NOT erase the unresolved NO-GO on identical content_digest.
+        zero_snap = self.resumed(worktree.owned_manifest(str(repo), str(wpath)))
+        with self.assertRaisesRegex(runner.BridgeError, 'unresolved independent NO-GO'):
+            jobs.approve_candidate(dict(self.target, expected_digest=self.digest(zero_snap), note='GO'))
+
+        # Strictly subsequent settled GO resolves the NO-GO cleanly; dismissed_contrived forbidden on GO.
+        later_go = self.review('GATE: GO', effort='high')
+        later_meta = jobs.load(later_go)
+        later_meta['started_epoch'] = jobs.load(nogo_id)['finished_epoch'] + 1.0
+        later_meta['finished_epoch'] = later_meta['started_epoch'] + 1.0
+        jobs.atomic(jobs.job_path(later_go), later_meta)
+        with self.assertRaisesRegex(runner.BridgeError, 'only valid when overriding'):
+            jobs.approve_candidate(dict(self.target, expected_digest=self.digest(zero_snap), note='GO',
+                                        review_job_id=later_go,
+                                        triage_overrides=[dict(ov1, review_job_id=later_go)]))
+        self.assertTrue(jobs.approve_candidate(dict(self.target, expected_digest=self.digest(zero_snap),
+                                                    note='GO', review_job_id=later_go))['approved'])
+
+        # Reject P0>0, NEEDS_EVIDENCE>0, P0-prefixed ID, missing body ID, dotted-prefix false match,
+        # malformed/non-adjacent/duplicate footers, and active BLOCKERS on GO.
+        # Give each subtest distinct candidate bytes so prior NO-GOs cannot mask parser assertions.
+        rec2 = worktree.create(str(repo), worktree_root=str(self.root / 'trees'))
+        wpath2 = Path(rec2['worktree_path'])
+        self.path = wpath2
+        self.target = dict(repo_path=str(repo), worktree_path=str(wpath2))
+        for idx, (bad_text, refs, err_re) in enumerate((
+            ('P0-1 real bug\nBLOCKERS: P0=1, P1=0, NEEDS_EVIDENCE=0 []\nGATE: NO-GO', ['P0-1'], 'cannot dismiss P0'),
+            ('P1-1 unsure\nBLOCKERS: P0=0, P1=1, NEEDS_EVIDENCE=1 [P1-1]\nGATE: NO-GO', ['P1-1'], 'needs_evidence'),
+            ('P0-1 disguised\nBLOCKERS: P0=0, P1=1, NEEDS_EVIDENCE=0 [P0-1]\nGATE: NO-GO', ['P0-1'], 'cannot dismiss P0'),
+            ('No mention of id\nBLOCKERS: P0=0, P1=1, NEEDS_EVIDENCE=0 [P1-9]\nGATE: NO-GO', ['P1-9'], 'missing from review body'),
+            ('See P1-1.2 only\nBLOCKERS: P0=0, P1=1, NEEDS_EVIDENCE=0 [P1-1]\nGATE: NO-GO', ['P1-1'], 'missing from review body'),
+            ('P1-1\nGATE: NO-GO\nBLOCKERS: P0=0, P1=1, NEEDS_EVIDENCE=0 [P1-1]', ['P1-1'], 'literal terminal GATE: NO-GO'),
+            ('P1-1\nBLOCKERS: P0=0, P1=1, NEEDS_EVIDENCE=0 [P1-1]\nExtra trailing line\nGATE: NO-GO', ['P1-1'], 'adjacent terminal BLOCKERS'),
+            ('P1-1\n**BLOCKERS:** P0=0, P1=1, NEEDS_EVIDENCE=0 [P1-1]\nBLOCKERS: P0=0, P1=1, NEEDS_EVIDENCE=0 [P1-1]\nGATE: NO-GO', ['P1-1'], 'adjacent terminal BLOCKERS'),
+        )):
+            with self.subTest(idx=idx, err_re=err_re):
+                (wpath2 / 'app.py').write_text(f'x = {idx}\n')
+                a2 = dict(self.target, expected_digest=self.digest(rec2), note='GO')
+                bad_id = self.review(bad_text, effort='high')
+                ovs = [dict(review_job_id=bad_id, finding_ref=r, severity='dismissed',
+                            disposition='dismissed_contrived', rationale='reason') for r in refs]
+                with self.assertRaisesRegex(runner.BridgeError, err_re):
+                    jobs.approve_candidate(dict(a2, review_job_id=bad_id, triage_overrides=ovs))
+        # GO accompanied by active BLOCKERS is rejected on fresh candidate bytes.
+        (wpath2 / 'app.py').write_text('x = 99\n')
+        a2_go = dict(self.target, expected_digest=self.digest(rec2), note='GO')
+        bad_go = self.review('P0-1 real\nBLOCKERS: P0=1, P1=0, NEEDS_EVIDENCE=0 []\nGATE: GO', effort='high')
+        with self.assertRaisesRegex(runner.BridgeError, 'active or malformed BLOCKERS'):
+            jobs.approve_candidate(dict(a2_go, review_job_id=bad_go))
+
+        # leader_patch strictly forbids overriding NO-GO even with valid P0=0/NEEDS_EVIDENCE=0 footer.
+        lp_args = self.patch_for_review('lp.py')
+        lp_nogo = self.review('P1-1 note\nBLOCKERS: P0=0, P1=1, NEEDS_EVIDENCE=0 [P1-1]\nGATE: NO-GO', effort='high')
+        with self.assertRaisesRegex(runner.BridgeError, 'leader_patch requires an independent GO'):
+            jobs.approve_candidate(dict(lp_args, review_job_id=lp_nogo, triage_overrides=[
+                dict(review_job_id=lp_nogo, finding_ref='P1-1', severity='dismissed',
+                     disposition='dismissed_contrived', rationale='cannot self-dismiss')]))
 
     def target_record(self):
         return worktree.owned_manifest(str(self.source), str(self.path))

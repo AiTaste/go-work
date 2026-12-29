@@ -929,7 +929,7 @@ def running_count():
     return count
 
 
-def worker_env(engine=None, job_id=None, active_jobs=None):
+def worker_env(engine=None, job_id=None, active_jobs=None, *, host=False):
     env = runner.minimal_env(0, engine=engine, active_jobs=active_jobs)
     if pc.IS_WINDOWS:
         env.update(pc.windows_essential_env())
@@ -959,7 +959,7 @@ def worker_env(engine=None, job_id=None, active_jobs=None):
             k = prefix + suffix
             if k in os.environ:
                 env[k] = os.environ[k]
-    if runner.full_access_enabled():
+    if host and runner.full_access_enabled():
         env[runner.FULL_ACCESS_ENV] = '1'
         if runner.FULL_ACCESS_PASS_ENV in os.environ:
             env[runner.FULL_ACCESS_PASS_ENV] = os.environ[runner.FULL_ACCESS_PASS_ENV]
@@ -1169,8 +1169,8 @@ def prepare_review(engine, args, exclude_job_id=None, *, max_timeout=None):
                        reviewed_candidate_digest=before['candidate_digest'],
                        reviewed_content_digest=before.get('content_digest'),
                        candidate_generation=record.get('resume_count', 0),
-                       reviewed_snapshot_ref=extra.get('since_snapshot', record.get('latest_snapshot_ref')),
-                       reviewed_snapshot_oid=extra.get('snapshot_sha', _latest_snapshot_oid(record)))
+                       reviewed_snapshot_ref=record.get('latest_snapshot_ref'),
+                       reviewed_snapshot_oid=_latest_snapshot_oid(record))
     if mode:
         binding['review_mode'] = mode
     if extra:
@@ -1196,7 +1196,8 @@ def run_review(context, contract, cancel=None, progress=None, on_spawn=None, rev
             raise runner.BridgeError('snapshot ref changed before review')
         if (record['base_sha'] != binding['reviewed_base_sha']
                 or record.get('resume_count', 0) != binding['candidate_generation']
-                or (not extra and _latest_snapshot_oid(record) != binding['reviewed_snapshot_oid'])):
+                or record.get('latest_snapshot_ref') != binding['reviewed_snapshot_ref']
+                or _latest_snapshot_oid(record) != binding['reviewed_snapshot_oid']):
             raise runner.BridgeError('candidate identity changed before review')
         if context.get('review_mode') == 'delta':
             _require_primary_chain(record, ref)
@@ -1934,7 +1935,7 @@ def _launch_worker(job_id, data, payload, engine, *, snapshots=None):
                 receipt_written = True
             options = (dict(creationflags=subprocess.CREATE_NEW_PROCESS_GROUP | subprocess.CREATE_NO_WINDOW)
                        if pc.IS_WINDOWS else dict(start_new_session=True, umask=0o077))
-            env = worker_env(engine, job_id=job_id, active_jobs=data.get('active_jobs'))
+            env = worker_env(engine, job_id=job_id, active_jobs=data.get('active_jobs'), host=host)
             if pc.IS_WINDOWS:
                 stdin = _payload_fd(payload)
                 handoff.callback(stdin.close)
@@ -2237,12 +2238,28 @@ def _review_fields_valid(data):
             or not isinstance(base, str) or not re.fullmatch('[a-f0-9]{40}', base)):
         return False
     if gen == 0:
-        if ref is not None or oid is not None or 'since_snapshot' in data:
+        if ref is not None or oid is not None or 'since_snapshot' in data or 'snapshot_sha' in data:
             return False
-    elif (not isinstance(ref, str) or not worktree.SNAPSHOT_REF_RE.fullmatch(ref)
-          or not isinstance(oid, str) or not re.fullmatch('[a-f0-9]{40}', oid)
-          or data.get('since_snapshot', ref) != ref or data.get('snapshot_sha', oid) != oid):
-        return False
+    else:
+        if (not isinstance(ref, str) or not worktree.SNAPSHOT_REF_RE.fullmatch(ref)
+                or not isinstance(oid, str) or not re.fullmatch('[a-f0-9]{40}', oid)):
+            return False
+        if 'since_snapshot' in data:
+            since = data['since_snapshot']
+            if not isinstance(since, str) or not worktree.SNAPSHOT_REF_RE.fullmatch(since):
+                return False
+            ref_prefix, ref_seq = ref.rsplit('/', 1)
+            since_prefix, since_seq = since.rsplit('/', 1)
+            if since_prefix != ref_prefix or int(since_seq) > int(ref_seq):
+                return False
+            if 'snapshot_sha' in data:
+                sha = data['snapshot_sha']
+                if not isinstance(sha, str) or not re.fullmatch('[a-f0-9]{40}', sha):
+                    return False
+                if since == ref and sha != oid:
+                    return False
+        elif 'snapshot_sha' in data:
+            return False
     for key in ('candidate_digest', 'content_digest'):
         value = data['reviewed_' + key]
         if key == 'content_digest' and value is None:  # Commit-only diagnostic review.
@@ -3424,6 +3441,90 @@ def _latest_snapshot_oid(record):
     return record['snapshot_oids'][record['latest_snapshot_ref']]
 
 
+_BLOCKERS_STRICT_RE = re.compile(
+    r'^BLOCKERS:[ \t]+P0=(0|[1-9][0-9]{0,2}),[ \t]+P1=(0|[1-9][0-9]{0,2}),'
+    r'[ \t]+NEEDS_EVIDENCE=(0|[1-9][0-9]{0,2})[ \t]+\[([^\]]*)\]\Z')
+_BLOCKERS_ANY_RE = re.compile(r'^(?:#{1,6}[ \t]+)?(?:[*_`]{0,3})BLOCKERS(?:[*_`]{0,3}):', re.IGNORECASE)
+_GATE_ANY_RE = re.compile(r'\bGATE:\s*(?:GO|NO-GO)\b', re.IGNORECASE)
+_BLOCKING_ID_RE = re.compile(r'[A-Za-z0-9][A-Za-z0-9._-]{0,39}\Z')
+_P0_ID_RE = re.compile(r'^p0(?:[^a-z0-9]|$)', re.IGNORECASE)
+
+
+def _active_review_lines(text):
+    lines, _ = _scan_fences(runner._strip_contract_spans(text, preserve_newlines=True))
+    active = []
+    for raw_line, _, _, fenced in lines:
+        start, indent_col = _leading_indent_after(raw_line)
+        if fenced or indent_col >= 4:
+            continue
+        line = raw_line[start:].rstrip(' \t')
+        if not line or line.startswith('>'):
+            continue
+        active.append(line)
+    return active
+
+
+def _parse_blockers_line(line):
+    match = _BLOCKERS_STRICT_RE.fullmatch(line)
+    if not match:
+        return None
+    p0, p1, needs_ev = int(match[1]), int(match[2]), int(match[3])
+    raw_ids = match[4].strip(' \t')
+    ids = [part.strip(' \t') for part in raw_ids.split(',')] if raw_ids else []
+    if len(ids) != p1 or len(set(ids)) != p1:
+        return None
+    if any(not _BLOCKING_ID_RE.fullmatch(fid) for fid in ids):
+        return None
+    return p0, p1, needs_ev, ids
+
+
+def _verify_go_footer(text):
+    """Reject GO reviews that also contain active blocking declarations."""
+    for line in _active_review_lines(text):
+        if not _BLOCKERS_ANY_RE.match(line):
+            continue
+        parsed = _parse_blockers_line(line)
+        if parsed is None or parsed[0] or parsed[1] or parsed[2]:
+            raise runner.BridgeError('GO review contains active or malformed BLOCKERS declarations')
+
+
+def _parse_nogo_dismissal_ids(text):
+    """Require an exact single, literal, adjacent, terminal BLOCKERS + GATE: NO-GO footer."""
+    active = _active_review_lines(text)
+    if len(active) < 2:
+        raise runner.BridgeError('NO-GO dismissal requires an exact terminal BLOCKERS and GATE: NO-GO footer')
+    verdict_indices = []
+    blocker_indices = []
+    for idx, line in enumerate(active):
+        if _BLOCKERS_ANY_RE.match(line):
+            blocker_indices.append(idx)
+        stripped = re.sub(r'^#{1,6}[ \t]+', '', line)
+        plain = re.sub(r'[*_`]', '', stripped)
+        if _standalone_verdict(stripped) is not None or _GATE_ANY_RE.search(plain):
+            verdict_indices.append(idx)
+    if verdict_indices != [len(active) - 1] or active[-1] != 'GATE: NO-GO':
+        raise runner.BridgeError('NO-GO dismissal requires one literal terminal GATE: NO-GO line')
+    if blocker_indices != [len(active) - 2]:
+        raise runner.BridgeError('NO-GO dismissal requires one adjacent terminal BLOCKERS line before GATE: NO-GO')
+    parsed = _parse_blockers_line(active[-2])
+    if parsed is None:
+        raise runner.BridgeError('malformed BLOCKERS summary line in NO-GO review')
+    p0, p1, needs_ev, ids = parsed
+    if p0 > 0 or any(_P0_ID_RE.match(fid) for fid in ids):
+        raise runner.BridgeError('cannot dismiss P0 blockers via dismissed_contrived')
+    if needs_ev > 0:
+        raise runner.BridgeError('cannot dismiss unresolved needs_evidence blockers via dismissed_contrived')
+    if not 1 <= p1 <= 32:
+        raise runner.BridgeError('NO-GO dismissal requires 1..32 confirmed blocking P1 IDs')
+    body = '\n'.join(active[:-2])
+    for fid in ids:
+        # Allow punctuation like `P1-1. Heading` or `(P1-1).`, while rejecting longer tokens like `P1-1.2` or `P1-10`.
+        if not re.search(r'(?<![A-Za-z0-9_-])(?<!\.)' + re.escape(fid)
+                         + r'(?!(?:[A-Za-z0-9_-]|\.[A-Za-z0-9]))', body):
+            raise runner.BridgeError('BLOCKERS finding ID missing from review body: ' + fid)
+    return ids
+
+
 def _settled_review(job_id, meta):
     try:
         result = worktree.read_state_json(job_path(job_id).with_suffix('.result.json'))
@@ -3436,19 +3537,23 @@ def _settled_review(job_id, meta):
             or not result.get('reviewed_content_digest')
             or result.get('candidate_digest') != result.get('reviewed_candidate_digest')
             or result.get('content_digest') != result['reviewed_content_digest']
-            or ('since_snapshot' in result and result.get('snapshot_sha') != result.get('reviewed_snapshot_oid'))):
+            or ('since_snapshot' in result and (
+                not isinstance(result.get('snapshot_sha'), str)
+                or not re.fullmatch('[a-f0-9]{40}', result['snapshot_sha'])
+                or (result['since_snapshot'] == result.get('reviewed_snapshot_ref')
+                    and result['snapshot_sha'] != result.get('reviewed_snapshot_oid'))))):
         raise runner.BridgeError('review_job_id requires a settled, complete, unmutated review')
     return result
 
 
 def _require_primary_chain(record, ref, *, for_approval=False):
-    """One inventory pass. Each delta edge goes strictly backwards to its pre-resume generation."""
+    """One inventory pass. Each delta edge k -> j goes strictly backwards to a prior generation."""
     refs = record.get('snapshot_refs', [])
     if ref not in refs:
         raise runner.BridgeError('since_snapshot is not owned by this candidate')
     target = refs.index(ref)
     covered = set()
-    deltas = set()
+    edges = {}
     for file in directory().glob('*.json'):
         if not JOB_ID.fullmatch(file.stem):
             continue
@@ -3466,24 +3571,34 @@ def _require_primary_chain(record, ref, *, for_approval=False):
                 or meta.get('reviewed_snapshot_oid') != record['snapshot_oids'].get(prior_ref)):
             continue
         try:
-            _settled_review(file.stem, meta)
+            settled = _settled_review(file.stem, meta)
         except runner.BridgeError:
             continue
         if meta['review_mode'] == 'primary':
             covered.add(k)
         else:
-            deltas.add(k)
-    while target not in covered:
-        if target not in deltas or target == 0:
-            raise runner.BridgeError('delta review requires a valid prior primary review chain for the exact bytes')
-        target -= 1
+            start_ref = settled.get('since_snapshot')
+            if (start_ref in refs
+                    and settled.get('snapshot_sha') == record['snapshot_oids'].get(start_ref)):
+                j = refs.index(start_ref)
+                if 0 <= j < k:
+                    edges.setdefault(k, set()).add(j)
+    stack = [target]
+    seen = {target}
+    while stack:
+        node = stack.pop()
+        if node in covered:
+            return
+        for nxt in edges.get(node, ()):
+            if nxt not in seen:
+                seen.add(nxt)
+                stack.append(nxt)
+    raise runner.BridgeError('delta review requires a valid prior primary review chain for the exact bytes')
 
 
-def _verify_review_binding(job_id, path, record, digest):
+def _verify_review_binding(job_id, path, record, digest, *, options=None):
     meta = load(job_id)
     result = _settled_review(job_id, meta)
-    if result['review_verdict'] != 'GO':
-        raise runner.BridgeError('independent review must have a GO verdict')
     if meta.get('review_mode') not in ('primary', 'delta'):
         raise runner.BridgeError('independent review requires primary or delta review_mode')
     if meta.get('reasoning_effort') not in APPROVAL_REVIEW_EFFORTS:
@@ -3497,8 +3612,83 @@ def _verify_review_binding(job_id, path, record, digest):
     if any(result.get(key) != value for key, value in expected.items()):
         raise runner.BridgeError('review_job_id does not match the current candidate snapshot')
     if meta['review_mode'] == 'delta' or 'since_snapshot' in result:
-        _require_primary_chain(record, result.get('since_snapshot'), for_approval=True)
+        since_ref = result.get('since_snapshot')
+        refs = record.get('snapshot_refs', [])
+        if (since_ref not in refs
+                or result.get('snapshot_sha') != record['snapshot_oids'].get(since_ref)
+                or refs.index(since_ref) >= record.get('resume_count', 0)):
+            raise runner.BridgeError('review_job_id delta snapshot does not match candidate history')
+        _require_primary_chain(record, since_ref, for_approval=True)
+    overrides = (options or {}).get('triage_overrides', [])
+    strict_go = record.get('requires_independent_review') is True or record.get('patch_origin') == 'leader_patch'
+    has_contrived = any(item.get('disposition') == 'dismissed_contrived' for item in overrides)
+    if result['review_verdict'] == 'GO':
+        if has_contrived:
+            raise runner.BridgeError('dismissed_contrived is only valid when overriding a Worker NO-GO review')
+        _verify_go_footer(result.get('review', ''))
+        return meta, result
+    if strict_go:
+        raise runner.BridgeError('leader_patch requires an independent GO verdict')
+    if not overrides or any(item.get('severity') != 'dismissed'
+                            or item.get('disposition') != 'dismissed_contrived' for item in overrides):
+        raise runner.BridgeError(
+            'independent review must have a GO verdict (or exact 1-to-1 dismissed_contrived triage_overrides for a Worker candidate)')
+    required_ids = _parse_nogo_dismissal_ids(result.get('review', ''))
+    override_ids = [item['finding_ref'] for item in overrides]
+    if len(override_ids) != len(required_ids) or set(override_ids) != set(required_ids):
+        raise runner.BridgeError('triage_overrides must match every BLOCKERS P1 finding ID exactly 1-to-1')
     return meta, result
+
+
+def _unresolved_nogo_reviews(path, record, digest):
+    """Return settled qualified independent NO-GO reviews targeting the exact current candidate bytes."""
+    found = []
+    for file in directory().glob('*.json'):
+        if not JOB_ID.fullmatch(file.stem):
+            continue
+        try:
+            meta = load(file.stem)
+        except runner.BridgeError:
+            continue
+        if (meta.get('mode') != 'review' or meta['status'] != 'done'
+                or meta.get('review_mode') not in ('primary', 'delta')
+                or meta.get('reasoning_effort') not in APPROVAL_REVIEW_EFFORTS
+                or meta.get('reviewed_worktree_path') != path
+                or meta.get('reviewed_base_sha') != record['base_sha']
+                or meta.get('reviewed_content_digest') != digest['content_digest']):
+            continue
+        try:
+            settled = _settled_review(file.stem, meta)
+        except runner.BridgeError:
+            continue
+        if settled.get('review_verdict') == 'NO-GO':
+            found.append((file.stem, meta))
+    return found
+
+
+def _check_unresolved_nogo(path, record, digest, options, selected):
+    nogos = _unresolved_nogo_reviews(path, record, digest)
+    if not nogos:
+        return
+    if options.get('docs_only_exempt'):
+        raise runner.BridgeError('candidate has an unresolved independent NO-GO review; cannot use docs_only_exempt')
+    if selected is None:
+        raise runner.BridgeError('candidate has an unresolved independent NO-GO review; review_job_id is required')
+    meta, result = selected
+    selected_id = meta['job_id']
+    if result['review_verdict'] == 'GO':
+        started = meta.get('started_epoch')
+        finished = meta.get('finished_epoch')
+        for ng_id, ng_meta in nogos:
+            ng_finished = ng_meta.get('finished_epoch')
+            if (ng_id == selected_id or type(started) not in (int, float)
+                    or type(finished) not in (int, float) or type(ng_finished) not in (int, float)
+                    or started < ng_finished or finished < ng_finished):
+                raise runner.BridgeError('candidate has an unresolved concurrent or newer independent NO-GO review')
+        return
+    for ng_id, _ in nogos:
+        if ng_id != selected_id:
+            raise runner.BridgeError('candidate has another unresolved independent NO-GO review on these exact bytes')
 
 
 def _docs_only(path, base_sha):
@@ -3551,9 +3741,10 @@ def _approval_evidence(receipt, path, record, digest):
         if not _docs_only(path, record['base_sha']):
             raise runner.BridgeError('docs_only_exempt requires only non-contract documentation changes')
     elif 'review_job_id' in options:
-        review = _verify_review_binding(options['review_job_id'], path, record, digest)
+        review = _verify_review_binding(options['review_job_id'], path, record, digest, options=options)
     elif record.get('requires_independent_review') is True or record.get('patch_origin') == 'leader_patch':
         raise runner.BridgeError('candidate requires an independent GO review_job_id')
+    _check_unresolved_nogo(path, record, digest, options, review)
     # Pin the settled pair and immutable approval fields across reservation and consumption.
     transitions = {'state', 'reserved_by', 'reserved_epoch', 'consumed_by', 'consumed_epoch', 'evidence_digest'}
     approved = {k: v for k, v in receipt.items() if k not in transitions}

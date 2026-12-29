@@ -5,6 +5,7 @@ import json
 import os
 from pathlib import Path
 import shutil
+import stat
 import subprocess
 import sys
 import tempfile
@@ -204,7 +205,7 @@ class BridgeTests(unittest.TestCase):
         for version in ('2025-11-25', '2025-06-18'):
             s, sink = self.handshake(version=version)
             self.assertEqual(json.loads(sink.getvalue())['result']['protocolVersion'], version)
-            self.assertEqual(json.loads(sink.getvalue())['result']['serverInfo']['version'], '2.0.2')
+            self.assertEqual(json.loads(sink.getvalue())['result']['serverInfo']['version'], '2.1.0')
             self.assertTrue(s.ready)
 
     def test_contracts_are_single_line_and_strip_cleanly(self):
@@ -514,6 +515,76 @@ class BridgeTests(unittest.TestCase):
                     env = runner.minimal_env(1, engine=engine)
                     for name, value in markers.items():
                         self.assertEqual(env[name], value)
+
+    def test_full_access_env_gated_to_host_and_linux_canonical_runtime(self):
+        base = {'AI_BRIDGE_ALLOW_FULL_ACCESS': '1', 'AI_BRIDGE_FULL_ACCESS_PASS_ENV': 'CUSTOM_PASS',
+                'CUSTOM_PASS': 'ok', 'SSH_AUTH_SOCK': '/tmp/agent.sock'}
+        with mock.patch.dict(os.environ, base, clear=True):
+            worker = jobs.worker_env('codex', host=False)
+            for key in ('AI_BRIDGE_ALLOW_FULL_ACCESS', 'AI_BRIDGE_FULL_ACCESS_PASS_ENV',
+                        'CUSTOM_PASS', 'SSH_AUTH_SOCK'):
+                self.assertNotIn(key, worker)
+            host = jobs.worker_env('codex', host=True)
+            for key, value in base.items():
+                self.assertEqual(host[key], value)
+        if pc.IS_WINDOWS:
+            return
+        uid = os.getuid()
+        canon_dir = f'/run/user/{uid}'
+        canon_bus = f'unix:path={canon_dir}/bus'
+        good_dir_st = os.stat_result((stat.S_IFDIR | 0o700, 1, 1, 2, uid, 0, 0, 0, 0, 0))
+        good_sock_st = os.stat_result((stat.S_IFSOCK | 0o666, 2, 1, 1, uid, 0, 0, 0, 0, 0))
+
+        class _FakePin:
+            fd = 99
+
+            def __init__(self, sock_st):
+                self._sock_st = sock_st
+
+            def __enter__(self):
+                return self
+
+            def __exit__(self, *a):
+                return False
+
+            def lstat(self, name):
+                assert name == 'bus'
+                return self._sock_st
+
+        with mock.patch.object(runner.sys, 'platform', 'linux'), \
+                mock.patch.object(runner.state_inspect, 'inspect_path', return_value={'outcome': 'ok'}), \
+                mock.patch.object(runner.os, 'fstat', return_value=good_dir_st), \
+                mock.patch.object(runner.pc, 'open_pinned_dir', return_value=_FakePin(good_sock_st)):
+            with mock.patch.dict(os.environ, {'XDG_RUNTIME_DIR': canon_dir,
+                                              'DBUS_SESSION_BUS_ADDRESS': canon_bus}, clear=True):
+                extra = runner.full_access_env_extra()
+                self.assertEqual(extra, {'XDG_RUNTIME_DIR': canon_dir,
+                                         'DBUS_SESSION_BUS_ADDRESS': canon_bus})
+            # Non-canonical XDG_RUNTIME_DIR or non-canonical D-Bus address are never auto-forwarded.
+            with mock.patch.dict(os.environ, {'XDG_RUNTIME_DIR': '/tmp/custom-xdg',
+                                              'DBUS_SESSION_BUS_ADDRESS': canon_bus}, clear=True):
+                self.assertEqual(runner.full_access_env_extra(), {})
+            for bad_bus in (canon_bus + ',guid=1', f'unix:path={canon_dir}/other', 'tcp:host=127.0.0.1'):
+                with mock.patch.dict(os.environ, {'XDG_RUNTIME_DIR': canon_dir,
+                                                  'DBUS_SESSION_BUS_ADDRESS': bad_bus}, clear=True):
+                    self.assertEqual(runner.full_access_env_extra(), {'XDG_RUNTIME_DIR': canon_dir})
+            # Foreign-owned or non-socket bus is rejected.
+            bad_sock = os.stat_result((stat.S_IFREG | 0o600, 2, 1, 1, uid, 0, 0, 0, 0, 0))
+            with mock.patch.object(runner.pc, 'open_pinned_dir', return_value=_FakePin(bad_sock)), \
+                    mock.patch.dict(os.environ, {'XDG_RUNTIME_DIR': canon_dir,
+                                                 'DBUS_SESSION_BUS_ADDRESS': canon_bus}, clear=True):
+                self.assertEqual(runner.full_access_env_extra(), {'XDG_RUNTIME_DIR': canon_dir})
+            # TOCTOU: if pinned dir mode changed to 0755, fail closed on BOTH runtime vars.
+            bad_dir = os.stat_result((stat.S_IFDIR | 0o755, 1, 1, 2, uid, 0, 0, 0, 0, 0))
+            with mock.patch.object(runner.os, 'fstat', return_value=bad_dir), \
+                    mock.patch.dict(os.environ, {'XDG_RUNTIME_DIR': canon_dir,
+                                                 'DBUS_SESSION_BUS_ADDRESS': canon_bus}, clear=True):
+                self.assertEqual(runner.full_access_env_extra(), {})
+        with mock.patch.object(runner.sys, 'platform', 'linux'), \
+                mock.patch.object(runner.state_inspect, 'inspect_path', return_value={'outcome': 'unsafe_permissions'}), \
+                mock.patch.dict(os.environ, {'XDG_RUNTIME_DIR': canon_dir,
+                                             'DBUS_SESSION_BUS_ADDRESS': canon_bus}, clear=True):
+            self.assertEqual(runner.full_access_env_extra(), {})
 
     def _approve(self, repo, rec, digest, note='GO: full review, no P0/P1'):
         return server.execute('candidate_approve', {'repo_path': str(repo), 'worktree_path': rec['worktree_path'],

@@ -4,6 +4,25 @@ All notable changes to `go-work` (`skills/go-work/` and `mcp/ai-bridge-mcp/`) ar
 
 ---
 
+## v2.1.0 — 2026-12-29
+
+### Bridge (`ai-bridge-mcp`)
+
+- **Evidence-gated review contracts.** Rewrote `_REVIEW_FINDINGS`, `REVIEW_PRIMARY_CONTRACT` and `REVIEW_DELTA_CONTRACT` to require realistic threat-model reachability, violated invariants and proportional consequences for blocking P0/P1, classify theoretical/synthetic stunts and runtime-only checks outside static review as non-blocking P2, require concrete failure paths and decisive checks for blocking `needs_evidence`, and emit a structured `BLOCKERS: P0=<n>, P1=<m>, NEEDS_EVIDENCE=<k> [ids]` line immediately before `GATE: NO-GO`. Preserved all three exact `v2.0.0`–`v2.0.2` legacy review contracts in `LEGACY_REVIEW_CONTRACTS` for echo-stripping compatibility.
+- **Audited Worker `NO-GO` dismissal & anti-bypass guards.** Added `dismissed_contrived` to `candidate_approve.triage_overrides[].disposition` (no new tools or top-level parameters; requires `severity="dismissed"`). For Worker candidates only (never `leader_patch` or `docs_only_exempt`), `candidate_approve` may bind a settled `high`/`xhigh` `NO-GO` review only when an exact single adjacent terminal `BLOCKERS:` + `GATE: NO-GO` footer proves `P0=0` and `NEEDS_EVIDENCE=0`, every listed ID appears in the review body (no `P0*` IDs), and `triage_overrides` matches all listed P1 IDs 1-to-1 while preserving `review_verdict="NO-GO"` on the review receipt. An unresolved qualified `NO-GO` on exact `(worktree_path, base_sha, content_digest)` blocks omitting `review_job_id`, switching to `docs_only_exempt`, or cherry-picking a concurrent/earlier sibling `GO` (including across zero-edit Resumes); `GO` reviews with active `BLOCKERS` declarations are rejected.
+- **Multi-resume delta identity & backward reachability.** Fixed `prepare_review`, `run_review`, `_review_fields_valid`, `_settled_review`, `_require_primary_chain` and `_verify_review_binding` to bind `reviewed_snapshot_ref`/`reviewed_snapshot_oid` to the current generation's `latest_snapshot_ref` independently of `since_snapshot`/`snapshot_sha`, supporting multi-resume non-adjacent `k -> j` (`j < k`) delta chains across generations without false `candidate_approve` rejections.
+- **Host-only full-access env & Linux canonical runtime.** Gated the full-access environment forwarding block in `worker_env(..., host=...)` strictly to Host `land`/`verify` supervisors (never ordinary Worker/Review supervisors). On Linux `mcp-full` runs, auto-forward only the verified canonical UID-owned `0700` `/run/user/<uid>` (`XDG_RUNTIME_DIR`) and independently pinned UID-owned `unix:path=/run/user/<uid>/bus` (`DBUS_SESSION_BUS_ADDRESS`) at both forwarding hops.
+
+### Skill (`go-work`)
+
+- **Anti-cat-and-mouse circuit breakers & rational triage.** Added logical-work caps carried across replacements, landings, archive waves and compaction: max 2 Auto review rounds per logical slice (1 Primary + 1 Delta) and per milestone final review (1 Primary + 1 anchored Scoped Delta), max 1 rework for small/low-risk slices, zero P2 bundling into rework, and cumulative churn (additions + deletions) bloat fuses (`>1.8x/+100` total prod, `>2.5x/+150` single prod file, `>3x/+250` defensive tests). Codified Leader rational triage on Worker code, Design Brief discipline, `worker_timeout_sec` preservation on Resume, and bounded isolated test parallelism.
+- **Proportional verification & external gate handoff.** `host-local.md` adds cumulative `last_full_base..HEAD` affected-layer Full scoping (under established repo gate policy), post-Verify individual suite/blind-scenario reuse with cumulative intervening-diff proofs, and external authoritative gate handoff (`landed` + `partial` with `auto_cleanup_merged=false`, freezing `verified_base`/`last_full_base`/`fast_since_full` reset, dependent dispatch, release and sign-off until external confirmation on the exact landed SHA).
+- The 11-file Skill trims to **127,759 UTF-8 bytes** (`-3,480 B` vs `v2.0.2`), and the Git Mode A hot read set drops to **71,242 bytes** (`-3,480 B`, 75,000-byte limit).
+
+**Upgrade from `v2.0.x` & downgrade note.** Drain jobs and pending releases, then upgrade all components together in place with `state/v2` and verify `serverInfo.version == "2.1.0"` and `triage_overrides[].disposition` includes `dismissed_contrived`. **Downgrading from `v2.1.0` to `v2.0.2` requires restoring a preserved separate compatible state directory**: draining alone is insufficient because `v2.0.2` rejects both non-adjacent delta review receipts and persisted `v2.1.0` review contract echoes during inventory and verdict validation. Pre-tag instructions require an independently verified `GO_WORK_SHA`.
+
+---
+
 ## v2.0.2 — 2026-12-28
 
 ### Bridge (`ai-bridge-mcp`)

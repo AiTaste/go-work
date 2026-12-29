@@ -21,6 +21,7 @@ import shutil
 import signal
 import stat
 import subprocess
+import sys
 import tempfile
 import threading
 import time
@@ -155,9 +156,43 @@ def full_access_pass_names():
     return names
 
 
+def _validated_linux_user_runtime():
+    """Return verified canonical /run/user/<uid> (and matching session bus) on Linux full-access runs only."""
+    if sys.platform != 'linux' or pc.IS_WINDOWS:
+        return {}
+    uid = os.getuid()
+    expected_dir = f'/run/user/{uid}'
+    if os.environ.get('XDG_RUNTIME_DIR', '') != expected_dir:
+        return {}
+    try:
+        if state_inspect.inspect_path(expected_dir, policy='bridge_private_dir')['outcome'] != 'ok':
+            return {}
+    except (OSError, ValueError):
+        return {}
+    extra = {'XDG_RUNTIME_DIR': expected_dir}
+    expected_bus = f'unix:path={expected_dir}/bus'
+    if os.environ.get('DBUS_SESSION_BUS_ADDRESS', '') == expected_bus:
+        try:
+            # Independently pin and re-verify the canonical directory before socket lstat.
+            with pc.open_pinned_dir(Path(expected_dir)) as pin:
+                dir_st = os.fstat(pin.fd)
+                if dir_st.st_uid != uid or stat.S_IMODE(dir_st.st_mode) != 0o700:
+                    return {}
+                sock_st = pin.lstat('bus')
+                if stat.S_ISSOCK(sock_st.st_mode) and sock_st.st_uid == uid:
+                    extra['DBUS_SESSION_BUS_ADDRESS'] = expected_bus
+        except (OSError, ValueError):
+            return {}
+    return extra
+
+
 def full_access_env_extra():
+    extra = _validated_linux_user_runtime()
     names = full_access_pass_names() + ['AI_BRIDGE_PROGRESS_FILE', 'AI_BRIDGE_PAUSE_FILE']
-    return {name: os.environ[name] for name in names if name in os.environ}
+    for name in names:
+        if name in os.environ:
+            extra[name] = os.environ[name]
+    return extra
 
 
 def _validated_extra_env(extra_env, full_access):
@@ -1143,7 +1178,8 @@ def _bridge_contracts(prompt=None):
     try:
         import server
         known = (server.CONTRACT, server.LAND_CONTRACT, server.VERIFY_CONTRACT,
-                 server.REVIEW_PRIMARY_CONTRACT, server.REVIEW_DELTA_CONTRACT)
+                 server.REVIEW_PRIMARY_CONTRACT, server.REVIEW_DELTA_CONTRACT) + getattr(
+                     server, 'LEGACY_REVIEW_CONTRACTS', ())
     except (ImportError, AttributeError):
         known = ()
     # Detached workers may have been dispatched with a different contract revision.

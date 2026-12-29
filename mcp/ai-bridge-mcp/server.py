@@ -24,20 +24,44 @@ CONTRACT = ('Local isolated bridge task. Never git push, access remote SSH/hosts
             'modify system or proxy services, read credentials, or modify another worktree. Do not invoke other AI tools, '
             'spawn agents, or use MCP bridges. Only write tasks may bind loopback sockets for local tests; '
             'close test sockets when done. Read-only requests must not edit files or start listeners. ')
-_REVIEW_FINDINGS = (
+_LEGACY_REVIEW_FINDINGS_V200 = (
     'For every blocking P0/P1 include location, violated invariant, introduced_or_preexisting, '
     'production_reachability (cover real CLI, install/upgrade, test gates, CI, Windows and crash recovery), '
     'concrete_failure_mode and disposition (confirmed | needs_evidence | dismissed). '
     'Mark insufficient evidence needs_evidence, never downgrade it to P2. Confirmed blockers or unresolved '
     'needs_evidence require NO-GO. End with exactly one standalone verdict line: GATE: GO or GATE: NO-GO.')
+LEGACY_REVIEW_CONTRACTS = (
+    'Bridge primary review. Perform a static full-scope review of all changes from the original baseline, '
+    'including new files, affected contracts, consumers and tests. ' + _LEGACY_REVIEW_FINDINGS_V200,
+    'Bridge primary review. Perform a static full-scope review of all changes from the original baseline, '
+    'including new files, affected contracts, consumers and tests. ' + _LEGACY_REVIEW_FINDINGS_V200
+    + ' Exhaust closely related sibling paths and variants of each confirmed defect in this pass, before follow-up.',
+    'Bridge delta review. Perform a focused static delta review. Verify prior blocker closures, incremental '
+    'impact and new regressions. Do not reopen unchanged settled contracts without new concrete evidence '
+    'of a reachable blocker. Do not make contradictory demands. ' + _LEGACY_REVIEW_FINDINGS_V200,
+)
+_REVIEW_FINDINGS = (
+    'Assign each blocking P0/P1 a unique finding ID and establish all four elements: supported input or '
+    'actual threat model, realistic reachable execution path under real platform capabilities, violated '
+    'contract or invariant, and material observable consequence (location, introduced_or_preexisting, '
+    'production_reachability, concrete_failure_mode, disposition: confirmed | needs_evidence | dismissed). '
+    'Classify low-probability theoretical edge cases, synthetic stunts outside the component threat model, '
+    'impossible platform assumptions, disproportionate defensive complexity, and runtime/browser checks '
+    'outside static review as non-blocking P2, never P1 or NO-GO. Use needs_evidence to block only when '
+    'naming the specific missing fact, decisive check, and a realistic core security, data-loss or contract '
+    'failure path, never speculative doubts or unavailable runtime tests. On NO-GO emit one standalone '
+    'summary line immediately before the verdict: BLOCKERS: P0=<n>, P1=<m>, NEEDS_EVIDENCE=<k> [p1_id1, p1_id2] '
+    '(listing all m confirmed blocking P1 IDs in brackets, or [] when m is 0). End with exactly one '
+    'standalone verdict line: GATE: GO or GATE: NO-GO.')
 REVIEW_PRIMARY_CONTRACT = (
     'Bridge primary review. Perform a static full-scope review of all changes from the original baseline, '
     'including new files, affected contracts, consumers and tests. ' + _REVIEW_FINDINGS
-    + ' Exhaust closely related sibling paths and variants of each confirmed defect in this pass, before follow-up.')
+    + ' Exhaust closely related sibling paths and variants of each confirmed real defect in this pass, before follow-up.')
 REVIEW_DELTA_CONTRACT = (
-    'Bridge delta review. Perform a focused static delta review. Verify prior blocker closures, incremental '
-    'impact and new regressions. Do not reopen unchanged settled contracts without new concrete evidence '
-    'of a reachable blocker. Do not make contradictory demands. ' + _REVIEW_FINDINGS)
+    'Bridge delta review. Perform a focused static delta review. Verify prior blocker closures and direct, '
+    'realistic regressions attributable to the cumulative delta. Do not reopen unchanged settled contracts '
+    'or frozen dismissed non-goals without new concrete evidence of a realistic reachable blocker. Do not '
+    'promote P2 polish or synthetic edge cases on defensive patches into blockers. ' + _REVIEW_FINDINGS)
 RECEIPT_FIELDS = ('landing_status', 'acceptance_verdict', 'block_cause', 'remote_side_effects', 'run_kind',
                   'new_base_sha', 'merged_tracks', 'candidates_restored', 'shared_manifest_sync', 'checks',
                   'harness_fixes', 'key_metrics', 'artifact_paths', 'harness_source', 'docs_updated',
@@ -192,7 +216,7 @@ REVIEW_JOB_ID = prop('string', pattern=r'^[a-f0-9]{32}$')
 _TRIAGE_FIELDS = dict(review_job_id=REVIEW_JOB_ID, finding_ref=prop('string', minLength=1, maxLength=120),
                       severity=prop('string', enum=['p2', 'dismissed']),
                       disposition=prop('string', enum=['p2_style_nitpick', 'dismissed_by_review',
-                                                       'deferred_nonblocking']),
+                                                       'deferred_nonblocking', 'dismissed_contrived']),
                       rationale=prop('string', minLength=1, maxLength=500))
 APPROVAL_OPTIONS = dict(
     review_job_id=REVIEW_JOB_ID, docs_only_exempt=prop('boolean', default=False),
@@ -256,7 +280,8 @@ TOOLS = [
          'Record the Leader\'s explicit Step 4 GO for one exact candidate snapshot. Required before any '
          '<engine>_land_full_access landing call (run_kind="landing"; verify requires zero approvals); bound to repo, '
          'worktree, branch, base, HEAD, and candidate_digest; expires after 24h and is consumed by one landing. '
-         'Leader patches require a bound GO review_job_id unless strictly docs-only. '
+         'Leader patches require a bound GO review_job_id unless strictly docs-only. Worker candidates may '
+         'dismiss a P0=0/NEEDS_EVIDENCE=0 NO-GO review only with exact 1-to-1 dismissed_contrived triage_overrides. '
          'Exposed only when AI_BRIDGE_ALLOW_FULL_ACCESS=1.',
          {**APPROVAL_OPTIONS, 'repo_path': PATH_PROP, 'worktree_path': PATH_PROP,
           'expected_digest': prop('string', minLength=71, maxLength=71, pattern=r'^sha256:[a-f0-9]{64}$'),
@@ -447,6 +472,8 @@ def validate_approval_options(values):
     for item in overrides:
         if item['review_job_id'] != options.get('review_job_id'):
             raise runner.BridgeError('triage_overrides must match review_job_id')
+        if item['disposition'] == 'dismissed_contrived' and item['severity'] != 'dismissed':
+            raise runner.BridgeError('dismissed_contrived requires severity dismissed')
         for key in ('finding_ref', 'rationale'):
             if not item[key].isprintable() or not item[key].strip():
                 raise runner.BridgeError(key + ' must be printable and nonblank')
@@ -500,7 +527,7 @@ def execute(name, a, cancel=None):
     runner.depth()
     spec = next((t for t in TOOLS if t['name'] == name), None)
     if spec is None:
-        raise runner.BridgeError('unknown tool for bridge v2.0.2')
+        raise runner.BridgeError('unknown tool for bridge v2.1.0')
     validate(spec, a)
     if name == 'worktree_prepare_patch':
         return jobs.prepare_patch(a, cancel=cancel)
@@ -720,7 +747,7 @@ class Server:
                                        'offered': params['protocolVersion'], 'negotiated': version}
             self.initialized = True
             self.reply(rid, {'protocolVersion': version, 'capabilities': {'tools': {'listChanged': False}},
-                             'serverInfo': {'name': 'ai-bridge-mcp', 'version': '2.0.2'},
+                             'serverInfo': {'name': 'ai-bridge-mcp', 'version': '2.1.0'},
                              'instructions': 'Local isolated multi-agent bridge. Never invoke recursively. '
                                              'Drain jobs before upgrading. Do not share state across versions.'})
         elif method == 'server/discover':
@@ -743,7 +770,7 @@ class Server:
                 self.error(rid, -32000, 'invalid bridge configuration: ' + str(exc))
                 return
             if name not in available:
-                self.error(rid, -32602, 'tool unavailable in this mode or bridge version (v2.0.2)')
+                self.error(rid, -32602, 'tool unavailable in this mode or bridge version (v2.1.0)')
                 return
             with self.lock:
                 control = name.endswith(('_status', '_cancel')) or name == 'candidate_inspect'
