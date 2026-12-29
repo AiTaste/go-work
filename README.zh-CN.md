@@ -97,13 +97,13 @@ flowchart LR
 - **环境要求**：macOS、Linux（POSIX）或原生 Windows（免 WSL2）；Python >= 3.9（零第三方依赖）；已登录目标引擎 CLI；推荐 Git >= 2.30（核心 worktree 支持 >= 2.20；Windows 使用 Git for Windows 与 `py -3`）。
 - **不是用 Antigravity（`agy`）？** 把下方脚本里的 `agy mcp add ...` 一行替换为紧随其后折叠块里的对应宿主命令（否则 `set -e` 会在创建 `watch`/`wait` 链接前中断）。想一步到位直接上满血？装完这里再按下方[满血配置](#满血配置受信任本地仓库推荐)注册，或直接替换其中的注册命令。
 
-运行下方安装或升级命令前，先通过独立可信来源核实 `v2.1.2` 发布提交 SHA，并在 Bash/zsh 中导出 `GO_WORK_SHA` 或在 PowerShell 中设置 `$env:GO_WORK_SHA`。脚本会在检出前核对标签指向的提交。
+以下命令已固定 `v2.1.2` 发布提交 `c39188aa58bded80a7f5722dcf16921e845115c2`。仅标签中未固定版本的说明需要通过独立可信来源核实并在 Bash/zsh 中导出 `GO_WORK_SHA` 或在 PowerShell 中设置 `$env:GO_WORK_SHA`。脚本会在检出前核对标签指向的提交。
 
 **全新安装 · macOS / Linux（Bash / zsh）** —— 将 `~/.local/bin` 加入 `PATH`，安装完成后重启 AI 会话。
 
 ```bash
 ( set -euo pipefail
-  EXPECTED_SHA="${GO_WORK_SHA:?Set GO_WORK_SHA to the verified v2.1.2 release commit SHA}"
+  EXPECTED_SHA="c39188aa58bded80a7f5722dcf16921e845115c2"
   test "${#EXPECTED_SHA}" -eq 40
   test -z "${EXPECTED_SHA//[0123456789abcdef]/}"
   git clone --no-checkout --branch v2.1.2 --depth 1 https://github.com/AiTaste/go-work.git "$HOME/.local/share/go-work"
@@ -145,14 +145,13 @@ opencode mcp add --global ai-codex -- python3 "$HOME/.local/share/go-work/mcp/ai
 <details>
 <summary><strong>全新安装 · Windows（PowerShell）</strong> —— 点击展开 SHA 校验安装与启动脚本</summary>
 
-先设置 `$env:GO_WORK_SHA` 为核实后的 `v2.1.2` 发布提交 SHA。将 `"$env:LOCALAPPDATA\go-work\bin"` 加入用户 `PATH`，安装后重启一次 AI 会话。如使用 Claude Code、Codex CLI 或 OpenCode 而非 `agy`，仅替换最后一行开头的 `agy mcp add` 及 `--mode` 参数，保留 `py -3 "$env:LOCALAPPDATA\go-work\mcp\ai-bridge-mcp\server.py"`：
+该脚本已固定 `v2.1.2` 发布提交 `c39188aa58bded80a7f5722dcf16921e845115c2`。将 `"$env:LOCALAPPDATA\go-work\bin"` 加入用户 `PATH`，安装后重启一次 AI 会话。如使用 Claude Code、Codex CLI 或 OpenCode 而非 `agy`，仅替换最后一行开头的 `agy mcp add` 及 `--mode` 参数，保留 `py -3 "$env:LOCALAPPDATA\go-work\mcp\ai-bridge-mcp\server.py"`：
 
 ```powershell
 & {
     $ErrorActionPreference = 'Stop'
-    $expectedSha = [string]$env:GO_WORK_SHA
-    if (-not $expectedSha) { throw 'Set GO_WORK_SHA to the verified v2.1.2 release commit SHA' }
-    if ($expectedSha -cnotmatch '\A[0-9a-f]{40}\z') { throw 'Invalid v2.1.2 release commit SHA' }
+    $expectedSha = 'c39188aa58bded80a7f5722dcf16921e845115c2'
+    if ($expectedSha -cnotmatch '\A[0-9a-f]{40}\z') { throw 'Invalid pinned v2.1.2 release commit SHA' }
     if (-not $env:LOCALAPPDATA) { throw 'LOCALAPPDATA is required' }
     $repo = "$env:LOCALAPPDATA\go-work"
     git clone -c core.autocrlf=false --no-checkout --branch v2.1.2 --depth 1 https://github.com/AiTaste/go-work.git "$env:LOCALAPPDATA\go-work"
@@ -186,11 +185,11 @@ opencode mcp add --global ai-codex -- python3 "$HOME/.local/share/go-work/mcp/ai
 
 **从 `state/v1.11` 升级到 `state/v2` 不迁移旧状态。** 先停止派发，用仍在使用 `v1.11` 状态的旧版桥接服务排空任务和子进程，结清租约与待释放的锁和审批，处理完所有未合并候选。若有遗留，暂停升级并保留工作树。随后停止旧服务及辅助工具，单独保留旧状态。严禁在同一仓库并行运行 v1.11 和 v2。请按[完整升级流程](mcp/ai-bridge-mcp/README.md#register-as-an-mcp-server)操作。
 
-**macOS / Linux (Bash / zsh)** — 先导出 `GO_WORK_SHA` 为核实后的 `v2.1.2` 发布提交 SHA。
+**macOS / Linux (Bash / zsh)** — 已固定 `v2.1.2` 发布提交 `c39188aa58bded80a7f5722dcf16921e845115c2`。
 
 ```bash
 ( set -euo pipefail
-  EXPECTED_SHA="${GO_WORK_SHA:?Set GO_WORK_SHA to the verified v2.1.2 release commit SHA}"
+  EXPECTED_SHA="c39188aa58bded80a7f5722dcf16921e845115c2"
   test "${#EXPECTED_SHA}" -eq 40
   test -z "${EXPECTED_SHA//[0123456789abcdef]/}"
   dirty="$(git -C "$HOME/.local/share/go-work" status --short)"
@@ -205,14 +204,13 @@ opencode mcp add --global ai-codex -- python3 "$HOME/.local/share/go-work/mcp/ai
 )
 ```
 
-**Windows (PowerShell)** — 先设置 `$env:GO_WORK_SHA` 为核实后的 `v2.1.2` 发布提交 SHA。
+**Windows (PowerShell)** — 已固定 `v2.1.2` 发布提交 `c39188aa58bded80a7f5722dcf16921e845115c2`。
 
 ```powershell
 & {
     $ErrorActionPreference = 'Stop'
-    $expectedSha = [string]$env:GO_WORK_SHA
-    if (-not $expectedSha) { throw 'Set GO_WORK_SHA to the verified v2.1.2 release commit SHA' }
-    if ($expectedSha -cnotmatch '\A[0-9a-f]{40}\z') { throw 'Invalid v2.1.2 release commit SHA' }
+    $expectedSha = 'c39188aa58bded80a7f5722dcf16921e845115c2'
+    if ($expectedSha -cnotmatch '\A[0-9a-f]{40}\z') { throw 'Invalid pinned v2.1.2 release commit SHA' }
     if (-not $env:LOCALAPPDATA) { throw 'LOCALAPPDATA is required' }
     $repo = "$env:LOCALAPPDATA\go-work"
     if (-not (Test-Path -LiteralPath "$repo\.git" -PathType Container)) { throw 'Missing go-work checkout' }
