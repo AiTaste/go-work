@@ -151,6 +151,14 @@ class WaitTests(unittest.TestCase):
                             wait.WaitError, '^invalid arguments$'):
                         self.args(flag, value)
 
+    def test_long_job_hint_respects_raised_operator_maximum(self):
+        with mock.patch.dict(os.environ, AI_BRIDGE_MAX_TIMEOUT_SEC='10800'):
+            hint = wait.jobs.wait_hint('codex', JID, timeout_sec=14400, mode='verify')
+            command = hint.split(' (', 1)[0].split()[2:]
+            self.assertEqual(wait.parse_args(command), self.args('--timeout', '10800'))
+            with self.assertRaises(wait.WaitError):
+                self.args('--timeout-sec', '10801')
+
     def test_timeout_alias_rejects_invalid_arguments(self):
         for option in (('--timeout', '0'), ('--timeout', '-1'), ('--timeout', 'nan'), ('--time', '30')):
             with self.subTest(option=option):

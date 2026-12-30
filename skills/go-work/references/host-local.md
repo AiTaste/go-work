@@ -207,12 +207,12 @@ Increment once per settled Fast landing; advance `verified_base` for dependencie
 only, never full/live `criteria.json` `passing`.
 
 **Mandatory Full Heavy Gate** runs Stage 0 → Stage 1 → Stage 1.5 → Stages 2/3.
-Stage 1.5 never replaces required Full coverage; Full pass requires complete
-Stage 2/3 coverage. On any confirmed independent non-baseline, non-flake product
-blocker, stop dispatching heavy suites, drain in-flight work, keep all observed
-failures and restore (unrun suites never pass; unproven teardown is `blocked`/`env`
-keeping product failure). Any trigger forces Full, no exceptions: three Fast
-landings (fourth Full); first cross-track integration; shared contracts,
+Full needs complete Stages 2/3 even after 1.5. On confirmed independent
+non-baseline, non-flake product blockers, stop heavy dispatch, drain in-flight
+work, keep all failures and restore (unrun never passes, unproven teardown =
+`blocked`/`env` retaining product failure). Any trigger forces Full. Triggers
+include three Fast landings (fourth Full), first cross-track integration,
+shared contracts,
 security/auth/sandbox, filter/policy, config, process/locks, persistence/
 migrations, build/codegen, CI, shared `conftest.py`/fixtures/harnesses,
 cross-platform infra or shared UI (DOM/templates/CSS/selectors/accessibility);
@@ -263,26 +263,28 @@ deploy/device work. Verify merged build before authorized distribution.
 
 ## 3. Verify / diagnose (4.5b)
 
-`run_kind: verify` costs 1 call, 0 cycles/candidates/approvals; no prior landing
-needed. Apply §§1.2, 1.5, 1.6; preserve audit/scope. No merge, commit, branch
-change, tracked edit, package, install or remote write; both Matrix paths stay
-read-only (authorized ignored reports need anti-leak). Compare pre/post HEAD/
-rev, branch, index entries/flags, tracked bytes, status and diff; unsafe
+`run_kind: verify` costs 1 call, 0 cycles/candidates/approvals. No prior landing
+needed. Apply §§1.2, 1.5, 1.6. Preserve audit/scope. No merge, commit, branch
+change, tracked edit, package, install or remote write. Both Matrix paths stay
+read-only (authorized ignored reports need anti-leak). Check HEAD/rev, branch,
+index entries/flags, tracked bytes, status and diff before/after. Unsafe
 snapshots or mutation fail closed.
 
-Critical UI/user-flow milestones need fresh requirements-first blind Verify
-(reuse planned independent Verify/regress only under these rules; run Full
-without merge; restrict Phase 1 context until scenarios freeze).
+Critical UI/user-flow milestones need fresh requirements-first Blind Verify
+(planned independent Verify/regress must comply). Rerun Full without merge
+even on empty `last_full_base..HEAD` after final Landing.
 
-| Give verifier | Withhold until freeze |
+| Phase 1 inputs | Withhold |
 |---|---|
 | Goal, stripped `{id, criterion}`, target ref, authorized startup/access, safety limits | Handoff, full criteria, status, evidence, baseline failures, flakes |
 | Claim-free module bounds, env, read-only deps, self-isolating tools, runner IDs, prereqs | Worker/Reviewer reports, GO, impl rationale, results, skips |
 
 Leaks limit independence. Freeze happy, failure, boundary, transition and
-recovery scenarios, expectations and evidence; run authorized actions before
-comparing claims and report IDs, checks, evidence and gaps via §4. Only Leader
-classifies/routes fixes via isolated review and Landing.
+recovery scenarios, expectations and evidence. Phase 2 runs authorized checks
+independently and saves raw results before comparing claims or matching
+`known_baseline_failures` per Handoff.
+Report IDs, checks, evidence and gaps via §4. Only Leader classifies/routes
+fixes via isolated review and Landing.
 
 After `R_full` passes Full + Blind Verify (or outside mandatory Full), bounded
 fixes may reuse passing suite/blind-scenario evidence ONLY with original tested

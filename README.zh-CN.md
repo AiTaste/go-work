@@ -4,9 +4,9 @@
 
 把你的 AI 编程工具变成一支有纪律的并行工程团队——Git Worktree / 大型 SVN 隔离并行、Leader Patch Lease 极速微返工、跨模型旗舰独立复审、合入托管自动清理与跨会话无缝续干。
 
-[English](README.md) · 简体中文 · [快速上手](#快速上手) · [🔥 满血配置](#满血配置受信任本地仓库推荐) · [v2.1.2 核心更新](#v212-核心更新)
+[English](README.md) · 简体中文 · [快速上手](#快速上手) · [🔥 满血配置](#满血配置受信任本地仓库推荐) · [v2.1.3 核心更新](#v213-核心更新)
 
-[![Release](https://img.shields.io/badge/release-v2.1.2-blue)](CHANGELOG.md)
+[![Release](https://img.shields.io/badge/release-v2.1.3-blue)](CHANGELOG.md)
 [![License: MIT](https://img.shields.io/badge/license-MIT-green)](LICENSE)
 [![Platforms](https://img.shields.io/badge/platforms-macOS%20%7C%20Linux%20%7C%20Windows-lightgrey)](mcp/ai-bridge-mcp/README.md)
 [![Python](https://img.shields.io/badge/MCP%20bridge-Python%203.9%2B%20%7C%20zero--deps-informational)](mcp/ai-bridge-mcp/README.md)
@@ -26,16 +26,16 @@
 
 ---
 
-## `v2.1.2` 核心更新
+## `v2.1.3` 核心更新
 
-- **`BLOCKERS:` 在 `P1=0` 时兼容省略空 `[]` 并强化矛盾声明拦截。** `_parse_blockers_line()` 现仅在 `P1=0` 时允许省略尾随 `[]`（同时继续兼容 `[]`，而 `P1>0` 省略 `[...]`、`P1=0` 携带 `[X]` 或尾部杂文本仍严格拒收），彻底消除 `BLOCKERS: P0=0, P1=0, NEEDS_EVIDENCE=0` + `GATE: GO` 误拒重审，并让 `P0>0, P1=0` 或 `NEEDS_EVIDENCE>0, P1=0` 省略 `[]` 的 `NO-GO` 审校也能正常派生 `review_blockers`；同时拦截带计数赋值的 Markdown 列表变体（如 `- BLOCKERS: P0=1...`）而不误伤 `- Blockers: none` 等普通正文。
-- **全路径提前暴露 `ignored_new_warning` 非阻断提醒。** 当工作树残留被 `.gitignore` 忽略的新产物时，`worktree_seal_patch`（`seal`/`recover`）、`candidate_inspect`、已校验的 Worker 终态 `status`（零额外扫描）与 `candidate_approve`（复用 `scoped_git_config` 的 5 秒有界扫描，绝不落盘也不阻断审批）均会返回非阻断 `ignored_new_warning`，提醒在合入前清理以免 `auto_cleanup_merged` 降级为 `pending`（保持零 `--force` 安全红线）。
-- **厘清本机 loopback 凭据权限与 Skill 持续瘦身。** 统一 `server.py`、`mode-a-bridge.md`、`host-local.md` 与 `SKILL.md` 口径：即便是本机 `127.0.0.1` loopback IPC，只要读取本机应用凭据/token 文件就须双数组声明 `credentialed`（不编造 `remote-read`，亦不暗中放宽 Auto）。11 个 Skill 文件进一步压缩至 **127,632 字节**（`-8 B`），Git Mode A 热读集降至 **71,115 字节**（上限 75,000 字节）。
+- **补全未跟踪文件审查。** 快照检查会列出当前增量页中仍未跟踪的文件，并统计整个增量中的未跟踪文件数。审查时分别核对工作区、暂存区和提交，避免仅看 diff 漏掉新增文件或误判删除。
+- **改进长任务等待与诊断。** 等待提示随 Worker、Landing 和 Verify 的超时时间调整。`doctor.py --check-env` 可检查 PATH 来源和 Linux 沙箱限制。审批失败时，诊断信息会提示检查末行裁决和审查链的推理强度。
+- **允许一次修复引入的 P1 回归续修。** 只有满足独立举证要求的切片才能使用现有续修额度。最终合入后，即使差异为空，盲验仍要重跑 Full，独立执行并保存原始结果后才能比对基线。
 
-从 `v2.1.x` 或 `v2.0.x` 升级时排空任务后可沿用 `state/v2` 原地升级（持久化回执格式与审查契约字符串与 `v2.1.0`/`v2.1.1` 完全一致）。若需从 `v2.1.2` 回退到 `v2.1.0`/`v2.1.1`，请先结清绑定了无 `[]` 全零 `GO` 审校的在途审批（旧版重验时要求带 `[]`）；从 `v2.1.x` 降级回 `v2.0.2` 仍须切回升级前单独保留的兼容状态目录。
+从 `v2.1.x` 或 `v2.0.x` 升级前，先排空任务并完成待释放操作，再沿用 `state/v2` 同步升级所有组件。状态兼容性与 `v2.1.2` 相同，回退规则也不变。回退到 `v2.1.0` 或 `v2.1.1` 前，请先结清绑定了省略 `[]` 的全零 `GO` 审查的在途审批，旧版重验时要求保留方括号。从 `v2.1.x` 降级到 `v2.0.2` 仍须切回单独保留的兼容状态目录。
 
 > [!IMPORTANT]
-> **从 v1.17.x（`state/v1.11`）升级？** 先停止派发，用旧版 `v1.11` 桥接排空所有在途任务、结清租约与待释放锁并处理完未合并候选，再切换到 `v2.1.2`。严禁在同一仓库并行运行 v1.11 和 v2。详见[完整升级流程](mcp/ai-bridge-mcp/README.md#register-as-an-mcp-server)与 [CHANGELOG](CHANGELOG.md)。
+> **从 v1.17.x（`state/v1.11`）升级？** 先停止派发，用旧版 `v1.11` 桥接排空所有在途任务、结清租约与待释放锁并处理完未合并候选，再切换到 `v2.1.3`。严禁在同一仓库并行运行 v1.11 和 v2。详见[完整升级流程](mcp/ai-bridge-mcp/README.md#register-as-an-mcp-server)与 [CHANGELOG](CHANGELOG.md)。
 
 ---
 
@@ -97,17 +97,17 @@ flowchart LR
 - **环境要求**：macOS、Linux（POSIX）或原生 Windows（免 WSL2）；Python >= 3.9（零第三方依赖）；已登录目标引擎 CLI；推荐 Git >= 2.30（核心 worktree 支持 >= 2.20；Windows 使用 Git for Windows 与 `py -3`）。
 - **不是用 Antigravity（`agy`）？** 把下方脚本里的 `agy mcp add ...` 一行替换为紧随其后折叠块里的对应宿主命令（否则 `set -e` 会在创建 `watch`/`wait` 链接前中断）。想一步到位直接上满血？装完这里再按下方[满血配置](#满血配置受信任本地仓库推荐)注册，或直接替换其中的注册命令。
 
-以下命令已固定 `v2.1.2` 发布提交 `c39188aa58bded80a7f5722dcf16921e845115c2`。仅标签中未固定版本的说明需要通过独立可信来源核实并在 Bash/zsh 中导出 `GO_WORK_SHA` 或在 PowerShell 中设置 `$env:GO_WORK_SHA`。脚本会在检出前核对标签指向的提交。
+运行下方安装或升级命令前，先通过独立可信来源核实 `v2.1.3` 发布提交 SHA，并在 Bash/zsh 中导出 `GO_WORK_SHA` 或在 PowerShell 中设置 `$env:GO_WORK_SHA`。脚本会在检出前核对标签指向的提交。
 
 **全新安装 · macOS / Linux（Bash / zsh）** —— 将 `~/.local/bin` 加入 `PATH`，安装完成后重启 AI 会话。
 
 ```bash
 ( set -euo pipefail
-  EXPECTED_SHA="c39188aa58bded80a7f5722dcf16921e845115c2"
+  EXPECTED_SHA="${GO_WORK_SHA:?Set GO_WORK_SHA to the verified v2.1.3 release commit SHA}"
   test "${#EXPECTED_SHA}" -eq 40
   test -z "${EXPECTED_SHA//[0123456789abcdef]/}"
-  git clone --no-checkout --branch v2.1.2 --depth 1 https://github.com/AiTaste/go-work.git "$HOME/.local/share/go-work"
-  test "$(git -C "$HOME/.local/share/go-work" rev-parse 'v2.1.2^{commit}')" = "$EXPECTED_SHA"
+  git clone --no-checkout --branch v2.1.3 --depth 1 https://github.com/AiTaste/go-work.git "$HOME/.local/share/go-work"
+  test "$(git -C "$HOME/.local/share/go-work" rev-parse 'v2.1.3^{commit}')" = "$EXPECTED_SHA"
   git -C "$HOME/.local/share/go-work" checkout --detach "$EXPECTED_SHA"
   agy mcp add ai-codex -- python3 "$HOME/.local/share/go-work/mcp/ai-bridge-mcp/server.py" --mode codex
   mkdir -p "$HOME/.local/bin"
@@ -145,18 +145,19 @@ opencode mcp add --global ai-codex -- python3 "$HOME/.local/share/go-work/mcp/ai
 <details>
 <summary><strong>全新安装 · Windows（PowerShell）</strong> —— 点击展开 SHA 校验安装与启动脚本</summary>
 
-该脚本已固定 `v2.1.2` 发布提交 `c39188aa58bded80a7f5722dcf16921e845115c2`。将 `"$env:LOCALAPPDATA\go-work\bin"` 加入用户 `PATH`，安装后重启一次 AI 会话。如使用 Claude Code、Codex CLI 或 OpenCode 而非 `agy`，仅替换最后一行开头的 `agy mcp add` 及 `--mode` 参数，保留 `py -3 "$env:LOCALAPPDATA\go-work\mcp\ai-bridge-mcp\server.py"`：
+先设置 `$env:GO_WORK_SHA` 为核实后的 `v2.1.3` 发布提交 SHA。将 `"$env:LOCALAPPDATA\go-work\bin"` 加入用户 `PATH`，安装后重启一次 AI 会话。如使用 Claude Code、Codex CLI 或 OpenCode 而非 `agy`，仅替换最后一行开头的 `agy mcp add` 及 `--mode` 参数，保留 `py -3 "$env:LOCALAPPDATA\go-work\mcp\ai-bridge-mcp\server.py"`：
 
 ```powershell
 & {
     $ErrorActionPreference = 'Stop'
-    $expectedSha = 'c39188aa58bded80a7f5722dcf16921e845115c2'
-    if ($expectedSha -cnotmatch '\A[0-9a-f]{40}\z') { throw 'Invalid pinned v2.1.2 release commit SHA' }
+    $expectedSha = [string]$env:GO_WORK_SHA
+    if (-not $expectedSha) { throw 'Set GO_WORK_SHA to the verified v2.1.3 release commit SHA' }
+    if ($expectedSha -cnotmatch '\A[0-9a-f]{40}\z') { throw 'Invalid v2.1.3 release commit SHA' }
     if (-not $env:LOCALAPPDATA) { throw 'LOCALAPPDATA is required' }
     $repo = "$env:LOCALAPPDATA\go-work"
-    git clone -c core.autocrlf=false --no-checkout --branch v2.1.2 --depth 1 https://github.com/AiTaste/go-work.git "$env:LOCALAPPDATA\go-work"
+    git clone -c core.autocrlf=false --no-checkout --branch v2.1.3 --depth 1 https://github.com/AiTaste/go-work.git "$env:LOCALAPPDATA\go-work"
     if ($LASTEXITCODE -ne 0) { throw 'Clone failed' }
-    $actualSha = git -C $repo rev-parse 'v2.1.2^{commit}'
+    $actualSha = git -C $repo rev-parse 'v2.1.3^{commit}'
     if ($LASTEXITCODE -ne 0 -or $actualSha -cne $expectedSha) { throw 'Release SHA mismatch' }
     git -C $repo -c core.autocrlf=false checkout --detach $expectedSha
     if ($LASTEXITCODE -ne 0) { throw 'Checkout failed' }
@@ -185,17 +186,17 @@ opencode mcp add --global ai-codex -- python3 "$HOME/.local/share/go-work/mcp/ai
 
 **从 `state/v1.11` 升级到 `state/v2` 不迁移旧状态。** 先停止派发，用仍在使用 `v1.11` 状态的旧版桥接服务排空任务和子进程，结清租约与待释放的锁和审批，处理完所有未合并候选。若有遗留，暂停升级并保留工作树。随后停止旧服务及辅助工具，单独保留旧状态。严禁在同一仓库并行运行 v1.11 和 v2。请按[完整升级流程](mcp/ai-bridge-mcp/README.md#register-as-an-mcp-server)操作。
 
-**macOS / Linux (Bash / zsh)** — 已固定 `v2.1.2` 发布提交 `c39188aa58bded80a7f5722dcf16921e845115c2`。
+**macOS / Linux (Bash / zsh)** — 先导出 `GO_WORK_SHA` 为核实后的 `v2.1.3` 发布提交 SHA。
 
 ```bash
 ( set -euo pipefail
-  EXPECTED_SHA="c39188aa58bded80a7f5722dcf16921e845115c2"
+  EXPECTED_SHA="${GO_WORK_SHA:?Set GO_WORK_SHA to the verified v2.1.3 release commit SHA}"
   test "${#EXPECTED_SHA}" -eq 40
   test -z "${EXPECTED_SHA//[0123456789abcdef]/}"
   dirty="$(git -C "$HOME/.local/share/go-work" status --short)"
   test -z "$dirty"
-  git -C "$HOME/.local/share/go-work" fetch --tags --depth 1 origin tag v2.1.2
-  test "$(git -C "$HOME/.local/share/go-work" rev-parse 'v2.1.2^{commit}')" = "$EXPECTED_SHA"
+  git -C "$HOME/.local/share/go-work" fetch --tags --depth 1 origin tag v2.1.3
+  test "$(git -C "$HOME/.local/share/go-work" rev-parse 'v2.1.3^{commit}')" = "$EXPECTED_SHA"
   git -C "$HOME/.local/share/go-work" checkout --detach "$EXPECTED_SHA"
   mkdir -p "$HOME/.local/bin"
   chmod +x "$HOME/.local/share/go-work/mcp/ai-bridge-mcp/watch.py" "$HOME/.local/share/go-work/mcp/ai-bridge-mcp/wait.py"
@@ -204,21 +205,22 @@ opencode mcp add --global ai-codex -- python3 "$HOME/.local/share/go-work/mcp/ai
 )
 ```
 
-**Windows (PowerShell)** — 已固定 `v2.1.2` 发布提交 `c39188aa58bded80a7f5722dcf16921e845115c2`。
+**Windows (PowerShell)** — 先设置 `$env:GO_WORK_SHA` 为核实后的 `v2.1.3` 发布提交 SHA。
 
 ```powershell
 & {
     $ErrorActionPreference = 'Stop'
-    $expectedSha = 'c39188aa58bded80a7f5722dcf16921e845115c2'
-    if ($expectedSha -cnotmatch '\A[0-9a-f]{40}\z') { throw 'Invalid pinned v2.1.2 release commit SHA' }
+    $expectedSha = [string]$env:GO_WORK_SHA
+    if (-not $expectedSha) { throw 'Set GO_WORK_SHA to the verified v2.1.3 release commit SHA' }
+    if ($expectedSha -cnotmatch '\A[0-9a-f]{40}\z') { throw 'Invalid v2.1.3 release commit SHA' }
     if (-not $env:LOCALAPPDATA) { throw 'LOCALAPPDATA is required' }
     $repo = "$env:LOCALAPPDATA\go-work"
     if (-not (Test-Path -LiteralPath "$repo\.git" -PathType Container)) { throw 'Missing go-work checkout' }
     $dirty = git -C $repo status --short
     if ($LASTEXITCODE -ne 0 -or $dirty) { throw 'A clean checkout is required' }
-    git -C $repo fetch --tags --depth 1 origin tag v2.1.2
+    git -C $repo fetch --tags --depth 1 origin tag v2.1.3
     if ($LASTEXITCODE -ne 0) { throw 'Fetch failed' }
-    $actualSha = git -C $repo rev-parse 'v2.1.2^{commit}'
+    $actualSha = git -C $repo rev-parse 'v2.1.3^{commit}'
     if ($LASTEXITCODE -ne 0 -or $actualSha -cne $expectedSha) { throw 'Release SHA mismatch' }
     git -C $repo -c core.autocrlf=false checkout --detach $expectedSha
     if ($LASTEXITCODE -ne 0) { throw 'Checkout failed' }
@@ -244,7 +246,7 @@ opencode mcp add --global ai-codex -- python3 "$HOME/.local/share/go-work/mcp/ai
 
 ## 满血配置（受信任本地仓库推荐）
 
-这是 `go-work` v2.1.2 在你自己的**受信任本地仓库**上最爽的打开方式——不再需要手工粘补丁、手工切窗口跑合入测试，也不用每轮写脚本清 worktree。开启满血后直接解锁：
+这是 `go-work` v2.1.3 在你自己的**受信任本地仓库**上最爽的打开方式——不再需要手工粘补丁、手工切窗口跑合入测试，也不用每轮写脚本清 worktree。开启满血后直接解锁：
 
 - **全权限托管落地与需求优先盲测（`mcp-full`）**：`candidate_approve` + `codex_land_full_access` / `claude_land_full_access` 自动合并审查通过的切片、跑真实 Host 集成测试与只读盲测，全程无需手动接管。
 - **合入一步自动清理**：托管落地确认成功后在托管锁内自动清理已合并 worktree 与快照引用（`auto_cleanup_merged=true` + `landing_confirmed` 断点恢复）。
@@ -274,7 +276,9 @@ opencode mcp add --global ai-codex -- python3 "$HOME/.local/share/go-work/mcp/ai
 
 ### 第 2 步 · 用 4 个核心环境变量注册满血 MCP 服务
 
-日常满血只需要 **4 个环境变量**（2 个核心必配 + 2 个推荐吞吐/保险丝）：
+标准配置使用 **4 个环境变量**（2 个核心设置和 2 个吞吐量及安全控制项）。
+
+如果 nvm、pyenv 或 PostgreSQL 工具不在系统 PATH 中，运维人员可在桥接服务的启动环境中设置 `AI_BRIDGE_PATH`。它会**整体替换 PATH**，须列出所有必需且可信的工具目录的绝对路径，包括系统工具目录。严禁从仓库配置读取此值。
 
 **macOS / Linux（`agy` + Codex 示例）** —— 如果此前已注册过同名 `ai-codex`，请先在原作用域删除或直接修改旧注册，改完重启一次 AI 会话生效：
 
@@ -319,7 +323,7 @@ agy mcp add \
 
 ### 第 3 步 · 重启自检并开跑
 
-1. **重启 AI 会话**一次，确认 `initialize` 返回 `serverInfo.version == "2.1.2"`，且 `tools/list` 已暴露 `worktree_prepare_patch`、`worktree_seal_patch`、`candidate_approve`（含 `dismissed_contrived`）与 `codex_land_full_access`（Claude 后端为 `claude_land_full_access`）。
+1. **重启 AI 会话**一次，确认 `initialize` 返回 `serverInfo.version == "2.1.3"`，且 `tools/list` 已暴露 `worktree_prepare_patch`、`worktree_seal_patch`、`candidate_approve`（含 `dismissed_contrived`）与 `codex_land_full_access`（Claude 后端为 `claude_land_full_access`）。
 2. **输入 `/go-work auto <你的需求>`**（在受信任本地 Git 仓库的命名分支上，确保 `local/` 已被 git 忽略且零跟踪文件）。托管落地时 Skill 会自动带上 `auto_cleanup_merged=true`，无需额外环境变量。
 
 ---
@@ -346,7 +350,7 @@ agy mcp add \
 ## 核心工程护栏
 
 - **4 项核心记录 + 可选 Tier-R Hosts**：长期规则记在 `AGENTS.md`，活跃交接通过历史波次归档保持约 20 KB 存在被忽略的 `local/`，不可篡改验收绑定在 `local/<phase>-criteria.json`，全仓共用一份回归矩阵；仅远端/多机/真机项目启用 Tier-R Hosts。
-- **收敛纪律与预算硬上限**：每轮受单一累计硬上限 `call_cap` 约束，绝不自行加额；纯 P2 吹毛求疵绝不开返工轮也不夹带进返工；客观收缩续修（最多 2 次扩展、共享 100/300 增量池、严禁新 ID）、累计变更膨胀熔断与独立里程碑终审/盲验上限联手杜绝猫鼠循环，同时通过 Auto 局部 `blocked` 隔离保证无关健康切片顺畅完成；任何外部操作失败或回滚均立即停止、零重试。
+- **收敛纪律与预算上限**。所有轮次共用累计 `call_cap`，不得自行加额或夹带 P2 返工。仅未尝试合入的非小型中高风险切片可续修，最多 2 次，共享非测试 100 行、总计 300 行的增量上限。当前 P1 集合 `C` 通常须为上轮 `P` 的子集。唯一例外要求相邻两轮均无 P0 和待举证项，且独立审查证实上轮至少两项 P1 已全部修复（`F=P`、`|P|>=2`），本次修复直接导致了唯一的新 P1（`|C|=1`）。下一轮若仍有阻塞项便无法满足减半要求，因此例外最多触发一次。变更膨胀、终审和盲验上限不变。Auto 隔离局部 `blocked` 切片并继续独立工作。回滚或外部操作失败时立即停止，不重试。
 - **供应链与工作区安全**：纯 Python 标准库零三方依赖；Skill 绝不自行下载外部代码、装包或修改 MCP 配置；陌生仓库默认只读且仅限封闭 Tier 1 Codex/Claude 桥接或封闭原生只读代理（严禁使用 `agy`）；写 `local/` 前强制反泄漏校验；外部或特权动作须当轮人工明确授权。
 - **诚实验证与人工终签**：本地单测/集成、契约校验与真实外部验证分列报告；关键 UI/用户流支持需求优先盲测；最终里程碑签收始终交给你决定。
 
@@ -354,7 +358,7 @@ agy mcp add \
 
 ## 文档导航
 
-Skill 共 11 个文件，UTF-8 总计 127,632 字节（Git Mode A 常规热读集 71,115 字节）。测试强制校验 138,000 字节包体预算、单文件上限与 7 种读取集合上限。
+Skill 共 11 个文件，UTF-8 总计 127,584 字节（Git Mode A 常规热读集 71,085 字节）。测试强制校验 138,000 字节包体预算、单文件上限与 7 种读取集合上限。
 
 | 文档 | 内容说明 |
 |---|---|

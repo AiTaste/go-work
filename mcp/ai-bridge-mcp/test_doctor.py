@@ -20,6 +20,42 @@ SCRIPT = Path(doctor.__file__).resolve()
 PRIVATE = 'sensitive-answer-do-not-display'
 
 
+class LinuxSandboxTests(unittest.TestCase):
+    def test_user_namespace_settings(self):
+        for clone, apparmor, expected in (
+                (b'0\n', b'1\n', 'warning'), (b'1', b'0', 'ok'),
+                (PRIVATE.encode(), b'\xff', 'unknown')):
+            with self.subTest(expected=expected), mock.patch.object(sys, 'platform', 'linux'), \
+                    mock.patch.object(Path, 'open', autospec=True) as opened:
+                read = opened.return_value.__enter__.return_value.read
+                read.side_effect = [clone, apparmor]
+                self.assertEqual(doctor._linux_sandbox(doctor._Scan()), dict(
+                    platform='linux', unprivileged_userns_clone=expected,
+                    apparmor_restrict_unprivileged_userns=expected))
+                self.assertEqual([call.args[0] for call in opened.call_args_list], [
+                    Path('/proc/sys/kernel/unprivileged_userns_clone'),
+                    Path('/proc/sys/kernel/apparmor_restrict_unprivileged_userns')])
+                self.assertEqual(read.call_args_list, [mock.call(64), mock.call(64)])
+
+    def test_unavailable_settings_are_redacted(self):
+        with mock.patch.object(sys, 'platform', 'linux'), \
+                mock.patch.object(Path, 'open', side_effect=[FileNotFoundError(PRIVATE), PermissionError(PRIVATE)]):
+            self.assertEqual(doctor._linux_sandbox(doctor._Scan()), dict(
+                platform='linux', unprivileged_userns_clone='not_present',
+                apparmor_restrict_unprivileged_userns='unknown'))
+
+    def test_skip_without_reads(self):
+        with mock.patch.object(Path, 'open', side_effect=AssertionError):
+            for platform in ('darwin', 'win32'):
+                with mock.patch.object(sys, 'platform', platform):
+                    self.assertIsNone(doctor._linux_sandbox(doctor._Scan()))
+            with mock.patch.object(sys, 'platform', 'linux'):
+                scan = doctor._Scan()
+                scan.deadline = 0
+                self.assertIsNone(doctor._linux_sandbox(scan))
+                self.assertTrue(scan.partial)
+
+
 class DoctorTests(unittest.TestCase):
     def setUp(self):
         temp = tempfile.TemporaryDirectory(prefix='doctor-')
@@ -92,6 +128,28 @@ class DoctorTests(unittest.TestCase):
         self.assertIsNone(report['wait_cli']['path'])
         self.assertTrue(report['wait_cli']['hint'])
         self.assertFalse(self.state.exists())
+
+    def test_bridge_path_is_redacted_and_advisory(self):
+        self.env['PATH'] = str(self.repo)
+        self.env['AI_BRIDGE_PATH'] = os.pathsep.join((str(self.base / PRIVATE), '', PRIVATE))
+        report = self.environment()
+        path = report['bridge_path']
+        self.assertEqual(path['source'], 'AI_BRIDGE_PATH')
+        self.assertEqual((path['valid_dir_count'], path['invalid_entry_count']), (1, 1))
+        self.assertFalse(path['would_fail'])
+        self.assertNotIn(str(self.base), str(path))
+        if sys.platform.startswith('linux'):
+            self.assertEqual(report['sandbox']['platform'], 'linux')
+        else:
+            self.assertIsNone(report['sandbox'])
+
+        self.env['AI_BRIDGE_PATH'] = PRIVATE
+        invalid = self.environment()
+        self.assertTrue(invalid['bridge_path']['would_fail'])
+        self.assertTrue(invalid['ok'])
+        self.assertEqual(invalid['remediation'], report['remediation'])
+        self.env['AI_BRIDGE_PATH'] = ''
+        self.assertEqual(self.environment()['bridge_path']['source'], 'PATH')
 
     def test_wait_cli_filters_relative_and_unc_entries(self):
         with mock.patch.dict(os.environ, AI_BRIDGE_PATH=os.pathsep.join(
@@ -187,6 +245,8 @@ class DoctorTests(unittest.TestCase):
             self.assertTrue(report['truncated'])
             self.assertEqual(report['coverage'], 'partial')
             self.assertIsNone(report['wait_cli'])
+            self.assertIsNone(report['bridge_path'])
+            self.assertIsNone(report['sandbox'])
         env = dict(GOPATH=os.pathsep.join(('first', 'second')), GOMODCACHE='modules')
         with mock.patch.dict(os.environ, env):
             paths = {path.name: kind for path, kind in doctor._tool_paths()}
@@ -200,6 +260,8 @@ class DoctorTests(unittest.TestCase):
         (old / 'jobs').write_text(PRIVATE)
         summary = self.cli()
         self.assertEqual(summary['version'], 'v2')
+        self.assertNotIn('bridge_path', summary)
+        self.assertNotIn('sandbox', summary)
         self.assertFalse(summary['present'])
         self.assertFalse(self.state.exists())
         jobs = pc.ensure_private_dir(self.state / 'jobs')

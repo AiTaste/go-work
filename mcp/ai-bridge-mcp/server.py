@@ -280,7 +280,9 @@ TOOLS = [
          'Record the Leader\'s explicit Step 4 GO for one exact candidate snapshot. Required before any '
          '<engine>_land_full_access landing call (run_kind="landing"; verify requires zero approvals); bound to repo, '
          'worktree, branch, base, HEAD, and candidate_digest; expires after 24h and is consumed by one landing. '
-         'Leader patches require a bound GO review_job_id unless strictly docs-only. Worker candidates may '
+         'Leader patches require a bound GO review_job_id unless strictly docs-only. Only low-risk Worker '
+         'candidates with complete review by a distinct Leader and green tests may omit review_job_id. '
+         'Mandatory independent review requires a bound review_job_id with high or xhigh effort. Worker candidates may '
          'dismiss a P0=0/NEEDS_EVIDENCE=0 NO-GO review only with exact 1-to-1 dismissed_contrived triage_overrides. '
          'Exposed only when AI_BRIDGE_ALLOW_FULL_ACCESS=1.',
          {**APPROVAL_OPTIONS, 'repo_path': PATH_PROP, 'worktree_path': PATH_PROP,
@@ -528,7 +530,7 @@ def execute(name, a, cancel=None):
     runner.depth()
     spec = next((t for t in TOOLS if t['name'] == name), None)
     if spec is None:
-        raise runner.BridgeError('unknown tool for bridge v2.1.2')
+        raise runner.BridgeError('unknown tool for bridge v2.1.3')
     validate(spec, a)
     if name == 'worktree_prepare_patch':
         return jobs.prepare_patch(a, cancel=cancel)
@@ -748,7 +750,7 @@ class Server:
                                        'offered': params['protocolVersion'], 'negotiated': version}
             self.initialized = True
             self.reply(rid, {'protocolVersion': version, 'capabilities': {'tools': {'listChanged': False}},
-                             'serverInfo': {'name': 'ai-bridge-mcp', 'version': '2.1.2'},
+                             'serverInfo': {'name': 'ai-bridge-mcp', 'version': '2.1.3'},
                              'instructions': 'Local isolated multi-agent bridge. Never invoke recursively. '
                                              'Drain jobs before upgrading. Do not share state across versions.'})
         elif method == 'server/discover':
@@ -771,7 +773,7 @@ class Server:
                 self.error(rid, -32000, 'invalid bridge configuration: ' + str(exc))
                 return
             if name not in available:
-                self.error(rid, -32602, 'tool unavailable in this mode or bridge version (v2.1.2)')
+                self.error(rid, -32602, 'tool unavailable in this mode or bridge version (v2.1.3)')
                 return
             with self.lock:
                 control = name.endswith(('_status', '_cancel')) or name == 'candidate_inspect'

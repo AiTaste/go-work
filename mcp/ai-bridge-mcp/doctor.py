@@ -48,6 +48,8 @@ MAX_PER_DIR = 1000
 MAX_DEPTH = 4
 MAX_ISSUES = 100
 MAX_TOOL_ENTRIES = 500
+_LINUX_USERNS_CLONE_PATH = Path('/proc/sys/kernel/unprivileged_userns_clone')
+_LINUX_APPARMOR_USERNS_PATH = Path('/proc/sys/kernel/apparmor_restrict_unprivileged_userns')
 
 
 class _Scan:
@@ -280,10 +282,35 @@ def _wait_cli():
     return result
 
 
+def _linux_sandbox(scan):
+    """Report advisory user namespace settings without changing the host."""
+    if not sys.platform.startswith('linux'):
+        return None
+    result = dict(platform='linux')
+    for key, path, restricted in (
+            ('unprivileged_userns_clone', _LINUX_USERNS_CLONE_PATH, b'0'),
+            ('apparmor_restrict_unprivileged_userns', _LINUX_APPARMOR_USERNS_PATH, b'1')):
+        if not scan.available():
+            return None
+        try:
+            with path.open('rb', buffering=0) as stream:
+                value = stream.read(64).strip()
+        except FileNotFoundError:
+            result[key] = 'not_present'
+        except OSError:
+            result[key] = 'unknown'
+        else:
+            if value in (b'0', b'1'):
+                result[key] = 'warning' if value == restricted else 'ok'
+            else:
+                result[key] = 'unknown'
+    return result if scan.available() else None
+
+
 def check_env(repo=None, worktree_root=None, scratch_root=None):
     scan = _Scan()
     result = dict(ok=True, mode='check-env', process={}, state_tree=[], repo_and_locks=None,
-                  worktree_and_scratch={}, tool_state=[], wait_cli=None)
+                  worktree_and_scratch={}, tool_state=[], wait_cli=None, bridge_path=None, sandbox=None)
     if scan.available():
         try:
             context = result['process'] = pc.windows_process_context()
@@ -313,6 +340,10 @@ def check_env(repo=None, worktree_root=None, scratch_root=None):
         result['tool_state'] = _tools(scan)
     if scan.available():
         result['wait_cli'] = _wait_cli()
+    if scan.available():
+        result['bridge_path'] = pc.inspect_bridge_path()
+    if scan.available():
+        result['sandbox'] = _linux_sandbox(scan)
     if time.monotonic() >= scan.deadline:
         scan.stop()
     guidance = dict(owner_template='<sid>', private_acl_sddl='O:<sid>D:P(A;OICI;FA;;;<sid>)(A;OICI;FA;;;SY)',

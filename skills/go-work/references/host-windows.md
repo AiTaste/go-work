@@ -4,15 +4,14 @@ Load only on Windows hosts. Keep machine paths in ignored `local/go-work.json`.
 
 ## 1. PowerShell 5.1 & UTF-8 Presets
 
-Use separate commands (no `&&`/`||` in 5.1, supported in 7). Check `$LASTEXITCODE`
-immediately per native command. Make cmdlet errors terminating. 5.1 `-Encoding UTF8`
-adds BOM. For BOM-free UTF-8 use PowerShell 7 `-Encoding utf8NoBOM` or
+In 5.1 separate commands (`&&`/`||` need 7). Check `$LASTEXITCODE` immediately
+after each native command. Make cmdlet errors terminating. 5.1 `-Encoding UTF8`
+adds BOM. For BOM-free UTF-8 use 7 `-Encoding utf8NoBOM` or
 `[IO.File]::WriteAllText($absolutePath, $text, [Text.UTF8Encoding]::new($false))`.
-Keep encoding process-local. Never edit user/machine profiles.
+Keep encoding process-local. Never edit profiles.
 
-Run Git Pre-Flight and `local/` anti-leak checks at repo root in a dedicated process.
-Linked checkouts also check shared main root per kernel. Other VCS protocols
-require the same exit checks.
+Run Git Pre-Flight and `local/` checks at repo root in a dedicated process.
+Linked checkouts also check shared main root. Other VCS check exits too.
 
 ```powershell
 $ErrorActionPreference = 'Stop'
@@ -35,9 +34,16 @@ In `finally` verify exact acquisition token. Remove only verified owner via
 `Remove-Item -LiteralPath $ownerFile -ErrorAction Stop`, then empty lock via
 `[IO.Directory]::Delete($lockDir, $false)`. Never recurse. Stop if unsure.
 
-Pre-Flight checks integrity/elevation against `Medium Mandatory Level`. Record facts in `host_profile` and handoff.
-- Cold start at `High Mandatory Level` or `TokenOwner == BUILTIN\Administrators` MUST warn to switch immediately to a normal non-elevated terminal before work. Do not mix sessions. Admin-owned files can break owner-SID checks and Go `privatefile`.
-- On return from an elevated terminal or any owner/ACL refusal, check ownership and ACLs once across the repo, worktree root, scratch root, user tool state/cache trees and config files. Repair all affected paths together, never piecemeal.
+Check integrity/elevation against `Medium Mandatory Level` at Pre-Flight.
+Log in `host_profile` and handoff.
+- Cold `High Mandatory Level` or `TokenOwner == BUILTIN\Administrators` requires
+  immediate warning to switch to a non-elevated terminal before work. Never mix
+  sessions. Admin ownership can break SID checks and Go `privatefile`.
+- After elevation or owner/ACL refusal, check owners/ACLs once across repo,
+  worktree and scratch roots, user tool state/caches and config. Repair together.
+- For symlink `WinError 1314` without Developer Mode, keep the failing operation,
+  privileges/elevation and baseline comparison. Never auto-waive. Require that
+  comparison before calling it pre-existing or a regression.
 
 ## 2. Subprocess Pipe-Hang Prevention & Host Fixture Cleanup
 
@@ -51,10 +57,9 @@ stderr logs. Drain/stop gracefully; verify exit via recorded handles, no unrelat
 
 ## 3. Worktrees, NTFS Junctions, Long Paths & Line Endings
 
-Pre-Flight checks effective `core.longpaths`. Prefer short external local-drive roots
-as tools may limit paths more than Git. At cold start define endings in
-`.gitattributes` and set repo-local `core.autocrlf=false` where authorized by user
-and repo policy. Avoid incidental renormalization.
+Check effective `core.longpaths` at Pre-Flight. Prefer short external local-drive roots.
+At cold start define endings in `.gitattributes` and set repo-local
+`core.autocrlf=false` if user and repo policy allow. Avoid renormalization.
 
 Follow active junction eligibility/owned cleanup rules. Never recurse into targets.
 Reject traversal via `..`, symlinks, unexpected reparse points or unverified junctions.

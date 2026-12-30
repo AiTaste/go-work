@@ -234,7 +234,7 @@ def require_full_access(engine, write=True):
 
 def _sanitize_path(raw):
     """Keep only non-empty absolute directories to prevent relative/cwd binary hijacking."""
-    return os.pathsep.join(entry for entry in str(raw).split(os.pathsep) if entry and pc.is_abs_path(entry))
+    return pc.sanitize_path_entries(raw)[0]
 
 
 def default_path():

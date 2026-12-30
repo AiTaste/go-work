@@ -7,13 +7,13 @@ description: /go-work coordinates isolated slices, review, integration and hando
 
 ## Routing
 
-Load only active and triggered references.
+Load active/triggered files only.
 
 ### Active protocols
 
 | Condition | Load |
 |---|---|
-| Git + Mode A | [mode-a-bridge.md](./references/mode-a-bridge.md) for the 2.1.2 contract |
+| Git + Mode A | [mode-a-bridge.md](./references/mode-a-bridge.md) for the 2.1.3 contract |
 | Mode B | [mode-b-native.md](./references/mode-b-native.md#1-generic-native-execution-and-cli-capability-matrix) §1 generic; Git only: §2 |
 | SVN only | [vcs-svn.md](./references/vcs-svn.md) plus native §1 only; never §2 |
 
@@ -168,16 +168,17 @@ Never rework pure P2 or bundle P2 into P0/P1 fixes; fix unmet frozen criteria
 and confirmed real blockers only. Carry fuses across replacements, landings,
 archive waves and compaction (exhaustion never becomes GO):
 
-- **Contraction & caps**: each slice gets 1 Primary + 1 repair/Delta (split
-  same-scope passes = 1 round); small/low-risk caps at 1 rework. Unlanded
-  medium/high-risk slices earn <=2 contraction extensions (max 4 reviews / 3
-  repairs, expiring at first Landing) ONLY if consecutive settled qualified
-  reviews prove `P0=0`, `needs_evidence=0`, current P1 IDs `C ⊆ P` prior P1 IDs
-  (no new/renamed/reopened IDs), `0 < |C| <= |F|` (`F` = verified prior P0/P1
-  fixes; screen `2*|C| <= prev P0+P1`; no evidence/disputed credit), >=1 real P1
-  left, and shared post-Delta-#1 edit-segment churn <=100 non-test / <=300 total
-  lines (freeze test-exclusive rules pre-review; <=100 skips split; unknown fails
-  closed).
+- **Contraction & caps**: 1 Primary + 1 repair/Delta per slice (same-scope
+  splits = 1 round). Small/low-risk cap at 1 rework. Only unlanded non-small
+  medium/high slices earn <=2 extensions (max 4 reviews / 3 repairs, expire
+  at first Landing attempt). The last two consecutive rounds must each be
+  settled and qualified with `P0=0` and `needs_evidence=0`. For raw confirmed
+  P1 IDs `P`/`C` (prior/current) and independently verified fixes `F ⊆ P \ C`,
+  require >=1 real P1 left, `0<|C|<=|F|`, `2|C|<=|P|` and either `C ⊆ P` or
+  (`F=P`, `|P|>=2`, `C` is one fresh P1 independently proven caused by this
+  repair). No renames, reopens, missed prior bugs, scope growth or disputed
+  credit. Shared post-Delta-#1 edit-segment churn <=100 non-test / <=300 total
+  lines (freeze test-only rules pre-review, <=100 skips split, unknown blocks).
 - **Bloat & Brief**: freeze first feature-complete baseline pre-review. With
   unchanged scope, trip fuse if review churn (adds+dels) > 1.8x prod (+100),
   2.5x any prod file (+150, or >150 new defensive file) or 3x defensive tests vs
@@ -194,8 +195,8 @@ archive waves and compaction (exhaustion never becomes GO):
 
 ## Step 3 — Execution
 
-Default to isolated Worker (`worker_timeout_sec`, default 3600s) for initial/
-rework calls (reserve summary time). Low-risk test sync needs medium Worker +
+Use isolated Workers by default (`worker_timeout_sec`, reserve summary time)
+for initial/rework calls. Low-risk test sync needs medium Worker +
 distinct Leader full review. Writable Leader in trusted owned local repos may
 patch under exclusive lease; seal before review. Independent review stays
 mandatory after Worker edits.
@@ -210,14 +211,13 @@ reconcile via public status only.
 
 ## Step 4 — Review
 
-Low-risk Worker edits need Leader full review + green tests; medium/high risk
-and Leader patches need independent Primary/Delta review (only repo-authorized
-pure non-contract docs exempt, never code/tests). Apply Handoff rubric/triage:
-fix real P0/P1 only, inline ledger/closures/counterevidence/non-goals + exact
-ID preservation in Delta instructions, check eligible contrived-P1 dismissal
-before contraction, and dismiss contrived non-P0 P1s with rationale only when 0
-real P0/P1 remain (never dismiss real P0s or drop mandatory bindings after
-NO-GO). Leader patches need independent GO; deltas check closures/regressions.
+Low-risk Workers need full Leader review + green tests. Medium/high risk and
+Leader patches need independent Primary/Delta (only repo-authorized pure
+non-contract docs exempt, never code/tests). Apply Handoff rubric/triage.
+Inline its Delta instructions including exact IDs. Check contrived-P1 dismissal
+before contraction. Dismiss only with rationale and zero real P0/P1 left.
+Never dismiss real P0s or drop mandatory bindings after NO-GO. Leader patches
+need independent GO. Deltas check closures/regressions.
 
 GO needs correctness, security, resource, concurrency, compat and test review
 across consumers/repo tests; block weakened tests and explain missing fields

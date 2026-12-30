@@ -49,6 +49,48 @@ class UsernameTests(unittest.TestCase):
                 self.assertIsNone(pc.current_posix_username())
 
 
+class BridgePathTests(unittest.TestCase):
+    def test_selection_counts_and_redaction(self):
+        absolute = r'C:\private\bin' if pc.IS_WINDOWS else '/private/bin'
+        mixed = os.pathsep.join(('', absolute, 'relative', '', absolute, '.'))
+        self.assertEqual(pc.sanitize_path_entries(mixed), (os.pathsep.join([absolute] * 2), 2, 2))
+        invalid = os.pathsep.join(('private-relative', '', '.'))
+        cases = (
+            (dict(AI_BRIDGE_PATH=mixed, PATH=absolute), 'AI_BRIDGE_PATH', True, 2, 2, False),
+            (dict(AI_BRIDGE_PATH=invalid, PATH=absolute), 'AI_BRIDGE_PATH', True, 0, 2, True),
+            (dict(AI_BRIDGE_PATH='', PATH=mixed), 'PATH', False, 2, 2, False),
+            (dict(PATH=absolute), 'PATH', False, 1, 0, False),
+            (dict(PATH=invalid), 'default_system_path', False, 0, 2, False),
+            ({}, 'default_system_path', False, 0, 0, False),
+        )
+        with mock.patch.object(pc, 'default_system_path', side_effect=AssertionError):
+            for env, source, explicit, valid, rejected, fails in cases:
+                with self.subTest(env=env):
+                    self.assertEqual(pc.inspect_bridge_path(env), dict(
+                        source=source, explicit_env=explicit, valid_dir_count=valid,
+                        invalid_entry_count=rejected, would_fail=fails,
+                        full_access_override_note='Explicit full-access environment forwarding may override child PATH.'))
+
+    def test_windows_unc_is_counted_without_lookup(self):
+        unc = r'\\server\share\bin'
+        local = r'C:\private\bin'
+        with mock.patch.object(pc, 'IS_WINDOWS', True), mock.patch.object(os, 'pathsep', ';'), \
+                mock.patch.object(os, 'stat', side_effect=AssertionError), \
+                mock.patch.object(os.path, 'isdir', side_effect=AssertionError):
+            self.assertTrue(pc.is_abs_path(unc))
+            self.assertFalse(pc.is_local_absolute_path(unc))
+            self.assertEqual(pc.sanitize_path_entries('|'.join((unc, '', 'bin', local)), sep='|'),
+                             (unc + '|' + local, 2, 1))
+            env = dict(Ai_Bridge_Path=unc, Path='relative')
+            report = pc.inspect_bridge_path(env)
+            self.assertEqual(report['source'], 'AI_BRIDGE_PATH')
+            self.assertEqual(report['valid_dir_count'], 1)
+            self.assertFalse(report['would_fail'])
+            self.assertNotIn('server', str(report))
+            with mock.patch.object(os, 'environ', dict(Path=local)):
+                self.assertEqual(pc.inspect_bridge_path()['source'], 'PATH')
+
+
 class SpawnUmaskTests(unittest.TestCase):
     def test_invalid_umask_rejected_before_platform_dispatch(self):
         for windows in (False, True):

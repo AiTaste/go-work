@@ -3236,6 +3236,14 @@ def delta_files(worktree_path, snapshot_ref, limit=200, allowed_paths=None, expe
     return _delta_report(sha, names, scope_names, allowed_paths, offset, limit)
 
 
+def delta_untracked_report(names, untracked, offset=0, limit=MAX_REPORTED_FILES):
+    """Select currently untracked paths on the reporting page, counting across the full delta."""
+    untracked_set = set(untracked)
+    page = names[offset:offset + limit]
+    return dict(delta_untracked_files=[encode_path_json(p) for p in page if p in untracked_set],
+                delta_untracked_count=sum(1 for p in names if p in untracked_set))
+
+
 def _delta_report(sha, names, scope_names, allowed_paths, offset=0, limit=MAX_REPORTED_FILES):
     files = [encode_path_json(p) for p in names]
     file_page = files[offset:offset + limit]

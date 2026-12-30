@@ -63,23 +63,27 @@ class ApiTests(unittest.TestCase):
         jid = 'a' * 32
         capped = dict(AI_BRIDGE_MAX_TIMEOUT_SEC='600')
         floor = dict(AI_BRIDGE_MIN_TIMEOUT_SEC='120')
-        for limits, timeout, expected in (({}, 600, 600), ({}, 3600, 1800), ({}, 0.25, 0.25),
-                                          (capped, 600, 600), (capped, 3600, 600),
-                                          (floor, 300, 300), (floor, 60, 120)):
-            with self.subTest(limits=limits, timeout=timeout), mock.patch.dict(os.environ, limits, clear=True):
-                hint = jobs.wait_hint('codex', jid, timeout_sec=timeout)
+        for mode, limits, timeout, expected in (
+                (None, {}, 3600, 1800), ('unknown', {}, 3600, 1800), ('ask', {}, 3600, 1800),
+                ('review', {}, 3600, 1800), ('review', capped, 3600, 600), ('ask', {}, 0.25, 0.25),
+                ('task', {}, 3600, 3600), ('land', {}, 5400, 5400), ('verify', {}, 9000, 7200),
+                ('land', capped, 3600, 600), ('verify', floor, 60, 120), ('task', floor, 300, 300)):
+            with self.subTest(mode=mode, limits=limits, timeout=timeout), mock.patch.dict(os.environ, limits, clear=True):
+                hint = jobs.wait_hint('codex', jid, timeout_sec=timeout, mode=mode)
                 data = dict(engine='codex', job_id=jid, timeout_sec=timeout)
+                if mode is not None:
+                    data['mode'] = mode
                 self.assertEqual(jobs._started(data)['wait_hint'], hint)
                 command = hint.split(' (', 1)[0]
                 self.assertEqual(command, f'Prefer ai-bridge-wait --job-id {jid} --mode any --timeout-sec {expected}')
                 self.assertEqual(wait.parse_args(command.split()[2:]).timeout_sec, expected)
 
-    def test_started_read_keeps_status_fallback_when_wait_limits_are_invalid(self):
+    def test_started_keeps_status_fallback_when_wait_limits_are_invalid(self):
         data = dict(engine='codex', job_id='a' * 32, timeout_sec=300)
-        for maximum in ('60', 'invalid'):
-            with self.subTest(maximum=maximum), mock.patch.dict(
+        for mode, maximum in (('review', '60'), ('task', 'invalid')):
+            with self.subTest(mode=mode, maximum=maximum), mock.patch.dict(
                     os.environ, AI_BRIDGE_MAX_TIMEOUT_SEC=maximum, AI_BRIDGE_MIN_TIMEOUT_SEC='120'):
-                hint = jobs._started(data)['wait_hint']
+                hint = jobs._started(dict(data, mode=mode))['wait_hint']
                 self.assertNotIn('--timeout-sec', hint)
                 self.assertIn('codex_status(wait_sec=90..120)', hint)
 

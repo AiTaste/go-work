@@ -58,7 +58,7 @@ def windows_essential_env(source_env: Mapping[str, str] | None = None) -> dict[s
 def _win_env(env):
     source = os.environ if env is None else env
     keys = {'SYSTEMROOT', 'WINDIR', 'LOCALAPPDATA', 'APPDATA', 'PROGRAMFILES',
-            'PROGRAMFILES(X86)', 'COMSPEC', 'PATH', 'AI_BRIDGE_STATE_DIR'}
+            'PROGRAMFILES(X86)', 'COMSPEC', 'PATH', 'AI_BRIDGE_PATH', 'AI_BRIDGE_STATE_DIR'}
     return {k.upper(): source[k] for k in source if k.upper() in keys}
 
 
@@ -82,6 +82,35 @@ def is_abs_path(raw: str) -> bool:
         return os.path.isabs(raw)
     raw = os.fsdecode(raw).replace('/', '\\')
     return bool(re.match(r'^[a-zA-Z]:\\|^\\\\(?![.?]\\|\.\.\\)[^\\]+\\(?!\.\.?(?:\\|$))[^\\]+(?:\\|$)', raw))
+
+
+def sanitize_path_entries(raw, *, sep=None):
+    """Filter the runner's search path by syntax only, including absolute UNC paths."""
+    sep = os.pathsep if sep is None else sep
+    valid_entries = []
+    invalid_count = 0
+    for entry in str(raw).split(sep):
+        if not entry:
+            continue
+        if is_abs_path(entry):
+            valid_entries.append(entry)
+        else:
+            invalid_count += 1
+    return sep.join(valid_entries), len(valid_entries), invalid_count
+
+
+def inspect_bridge_path(env=None):
+    """Describe runner PATH selection without exposing entries or probing directories."""
+    source_env = _win_env(env) if IS_WINDOWS else (os.environ if env is None else env)
+    custom = source_env.get('AI_BRIDGE_PATH')
+    _, valid_count, invalid_count = sanitize_path_entries(custom or source_env.get('PATH', ''))
+    if custom:
+        source = 'AI_BRIDGE_PATH'
+    else:
+        source = 'PATH' if valid_count else 'default_system_path'
+    return dict(source=source, explicit_env=bool(custom), valid_dir_count=valid_count,
+                invalid_entry_count=invalid_count, would_fail=bool(custom) and valid_count == 0,
+                full_access_override_note='Explicit full-access environment forwarding may override child PATH.')
 
 
 def is_local_absolute_path(path) -> bool:

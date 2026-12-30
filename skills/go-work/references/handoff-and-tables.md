@@ -101,51 +101,52 @@ persistence, critical invariants, hard-to-reverse ops or architectural trade-off
 - Acceptance / evidence:
 ```
 
-Freeze observable contracts/invariants/compatibility/acceptance; bind
-producer/consumer fields, nesting, types, errors, defaults and real endpoint
-flow before splitting (unclear→contract-first). Inline frozen clauses in EVERY
-initial/rework/replacement brief. On conflict Worker pauses and reports clause,
-evidence and blast radius; Leader resolves and updates affected tracks. Never
-weaken tests/criteria.
+Freeze contracts, invariants, compatibility and acceptance before splitting.
+Bind producer/consumer fields, nesting, types, errors, defaults and endpoint flow
+(unclear→contract-first). Inline frozen clauses in EVERY brief
+(initial/rework/replacement). On conflict Worker pauses, reports clause, evidence and
+impact. Leader resolves and updates tracks. Never weaken tests/criteria.
 
-**6-month rule:** retain only durable module/format/compatibility/concurrency
-decisions in existing architecture/module docs (never scaffold ADRs by default);
-ephemeral splits/workarounds stay in ignored `local/`. Auto resolves reversible
-choices without weakening obligations or gates; human-only needs hand off.
+**6-month rule:** keep durable module/format/compatibility/concurrency decisions
+in existing docs (no default ADRs), temporary splits/workarounds in ignored
+`local/`. Auto resolves reversible choices, preserves obligations/gates and
+hands off human-only needs.
 
 ### `Worker Environment` Section
 
-Record Worker Environment once in tracked AGENTS or cold-start handoff: toolchain,
-flags, host-only suites, read-only dependencies (never rebuild/install/clean), ignored
-Host outputs. Absolute machine paths stay in ignored local/go-work.json.
+Record once in tracked AGENTS or cold handoff (machine paths only in ignored
+`local/go-work.json`). List tools, flags, Host-only suites, read-only deps
+(never rebuild/install/clean), ignored Host outputs, targeted checks (bounded
+isolated parallel flags for large slices), Fast/Full gates, opt-in L3 commands/
+IDs and mandatory cheap guards. Define full suite inventory, isolated shards,
+max_parallel_shards, shard caps, serial suites and external gate policy.
+Profile may only lower concurrency and name registered suite IDs, never commands.
+Apply HL sharding/A-01, prefer external workspaces, enforce in-repo exclusions
+and shared handoff locks. Never clean siblings/pre-existing artifacts.
 
-Document targeted checks (with bounded isolated parallel runner flags for large
-slices), Fast and Full gates, opt-in L3 commands/IDs and mandatory cheap guards.
-Define complete suite inventory, isolated shard groups, max_parallel_shards,
-per-shard caps, serial suites and any external authoritative gate policy.
-Profile may only lower concurrency and name registered suite IDs, never
-commands. Apply HL sharding/A-01, prefer external workspaces, enforce all
-in-repo exclusions/shared handoff locks. Never clean siblings/pre-existing
-artifacts.
+Keep Python/test caches outside candidates for merged cleanup. Set
+`PYTHONDONTWRITEBYTECODE=1` and use authorized run scratch for caches
+when writable. Never widen the sandbox.
 
-Record Suite IDs/runner revision/environment facts in handoff. After compaction cite
-tracked IDs/canonical handoff commands; Host/Verify reads kernel's `host_profile`
-source, never retypes flags. Blind Phase 1 gets only filtered facts.
+Log suite IDs, runner rev and env in handoff. After compaction cite tracked IDs/
+canonical handoff commands. Host/Verify reads kernel `host_profile` at source,
+never retypes flags. Blind Phase 1 gets filtered facts only.
 
 ### Baseline and flake evidence
 
-Keep both lists **only in the active handoff**, never in `host_profile`; withhold
-from Step 4.5b Phase 1 until scenarios freeze. Neither waives mandatory gates or
-establishes `passing`. Only humans may approve a distinct `waived` status.
+Keep both lists only in active handoff, never `host_profile`. Blind Verify
+withholds both until Phase 1 freezes scenarios and Phase 2 independently runs
+checks and saves raw results. Neither waives gates or proves `passing`.
+Only humans may approve `waived`.
 
-- `known_baseline_failures`: per failure require `{comparison_ref, suite_id,
-  runner_rev, env_config, test_id, normalized_failure_signature,
-  executed_skipped_failed_inventory, verified_at, log_ref, reason}`. comparison_ref
-  is effective pre-landing SHA including drift. Host isolates baseline, compares
-  identical suite/runner/environment and full inventories: declared failures only,
-  zero new. New failures, changed failure signatures, missing/unexecuted baseline
-  tests or uncertain comparison BLOCK.
-  Matching failures remain failures.
+- `known_baseline_failures` require `{comparison_ref, suite_id, runner_rev,
+  env_config, test_id, normalized_failure_signature,
+  executed_skipped_failed_inventory, verified_at, log_ref, reason}`. Match
+  isolated baseline evidence without re-fetching `origin/main` only with
+  verifiable `log_ref`, exact pre-landing `comparison_ref` including drift,
+  same suite/runner/env/test ID/signature and full inventory. New or changed
+  failures, missing/unrun baseline tests or uncertainty BLOCK. Matches remain
+  failures.
 - `known_flakes`: `{suite_id, test_id, normalized_failure_signature, root_cause,
   max_retries, evidence_ref}`. Trusted same-test/signature retries ONLY, `max_retries <= 2` or lower
   policy cap. Retain first failure/ALL attempts; mismatch/exhaustion STOP. Product/

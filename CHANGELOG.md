@@ -4,6 +4,24 @@ All notable changes to `go-work` (`skills/go-work/` and `mcp/ai-bridge-mcp/`) ar
 
 ---
 
+## v2.1.3 — 2026-12-30
+
+### Bridge (`ai-bridge-mcp`)
+
+- **Snapshot coverage.** `candidate_inspect(since_snapshot=...)` derives `delta_untracked_files` for the current delta page and `delta_untracked_count` for the entire reporting delta without persisting either. Snapshot reviews receive bounded JSON previews and instructions to check live files, the index and committed changes read-only, including raw bytes when Git normalizes content.
+- **Waiting and diagnostics.** `wait_hint` now follows long `task`, `land` and `verify` timeouts up to `AI_BRIDGE_MAX_TIMEOUT_SEC`. `doctor.py --check-env` reports sanitized `bridge_path` counts and Linux `sandbox` advisories. Operators set `AI_BRIDGE_PATH` as a complete replacement PATH.
+- **Review evidence.** Structured review prompts require the standalone gate line last. Approval diagnostics flag unrecognized verdicts and explain effort requirements across Delta ancestry. A `medium` Primary cannot qualify a `high` Delta. Missing-snapshot diagnostics direct standalone milestone Round 2 closure to `review_mode="primary"`, `base=<round1_sha>`, verified ancestry and scoped instructions.
+
+### Skill (`go-work`)
+
+- **One-shot P1 closure.** Within existing extension and churn caps, compare the last two consecutive settled, qualified rounds with zero P0s and zero `needs_evidence`. A fresh P1 qualifies only if independent review proves all prior P1s fixed (`F=P`, `|P|>=2`) and the repair caused the sole current P1 (`|C|=1`). The next round cannot halve one blocker while retaining a real P1. `review_blockers` only screens counts and IDs. Mandatory independent approvals still require bound `high` or `xhigh` evidence.
+- **Blind Verify.** Rerun Full after final Landing even on an empty diff. Freeze scenarios and preserve independent raw results before matching verifiable baseline failures. Matches remain failures. Keep caches in authorized scratch and preserve operation, privilege and comparison evidence for Windows symlink error 1314.
+- The 11-file Skill totals **127,584 UTF-8 bytes** (48 fewer than `v2.1.2`). The Git Mode A hot read set totals **71,085 bytes** (30 fewer). All five edited file ceilings decreased.
+
+**Upgrade and rollback.** Drain jobs and pending releases. Upgrade all components in place and verify `serverInfo.version == "2.1.3"`. There are no new `state/v2` compatibility changes versus `v2.1.2`. Its rollback rule still applies. Settle approvals bound to bracketless all-zero `GO` reviews before returning to `v2.1.0` or `v2.1.1`, which require `[]` on revalidation. Downgrading from `v2.1.x` to `v2.0.2` still requires a separate, preserved compatible state directory. Tag instructions require an independently verified `GO_WORK_SHA`.
+
+---
+
 ## v2.1.2 — 2026-12-29
 
 ### Bridge (`ai-bridge-mcp`)
