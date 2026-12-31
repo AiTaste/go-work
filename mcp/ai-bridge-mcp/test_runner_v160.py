@@ -29,13 +29,15 @@ class RunnerPlatformTests(unittest.TestCase):
     def test_child_umask_requires_full_access_and_valid_bits(self):
         with mock.patch.dict(os.environ, {'AI_BRIDGE_ALLOW_FULL_ACCESS': '1'}, clear=True), \
                 mock.patch.object(runner, 'resolve_binary') as resolve:
-            for fn, prefix in ((runner.run_engine, ('codex',)), (runner.codex_exec, ()), (runner.claude_exec, ())):
+            entries = [(runner.run_engine, (e,)) for e in runner.FULL_ACCESS_ENGINES] + [
+                (getattr(runner, e + '_exec'), ()) for e in runner.FULL_ACCESS_ENGINES]
+            for fn, prefix in entries:
                 args = (*prefix, 'question', os.getcwd(), 5)
-                with self.subTest(entry=fn.__name__), self.assertRaisesRegex(
+                with self.subTest(entry=fn.__name__, prefix=prefix), self.assertRaisesRegex(
                         runner.BridgeError, '^child_umask is only valid for full-access runs$'):
                     fn(*args, write=True, child_umask=0)
                 for mask in (True, -1, 0o1000):
-                    with self.subTest(entry=fn.__name__, mask=mask), \
+                    with self.subTest(entry=fn.__name__, prefix=prefix, mask=mask), \
                             self.assertRaisesRegex(runner.BridgeError, '^invalid child_umask$'):
                         fn(*args, write=True, full_access=True, child_umask=mask)
             resolve.assert_not_called()
@@ -63,7 +65,7 @@ class RunnerPlatformTests(unittest.TestCase):
             spawn.assert_not_called()
 
     def test_run_engine_omits_unset_child_umask(self):
-        for engine in ('codex', 'claude'):
+        for engine in runner.FULL_ACCESS_ENGINES:
             with self.subTest(engine=engine), mock.patch.object(runner, engine + '_exec') as execute:
                 runner.run_engine(engine, 'question', os.getcwd(), 5, write=True, child_umask=None)
                 self.assertNotIn('child_umask', execute.call_args.kwargs)
@@ -305,6 +307,169 @@ class RunnerPlatformTests(unittest.TestCase):
                     mock.patch.object(pc, 'default_system_path', return_value=r'C:\Work\bin') as default:
                 self.assertEqual(runner.default_path(), r'C:\Work\bin')
                 default.assert_called_once_with(runner.HOME)
+
+    def test_agy_and_opencode_full_access_adapters_preflight_and_env(self):
+        import test_bridge
+        essentials = {k: os.environ[k] for k in ('SYSTEMROOT', 'WINDIR', 'COMSPEC', 'PATHEXT', 'TEMP', 'TMP')
+                      if pc.IS_WINDOWS and k in os.environ}
+        with tempfile.TemporaryDirectory(prefix='ai-bridge-host-adapt-') as tmp:
+            root = Path(tmp).resolve()
+            state = root / 'state'
+            cwd = root / 'work'
+            cwd.mkdir()
+            env = dict(essentials, HOME=str(root), USERPROFILE=str(root), AI_BRIDGE_DEPTH='0',
+                       AI_BRIDGE_ALLOW_FULL_ACCESS='1', AI_BRIDGE_STATE_DIR=str(state),
+                       CUSTOM_HOST='from-operator', PYTHONDONTWRITEBYTECODE='0')
+            with mock.patch.dict(os.environ, env, clear=True), mock.patch.object(runner, 'STATE', state):
+                # OpenCode permission matrix: Host needs only AI_BRIDGE_ALLOW_FULL_ACCESS=1; ordinary read/write stay gated.
+                with self.assertRaisesRegex(runner.BridgeError, 'AI_BRIDGE_ALLOW_OPENCODE_APP_POLICY'):
+                    runner.preflight_engine('opencode', 'p', write=False)
+                with self.assertRaisesRegex(runner.BridgeError, 'AI_BRIDGE_ALLOW_UNSANDBOXED_WRITE'):
+                    runner.preflight_engine('opencode', 'p', write=True)
+                with self.assertRaisesRegex(runner.BridgeError, 'only valid for write'):
+                    runner.preflight_engine('opencode', 'p', write=False, full_access=True)
+                runner.preflight_engine('opencode', 'p', write=True, full_access=True)
+                with mock.patch.dict(os.environ, AI_BRIDGE_FULL_ACCESS_PASS_ENV='OPENCODE_CONFIG_CONTENT'):
+                    with self.assertRaisesRegex(runner.BridgeError, 'OPENCODE_CONFIG_CONTENT'):
+                        runner.preflight_engine('opencode', 'p', write=True, full_access=True)
+                with self.assertRaisesRegex(runner.BridgeError, 'OPENCODE_CONFIG_CONTENT'):
+                    runner.opencode_exec('p', str(cwd), 10, write=True, full_access=True,
+                                         extra_env={'OPENCODE_CONFIG_CONTENT': '{}'})
+                with self.assertRaisesRegex(runner.BridgeError, 'AI_BRIDGE_ALLOW_UNSANDBOXED_WRITE'):
+                    runner.opencode_exec('p', str(cwd), 10, write=True, full_access=False)
+                with self.assertRaisesRegex(runner.BridgeError, 'supports only'):
+                    runner.preflight_engine('deepseek', 'p', write=True, full_access=True)
+
+                # Real Python fixture for AGY full_access: stream-json stdin (>140 KiB), --no-server, Host settings, umask.
+                agy_capture = root / 'agy_capture.json'
+                agy_script = root / 'fake_agy'
+                agy_script.write_text(
+                    '#!' + sys.executable + '\n'
+                    'import json, os, sys\nfrom pathlib import Path\n'
+                    'args = sys.argv[1:]\n'
+                    'raw_settings = args[args.index("--settings") + 1]\n'
+                    'settings = json.loads(Path(raw_settings).read_text("utf-8") if os.name == "nt" else raw_settings)\n'
+                    'stdin_data = sys.stdin.read()\n'
+                    'mode_bits = None\n'
+                    'if os.name != "nt":\n'
+                    '    p = Path(os.getcwd()) / "umask_probe"\n'
+                    '    p.write_text("x", encoding="utf-8")\n'
+                    '    mode_bits = p.stat().st_mode & 0o777\n'
+                    f'Path({str(agy_capture)!r}).write_text(json.dumps({{\n'
+                    '    "args": args, "settings": settings, "stdin_len": len(stdin_data),\n'
+                    '    "stdin_event": json.loads(stdin_data)["event"],\n'
+                    '    "custom": os.environ.get("CUSTOM_HOST"),\n'
+                    '    "pybc": os.environ.get("PYTHONDONTWRITEBYTECODE"),\n'
+                    '    "depth": os.environ.get("AI_BRIDGE_DEPTH"),\n'
+                    '    "mode_bits": mode_bits,\n'
+                    '}), encoding="utf-8")\n'
+                    'print(json.dumps({"event": "result", "result": {"status": "SUCCESS", "response": "AGY-HOST-OK"}}))\n',
+                    encoding='utf-8')
+                agy_script.chmod(0o755)
+                agy_bin = test_bridge.fixture_cli(agy_script)
+                long_prompt = '中文Host提示-' + ('a' * 144000) + '-END'
+                with mock.patch.dict(os.environ, AI_BRIDGE_AGY_BIN=str(agy_bin),
+                                     AI_BRIDGE_FULL_ACCESS_PASS_ENV='CUSTOM_HOST,PYTHONDONTWRITEBYTECODE'):
+                    res = runner.run_engine('agy', long_prompt, str(cwd), 30, model='gemini-4-neon-high',
+                                            effort='high', write=True, full_access=True,
+                                            extra_env={'PYTHONDONTWRITEBYTECODE': '1'},
+                                            child_umask=None if pc.IS_WINDOWS else 0o027)
+                self.assertTrue(res['ok'], res)
+                self.assertEqual(res['answer'], 'AGY-HOST-OK')
+                cap = json.loads(agy_capture.read_text(encoding='utf-8'))
+                for flag in ('--no-server', '--mode', 'auto', '--dangerously-skip-permissions',
+                             '--input-format', 'stream-json', '--output-format', '--disable-slash-commands', '-p='):
+                    self.assertIn(flag, cap['args'])
+                self.assertNotIn('--sandbox', cap['args'])
+                self.assertEqual(cap['settings'], {'agentMode': 'auto', 'permissions': {'deny': ['mcp(*)']},
+                                                   'allowNonWorkspaceAccess': True, 'enableTerminalSandbox': False})
+                self.assertEqual(cap['stdin_event'], 'user')
+                self.assertGreater(cap['stdin_len'], 140000)
+                self.assertEqual(cap['custom'], 'from-operator')
+                self.assertEqual(cap['pybc'], '0')
+                self.assertEqual(cap['depth'], '1')
+                if not pc.IS_WINDOWS:
+                    self.assertEqual(cap['mode_bits'], 0o640)
+
+                # Real Python fixture for OpenCode full_access: stdin (>140 KiB), external_directory allow,
+                # webfetch/task deny, omit-standalone, variantless model, and env precedence.
+                oc_capture = root / 'oc_capture.json'
+                oc_script = root / 'fake_opencode'
+                oc_script.write_text(
+                    '#!' + sys.executable + '\n'
+                    'import json, os, sys\nfrom pathlib import Path\n'
+                    'stdin_data = sys.stdin.read()\n'
+                    f'Path({str(oc_capture)!r}).write_text(json.dumps({{\n'
+                    '    "args": sys.argv[1:], "stdin_len": len(stdin_data),\n'
+                    '    "stdin_tail": stdin_data[-16:],\n'
+                    '    "config": json.loads(os.environ["OPENCODE_CONFIG_CONTENT"]),\n'
+                    '    "custom": os.environ.get("CUSTOM_HOST"),\n'
+                    '    "pybc": os.environ.get("PYTHONDONTWRITEBYTECODE"),\n'
+                    '    "depth": os.environ.get("AI_BRIDGE_DEPTH"),\n'
+                    '}), encoding="utf-8")\n'
+                    'print(json.dumps({"type": "text", "part": {"type": "text", "text": "OC-HOST-OK"}}))\n',
+                    encoding='utf-8')
+                oc_script.chmod(0o755)
+                oc_bin = test_bridge.fixture_cli(oc_script)
+                with mock.patch.dict(os.environ, AI_BRIDGE_OPENCODE_BIN=str(oc_bin),
+                                     AI_BRIDGE_FULL_ACCESS_PASS_ENV='CUSTOM_HOST'):
+                    res = runner.run_engine('opencode', long_prompt, str(cwd), 30,
+                                            model='google-ai-plan/gemini-4-neon', effort='high',
+                                            write=True, full_access=True,
+                                            extra_env={'PYTHONDONTWRITEBYTECODE': '1'})
+                self.assertTrue(res['ok'], res)
+                self.assertEqual(res['answer'], 'OC-HOST-OK')
+                cap = json.loads(oc_capture.read_text(encoding='utf-8'))
+                self.assertEqual(cap['args'], ['run', '--standalone', '--format', 'json', '--auto',
+                                               '--model', 'google-ai-plan/gemini-4-neon#high'])
+                self.assertGreater(cap['stdin_len'], 140000)
+                self.assertTrue(cap['stdin_tail'].endswith('-END'))
+                self.assertEqual(cap['config'], {'permission': {'external_directory': 'allow',
+                                                                'webfetch': 'deny', 'task': 'deny'}, 'mcp': {}})
+                self.assertEqual(cap['custom'], 'from-operator')
+                self.assertEqual(cap['pybc'], '1')
+                self.assertEqual(cap['depth'], '1')
+
+                # Variantless model + AI_BRIDGE_OPENCODE_OMIT_STANDALONE + operator PYTHONDONTWRITEBYTECODE override.
+                with mock.patch.dict(os.environ, AI_BRIDGE_OPENCODE_BIN=str(oc_bin),
+                                     AI_BRIDGE_OPENCODE_OMIT_STANDALONE='1',
+                                     AI_BRIDGE_FULL_ACCESS_PASS_ENV='PYTHONDONTWRITEBYTECODE'):
+                    res2 = runner.run_engine('opencode', 'short', str(cwd), 30,
+                                             model='custom/model#', effort='none',
+                                             write=True, full_access=True,
+                                             extra_env={'PYTHONDONTWRITEBYTECODE': '1'})
+                self.assertTrue(res2['ok'], res2)
+                cap2 = json.loads(oc_capture.read_text(encoding='utf-8'))
+                self.assertEqual(cap2['args'], ['run', '--format', 'json', '--auto', '--model', 'custom/model'])
+                self.assertEqual(cap2['pybc'], '0')
+
+                # Multi-step OpenCode text across tool_use / step boundaries / part IDs / result preserves line boundaries.
+                stream = runner._EngineStream('opencode')
+                for ev in (
+                    {'type': 'step_start'},
+                    {'type': 'text', 'part': {'id': 'p1', 'type': 'text', 'text': 'Checking tests.'}},
+                    {'type': 'tool_use', 'part': {'type': 'tool', 'tool': 'bash'}},
+                    {'type': 'text', 'part': {'id': 'p1', 'type': 'text', 'text': ''}},
+                    {'type': 'step_finish'},
+                    {'type': 'step_start'},
+                    {'type': 'text', 'part': {'id': 'p2', 'type': 'text', 'text': 'landing_status: landed\nrun_kind: verify'}},
+                    {'type': 'step_finish'},
+                ):
+                    stream((json.dumps(ev) + '\n').encode('utf-8'))
+                self.assertEqual(stream.finish({}, {'stdout': ''}),
+                                 'Checking tests.\nlanding_status: landed\nrun_kind: verify')
+
+                # Existing newline at boundary is not doubled; distinct part IDs and result events also separate lines.
+                stream2 = runner._EngineStream('opencode')
+                for ev in (
+                    {'type': 'text', 'part': {'id': 'a', 'type': 'text', 'text': 'line1\n'}},
+                    {'type': 'tool_use'},
+                    {'type': 'text', 'part': {'id': 'b', 'type': 'text', 'text': 'line2'}},
+                    {'type': 'text', 'part': {'id': 'c', 'type': 'text', 'text': 'line3'}},
+                    {'type': 'result', 'result': 'line4'},
+                ):
+                    stream2((json.dumps(ev) + '\n').encode('utf-8'))
+                self.assertEqual(stream2.finish({}, {'stdout': ''}), 'line1\nline2\nline3\nline4')
 
 
 if __name__ == '__main__':

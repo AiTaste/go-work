@@ -4,6 +4,22 @@ All notable changes to `go-work` (`skills/go-work/` and `mcp/ai-bridge-mcp/`) ar
 
 ---
 
+## v2.1.4 — 2026-12-31
+
+### Bridge (`ai-bridge-mcp`)
+
+- **Full-access Host support for AGY and OpenCode.** Expanded `FULL_ACCESS_ENGINES` from `('codex', 'claude')` to `('codex', 'claude', 'agy', 'opencode')` and updated read-only managed-lock correlation in `state_inspect.py` to match. When `AI_BRIDGE_ALLOW_FULL_ACCESS=1` is set, single-engine `agy` and `opencode` registrations now expose `candidate_approve` and `agy_land_full_access` / `opencode_land_full_access` for trusted local `mcp-full` Landing and Verify runs. Both adapters pass Host prompts via `stdin` across POSIX and Windows (avoiding POSIX `argv` length limits and prompt visibility), restore POSIX startup `child_umask`, and forward `full_access_env_extra()`.
+- **Dedicated Host preflight & env precedence.** `agy_exec(..., full_access=True)` runs with `--no-server`, `--mode auto`, `--dangerously-skip-permissions`, `stream-json` stdio and minimal Host `--settings` (`allowNonWorkspaceAccess: true`, `enableTerminalSandbox: false`, `permissions.deny: ["mcp(*)"]`). `opencode_exec(..., full_access=True)` runs with `external_directory: "allow"` while keeping `webfetch: "deny"` and `task: "deny"`, requires only `AI_BRIDGE_ALLOW_FULL_ACCESS=1` (preserving `AI_BRIDGE_ALLOW_UNSANDBOXED_WRITE=1` and `AI_BRIDGE_ALLOW_OPENCODE_APP_POLICY=1` for ordinary OpenCode write/read calls), and rejects `OPENCODE_CONFIG_CONTENT` in `AI_BRIDGE_FULL_ACCESS_PASS_ENV` so bridge-generated Host policy cannot be silently overridden. Added pre-dispatch `_preflight_host_engine()` for `run_kind="verify"` in `start_land()` to fail fast before acquiring locks or creating jobs.
+
+### Skill & Docs (`go-work`)
+
+- **Honest four-engine `mcp-full` boundaries.** Updated `SKILL.md`, `references/mode-a-bridge.md`, and READMEs for `2.1.4`: documented four-engine `mcp-full` availability (`codex`/`claude`/`agy`/`opencode`), unsealed workspace/user hooks (AGY) and inherited agent/MCP configs (OpenCode), mixed `--mode` (`both`/`all`) upgrade expansion checks, and prohibition on auto-switching Host engines when new tools appear. Untrusted repositories and external PRs remain strictly restricted to Tier-1 sealed `codex`/`claude` read-only execution.
+- The 11-file Skill totals **127,578 UTF-8 bytes** (6 fewer than `v2.1.3`). The Git Mode A hot read set totals **71,079 bytes** (6 fewer).
+
+**Upgrade and rollback.** Drain jobs and pending releases. Upgrade all components in place with `state/v2` and verify `serverInfo.version == "2.1.4"`. **Mixed registrations (`--mode both` = `codex+agy`, or `--mode all`) with `AI_BRIDGE_ALLOW_FULL_ACCESS=1` will newly expose `agy_land_full_access` / `opencode_land_full_access` after upgrading — review your registered `--mode`, Host engine selection and env passthrough before restarting.** State compatibility and rollback rules are unchanged from `v2.1.3` (settle approvals bound to bracketless all-zero `GO` reviews before rolling back to `v2.1.0`/`v2.1.1`; downgrading to `v2.0.2` requires a preserved separate compatible state directory). Tag instructions require an independently verified `GO_WORK_SHA`.
+
+---
+
 ## v2.1.3 — 2026-12-30
 
 ### Bridge (`ai-bridge-mcp`)

@@ -65,7 +65,7 @@ ENGINES = ('codex', 'agy', 'claude', 'opencode', 'deepseek')
 # registration environment; never read from repository files, config.json, or tool arguments.
 FULL_ACCESS_ENV = 'AI_BRIDGE_ALLOW_FULL_ACCESS'
 FULL_ACCESS_PASS_ENV = 'AI_BRIDGE_FULL_ACCESS_PASS_ENV'
-FULL_ACCESS_ENGINES = ('codex', 'claude')
+FULL_ACCESS_ENGINES = ('codex', 'claude', 'agy', 'opencode')
 FULL_ACCESS_DEFAULT_PASS = ('SSH_AUTH_SOCK', 'SSH_AGENT_PID')
 ENV_NAME = re.compile(r'[A-Z_][A-Z0-9_]{0,63}\Z')
 DEFAULT_MODELS = {
@@ -2858,6 +2858,25 @@ class _EngineStream(_RecordStream):
         self.legacy = None
         self.event = None
         self.error = None
+        self._opencode_break = False
+        self._opencode_part_id = None
+
+    def _append_opencode_text(self, value, *, part_id=None, force_break=False):
+        empty = (value.total == 0) if isinstance(value, _AnswerBuffer) else (value == '')
+        if empty:
+            return
+        need_break = (self._opencode_break or force_break or
+                      (part_id is not None and self._opencode_part_id is not None and part_id != self._opencode_part_id))
+        if need_break and self.answer.total:
+            tail = self.answer.tail or self.answer.head
+            starts_nl = ((value.head[:1] == b'\n' or value.head[:2] == b'\r\n')
+                         if isinstance(value, _AnswerBuffer) else value.startswith(('\n', '\r\n')))
+            if not (tail and tail[-1] == 10) and not starts_nl:
+                self.answer.append('\n')
+        self._opencode_break = False
+        if part_id is not None:
+            self._opencode_part_id = part_id
+        self.answer.append(value)
 
     def __call__(self, data):
         self.seen = True
@@ -2917,11 +2936,14 @@ class _EngineStream(_RecordStream):
                 part = event.get('part')
                 if isinstance(part, dict) and part.get('type', 'text') == 'text' and isinstance(
                         part.get('text'), (str, _AnswerBuffer)):
-                    self.answer.append(part['text'])
+                    pid = part.get('id') if isinstance(part.get('id'), str) else None
+                    self._append_opencode_text(part['text'], part_id=pid)
                 elif isinstance(event.get('text'), (str, _AnswerBuffer)):
-                    self.answer.append(event['text'])
+                    self._append_opencode_text(event['text'])
             elif kind == 'result' and isinstance(event.get('result'), (str, _AnswerBuffer)):
-                self.answer.append(event['result'])
+                self._append_opencode_text(event['result'], force_break=True)
+            elif kind in ('step_start', 'step_finish', 'tool_use', 'tool_call', 'tool_result') and self.answer.total:
+                self._opencode_break = True
         elif self.engine == 'agy' and event.get('event', event.get('type')) == 'text':
             if isinstance(event.get('text'), (str, _AnswerBuffer)):
                 self.answer.append(event['text'])
@@ -2979,25 +3001,42 @@ class _EngineStream(_RecordStream):
         return answer.finish(result)
 
 
-def agy_exec(prompt, cwd, timeout, model=None, effort=None, write=False, cancel=None, on_spawn=None, job_name=None):
+def agy_exec(prompt, cwd, timeout, model=None, effort=None, write=False, cancel=None, on_spawn=None,
+             full_access=False, job_name=None, extra_env=None, *, child_umask=None):
     depth()
+    if full_access:
+        require_full_access('agy', write)
+    child_umask = _validated_child_umask(child_umask, full_access)
+    extra_env = _validated_extra_env(extra_env, full_access)
     requested_model = model if model is not None else os.environ.get('AI_BRIDGE_AGY_MODEL', DEFAULT_MODELS['agy'])
     model, effort = selection('agy', model, effort)
+    preflight_engine('agy', prompt, write=write, full_access=full_access)
+    use_stream = pc.IS_WINDOWS or full_access
     formats = (['--input-format', 'stream-json', '--output-format', 'stream-json']
-               if pc.IS_WINDOWS else ['--output-format', 'json'])
-    args = ['--mode', 'accept-edits' if write else 'plan'] + formats + [
-        '--disable-slash-commands', '--log-file', pc.DEVNULL_PATH, '--sandbox']
-    deny = ['mcp(*)', 'execute_url(*)', 'read_url(*)']
-    if not write:
-        deny += ['write_file(*)', 'command(*)']
-    settings = {'agentMode': 'accept-edits' if write else 'plan',
-                'permissions': {'deny': deny}, 'allowNonWorkspaceAccess': False,
-                'enableTerminalSandbox': True,
-                'toolPermission': 'proceed-in-sandbox'}
+               if use_stream else ['--output-format', 'json'])
+    if full_access:
+        args = ['--no-server', '--mode', 'auto', '--dangerously-skip-permissions'] + formats + [
+            '--disable-slash-commands', '--log-file', pc.DEVNULL_PATH]
+        settings = {'agentMode': 'auto',
+                    'permissions': {'deny': ['mcp(*)']},
+                    'allowNonWorkspaceAccess': True,
+                    'enableTerminalSandbox': False}
+    else:
+        args = ['--mode', 'accept-edits' if write else 'plan'] + formats + [
+            '--disable-slash-commands', '--log-file', pc.DEVNULL_PATH, '--sandbox']
+        deny = ['mcp(*)', 'execute_url(*)', 'read_url(*)']
+        if not write:
+            deny += ['write_file(*)', 'command(*)']
+        settings = {'agentMode': 'accept-edits' if write else 'plan',
+                    'permissions': {'deny': deny}, 'allowNonWorkspaceAccess': False,
+                    'enableTerminalSandbox': True,
+                    'toolPermission': 'proceed-in-sandbox'}
     args += ['--settings', json.dumps(settings, separators=(',', ':'))]
     args += model_flag('--model', model) + ['--effort', effort]
-    kw = _spawn_kwargs(on_spawn, job_name)
-    if pc.IS_WINDOWS:
+    kw = _spawn_kwargs(on_spawn, job_name, full_access=full_access, child_umask=child_umask)
+    if full_access:
+        kw['extra_env'] = {**(extra_env or {}), **full_access_env_extra()}
+    if use_stream:
         args.append('-p=')
         kw['stdin_text'] = json.dumps({'event': 'user', 'message': {'content': prompt}}, ensure_ascii=False) + '\n'
     else:
@@ -3083,10 +3122,15 @@ def _parse_opencode_output(raw):
     return stream.finish({}, {'stdout': raw}), stream.error
 
 
-def preflight_engine(engine, prompt, write=False):
+def preflight_engine(engine, prompt, write=False, *, full_access=False):
     """Check policy and the assembled prompt before dispatch and again before launch."""
     if engine not in ENGINES:
         raise BridgeError('unknown engine')
+    if full_access:
+        require_full_access(engine, write)
+        pass_names = full_access_pass_names()
+        if engine == 'opencode' and 'OPENCODE_CONFIG_CONTENT' in pass_names:
+            raise BridgeError('AI_BRIDGE_FULL_ACCESS_PASS_ENV cannot forward OPENCODE_CONFIG_CONTENT')
     if engine == 'deepseek':
         if pc.IS_WINDOWS:
             # CreateProcess counts UTF-16 units, including argument escaping.
@@ -3094,7 +3138,7 @@ def preflight_engine(engine, prompt, write=False):
             if len(quoted.encode('utf-16-le', errors='surrogatepass')) > 60000:
                 raise BridgeError('deepseek prompt exceeds Windows command-line limit (30000 chars); shorten the prompt')
         return require_deepseek_profile(write=write)
-    if engine != 'opencode':
+    if engine != 'opencode' or full_access:
         return
     if not write and os.environ.get('AI_BRIDGE_ALLOW_OPENCODE_APP_POLICY') != '1':
         raise BridgeError('opencode read-only tasks require AI_BRIDGE_ALLOW_OPENCODE_APP_POLICY=1 '
@@ -3104,11 +3148,16 @@ def preflight_engine(engine, prompt, write=False):
                           '(OpenCode has no OS kernel sandbox for shell commands)')
 
 
-def opencode_exec(prompt, cwd, timeout, model=None, effort=None, write=False, cancel=None, on_spawn=None, job_name=None):
+def opencode_exec(prompt, cwd, timeout, model=None, effort=None, write=False, cancel=None, on_spawn=None,
+                  full_access=False, job_name=None, extra_env=None, *, child_umask=None):
     """Run OpenCode with explicit opt-in gates and inline OPENCODE_CONFIG_CONTENT policy."""
     depth()
+    if full_access:
+        require_full_access('opencode', write)
+    child_umask = _validated_child_umask(child_umask, full_access)
+    extra_env = _validated_extra_env(extra_env, full_access)
     model, effort = selection('opencode', model, effort)
-    preflight_engine('opencode', prompt, write=write)
+    preflight_engine('opencode', prompt, write=write, full_access=full_access)
     effective_model = model[:-1] if model.endswith('#') else (model if '#' in model else model + '#' + effort)
     ro_perms = {
         '*': 'deny',
@@ -3122,7 +3171,17 @@ def opencode_exec(prompt, cwd, timeout, model=None, effort=None, write=False, ca
         'webfetch': 'deny',
         'task': 'deny',
     }
-    if not write:
+    if full_access:
+        config = {
+            'permission': {
+                'external_directory': 'allow',
+                'webfetch': 'deny',
+                'task': 'deny',
+            },
+            'mcp': {},
+        }
+        args = ['--format', 'json', '--auto', '--model', effective_model]
+    elif not write:
         config = {
             'permission': ro_perms,
             'agent': {'plan': {'permission': ro_perms}, 'build': {'permission': ro_perms}},
@@ -3141,11 +3200,17 @@ def opencode_exec(prompt, cwd, timeout, model=None, effort=None, write=False, ca
         args = ['--format', 'json', '--auto', '--model', effective_model]
     standalone = [] if os.environ.get('AI_BRIDGE_OPENCODE_OMIT_STANDALONE') == '1' else ['--standalone']
     args = ['run'] + standalone + args
-    kw = _spawn_kwargs(on_spawn, job_name)
+    kw = _spawn_kwargs(on_spawn, job_name, full_access=full_access, child_umask=child_umask)
     stream = _EngineStream('opencode')
     kw['stdout_observer'] = stream
-    kw['extra_env'] = {'OPENCODE_CONFIG_CONTENT': json.dumps(config)}
-    if pc.IS_WINDOWS:
+    if full_access:
+        if extra_env and 'OPENCODE_CONFIG_CONTENT' in extra_env:
+            raise BridgeError('extra_env cannot override OPENCODE_CONFIG_CONTENT')
+        kw['extra_env'] = {**(extra_env or {}), **full_access_env_extra(),
+                           'OPENCODE_CONFIG_CONTENT': json.dumps(config, separators=(',', ':'))}
+    else:
+        kw['extra_env'] = {'OPENCODE_CONFIG_CONTENT': json.dumps(config)}
+    if pc.IS_WINDOWS or full_access:
         result, output = run_cli('opencode', args, cwd, timeout, prompt, cancel=cancel, **kw)
     else:
         result, output = run_cli('opencode', args + [prompt], cwd, timeout, cancel=cancel, **kw)

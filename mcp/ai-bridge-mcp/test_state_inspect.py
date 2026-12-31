@@ -284,16 +284,21 @@ class Checkout(unittest.TestCase):
         def write(**patch):
             pc.atomic_write_bytes(path, json.dumps(dict(row, **patch)).encode())
 
-        write(engine='other')
-        check('uncorrelated_bridge_claim')
+        import runner
+        self.assertEqual(si._HOST_ENGINES, runner.FULL_ACCESS_ENGINES)
+        for bad_engine in ('other', 'deepseek'):
+            with self.subTest(bad_engine=bad_engine):
+                write(engine=bad_engine)
+                check('uncorrelated_bridge_claim')
         with mock.patch.object(si, 'local_execution_scope', return_value=scope) as current:
-            write(launch_pending=True)
-            check('unknown')
+            for host_engine in runner.FULL_ACCESS_ENGINES:
+                with self.subTest(host_engine=host_engine):
+                    write(engine=host_engine, launch_pending=True)
+                    check('unknown')
             write(unsettled_reason='spawning_handoff_interrupted')
             check('unknown')
             if not pc.IS_WINDOWS:
                 birth = '501 123 Fri May 1 00:00:00 2026'
-                write(worker_identity=birth)
                 run = subprocess.run
 
                 def process_probe(args, **kwargs):
@@ -302,12 +307,18 @@ class Checkout(unittest.TestCase):
                     return run(args, **kwargs)
 
                 with mock.patch.object(subprocess, 'run', side_effect=process_probe):
-                    check('live')
+                    for host_engine in runner.FULL_ACCESS_ENGINES:
+                        with self.subTest(live_engine=host_engine):
+                            write(engine=host_engine, worker_identity=birth)
+                            check('live')
             current.return_value = dict(scope, boot_scope='5' * 64)
             write(landing_lock_identity=[0, 0])
             check('tampered')
-            write(landing_lock_state='release_pending', landing_lock_release_pending=True, status='failed')
-            check('dead_reapable')
+            for host_engine in runner.FULL_ACCESS_ENGINES:
+                with self.subTest(reap_engine=host_engine):
+                    write(engine=host_engine, landing_lock_state='release_pending',
+                          landing_lock_release_pending=True, status='failed')
+                    check('dead_reapable')
             write()
             check('dead_reapable')
             pc.atomic_write_bytes(path.with_suffix('.result.json'), b'{"landing_lock_tampered":true}')

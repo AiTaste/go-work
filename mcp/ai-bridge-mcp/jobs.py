@@ -4315,7 +4315,7 @@ def _preflight_host_engine(engine, prompt):
     runner.require_full_access(engine)
     runner.check_required_process()
     runner.resolve_binary(engine)
-    runner.preflight_engine(engine, prompt, write=True)
+    runner.preflight_engine(engine, prompt, write=True, full_access=True)
 
 
 def _preflight_landing(data, prompt):
@@ -4501,6 +4501,8 @@ def start_land(engine, arguments, contract):
             data['repo_hash'] = _repo_hash(repo)
             if not verify:
                 _preflight_landing(data, prompt)
+            else:
+                _preflight_host_engine(engine, prompt)
             _launch_worker(job_id, data, payload, engine, snapshots=snapshots)
         finally:
             # The job receipt is published (or launch failed) before releasing: cleanup then sees the job.

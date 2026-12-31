@@ -24,9 +24,11 @@ class ResourceProfileTests(unittest.TestCase):
                 mock.patch.object(runner, 'STATE', Path(tmp).resolve() / 'state'), \
                 mock.patch.object(runner, 'resolve_binary', return_value='fixture'), \
                 mock.patch.object(pc, 'spawn_isolated_popen', side_effect=OSError('stop at spawn')) as spawn:
-            for engine in ('codex', 'claude'):
+            for engine in runner.FULL_ACCESS_ENGINES:
                 for full_access, mask in ((True, 0o027), (True, 0), (True, None), (False, None)):
-                    with self.subTest(engine=engine, full_access=full_access, mask=mask):
+                    extra = {'AI_BRIDGE_ALLOW_UNSANDBOXED_WRITE': '1'} if (engine == 'opencode' and not full_access) else {}
+                    with self.subTest(engine=engine, full_access=full_access, mask=mask), \
+                            mock.patch.dict(os.environ, extra):
                         with self.assertRaisesRegex(OSError, 'stop at spawn'):
                             runner.run_engine(engine, 'question', tmp, 5, write=True,
                                               full_access=full_access, child_umask=mask)

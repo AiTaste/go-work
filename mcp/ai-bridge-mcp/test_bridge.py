@@ -205,7 +205,7 @@ class BridgeTests(unittest.TestCase):
         for version in ('2025-11-25', '2025-06-18'):
             s, sink = self.handshake(version=version)
             self.assertEqual(json.loads(sink.getvalue())['result']['protocolVersion'], version)
-            self.assertEqual(json.loads(sink.getvalue())['result']['serverInfo']['version'], '2.1.3')
+            self.assertEqual(json.loads(sink.getvalue())['result']['serverInfo']['version'], '2.1.4')
             self.assertTrue(s.ready)
 
     def test_contracts_are_single_line_and_strip_cleanly(self):
@@ -607,7 +607,7 @@ class BridgeTests(unittest.TestCase):
         jobs.atomic(jobs.job_path(jid), primary)
         args = dict(repo_path=root, worktree_root=str(repo / 'ignored'), prompt='backfill')
         with mock.patch.object(jobs, 'worker_state', return_value='alive'), \
-                mock.patch.dict(os.environ, AI_BRIDGE_ALLOW_FULL_ACCESS='1'), \
+                mock.patch.dict(os.environ, AI_BRIDGE_ALLOW_FULL_ACCESS='1', AI_BRIDGE_CODEX_BIN=sys.executable), \
                 mock.patch.object(jobs, '_launch_worker') as launch:
             for ref in (None, 'HEAD', 'main', next_head, old, base[:12]):
                 with self.subTest(ref=ref), self.assertRaisesRegex(runner.BridgeError, 'explicit 40-char base_ref'):
@@ -884,14 +884,18 @@ class BridgeTests(unittest.TestCase):
             self.assertFalse(any(t['name'].endswith('_land_full_access') for t in server.tools_for('all')))
         with mock.patch.dict(os.environ, {'AI_BRIDGE_ALLOW_FULL_ACCESS': '1'}):
             land = sorted(t['name'] for t in server.tools_for('all') if t['name'].endswith('_land_full_access'))
-            self.assertEqual(land, ['claude_land_full_access', 'codex_land_full_access'])
-            self.assertEqual([t['name'] for t in server.tools_for('agy') if 'land' in t['name']], [])
-            self.assertNotIn('candidate_approve', [t['name'] for t in server.tools_for('agy')])
-            spec = next(t for t in server.tools_for('codex') if t['name'] == 'codex_land_full_access')
-            self.assertTrue(spec['annotations']['openWorldHint'])
-            self.assertTrue(spec['annotations']['destructiveHint'])
-            self.assertIn('NO SANDBOX', spec['description'])
-            self.assertEqual(len(server.tools_for('codex')), 11)
+            self.assertEqual(land, ['agy_land_full_access', 'claude_land_full_access',
+                                    'codex_land_full_access', 'opencode_land_full_access'])
+            self.assertEqual([t['name'] for t in server.tools_for('deepseek') if 'land' in t['name']], [])
+            self.assertNotIn('candidate_approve', [t['name'] for t in server.tools_for('deepseek')])
+            for host_engine in ('codex', 'claude', 'agy', 'opencode'):
+                tools = server.tools_for(host_engine)
+                self.assertEqual(len(tools), 11)
+                self.assertIn('candidate_approve', [t['name'] for t in tools])
+                spec = next(t for t in tools if t['name'] == host_engine + '_land_full_access')
+                self.assertTrue(spec['annotations']['openWorldHint'])
+                self.assertTrue(spec['annotations']['destructiveHint'])
+                self.assertIn('NO SANDBOX', spec['description'])
 
     def test_land_refuses_unowned_mismatched_unapproved_busy_and_out_of_scope_candidates(self):
         repo, _ = self.repo()

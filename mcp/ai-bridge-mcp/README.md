@@ -1,14 +1,14 @@
 # ai-bridge-mcp
 
-[![Release](https://img.shields.io/badge/release-v2.1.3-blue)](../../CHANGELOG.md)
+[![Release](https://img.shields.io/badge/release-v2.1.4-blue)](../../CHANGELOG.md)
 
-## What's New in `v2.1.3`
+## What's New in `v2.1.4`
 
-- **Snapshot coverage.** `candidate_inspect(since_snapshot=...)` reports untracked paths per page and a full count. Snapshot review prompts include bounded, escaped previews and instructions for checking working files, the index and committed changes.
-- **Review and approval.** Diagnostics explain ambiguous terminal verdicts, standalone Round 2 scope and insufficient effort in a Delta's approval chain. The Skill allows one independently proven repair regression within the existing P1 contraction limits.
-- **Operations.** Long task and Host runs receive longer wait hints. Environment checks report sanitized PATH counts and Linux sandbox advisories. The 11-file Skill totals **127,584 UTF-8 bytes**. The Git Mode A hot read set is **71,085 bytes**.
+- **AGY and OpenCode full-access Hosts.** `FULL_ACCESS_ENGINES` now covers `codex`, `claude`, `agy` and `opencode` (with matching managed-lock correlation in `state_inspect.py`), exposing `candidate_approve` and `<e>_land_full_access` when `AI_BRIDGE_ALLOW_FULL_ACCESS=1`. Both new Host adapters send prompts via `stdin` across POSIX and Windows and restore POSIX startup `umask`.
+- **Host preflight & env precedence.** OpenCode Host runs require only `AI_BRIDGE_ALLOW_FULL_ACCESS=1` (ordinary `opencode_read`/`opencode_write` retain their own opt-ins), allow `external_directory` while keeping `webfetch` and `task` denied, and reject `OPENCODE_CONFIG_CONTENT` in `AI_BRIDGE_FULL_ACCESS_PASS_ENV`. `run_kind="verify"` now runs `_preflight_host_engine()` before job launch.
+- **Honest scope & budgets.** AGY workspace/user hooks and inherited MCP tools and OpenCode inherited agent/MCP configs remain unsealed in `mcp-full` (trusted local repos only; untrusted repos remain Tier-1 `codex`/`claude` read-only). The 11-file Skill totals **127,578 UTF-8 bytes** (Git Mode A hot read set **71,079 bytes**).
 
-Drain jobs and settle pending releases before upgrading all components together from `v2.1.x` or `v2.0.x`. Keep `state/v2`. Compatibility is unchanged from `v2.1.2`, including its rollback rule. Before returning to `v2.1.0` or `v2.1.1`, settle approvals tied to all-zero `GO` reviews that omitted `[]`. Those versions require the brackets on revalidation. Downgrading from `v2.1.x` to `v2.0.2` still requires a separate, preserved compatible state directory. For `v1.11` state, follow the [breaking upgrade procedure](#register-as-an-mcp-server).
+Drain jobs and settle pending releases before upgrading all components together from `v2.1.x` or `v2.0.x`. Keep `state/v2`. **Existing `AI_BRIDGE_ALLOW_FULL_ACCESS=1` registrations using `--mode both` (`codex+agy`) or `--mode all` will newly expose `agy_land_full_access` / `opencode_land_full_access` after upgrading — review your `--mode`, Host engine selection and env passthrough before restarting.** Compatibility and rollback rules are unchanged from `v2.1.3` (settle approvals tied to bracketless all-zero `GO` reviews before returning to `v2.1.0`/`v2.1.1`; downgrading to `v2.0.2` requires a separate compatible state directory). For `v1.11` state, follow the [breaking upgrade procedure](#register-as-an-mcp-server).
 
 This zero-dependency stdio JSON-RPC 2.0 MCP server connects **5 mainstream CLI coding agents** to isolated Git worktrees. It supports detached workers, process-tree cleanup, cross-model review and a live terminal dashboard. It runs on macOS, Linux (POSIX), and native Windows (no WSL2) using only the Python 3.9+ standard library, including `ctypes` for Win32 calls.
 
@@ -46,9 +46,9 @@ Routine execution recommends at least `gpt-6.1-sol medium`; qualified medium nee
 
 ### Register as an MCP Server
 
-Step 1 — These commands pin the `v2.1.3` release commit `0b4e64774dbfe24b86066e0dc8756c4101283582`. Only the unpinned instructions in the tag require exporting `GO_WORK_SHA` in Bash or zsh, or setting `$env:GO_WORK_SHA` in PowerShell, from an independent trusted source. The scripts verify the tag against that SHA before checkout. Choose the fresh install or upgrade block for [POSIX](#macos-and-linux-posix) or [Windows](#windows-powershell-install-upgrade-shims--registration).
+Step 1 — Export `GO_WORK_SHA` in Bash or zsh, or set `$env:GO_WORK_SHA` in PowerShell, to the verified `v2.1.4` release commit SHA from an independent trusted source. The scripts verify the tag against that SHA before checkout. Choose the fresh install or upgrade block for [POSIX](#macos-and-linux-posix) or [Windows](#windows-powershell-install-upgrade-shims--registration).
 
-**From `v2.1.x` / `v2.0.x`.** Stop dispatch, drain jobs and settle pending releases. Stop the server and helpers, keep the existing `state/v2` directory and follow steps 3–4 below. Before rolling back from `v2.1.2` or `v2.1.3` to `v2.1.0`/`v2.1.1`, settle pending approvals bound to bracketless all-zero `GO` reviews. To downgrade from `v2.1.x` back to `v2.0.2`, restore a preserved separate `v2.0.2`-compatible state directory (draining alone is insufficient because `v2.0.2` rejects non-adjacent delta receipts and `v2.1.x` review contract echoes).
+**From `v2.1.x` / `v2.0.x`.** Stop dispatch, drain jobs and settle pending releases. Stop the server and helpers, keep the existing `state/v2` directory and follow steps 3–4 below. If an existing `AI_BRIDGE_ALLOW_FULL_ACCESS=1` registration uses `--mode both` (`codex+agy`) or `--mode all`, recheck your `--mode` and Host engine choice before restarting because `v2.1.4` exposes `agy_land_full_access` / `opencode_land_full_access`. Before rolling back from `v2.1.2`–`v2.1.4` to `v2.1.0`/`v2.1.1`, settle pending approvals bound to bracketless all-zero `GO` reviews. To downgrade from `v2.1.x` back to `v2.0.2`, restore a preserved separate `v2.0.2`-compatible state directory (draining alone is insufficient because `v2.0.2` rejects non-adjacent delta receipts and `v2.1.x` review contract echoes).
 
 **Breaking upgrade from `state/v1.11` to `state/v2`.** Never run v1.11 and v2 concurrently on the same repository. Their separate state directories cannot coordinate active jobs or leases.
 
@@ -59,15 +59,15 @@ Step 1 — These commands pin the `v2.1.3` release commit `0b4e64774dbfe24b86066
 
 #### macOS and Linux (POSIX)
 
-Fresh install in Bash or zsh (pinned to `v2.1.3` commit `0b4e64774dbfe24b86066e0dc8756c4101283582`).
+Fresh install in Bash or zsh (export `GO_WORK_SHA` to the verified `v2.1.4` release commit SHA first).
 
 ```bash
 ( set -euo pipefail
-  EXPECTED_SHA="0b4e64774dbfe24b86066e0dc8756c4101283582"
+  EXPECTED_SHA="${GO_WORK_SHA:?Set GO_WORK_SHA to the verified v2.1.4 release commit SHA}"
   test "${#EXPECTED_SHA}" -eq 40
   test -z "${EXPECTED_SHA//[0123456789abcdef]/}"
-  git clone --no-checkout --branch v2.1.3 --depth 1 https://github.com/AiTaste/go-work.git "$HOME/.local/share/go-work"
-  test "$(git -C "$HOME/.local/share/go-work" rev-parse 'v2.1.3^{commit}')" = "$EXPECTED_SHA"
+  git clone --no-checkout --branch v2.1.4 --depth 1 https://github.com/AiTaste/go-work.git "$HOME/.local/share/go-work"
+  test "$(git -C "$HOME/.local/share/go-work" rev-parse 'v2.1.4^{commit}')" = "$EXPECTED_SHA"
   git -C "$HOME/.local/share/go-work" checkout --detach "$EXPECTED_SHA"
   mkdir -p "$HOME/.local/bin"
   chmod +x "$HOME/.local/share/go-work/mcp/ai-bridge-mcp/watch.py" "$HOME/.local/share/go-work/mcp/ai-bridge-mcp/wait.py"
@@ -76,17 +76,17 @@ Fresh install in Bash or zsh (pinned to `v2.1.3` commit `0b4e64774dbfe24b86066e0
 )
 ```
 
-To upgrade a clean checkout to `v2.1.3` (`0b4e64774dbfe24b86066e0dc8756c4101283582`), run this block.
+To upgrade a clean checkout to `v2.1.4`, export `GO_WORK_SHA` first and run this block.
 
 ```bash
 ( set -euo pipefail
-  EXPECTED_SHA="0b4e64774dbfe24b86066e0dc8756c4101283582"
+  EXPECTED_SHA="${GO_WORK_SHA:?Set GO_WORK_SHA to the verified v2.1.4 release commit SHA}"
   test "${#EXPECTED_SHA}" -eq 40
   test -z "${EXPECTED_SHA//[0123456789abcdef]/}"
   dirty="$(git -C "$HOME/.local/share/go-work" status --short)"
   test -z "$dirty"
-  git -C "$HOME/.local/share/go-work" fetch --tags --depth 1 origin tag v2.1.3
-  test "$(git -C "$HOME/.local/share/go-work" rev-parse 'v2.1.3^{commit}')" = "$EXPECTED_SHA"
+  git -C "$HOME/.local/share/go-work" fetch --tags --depth 1 origin tag v2.1.4
+  test "$(git -C "$HOME/.local/share/go-work" rev-parse 'v2.1.4^{commit}')" = "$EXPECTED_SHA"
   git -C "$HOME/.local/share/go-work" checkout --detach "$EXPECTED_SHA"
   mkdir -p "$HOME/.local/bin"
   chmod +x "$HOME/.local/share/go-work/mcp/ai-bridge-mcp/watch.py" "$HOME/.local/share/go-work/mcp/ai-bridge-mcp/wait.py"
@@ -147,18 +147,19 @@ python3 "$HOME/.local/share/go-work/mcp/ai-bridge-mcp/server.py" --mode all
 
 #### Windows (PowerShell) Install, Upgrade, Shims & Registration
 
-**Step 1 — Fresh install.** Pins the `v2.1.3` release commit `0b4e64774dbfe24b86066e0dc8756c4101283582`. This creates two relocatable shims and excludes only those generated files in the local clone so future upgrades can check for a clean tree.
+**Step 1 — Fresh install.** Set `$env:GO_WORK_SHA` to the verified `v2.1.4` release commit SHA first. This creates two relocatable shims and excludes only those generated files in the local clone so future upgrades can check for a clean tree.
 
 ```powershell
 & {
     $ErrorActionPreference = 'Stop'
-    $expectedSha = '0b4e64774dbfe24b86066e0dc8756c4101283582'
-    if ($expectedSha -cnotmatch '\A[0-9a-f]{40}\z') { throw 'Invalid pinned v2.1.3 release commit SHA' }
+    $expectedSha = [string]$env:GO_WORK_SHA
+    if (-not $expectedSha) { throw 'Set GO_WORK_SHA to the verified v2.1.4 release commit SHA' }
+    if ($expectedSha -cnotmatch '\A[0-9a-f]{40}\z') { throw 'Invalid v2.1.4 release commit SHA' }
     if (-not $env:LOCALAPPDATA) { throw 'LOCALAPPDATA is required' }
     $repo = "$env:LOCALAPPDATA\go-work"
-    git clone -c core.autocrlf=false --no-checkout --branch v2.1.3 --depth 1 https://github.com/AiTaste/go-work.git "$env:LOCALAPPDATA\go-work"
+    git clone -c core.autocrlf=false --no-checkout --branch v2.1.4 --depth 1 https://github.com/AiTaste/go-work.git "$env:LOCALAPPDATA\go-work"
     if ($LASTEXITCODE -ne 0) { throw 'Clone failed' }
-    $actualSha = git -C $repo rev-parse 'v2.1.3^{commit}'
+    $actualSha = git -C $repo rev-parse 'v2.1.4^{commit}'
     if ($LASTEXITCODE -ne 0 -or $actualSha -cne $expectedSha) { throw 'Release SHA mismatch' }
     git -C $repo -c core.autocrlf=false checkout --detach $expectedSha
     if ($LASTEXITCODE -ne 0) { throw 'Checkout failed' }
@@ -176,21 +177,22 @@ python3 "$HOME/.local/share/go-work/mcp/ai-bridge-mcp/server.py" --mode all
 }
 ```
 
-**Step 1 — Upgrade.** Pins the `v2.1.3` release commit `0b4e64774dbfe24b86066e0dc8756c4101283582`. The script stops if Git cannot confirm a clean checkout and refreshes both shims after verification.
+**Step 1 — Upgrade.** Set `$env:GO_WORK_SHA` to the verified `v2.1.4` release commit SHA first. The script stops if Git cannot confirm a clean checkout and refreshes both shims after verification.
 
 ```powershell
 & {
     $ErrorActionPreference = 'Stop'
-    $expectedSha = '0b4e64774dbfe24b86066e0dc8756c4101283582'
-    if ($expectedSha -cnotmatch '\A[0-9a-f]{40}\z') { throw 'Invalid pinned v2.1.3 release commit SHA' }
+    $expectedSha = [string]$env:GO_WORK_SHA
+    if (-not $expectedSha) { throw 'Set GO_WORK_SHA to the verified v2.1.4 release commit SHA' }
+    if ($expectedSha -cnotmatch '\A[0-9a-f]{40}\z') { throw 'Invalid v2.1.4 release commit SHA' }
     if (-not $env:LOCALAPPDATA) { throw 'LOCALAPPDATA is required' }
     $repo = "$env:LOCALAPPDATA\go-work"
     if (-not (Test-Path -LiteralPath "$repo\.git" -PathType Container)) { throw 'Missing go-work checkout' }
     $dirty = git -C $repo status --short
     if ($LASTEXITCODE -ne 0 -or $dirty) { throw 'A clean checkout is required' }
-    git -C $repo fetch --tags --depth 1 origin tag v2.1.3
+    git -C $repo fetch --tags --depth 1 origin tag v2.1.4
     if ($LASTEXITCODE -ne 0) { throw 'Fetch failed' }
-    $actualSha = git -C $repo rev-parse 'v2.1.3^{commit}'
+    $actualSha = git -C $repo rev-parse 'v2.1.4^{commit}'
     if ($LASTEXITCODE -ne 0 -or $actualSha -cne $expectedSha) { throw 'Release SHA mismatch' }
     git -C $repo -c core.autocrlf=false checkout --detach $expectedSha
     if ($LASTEXITCODE -ne 0) { throw 'Checkout failed' }
@@ -228,12 +230,12 @@ Add `"$env:LOCALAPPDATA\go-work\bin"` to your user `PATH` and restart your AI se
 
 The [4 Core Ledgers + Optional Tier-R Hosts](../../skills/go-work/references/handoff-and-tables.md) guide explains where to save bridge receipts. Keep dispatches, review digests and outcomes in the ignored handoff. Bind milestone evidence in the local criteria file. Use one repo-wide Regression Matrix (`docs/REGRESSION-MATRIX.md` or ignored `local/regression-matrix.md`). Verify leaves the matrix unchanged and queues updates in the handoff. Saved Tier-R Hosts permissions never authorize `mcp-full` `authorized_actions`. Require explicit user authorization this turn.
 
-Check `serverInfo.version` for `2.1.3` and compare the live `tools/list` schemas with the table below. Each single-engine registration exposes nine standard tools, four per engine and five shared across engines. Confirm `workspace_status.lock_owner_token`, `candidate_inspect.since_snapshot`, `worktree_prepare_patch.allowed_paths`, all three `worktree_seal_patch.action` values and `worktree_cleanup.merged_only`.
+Check `serverInfo.version` for `2.1.4` and compare the live `tools/list` schemas with the table below. Each single-engine registration exposes nine standard tools, four per engine and five shared across engines. Confirm `workspace_status.lock_owner_token`, `candidate_inspect.since_snapshot`, `worktree_prepare_patch.allowed_paths`, all three `worktree_seal_patch.action` values and `worktree_cleanup.merged_only`.
 
 - `<engine>_read` requires `kind` (both `ask` and `review` must be available) and `cwd`. Check `prompt` for ask and `review_mode` (`primary` or `delta`), `instructions`, `expected_digest`, `uncommitted`, `base`, `commit` and `since_snapshot` for review.
 - `<engine>_write` requires `prompt` and `repo_path`. Check `base_ref`, `branch_name`, `worktree_root`, `keep_worktree`, `allowed_paths`, `resume_worktree`, `expected_digest`, `allow_extra_rework` and `extra_rework_reason`. Both start tools support `model`, `reasoning_effort` (Codex) or `effort` (other engines), `title` and `timeout_sec`.
 - `<engine>_status` requires `job_id` and accepts `wait_sec`. `<engine>_cancel` requires `job_id` and accepts `graceful` and `drain_sec`.
-- Only for `mcp-full`, require `AI_BRIDGE_ALLOW_FULL_ACCESS=1` and check the enabled `codex_land_full_access` or `claude_land_full_access` schema for `repo_path`, `prompt`, `run_kind`, `candidate_worktrees`, `expected_digests`, `required_actions` and `authorized_actions`. Check that `require_managed_lock` and `auto_cleanup_merged` are optional booleans defaulting to `false`. Check both action arrays for the same required action names, including `remote-read` and `credentialed` for authenticated reads. Declare every need, pass `[]` for local-only work and require explicit user grants this turn for external actions. Landing also requires `candidate_approve` with `repo_path`, `worktree_path`, `expected_digest` and `note`. Check the optional `review_job_id`, `docs_only_exempt` and `triage_overrides` fields. Verify uses no approvals or candidates.
+- Only for `mcp-full`, require `AI_BRIDGE_ALLOW_FULL_ACCESS=1` and check the enabled `codex_land_full_access`, `claude_land_full_access`, `agy_land_full_access` or `opencode_land_full_access` schema for `repo_path`, `prompt`, `run_kind`, `candidate_worktrees`, `expected_digests`, `required_actions` and `authorized_actions`. Check that `require_managed_lock` and `auto_cleanup_merged` are optional booleans defaulting to `false`. Check both action arrays for the same required action names, including `remote-read` and `credentialed` for authenticated reads. Declare every need, pass `[]` for local-only work and require explicit user grants this turn for external actions. Landing also requires `candidate_approve` with `repo_path`, `worktree_path`, `expected_digest` and `note`. Check the optional `review_job_id`, `docs_only_exempt` and `triage_overrides` fields. Verify uses no approvals or candidates.
 
 Reject mismatches in both directions (new caller with old server or old caller with new server). If any required schema is missing or incompatible, stop before dispatch. No aliases, field stripping or silent fallback.
 
@@ -267,7 +269,7 @@ Every model call is detached. A successful start returns `{ok:true, job_id, engi
   - With `since_snapshot`, inspection derives two read-only fields and persists neither. `delta_untracked_files` is the currently untracked subset of the **current** `delta_files` page (`[]` if empty). `delta_untracked_count` counts those paths across the **full reporting delta** (`0` if none). A page can be empty of untracked paths even when the total is positive. Advance by delta pages, never by the number of untracked entries.
 - **Leader patches** — `worktree_prepare_patch` and `worktree_seal_patch` manage an exclusive [patch lease](#leader-patch-lease) without launching a Worker.
 - **Owned cleanup** — `worktree_cleanup`. See [merged worktree cleanup](#merged-worktree-cleanup).
-- **Full-access host landing/verification (DANGEROUS, off by default; `codex` / `claude` only)**: `candidate_approve` (landing only) + `<e>_land_full_access` — exposed **only** when the MCP server is registered with `AI_BRIDGE_ALLOW_FULL_ACCESS=1`. See [Optional Full-Access Host Landing](#optional-full-access-host-landing-dangerous-off-by-default).
+- **Full-access host landing/verification (DANGEROUS, off by default; `codex`, `claude`, `agy`, `opencode`)**: `candidate_approve` (landing only) + `<e>_land_full_access` — exposed **only** when the MCP server is registered with `AI_BRIDGE_ALLOW_FULL_ACCESS=1`. See [Optional Full-Access Host Landing](#optional-full-access-host-landing-dangerous-off-by-default).
 
 Scope violations block GO and full-access approval/landing. The Leader can still run a read-only review to diagnose them. Check `scope_ok` and, where applicable, `resume_scope_ok` before granting GO.
 
@@ -312,7 +314,7 @@ For an orphaned `state='active'` manifest, check ownership and all five disappea
 
 If any proof is missing or uncertain, preserve the record for investigation. With all five proofs, explicit `worktree_cleanup` with `merged_only=false` reconciles the vanished candidate's manifest to `removed` and removes its `.checkout` sidecar. With `merged_only=true`, cleanup fails closed when the branch is absent because merged ancestry cannot be verified. Never edit private bridge state by hand.
 
-### Tool Parameters & v2.1.3 Micro-Rework
+### Tool Parameters & v2.1.4 Micro-Rework
 
 All tools reject unknown arguments and validate nested arrays and objects recursively. Input directories `repo_path`, `cwd`, `worktree_path`, and `resume_worktree` must already exist and be absolute (except `worktree_cleanup` when reconciling an orphaned vanished `state='active'` manifest). `worktree_root` must be absolute but is created privately (`0700` on POSIX) if absent, subject to the existing ownership/placement checks. POSIX paths use lossless JSON-safe serialization (`non-utf8:hex:...` for non-UTF-8 paths); `allowed_paths` scope matching uses strict raw bytes, never lossy replacement decoding. Detached receipts never slice inside an individual path entry; when bounded by producer item caps (200 paths / 20 ignored) or the aggregate serialized-byte budget, whole entries are omitted with explicit `<field>_truncated: true` indicators while preserving exact `*_count` totals (including `allowed_paths_count` / `resume_allowed_paths_count` when scope lists exceed byte limits), and `candidate_inspect(..., since_snapshot=..., list_offset=..., list_limit=...)` provides complete lossless pagination over every current candidate inventory (plus `delta_files` from an owned `since_snapshot` to the current worktree state; it does not reconstruct earlier historical receipts after subsequent resumes). Engine calls accept `model` and `reasoning_effort` (Codex) or `effort` (other engines), using the configured engine defaults above; effort values are `low`/`medium`/`high`/`xhigh`. Timeout values below are positive seconds. The table shows shipped limits. Check live schemas and the [operator limits](#operator-limits) before dispatch.
 
@@ -329,7 +331,7 @@ All tools reject unknown arguments and validate nested arrays and objects recurs
 | `worktree_seal_patch` | `repo_path`, `worktree_path` | `action` (`seal` by default, `abandon` or `recover`), `patch_token`, `expected_patch_id`, `expected_digest`, `recovery_reason` |
 | `worktree_cleanup` | `repo_path`, `worktree_path`, `branch_name` | `merged_only=false`; see [merged worktree cleanup](#merged-worktree-cleanup) for `true` |
 | `candidate_approve` | `repo_path`, `worktree_path`, `expected_digest`, `note` | `review_job_id`, `docs_only_exempt=false`, `triage_overrides` (up to 32). Full-access opt-in only. Note 1..1000 characters |
-| `<e>_land_full_access` | `prompt`, `repo_path` | `model`, effort key; `run_kind="landing"`, `require_managed_lock=false`, `auto_cleanup_merged=false`, `candidate_worktrees`, `expected_digests`, `authorized_actions=[]`, `required_actions` (pass `[]` for local-only work), `title`, `timeout_sec=3600` (max 7200); Codex/Claude + full-access opt-in only |
+| `<e>_land_full_access` | `prompt`, `repo_path` | `model`, effort key; `run_kind="landing"`, `require_managed_lock=false`, `auto_cleanup_merged=false`, `candidate_worktrees`, `expected_digests`, `authorized_actions=[]`, `required_actions` (pass `[]` for local-only work), `title`, `timeout_sec=3600` (max 7200); Codex/Claude/AGY/OpenCode + full-access opt-in only |
 
 `prompt` is 1..131072 characters; review `instructions` at most 131072; `title` is 1..200. `expected_digest` is `sha256:` plus 64 lowercase hex digits. `job_id` is a 32-character lowercase hex identifier. The workflow explicitly passes its configured Worker timeout (default 3600s, matching `<e>_write`'s 3600s default).
 
@@ -408,10 +410,10 @@ Substitute `CODEX`, `AGY`, `CLAUDE`, `OPENCODE` or `DEEPSEEK` for `<ENGINE>` in 
 | `AI_BRIDGE_REQUIRED_PROCESS` | Literal process name matching `[A-Za-z0-9._-]{1,64}`. A leading `-` is refused. POSIX uses `pgrep -x --` with ERE escaping. Windows uses Win32 `CreateToolhelp32Snapshot` for an exact case-insensitive executable name match with optional `.exe` | Unset (disabled) |
 | `AI_BRIDGE_ALLOW_OPENCODE_APP_POLICY` | Set to `1` to opt into `opencode` read-only (`ask`/`review`) app-policy mode | Unset (refused) |
 | `AI_BRIDGE_OPENCODE_OMIT_STANDALONE` | Set to `1` only for wrappers that already inject `--standalone`; prefer the direct native `opencode` binary | Unset (off) |
-| `AI_BRIDGE_ALLOW_UNSANDBOXED_WRITE` | Set to `1` to opt into `opencode` write tasks | Unset (refused) |
+| `AI_BRIDGE_ALLOW_UNSANDBOXED_WRITE` | Set to `1` to opt into ordinary `opencode_write` tasks (`opencode_land_full_access` requires only `AI_BRIDGE_ALLOW_FULL_ACCESS=1`) | Unset (refused) |
 | `AI_BRIDGE_DEEPSEEK_READONLY_PROFILE` / `AI_BRIDGE_DEEPSEEK_WRITE_PROFILE` | Verified `dsh` profiles for read-only / write runs; 1–64 ASCII letters/digits/`.`/`_`/`-`, starting with a letter or digit. Write profiles are validated before worktree creation | Unset (refused) |
-| `AI_BRIDGE_ALLOW_FULL_ACCESS` | Set to exactly `1` to expose the **no-sandbox** `<e>_land_full_access` tools (`codex`, `claude`) | Unset (tool hidden and refused) |
-| `AI_BRIDGE_FULL_ACCESS_PASS_ENV` | Comma-separated extra env var names forwarded to full-access runs only (uppercase names; `AI_BRIDGE_*` refused). `SSH_AUTH_SOCK` / `SSH_AGENT_PID` are always forwarded when full access is on | Unset |
+| `AI_BRIDGE_ALLOW_FULL_ACCESS` | Set to exactly `1` to expose the **no-sandbox** `<e>_land_full_access` tools (`codex`, `claude`, `agy`, `opencode`) | Unset (tool hidden and refused) |
+| `AI_BRIDGE_FULL_ACCESS_PASS_ENV` | Comma-separated extra env var names forwarded to full-access runs only (uppercase names; `AI_BRIDGE_*` refused, and `OPENCODE_CONFIG_CONTENT` is refused for OpenCode Host runs). `SSH_AUTH_SOCK` / `SSH_AGENT_PID` are always forwarded when full access is on | Unset |
 
 The table above lists operator settings and opt-in toggles. Internal per-job variables (`AI_BRIDGE_JOB_ID`, `AI_BRIDGE_DEPTH`, `AI_BRIDGE_PROGRESS_FILE`, `AI_BRIDGE_PAUSE_FILE`, and generated engine settings below) are bridge-managed, not operator opt-ins.
 
@@ -595,7 +597,9 @@ Watch shows `[ASK]`, `[REVIEW]`, `[TASK]`, `[VERIFY]` and `[FULL-ACCESS]` (landi
 
 ## Optional Full-Access Host Landing (Dangerous, Off by Default)
 
-For long unattended runs, a Leader can delegate post-review landing (native tests, merge, deploys, load tests) to another model through `<e>_land_full_access` instead of a native subagent. **This tool runs the CLI with no sandbox** (`codex exec -s danger-full-access` / Claude Code `--permission-mode bypassPermissions`) in the repository root with your full user privileges.
+For long unattended runs, a Leader can delegate post-review landing (native tests, merge, deploys, load tests) to another model through `<e>_land_full_access` instead of a native subagent. **This tool runs the CLI with no sandbox** (`codex exec -s danger-full-access`, Claude Code `--permission-mode bypassPermissions`, AGY `--no-server --mode auto --dangerously-skip-permissions` with `allowNonWorkspaceAccess: true` / `enableTerminalSandbox: false`, or OpenCode `run --standalone --format json --auto` with `external_directory: "allow"`, `webfetch: "deny"`, `task: "deny"`) in the repository root with your full user privileges.
+
+All four full-access Host adapters pass Host prompts over `stdin` on both POSIX and Windows. For `opencode_land_full_access`, `AI_BRIDGE_ALLOW_FULL_ACCESS=1` alone is sufficient (ordinary `opencode_write` still requires `AI_BRIDGE_ALLOW_UNSANDBOXED_WRITE=1`), and `OPENCODE_CONFIG_CONTENT` cannot be forwarded through `AI_BRIDGE_FULL_ACCESS_PASS_ENV` (bridge-generated Host config takes highest precedence over `full_access_env_extra()` and Verify's `PYTHONDONTWRITEBYTECODE=1` default). **Unsealed config boundary**: unlike Codex and Claude, AGY cannot seal workspace/user hooks or hide inherited MCP tools under `--dangerously-skip-permissions`, and OpenCode's `mcp: {}` does not clear inherited agent/MCP configurations; `AI_BRIDGE_DEPTH=1` still blocks recursive calls into `ai-bridge-mcp`, while third-party MCP tools or hooks remain visible in trusted local setups.
 
 **Capability boundary (`mcp-full`)**: children run under `minimal_env` + `AI_BRIDGE_DEPTH=1` to prevent recursive bridge execution and unintended environment-secret leaks. Use `<engine>_land_full_access` for local Git merge, native build/tests, verify-only checks, and authorized actions whose credentials are explicitly supplied via `AI_BRIDGE_FULL_ACCESS_PASS_ENV` / `SSH_AUTH_SOCK`. Use a **native subagent** (`auto` / `subagent`) whenever verification needs the host's interactive CLI auth/proxy environment or nested bridge / multi-CLI integration tests: `AI_BRIDGE_DEPTH` rejects nested bridge calls. Full access does not imply the full interactive host environment; the allowlisted environment and CLI auth-store behavior below still apply.
 
@@ -614,7 +618,7 @@ Observe a named local app or IPC endpoint read-only once locality is proven. Loc
 | External LAN discovery or broadcast | No `LAND_ACTIONS` grant covers discovery, including multicast, mDNS or link-local probes. Obtain separate current-turn LAN consent outside Auto via manual execution or Block 2. In local-only runs mark tests requiring real external peers/devices `skipped_env`. |
 | Portmapper or gateway mutation | Verify forbids changing gateway state, including creating, renewing or removing port mappings, even with grants. |
 
-For each v2.1.3 `mcp-full` run, inspect the loaded tool schema for both arrays and the action names you need. If the bridge lacks a required capability, stop the affected operation. Do not strip fields to make a request fit an older bridge.
+For each v2.1.4 `mcp-full` run, inspect the loaded tool schema for both arrays and the action names you need. If the bridge lacks a required capability, stop the affected operation. Do not strip fields to make a request fit an older bridge.
 
 - `required_actions` lists the job's needs. Use `[]` for uncredentialed local-only checks. Although optional on the wire, always pass this array in the workflow. Omission does not declare local-only work. Require `required_actions` to be a subset of `authorized_actions` before dispatch. Duplicate requirements are invalid.
 - `authorized_actions` lists only actions explicitly authorized by the user this turn. Declaring a need cannot grant permission. The bridge deduplicates repeated grants. Each list accepts at most six entries before deduplication.
@@ -693,14 +697,14 @@ The [Host receipt](../../skills/go-work/references/host-local.md#4-receipt) requ
 
 Running tests or builds is running the repository's code. For third-party PRs, unfamiliar open-source repositories, or code you are auditing, use this setup:
 
-- **Engines**: expose only Tier 1 (`--mode codex,claude`). `agy` cannot seal workspace hooks from the command line, and other users on a shared machine may see argv prompts (`dsh` on both platforms, plus `agy` and `opencode` on POSIX).
+- **Engines**: expose only Tier 1 (`--mode codex,claude`). `agy` cannot seal workspace hooks from the command line, and other users on a shared machine may see argv prompts (`dsh` on both platforms, plus ordinary non-full-access `agy` and `opencode` runs on POSIX; full-access `agy` and `opencode` Host runs pass prompts over `stdin`).
 - **No host execution by default**: set `"host_integrator": "manual"` in `~/.config/go-work/config.json`, or keep to read-only `<e>_read`. The `go-work` skill also asks before running repository code on the host when it judges the repository untrusted.
 - **Keep both opt-ins off**: `AI_BRIDGE_CODEX_WRITE_NETWORK` and `AI_BRIDGE_ALLOW_FULL_ACCESS`. Workers keep the real `HOME` so CLIs can read their own auth stores; with network or full access enabled, a prompt injection could exfiltrate readable files under `HOME` or use a forwarded SSH agent.
 - **Install from a trusted source**: release tags are convenient, not cryptographically immutable. High-assurance setups can install from a locally audited checkout or verify the commit SHA reported by setup.
 
 ## Security & Privacy Boundaries (Honest Scope)
 
-- **Sandbox scope**: the opt-in `mcp-full` setup (`AI_BRIDGE_ALLOW_FULL_ACCESS=1`, `<e>_land_full_access` for Codex/Claude) and opt-in OpenCode writes (`AI_BRIDGE_ALLOW_UNSANDBOXED_WRITE=1`) both run without an OS sandbox. OpenCode read-only opt-in offers application policy only. Other tools retain their engine-specific isolation described above; DeepSeek depends on operator-verified profiles.
+- **Sandbox scope**: the opt-in `mcp-full` setup (`AI_BRIDGE_ALLOW_FULL_ACCESS=1`, `<e>_land_full_access` for Codex/Claude/AGY/OpenCode) and opt-in ordinary OpenCode writes (`AI_BRIDGE_ALLOW_UNSANDBOXED_WRITE=1`) both run without an OS sandbox. OpenCode read-only opt-in offers application policy only. AGY hooks/inherited MCPs and OpenCode inherited agent/MCP configs remain unsealed in `mcp-full`. Other tools retain their engine-specific isolation described above; DeepSeek depends on operator-verified profiles.
 - **POSIX permissions.** Only `mcp-full` Host children restore the operator’s original startup umask. The server, supervisor, private state and sandboxed workers retain `0o077`.
 - **Recursion prevention**: `AI_BRIDGE_DEPTH >= 1` refuses execution before creating worktrees or spawning processes.
 - **Owned worktree lifecycle & hardened Git/PATH execution**: private roots (UID-owned `0700` on POSIX, SID-checked on Windows) with pre-resolve link and `..` traversal checks, safe `ai-bridge/` branch validation, fail-closed private ownership manifests (`0600` on POSIX) (`in_use` before launch → `active` only after confirmed process-group exit, else `unsettled` blocking cleanup), minimal allowlisted Git environment (`GIT_CONFIG_NOSYSTEM=1`, `GIT_CONFIG_GLOBAL` set to `os.devnull`, `GIT_ALLOW_PROTOCOL=`) + static & dynamic CLI config overrides neutralizing hooks, `fsmonitor`, SSH/askPass, external diff/merge drivers, and repository/included `filter.<name>.(smudge|clean|process)` commands, absolute-only `PATH` sanitization (dropping `.`/relative/empty entries), and **cleanup refusal while any job holds the worktree lease or any job/subprocess group is `running` / `unsettled`**.
@@ -710,7 +714,7 @@ Running tests or builds is running the repository's code. For third-party PRs, u
 - **POSIX lifecycle.** Detached jobs (`<e>_read`, `<e>_write` and full-access landing/verify) hand off prompts to the detached worker via an immediately unlinked anonymous `0600` file descriptor inherited as `stdin` (zero named-file residue even on `SIGKILL`, and no pipe-buffer deadlock under the global dispatch lock), settle BOTH supervisor and any already-spawned independent CLI process group on launch failure (keeping the job `unsettled` and blocking cleanup unless all processes are confirmed dead), intentionally survive MCP client EOF, reserve concurrency slots atomically via a dispatch lock, and are settled by their timeout or explicit `*_cancel`. If a background supervisor dies unexpectedly, `cli_group_state()` classifies the CLI process group into three states: **`dead`** (no live members or leader PID reused with mismatched birth identity — never signaled), **`owned`** (exact leader identity match or live UID-owned descendant carrying this job's `AI_BRIDGE_JOB_ID` in its real kernel environment via `/proc/<pid>/environ` on Linux or `sysctl KERN_PROCARGS2` `envp` on macOS, never `argv` — marked `unsettled`, blocking cleanup until `*_cancel` settles the group via `SIGTERM` → 3s → `SIGKILL`), or **`unknown`** (missing birth identity on a live group, unverifiable members, or `ps` failure — stays `unsettled`, blocking BOTH automatic signals and cleanup).
 - **Metadata & CLI-storage boundary**:
   - Bridge logs (`logs/` under the state root, `0700`/`0600` on POSIX) store safe metadata only. Ordinary logs, watch and the recent index (`recent.json`) exclude prompts, answers and raw CLI output. If the background task fallback log fails, the terminal result includes `log_warning`. Keep explicit titles and stages non-sensitive. Default job titles are neutral, and POSIX process identity records use UID, PGID, and birth timestamp (`ps -o stat=,uid=,pgid=,lstart=`, never argv/prompts). Private `<job_id>.result.json` receipts (`0600` on POSIX) retain final answers, review text or task and Host summaries (summaries bounded to 8,000 chars) after completion. These results can contain sensitive excerpts even when clipped. Protect the state directory, backups and any exported results. Reading status does not erase history. The bridge maintains a bounded `recent.json` index (latest 64 job IDs) so the default reconciling `watch.py` reads the index directly without scanning the jobs directory (when `recent.json` is absent, scans job receipts in the state directory). `-n N` above 64 or `--all` deliberately scans the full jobs directory for history.
-  - `codex` and `claude` pass prompts over `stdin` and disable session persistence (`--ephemeral` / `--no-session-persistence`). Upstream CLIs that take prompts via argv (`dsh`, plus `agy` and `opencode` on POSIX) or persist their own local session history follow their respective CLI storage behavior; `HOME` is still passed so CLIs can read their own auth stores.
+  - `codex` and `claude` pass prompts over `stdin` and disable session persistence (`--ephemeral` / `--no-session-persistence`); full-access `agy` and `opencode` Host runs also pass prompts over `stdin`. Upstream CLIs that take prompts via argv (`dsh`, plus ordinary `agy` and `opencode` runs on POSIX) or persist their own local session history follow their respective CLI storage behavior; `HOME` is still passed so CLIs can read their own auth stores.
 
 ## Run Unit Tests
 

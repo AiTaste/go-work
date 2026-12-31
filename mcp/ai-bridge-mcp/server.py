@@ -335,11 +335,15 @@ for _engine in runner.ENGINES:
                                                 'including local token reads, requires credentialed.'),
                        'title': prop('string', minLength=1, maxLength=200),
                        'timeout_sec': prop('number', exclusiveMinimum=0, maximum=jobs.LAND_MAX_TIMEOUT, default=3600)}
+        _caveat = (' Workspace/user hooks and inherited MCP configs are not sealed.'
+                   if _engine == 'agy' else
+                   ' Inherited OpenCode agent/MCP configs are not sealed.'
+                   if _engine == 'opencode' else '')
         TOOLS.append(tool(
             _engine + '_land_full_access',
             f'DANGEROUS, NO SANDBOX: start a detached {_engine} host landing job in the repository root with your '
             'full user privileges (can run any command, push, or reach the network). Exposed only when the machine '
-            'owner set AI_BRIDGE_ALLOW_FULL_ACCESS=1. Lands only digest-verified reviewed candidates. '
+            f'owner set AI_BRIDGE_ALLOW_FULL_ACCESS=1.{_caveat} Lands only digest-verified reviewed candidates. '
             'run_kind=verify requires zero candidates and approvals; detects HEAD or tracked-tree mutations. '
             f'Verify forbids remote writes. Stop with {_engine}_cancel. ' + jobs.wait_hint(_engine),
             _land_props, ['prompt', 'repo_path'], open_world=True))
@@ -530,7 +534,7 @@ def execute(name, a, cancel=None):
     runner.depth()
     spec = next((t for t in TOOLS if t['name'] == name), None)
     if spec is None:
-        raise runner.BridgeError('unknown tool for bridge v2.1.3')
+        raise runner.BridgeError('unknown tool for bridge v2.1.4')
     validate(spec, a)
     if name == 'worktree_prepare_patch':
         return jobs.prepare_patch(a, cancel=cancel)
@@ -750,7 +754,7 @@ class Server:
                                        'offered': params['protocolVersion'], 'negotiated': version}
             self.initialized = True
             self.reply(rid, {'protocolVersion': version, 'capabilities': {'tools': {'listChanged': False}},
-                             'serverInfo': {'name': 'ai-bridge-mcp', 'version': '2.1.3'},
+                             'serverInfo': {'name': 'ai-bridge-mcp', 'version': '2.1.4'},
                              'instructions': 'Local isolated multi-agent bridge. Never invoke recursively. '
                                              'Drain jobs before upgrading. Do not share state across versions.'})
         elif method == 'server/discover':
@@ -773,7 +777,7 @@ class Server:
                 self.error(rid, -32000, 'invalid bridge configuration: ' + str(exc))
                 return
             if name not in available:
-                self.error(rid, -32602, 'tool unavailable in this mode or bridge version (v2.1.3)')
+                self.error(rid, -32602, 'tool unavailable in this mode or bridge version (v2.1.4)')
                 return
             with self.lock:
                 control = name.endswith(('_status', '_cancel')) or name == 'candidate_inspect'

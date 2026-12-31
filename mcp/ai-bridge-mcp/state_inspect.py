@@ -16,6 +16,7 @@ import platform_compat as pc
 _POLICIES = {'ordinary_repo', 'state_base_parent', 'bridge_private_dir',
              'bridge_private_file', 'private_scratch_root', 'tool_state'}
 _STATE_DIRS = ('jobs', 'logs', 'progress', 'runtime', 'worktrees', 'approvals', 'doctor')
+_HOST_ENGINES = ('codex', 'claude', 'agy', 'opencode')
 _HEX = re.compile('[0-9a-f]{64}')
 
 
@@ -536,7 +537,7 @@ def _correlate(report, state, jid, owner, identity, deadline):
     with pc.open_pinned_dir(state / 'jobs', state_base=True) as folder:
         remaining(deadline)
         row = _receipt(folder, jid + '.json', deadline)
-        if (row.get('job_id') != jid or row.get('engine') not in ('codex', 'claude')
+        if (row.get('job_id') != jid or row.get('engine') not in _HOST_ENGINES
                 or row.get('mode') not in ('land', 'verify') or row.get('branch_name') != report['branch']
                 or row.get('landing_lock_managed') is not True or row.get('landing_lock_token') != owner
                 or not isinstance(row.get('git_common_dir'), str)

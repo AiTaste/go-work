@@ -96,7 +96,7 @@ class ApiTests(unittest.TestCase):
                     engines = server.parse_mode(mode)
                     expected = shared | {e + '_' + suffix for e in engines
                                          for suffix in ('read', 'write', 'status', 'cancel')}
-                    host = set(engines) & {'codex', 'claude'}
+                    host = set(engines) & set(runner.FULL_ACCESS_ENGINES)
                     if enabled == '1' and host:
                         expected |= {'candidate_approve'} | {e + '_land_full_access' for e in host}
                     specs = server.tools_for(mode)

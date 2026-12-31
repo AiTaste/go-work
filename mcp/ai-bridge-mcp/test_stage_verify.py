@@ -546,6 +546,134 @@ Path('seen').touch()
         self.assertEqual(final['landing_lock_state'], 'released')
         self.assertFalse(list((repo / 'local/locks').iterdir()))
 
+    def test_agy_and_opencode_full_access_verify_and_preflight(self):
+        repo, git = self.repo()
+        head = git('rev-parse', 'HEAD')
+        receipt_body = (
+            f'landing_status: landed\nacceptance_verdict: pass\nblock_cause: n/a\n'
+            f'remote_side_effects: none\nrun_kind: verify\nnew_base_sha: {head}\n'
+            f'merged_tracks: n/a\ncandidates_restored: n/a\nchecks: unit=pass (1/1)\n'
+            f'docs_updated: local/ only\nblockers_or_anomalies: none\n'
+        )
+        # Verify preflight fails fast BEFORE creating jobs or locks.
+        with mock.patch.dict(os.environ, AI_BRIDGE_AGY_BIN=str(self.root / 'missing-agy')):
+            with self.assertRaisesRegex(runner.BridgeError, 'not executable'):
+                server.execute('agy_land_full_access', dict(
+                    repo_path=str(repo), prompt='check', run_kind='verify', require_managed_lock=True))
+        self.assertFalse((repo / 'local/locks').exists())
+        self.assertFalse(list((self.root / 'state/jobs').glob('*.json')))
+
+        oc_script = self.root / 'oc_verify_fixture'
+        oc_script.write_text(
+            '#!' + sys.executable + '\n'
+            'import json, os, sys\nfrom pathlib import Path\n'
+            'prompt = sys.stdin.read()\n'
+            'assert "Bridge-managed landing lock is active" in prompt.splitlines()[0]\n'
+            'assert os.environ.get("PYTHONDONTWRITEBYTECODE") == "1"\n'
+            'cfg = json.loads(os.environ["OPENCODE_CONFIG_CONTENT"])\n'
+            'assert cfg["permission"]["external_directory"] == "allow"\n'
+            'assert cfg["permission"]["webfetch"] == "deny"\n'
+            'assert cfg["permission"]["task"] == "deny"\n'
+            'Path(os.environ["AI_BRIDGE_PROGRESS_FILE"]).write_text(\n'
+            '    json.dumps({"stage": "verify_done", "progress": 100}), encoding="utf-8")\n'
+            'Path("seen_opencode").touch()\n'
+            'print(json.dumps({"type": "step_start"}))\n'
+            'print(json.dumps({"type": "text", "part": {"id": "p1", "type": "text", "text": "Checking tests."}}))\n'
+            'print(json.dumps({"type": "tool_use", "part": {"type": "tool", "tool": "bash"}}))\n'
+            'print(json.dumps({"type": "step_finish"}))\n'
+            'print(json.dumps({"type": "step_start"}))\n'
+            f'print(json.dumps({{"type": "text", "part": {{"id": "p2", "type": "text", "text": {receipt_body!r}}}}}))\n'
+            'print(json.dumps({"type": "step_finish"}))\n',
+            encoding='utf-8')
+        oc_script.chmod(0o755)
+        oc_bin = test_bridge.fixture_cli(oc_script)
+
+        agy_script = self.root / 'agy_verify_fixture'
+        agy_script.write_text(
+            '#!' + sys.executable + '\n'
+            'import json, os, sys\nfrom pathlib import Path\n'
+            'ev = json.loads(sys.stdin.read())\n'
+            'assert ev["event"] == "user"\n'
+            'assert "Bridge-managed landing lock is active" in ev["message"]["content"].splitlines()[0]\n'
+            'assert "--no-server" in sys.argv and "--dangerously-skip-permissions" in sys.argv\n'
+            'assert "--sandbox" not in sys.argv\n'
+            'assert os.environ.get("PYTHONDONTWRITEBYTECODE") == "1"\n'
+            'Path(os.environ["AI_BRIDGE_PROGRESS_FILE"]).write_text(\n'
+            '    json.dumps({"stage": "verify_done", "progress": 100}), encoding="utf-8")\n'
+            'Path("seen_agy").touch()\n'
+            f'print(json.dumps({{"event": "result", "result": {{"status": "SUCCESS", "response": {receipt_body!r}}}}}))\n',
+            encoding='utf-8')
+        agy_script.chmod(0o755)
+        agy_bin = test_bridge.fixture_cli(agy_script)
+
+        with mock.patch.dict(os.environ, AI_BRIDGE_OPENCODE_BIN=str(oc_bin),
+                             AI_BRIDGE_FULL_ACCESS_PASS_ENV='OPENCODE_CONFIG_CONTENT'):
+            with self.assertRaisesRegex(runner.BridgeError, 'OPENCODE_CONFIG_CONTENT'):
+                server.execute('opencode_land_full_access', dict(
+                    repo_path=str(repo), prompt='check', run_kind='verify', require_managed_lock=True))
+        self.assertFalse((repo / 'local/locks').exists())
+
+        # End-to-end detached Verify for BOTH agy and opencode (without AI_BRIDGE_ALLOW_UNSANDBOXED_WRITE).
+        for engine, bin_var, bin_path in (
+                ('agy', 'AI_BRIDGE_AGY_BIN', str(agy_bin)),
+                ('opencode', 'AI_BRIDGE_OPENCODE_BIN', str(oc_bin))):
+            exited = threading.Event()
+
+            def wait_only(proc, jid, ev=exited):
+                proc.wait()
+                ev.set()
+
+            with self.subTest(engine=engine), contextlib.ExitStack() as stack:
+                stack.enter_context(mock.patch.dict(os.environ, {bin_var: bin_path}))
+                stack.enter_context(mock.patch.object(jobs, '_HOST_CHILD_UMASK', 0o027))
+                if not pc.IS_WINDOWS and not jobs.identity(os.getpid()):
+                    stack.enter_context(mock.patch.object(jobs, 'identity', return_value='fixture'))
+                stack.enter_context(mock.patch.object(jobs, '_reap_host', side_effect=wait_only))
+                row = server.execute(engine + '_land_full_access', dict(
+                    repo_path=str(repo), prompt='verify host', run_kind='verify', require_managed_lock=True))
+                jid = row['job_id']
+                waited = wait.wait(wait.parse_args(['--job-id', jid, '--timeout-sec', '30']))
+                self.assertTrue(exited.wait(10))
+                final = jobs.status(jid, engine=engine)
+                self.assertEqual(waited['statuses'][jid], 'done', final)
+                self.assertTrue(final['ok'], final)
+                self.assertTrue(final['receipt_valid'], final)
+                self.assertEqual(final['receipt']['landing_status'], 'landed')
+                self.assertEqual(final['receipt']['run_kind'], 'verify')
+                self.assertFalse(final.get('verify_mutation_detected'))
+                self.assertEqual(final['landing_lock_state'], 'released')
+                self.assertFalse(list((repo / 'local/locks').iterdir()))
+                seen = repo / ('seen_' + engine)
+                self.assertTrue(seen.exists())
+                if not pc.IS_WINDOWS:
+                    self.assertEqual(seen.stat().st_mode & 0o777, 0o640)
+                seen.unlink()
+                ws = jobs.workspace_status(dict(repo_path=str(repo)))
+                self.assertEqual(ws['state'], 'idle', ws)
+
+        # Verify approved candidate landing dispatch works for agy and opencode without AI_BRIDGE_ALLOW_UNSANDBOXED_WRITE.
+        for engine, bin_var, bin_path in (
+                ('agy', 'AI_BRIDGE_AGY_BIN', str(agy_bin)),
+                ('opencode', 'AI_BRIDGE_OPENCODE_BIN', str(oc_bin))):
+            rec = worktree.create(str(repo), allowed_paths=['tracked.txt'])
+            wt = Path(rec['worktree_path'])
+            (wt / 'tracked.txt').write_text('updated by ' + engine + '\n', encoding='utf-8')
+            digest = worktree.stats(rec)['candidate_digest']
+            with self.subTest(landing_engine=engine), mock.patch.dict(os.environ, {bin_var: bin_path}), \
+                    mock.patch.object(jobs, '_launch_worker') as launch:
+                approved = server.execute('candidate_approve', dict(
+                    repo_path=str(repo), worktree_path=rec['worktree_path'],
+                    expected_digest=digest, note='GO: low-risk fixture'))
+                self.assertTrue(approved['approved'])
+                started = server.execute(engine + '_land_full_access', dict(
+                    repo_path=str(repo), prompt='land candidate', run_kind='landing',
+                    require_managed_lock=True, candidate_worktrees=[rec['worktree_path']],
+                    expected_digests=[digest]))
+                self.assertTrue(started['ok'], started)
+                self.assertEqual(started['engine'], engine)
+                launch.assert_called_once()
+            worktree.cleanup(str(repo), rec['worktree_path'], rec['branch_name'])
+
     def test_preflight_policy_linked_main_and_malformed(self):
         repo, git = self.repo()
         linked = self.root / 'linked'
