@@ -656,6 +656,21 @@ Enable it only on a machine and repositories you trust, by registering the MCP s
 agy mcp add --env AI_BRIDGE_ALLOW_FULL_ACCESS=1 ai-codex -- python3 "$HOME/.local/share/go-work/mcp/ai-bridge-mcp/server.py" --mode codex
 ```
 
+#### Mixed-engine single-service Host
+
+Mode A requires all bridge tools for a repository to run through **one** MCP service (never split Workers on `ai-codex` and Landing on a separate `ai-agy` / `ai-opencode` server). To use one engine for isolated Workers/Reviews and another for full-access Landing/Verify on trusted repositories, pass comma-separated engines on that single registration so shared tools (`candidate_approve`, `worktree_*`, `workspace_status`, `candidate_inspect`) stay deduplicated on one service. Update or remove any prior `ai-codex` entry in its original scope first, then restart your AI session:
+
+```bash
+agy mcp add \
+  --env AI_BRIDGE_WORKTREE_ROOT="$HOME/.cache/gw-wt" \
+  --env AI_BRIDGE_ALLOW_FULL_ACCESS=1 \
+  --env AI_BRIDGE_AGY_MODEL=gemini-4-neon-high \
+  --env AI_BRIDGE_AGY_EFFORT=high \
+  ai-codex -- python3 "$HOME/.local/share/go-work/mcp/ai-bridge-mcp/server.py" --mode codex,agy
+```
+
+For Codex Workers/Reviews + OpenCode Host, swap `--mode codex,agy` for `--mode codex,opencode` and configure `AI_BRIDGE_OPENCODE_MODEL` / `AI_BRIDGE_OPENCODE_EFFORT` (remember `opencode_land_full_access` only requires `AI_BRIDGE_ALLOW_FULL_ACCESS=1`). Keep `"mcp_bridge": "ai-codex"` and `"host_integrator": "mcp-full"` in `~/.config/go-work/config.json`, and specify your preferred Host tool (for example `agy_land_full_access` instead of `codex_land_full_access`) in your user instructions or turn prompt — neither the bridge nor the Skill auto-switches Host engines. For untrusted repositories, keep only Tier 1 (`--mode codex,claude`) with `AI_BRIDGE_ALLOW_FULL_ACCESS` off.
+
 **Structured Host results** — Inspect `receipt`, `receipt_valid`, `receipt_missing_fields`, `receipt_invalid_fields` and `receipt_fields_present` for both run kinds. Use one block of known `field: value` lines within 80 physical lines and 16 KiB of UTF-8. Keep custom keys such as `pre_verify_head` outside the block. They can split the receipt or invalidate it. Fences are optional. The parser accepts a bounded subset of YAML and Markdown.
 
 - Values may have matching outer single quotes, double quotes or backticks. Keys may use bold or inline-code wrappers and a leading `-` or `*` bullet. Blank lines, full-line `#` comments and standalone `---` or `...` markers are skipped within the span.

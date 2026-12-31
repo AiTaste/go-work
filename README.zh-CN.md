@@ -301,6 +301,7 @@ agy mcp add \
 
 **使用其他宿主 CLI 或 Windows？**
 - **Claude Code / Codex CLI / OpenCode**：把 `agy mcp add` 替换为 `claude mcp add --scope user`、`codex mcp add` 或 `opencode mcp add --global`（后端仍用 `ai-codex` + `--mode codex`；如需用 Claude 当后端，则注册 `ai-claude` + `--mode claude`，并在 `config.json` 同步将 `"mcp_bridge"` 改为 `"ai-claude"`、`"worker_model"` 改为 `"claude-opus-5-5"`）。
+- **单服务混配不同引擎（如 Codex 写代码/审校 + AGY 或 OpenCode 做 Landing）**：Mode A 要求同一仓库的所有桥接工具必须来自**同一个**服务，不要把 Worker 和 Landing 拆成两个独立 MCP 服务混用。在同一个 `ai-codex` 注册上用逗号列出多个引擎即可（例如 `--mode codex,agy`），`config.json` 仍保持 `"mcp_bridge": "ai-codex"`，按需追加对应引擎的模型/强度环境变量（如 `AI_BRIDGE_AGY_MODEL`、`AI_BRIDGE_AGY_EFFORT`），并在用户级规则或当轮指令中明确指定优先调用的 Host 工具（如 `agy_land_full_access`；桥接与 Skill 不会自动切换 Host 引擎）。`agy` / `opencode` 仅用于受信任仓库，示例见[单服务混配 Host 示例](mcp/ai-bridge-mcp/README.md#mixed-engine-single-service-host)。
 - **Windows（PowerShell）**：在 **`%LOCALAPPDATA%` 和 `%TEMP%` 之外**建一个当前用户私有的仓外目录（如 `D:\gw-wt`，私有 ACL、不含目录联接）以兼容 Codex Windows 沙箱，传入同样 4 个环境变量并改用 `py -3 "$env:LOCALAPPDATA\go-work\mcp\ai-bridge-mcp\server.py" --mode codex` —— 完整命令见 [Windows 全权限注册示例](mcp/ai-bridge-mcp/README.md#windows-powershell-install-upgrade-shims--registration)。
 
 <details>
