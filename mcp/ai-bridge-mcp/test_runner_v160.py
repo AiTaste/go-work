@@ -1,4 +1,5 @@
 """Track B regression tests using synthetic CLI output and private temporary state."""
+import contextlib
 import json
 import os
 from pathlib import Path
@@ -8,6 +9,7 @@ import textwrap
 import unittest
 from unittest import mock
 
+sys.path.insert(0, str(Path(__file__).resolve().parent))
 import platform_compat as pc
 import runner
 try:
@@ -22,6 +24,240 @@ except ModuleNotFoundError as exc:
     supervisor = SimpleNamespace(LAND_ACTIONS=(), LAND_MAX_CANDIDATES=32, LAND_MAX_TIMEOUT=7200)
     with mock.patch.dict(sys.modules, jobs=supervisor, worktree=worktree):
         import server
+
+
+class StdinTransportTests(unittest.TestCase):
+    SCRIPT = textwrap.dedent("""
+        import json, os, sys
+        from pathlib import Path
+        event, diagnostic, close, code, answer = json.loads(sys.argv[1])
+        if close:
+            os.close(0)
+        else:
+            Path('capture').write_bytes(sys.stdin.buffer.read())
+        if '-o' in sys.argv:
+            Path(sys.argv[sys.argv.index('-o') + 1]).write_text(answer, encoding='utf-8')
+        print(json.dumps(event))
+        print(diagnostic, file=sys.stderr)
+        sys.exit(code)
+    """)
+
+    def setUp(self):
+        tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(tmp.cleanup)
+        self.root = Path(tmp.name).resolve()
+        self.state = self.root / 'state'
+        env = {k: os.environ[k] for k in ('SYSTEMROOT', 'WINDIR', 'TEMP', 'TMP') if k in os.environ}
+        env.update(AI_BRIDGE_ALLOW_OPENCODE_APP_POLICY='1', AI_BRIDGE_ALLOW_UNSANDBOXED_WRITE='1',
+                   AI_BRIDGE_DEEPSEEK_READONLY_PROFILE='fixture', HOME=str(self.root), USERPROFILE=str(self.root))
+        execute = runner._execute
+
+        def fixture(argv, *args, **kwargs):
+            self.args = argv[1:]
+            if '--settings' in argv:
+                value = argv[argv.index('--settings') + 1]
+                self.settings = json.loads(Path(value).read_text('utf-8') if pc.IS_WINDOWS else value)
+            self.config = json.loads(args[2].get('OPENCODE_CONFIG_CONTENT', '{}'))
+            cmd = [sys.executable, '-I', '-c', self.SCRIPT, self.options] + self.args
+            result, self.output = execute(cmd, *args, **kwargs)
+            return result, self.output
+
+        stack = contextlib.ExitStack()
+        self.addCleanup(stack.close)
+        stack.enter_context(mock.patch.dict(os.environ, env, clear=True))
+        stack.enter_context(mock.patch.object(runner, 'STATE', self.state))
+        stack.enter_context(mock.patch.object(runner, 'resolve_binary', return_value='fixture'))
+        self.spawn = stack.enter_context(mock.patch.object(runner, '_execute', side_effect=fixture))
+
+    def invoke(self, engine, prompt='question', *, metadata=None, diagnostic='', close=False,
+               code=0, answer='GATE: GO', **kwargs):
+        event = {'type': 'result', 'result': answer}
+        if engine == 'agy':
+            event = {'event': 'result', 'result': {'response': answer}}
+        event.update(metadata or {})
+        self.options = json.dumps([event, diagnostic, close, code, answer])
+        return runner.run_engine(engine, prompt, str(self.root), 15, **kwargs)
+
+    def test_wire_bytes_and_sandbox_policies(self):
+        prompt = '"\\\n中文🙂' + 'x' * 150000
+        pdir = self.state / 'progress' / ('a' * 32)
+        for folder in (self.state, pdir.parent, pdir):
+            runner.private_dir(folder)
+        os.environ['AI_BRIDGE_PROGRESS_FILE'] = str(pdir / 'progress.json')
+        for engine, write in (('agy', False), ('agy', True), ('opencode', False), ('opencode', True),
+                              ('claude', False), ('codex', False), ('deepseek', False)):
+            with self.subTest(engine=engine, write=write):
+                text = prompt[:8] if engine == 'deepseek' else prompt
+                result = self.invoke(engine, text, write=write)
+                self.assertTrue(result['ok'], result)
+                data = (self.root / 'capture').read_bytes()
+                self.assertEqual(len(data), runner.serialized_stdin_bytes(engine, text, write=write))
+                if engine == 'deepseek':
+                    self.assertEqual(data, b'')
+                    self.assertIn(text, self.args)
+                    continue
+                self.assertGreater(len(data), 140 * 1024)
+                self.assertNotIn(text, self.args)
+                if engine != 'agy':
+                    self.assertEqual(data.decode(), text)
+                if engine == 'agy':
+                    self.assertEqual(json.loads(data), {'event': 'user', 'message': {'content': text}})
+                    self.assertTrue(data.endswith(b'\n'))
+                    mode = 'accept-edits' if write else 'plan'
+                    for flag in ('--sandbox', '--no-server', '-p='):
+                        self.assertIn(flag, self.args)
+                    for flag, value in (('--mode', mode), ('--input-format', 'stream-json'),
+                                        ('--output-format', 'stream-json')):
+                        self.assertEqual(self.args[self.args.index(flag) + 1], value)
+                    deny = ['mcp(*)', 'execute_url(*)', 'read_url(*)']
+                    if not write:
+                        deny += ['write_file(*)', 'command(*)']
+                    self.assertEqual(self.settings, dict(agentMode=mode, permissions={'deny': deny},
+                                     allowNonWorkspaceAccess=False, enableTerminalSandbox=True,
+                                     toolPermission='proceed-in-sandbox'))
+                    dirs = [self.args[i + 1] for i, arg in enumerate(self.args) if arg == '--add-dir']
+                    self.assertEqual(dirs, [str(pdir)] if write else [])
+                if engine == 'opencode':
+                    self.assertIn('--standalone', self.args)
+                    self.assertNotIn('--add-dir', self.args)
+                    if not write:
+                        perms = dict.fromkeys(('*', 'external_directory', 'edit', 'bash', 'webfetch', 'task'), 'deny')
+                        perms.update(dict.fromkeys(('read', 'glob', 'grep', 'list'), 'allow'))
+                        self.assertEqual(self.config['permission'], perms)
+                        for agent in ('plan', 'build'):
+                            self.assertEqual(self.config['agent'][agent]['permission'], perms)
+        with self.assertRaisesRegex(runner.BridgeError, 'unknown engine'):
+            runner.serialized_stdin_bytes('other', '')
+        with self.assertRaisesRegex(runner.BridgeError, 'prompt must be a string'):
+            runner.serialized_stdin_bytes('deepseek', None)
+
+    def test_agy_rejects_no_server_once_and_omits_invalid_progress(self):
+        os.environ['AI_BRIDGE_PROGRESS_FILE'] = str(self.state / 'jobs' / ('a' * 32) / 'progress.json')
+        result = self.invoke('agy', 'x' * 1048576, write=True, close=True, code=2,
+                             diagnostic='unknown flag --no-server')
+        self.assertIn('--no-server', self.args)
+        self.assertNotIn('--add-dir', self.args)
+        self.assertEqual(self.spawn.call_count, 1)
+        self.assertFalse(result['ok'])
+        self.assertTrue(result['stdin_error'])
+        self.assertEqual(result['error_kind'], 'flag-conflict')
+
+    def test_partial_stdin_rejects_successful_gate(self):
+        for engine in ('codex', 'agy', 'claude', 'opencode'):
+            with self.subTest(engine=engine):
+                result = self.invoke(engine, 'x' * 1048576, close=True)
+                self.assertEqual(result['exit_code'], 0)
+                self.assertFalse(result['ok'])
+                self.assertTrue(result['stdin_error'])
+                self.assertEqual(result['answer'], '')
+                self.assertIn('stdin', result['error'])
+
+    def test_nonzero_stdin_failure_preserves_diagnostic_kind(self):
+        for diagnostic, kind in (('invalid credentials', 'auth'), ('unknown model', 'model-unavailable'),
+                                 ('context_length_exceeded', 'context-overflow'), ('', 'cli-error')):
+            with self.subTest(kind=kind):
+                result = self.invoke('codex', 'x' * 1048576, close=True, code=2, diagnostic=diagnostic)
+                self.assertTrue(result['stdin_error'])
+                self.assertEqual(result['error_kind'], kind)
+                if not diagnostic:
+                    self.assertIn('stdin', result['error'])
+
+    def test_context_protocol_channels(self):
+        for fields in (dict(progress=lambda data: None, metadata={'usage': {'input_truncated': True}}),
+                       dict(diagnostic='{"metadata":{"prompt_truncated":true}}'),
+                       dict(metadata={'error': {'code': 'prompt_too_long'}})):
+            with self.subTest(fields=fields):
+                result = self.invoke('codex', **fields)
+                self.assertFalse(result['ok'])
+                self.assertEqual(result['error_kind'], 'context-overflow')
+                self.assertEqual(result['answer'], '')
+
+    def test_context_warning_channels(self):
+        warning = {'type': 'warning', 'message': 'input truncated'}
+        for fields in (dict(metadata=warning), dict(diagnostic=json.dumps(warning)),
+                       dict(diagnostic='Warning: input has been truncated to fit the context window'),
+                       dict(diagnostic='[WARN] input truncated to fit the context window'),
+                       dict(metadata={'stop_reason': 'max_tokens'}),
+                       dict(metadata={'stopReason': 'max_output_tokens'}),
+                       dict(metadata={'finish_reason': 'length'}),
+                       dict(metadata={'finishReason': 'MAX_TOKENS'}),
+                       dict(diagnostic='unlabelled prompt is too long', code=1)):
+            with self.subTest(fields=fields):
+                result = self.invoke('codex', **fields)
+                self.assertFalse(result['ok'])
+                self.assertEqual(result['answer'], '')
+                self.assertEqual(result['error_kind'], 'context-overflow')
+
+    def test_stderr_warning_survives_eviction(self):
+        os.environ['AI_BRIDGE_MAX_DIAG_BYTES'] = '262144'
+        for warning, padding in [('Warning: context_length_exceeded', 0),
+                                 ('Warning: input has been truncated to fit the context window', 2200000)]:
+            with self.subTest(padding=padding):
+                self.SCRIPT = StdinTransportTests.SCRIPT.replace(
+                    'print(diagnostic, file=sys.stderr)',
+                    f"print('x'*170000, diagnostic + ' ' + 'y'*{padding}, 'x'*170000, sep=chr(10), file=sys.stderr)")
+                result = self.invoke('codex', diagnostic=warning)
+                self.assertTrue(result['stderr_truncated'])
+                self.assertNotIn(warning, self.output['stderr'])
+                self.assertFalse(result['ok'])
+                self.assertEqual(result['answer'], '')
+                self.assertEqual(result['error_kind'], 'context-overflow')
+
+    def test_codex_stderr_prose_and_answer_echo(self):
+        answer = 'Prompt is too long is a documented example.'
+        commentary = ('The "prompt is too long" example is covered by tests.\n'
+                      'Warning about input truncated prose without colon.\n'
+                      'Warning: verified "input truncated" handling.\n'
+                      '```\nWarning: context_length_exceeded\n```\n' + answer)
+        result = self.invoke('codex', diagnostic=commentary, answer=answer)
+        self.assertNotIn('--json', self.args)
+        self.assertTrue(result['ok'], result)
+        self.assertEqual(result['answer'], answer)
+        review = runner.codex_review_exec(str(self.root), 15, 'uncommitted')
+        self.assertTrue(review['ok'], review)
+        self.assertEqual(review['review'], answer)
+
+    def test_context_diagnostics_and_metadata_reject_success(self):
+        for engine, metadata in (('codex', {'input_truncated': True}),
+                                 ('agy', {'result': {'response': 'GATE: GO', 'prompt_truncated': True}}),
+                                 ('claude', {'stop_reason': 'model_context_window_exceeded'}),
+                                 ('opencode', {'part': {'finish_reason': 'context_length_exceeded'}})):
+            for fields in (dict(metadata=metadata),
+                           dict(diagnostic='Warning: PRIVATE prompt is too long'),
+                           dict(diagnostic='[WARN] Truncated input to fit the context window'),
+                           dict(diagnostic='WARN Truncated input to fit the context window'),
+                           dict(diagnostic='2027-01-01T12:00:00Z WARN cli: Truncated input to fit the context window'),
+                           dict(diagnostic='WARN input_truncated: dropped 1024 tokens'),
+                           dict(diagnostic='WARN context_length_exceeded: 135000 > 128000 tokens')):
+                with self.subTest(engine=engine, fields=fields):
+                    result = self.invoke(engine, **fields)
+                    self.assertFalse(result['ok'])
+                    self.assertEqual(result['answer'], '')
+                    self.assertEqual(result['error_kind'], 'context-overflow')
+                    self.assertNotIn('PRIVATE', json.dumps(result))
+            prompt = 'Review how the CLI reports "prompt is too long"'
+            prose = 'The "prompt is too long" example is covered by tests.'
+            result = self.invoke(engine, prompt, diagnostic=prompt, answer=prose)
+            self.assertTrue(result['ok'], result)
+            self.assertEqual(result['answer'], prose)
+
+        # OpenCode multi-event stream: text followed by step_finish(reason="length") fails closed,
+        # while step_finish(reason="stop") preserves the accumulated answer.
+        for reason, expect_ok in (('length', False), ('max_tokens', False), ('stop', True)):
+            with self.subTest(opencode_step_finish_reason=reason):
+                step_ev = json.dumps({'type': 'step_finish', 'part': {'type': 'step-finish', 'reason': reason}})
+                self.SCRIPT = StdinTransportTests.SCRIPT.replace(
+                    'print(json.dumps(event))',
+                    f'print(json.dumps({{"type": "text", "part": {{"type": "text", "text": answer}}}})); print({step_ev!r})',
+                )
+                result = self.invoke('opencode')
+                if expect_ok:
+                    self.assertTrue(result['ok'], result)
+                    self.assertEqual(result['answer'], 'GATE: GO')
+                else:
+                    self.assertFalse(result['ok'], result)
+                    self.assertEqual(result['answer'], '')
+                    self.assertEqual(result['error_kind'], 'context-overflow')
 
 
 class RunnerPlatformTests(unittest.TestCase):

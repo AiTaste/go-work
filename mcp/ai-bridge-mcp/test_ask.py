@@ -247,6 +247,79 @@ class ReadJobs(unittest.TestCase):
         index = jobs.directory() / 'by-repo' / (data['repo_hash'] + '.json')
         self.assertEqual(worktree.read_state_json(index), [jid])
 
+    def ask_prompt(self, question, engine='agy'):
+        self.run.side_effect = lambda *a, **kw: dict(ok=True, answer='ok')
+        with mock.patch.object(jobs, '_agy_prompt', wraps=jobs._agy_prompt) as search:
+            jid = jobs.start_ask(engine, dict(cwd=str(self.cwd), prompt=question), 'contract')['job_id']
+            search.assert_not_called()
+            row = self.finish(jid)
+            self.assertTrue(row['ok'], row)
+            self.assertEqual(search.call_count, int(engine == 'agy'))
+            self.assertNotIn('UNTRUSTED AUXILIARY', str(row))
+        return self.run.call_args.args[1]
+
+    @mock.patch.dict(os.environ, AI_BRIDGE_ALLOW_OPENCODE_APP_POLICY='1')
+    def test_ask_search_only_agy_inside_repository(self):
+        with mock.patch.object(os, 'walk', side_effect=AssertionError), \
+                mock.patch.object(worktree, '_bounded_git_output', wraps=worktree._bounded_git_output) as git:
+            self.assertEqual(self.ask_prompt('inspect WidgetLookup'), 'contract\ninspect WidgetLookup')
+            self.assertFalse(any('ls-files' in call.args[0] for call in git.call_args_list))
+        for engine in ('codex', 'claude', 'opencode'):
+            self.assertEqual(self.ask_prompt('question', engine), 'contract\nquestion')
+
+    def test_agy_scoped_paths_references_and_serialized_limits(self):
+        subprocess.check_call(['git', 'init', '-q', str(self.root)])
+        (self.root / '.gitignore').write_text('local/\nstate/\n')
+        (self.cwd / 'note.txt').write_text('explicit preview\n')
+        (self.cwd / 'caller.py').write_text('pass\nWidgetLookup(42)\n')
+        (self.cwd / '.env').write_text('DATABASE_URL=SECRET_TRACKED_ENV\n')
+        (self.cwd / 'server.key').write_text('PRIVATE_KEY_DATABASE_URL\n')
+        (self.cwd / 'untracked_secret.txt').write_text('DATABASE_URL=GLOBAL_EXCLUDES_SECRET\n')
+        subprocess.check_call(['git', '-C', str(self.cwd), 'add', 'note.txt', 'caller.py', '.env', 'server.key'])
+        outside = self.root / 'sibling.py'
+        outside.write_text('WidgetLookup(OUTSIDE)')
+        (self.cwd / 'local').mkdir()
+        (self.cwd / 'local/hidden.py').write_text('WidgetLookup(IGNORED)')
+        (self.cwd / 'binary').write_bytes(b'WidgetLookup(BINARY)\0')
+        if not pc.IS_WINDOWS:
+            (self.cwd / 'escape').symlink_to(outside)
+        question = 'inspect note.txt and WidgetLookup'
+        prompt = self.ask_prompt(question)
+        self.assertIn('note.txt:1 explicit preview', prompt)
+        self.assertIn('caller.py:2 WidgetLookup(42)', prompt)
+        for hidden in ('OUTSIDE', 'IGNORED', 'BINARY', 'escape'):
+            self.assertNotIn(hidden, prompt)
+        # Never auto-read sensitive credential paths (even tracked or named in prompt) or untracked local files.
+        cred_prompt = self.ask_prompt('explain configuration without opening .env or server.key for DATABASE_URL')
+        for secret in ('SECRET_TRACKED_ENV', 'PRIVATE_KEY_DATABASE_URL', 'GLOBAL_EXCLUDES_SECRET'):
+            self.assertNotIn(secret, cred_prompt)
+        # Sensitive parent directories retain their repo-relative prefix when cwd is inside them.
+        sec_dir = self.cwd / 'secrets'
+        sec_dir.mkdir()
+        (sec_dir / 'production.yaml').write_text('api_token: PROD_DIR_SECRET\n')
+        subprocess.check_call(['git', '-C', str(self.root), 'add', 'plain/secrets/production.yaml'])
+        old_cwd = self.cwd
+        try:
+            self.cwd = sec_dir
+            sec_prompt = self.ask_prompt('explain rotation without opening production.yaml for api_token')
+        finally:
+            self.cwd = old_cwd
+        self.assertNotIn('PROD_DIR_SECRET', sec_prompt)
+        self.assertNotIn('production.yaml:1', sec_prompt)
+        (self.cwd / 'many').write_text(('WidgetLookup' + '"' * 200 + '\n') * 500)
+        subprocess.check_call(['git', '-C', str(self.cwd), 'add', 'many'])
+        for padding in (0, 523000):
+            raw = question + ' ' + 'x' * padding
+            prompt = self.ask_prompt(raw)
+            self.assertTrue(prompt.startswith('contract\n' + raw))
+            self.assertIn('auxiliary_search_truncated=true', prompt)
+            size = runner.serialized_stdin_bytes('agy', prompt)
+            self.assertLessEqual(size, 524288)
+            self.assertLessEqual(size - runner.serialized_stdin_bytes('agy', 'contract\n' + raw), 65536)
+        with mock.patch.object(worktree, '_bounded_git_output', side_effect=TimeoutError) as git:
+            self.assertIn('auxiliary_search_truncated=true', self.ask_prompt(question))
+            self.assertLessEqual(git.call_args.args[2], 3.0)
+
     def test_non_git_ask_preflights_state_only(self):
         with mock.patch.object(worktree, 'repository', side_effect=AssertionError), \
                 mock.patch.object(runner, 'preflight_state_tree', wraps=runner.preflight_state_tree) as preflight:

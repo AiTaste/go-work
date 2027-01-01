@@ -534,7 +534,7 @@ def execute(name, a, cancel=None):
     runner.depth()
     spec = next((t for t in TOOLS if t['name'] == name), None)
     if spec is None:
-        raise runner.BridgeError('unknown tool for bridge v2.1.4')
+        raise runner.BridgeError('unknown tool for bridge v2.2.0')
     validate(spec, a)
     if name == 'worktree_prepare_patch':
         return jobs.prepare_patch(a, cancel=cancel)
@@ -754,7 +754,7 @@ class Server:
                                        'offered': params['protocolVersion'], 'negotiated': version}
             self.initialized = True
             self.reply(rid, {'protocolVersion': version, 'capabilities': {'tools': {'listChanged': False}},
-                             'serverInfo': {'name': 'ai-bridge-mcp', 'version': '2.1.4'},
+                             'serverInfo': {'name': 'ai-bridge-mcp', 'version': '2.2.0'},
                              'instructions': 'Local isolated multi-agent bridge. Never invoke recursively. '
                                              'Drain jobs before upgrading. Do not share state across versions.'})
         elif method == 'server/discover':
@@ -777,7 +777,7 @@ class Server:
                 self.error(rid, -32000, 'invalid bridge configuration: ' + str(exc))
                 return
             if name not in available:
-                self.error(rid, -32602, 'tool unavailable in this mode or bridge version (v2.1.4)')
+                self.error(rid, -32602, 'tool unavailable in this mode or bridge version (v2.2.0)')
                 return
             with self.lock:
                 control = name.endswith(('_status', '_cancel')) or name == 'candidate_inspect'

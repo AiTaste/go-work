@@ -1,14 +1,23 @@
 # ai-bridge-mcp
 
-[![Release](https://img.shields.io/badge/release-v2.1.4-blue)](../../CHANGELOG.md)
+[![Release](https://img.shields.io/badge/release-v2.2.0-blue)](../../CHANGELOG.md)
 
-## What's New in `v2.1.4`
+[What's New in v2.2.0](#whats-new-in-v220) · [Quick Setup](#quick-setup) · [Isolation](#untrusted-repositories)
 
-- **AGY and OpenCode full-access Hosts.** `FULL_ACCESS_ENGINES` now covers `codex`, `claude`, `agy` and `opencode` (with matching managed-lock correlation in `state_inspect.py`), exposing `candidate_approve` and `<e>_land_full_access` when `AI_BRIDGE_ALLOW_FULL_ACCESS=1`. Both new Host adapters send prompts via `stdin` across POSIX and Windows and restore POSIX startup `umask`.
-- **Host preflight & env precedence.** OpenCode Host runs require only `AI_BRIDGE_ALLOW_FULL_ACCESS=1` (ordinary `opencode_read`/`opencode_write` retain their own opt-ins), allow `external_directory` while keeping `webfetch` and `task` denied, and reject `OPENCODE_CONFIG_CONTENT` in `AI_BRIDGE_FULL_ACCESS_PASS_ENV`. `run_kind="verify"` now runs `_preflight_host_engine()` before job launch.
-- **Honest scope & budgets.** AGY workspace/user hooks and inherited MCP tools and OpenCode inherited agent/MCP configs remain unsealed in `mcp-full` (trusted local repos only; untrusted repos remain Tier-1 `codex`/`claude` read-only). The 11-file Skill totals **127,578 UTF-8 bytes** (Git Mode A hot read set **71,079 bytes**).
+## What's New in `v2.2.0`
 
-Drain jobs and settle pending releases before upgrading all components together from `v2.1.x` or `v2.0.x`. Keep `state/v2`. **Existing `AI_BRIDGE_ALLOW_FULL_ACCESS=1` registrations using `--mode both` (`codex+agy`) or `--mode all` will newly expose `agy_land_full_access` / `opencode_land_full_access` after upgrading — review your `--mode`, Host engine selection and env passthrough before restarting.** Compatibility and rollback rules are unchanged from `v2.1.3` (settle approvals tied to bracketless all-zero `GO` reviews before returning to `v2.1.0`/`v2.1.1`; downgrading to `v2.0.2` requires a separate compatible state directory). For `v1.11` state, follow the [breaking upgrade procedure](#register-as-an-mcp-server).
+On POSIX and Windows, AGY and OpenCode now take prompts over `stdin` for reads, writes and full-access runs. AGY requires `--no-server` and `stream-json` in both directions. The bridge supplies review diffs to Claude, AGY and OpenCode without granting shell access. Missing mandatory evidence or serialized input over 512 KiB stops the review before CLI launch.
+
+| CLI | Worker | Primary & Delta Review | Milestone Final | Ask | Landing & Blind Verify |
+|---|---|---|---|---|---|
+| `codex` | OS sandbox | Native read-only | Native review | Read-only | Opt-in |
+| `claude` | Shell sandbox | Bridge evidence | Bridge evidence | Read, Glob, Grep | Opt-in |
+| `agy` | Sandbox + progress directory | Bridge evidence | Bridge evidence | Bounded static search in Git | Opt-in |
+| `opencode` | Tier 2 opt-in, unsandboxed | Bridge evidence, opt-in | Bridge evidence, opt-in | App policy, opt-in | Opt-in |
+
+Use only sealed `codex` or `claude` read-only runs for untrusted repositories and external PRs. AGY cannot seal workspace or user hooks. OpenCode can inherit agent and MCP settings, and `opencode_write` gets no `progress_dir`. Landing and Blind Verify require explicit full-access authorization on trusted repositories. Independent reviewers still need flagship high/xhigh models. `deepseek` remains outside this four-CLI matrix.
+
+**Upgrading to v2.2.0** — Approve and land pending candidates reviewed by `claude`, `agy` or `opencode` before upgrading, or run a fresh `primary` review afterward. For these engines, binding a `GO` or `dismissed_contrived` decision and validating ancestry back to Primary require `review_evidence_mode='materialized_v1'`. All legacy receipts remain readable, legacy `NO-GO` still blocks approval, and Codex binding is unchanged.
 
 This zero-dependency stdio JSON-RPC 2.0 MCP server connects **5 mainstream CLI coding agents** to isolated Git worktrees. It supports detached workers, process-tree cleanup, cross-model review and a live terminal dashboard. It runs on macOS, Linux (POSIX), and native Windows (no WSL2) using only the Python 3.9+ standard library, including `ctypes` for Win32 calls.
 
@@ -17,7 +26,7 @@ This zero-dependency stdio JSON-RPC 2.0 MCP server connects **5 mainstream CLI c
 ### Tier 1 — OS-Sandboxed & Sealed Configs (Enabled by Default)
 | Engine (`--mode`) | CLI Binary | Default Model | Default Effort | Isolation Enforcement |
 |---|---|---|---|---|
-| **`codex`** | `codex` | `gpt-6.1-sol` | `high` | `--ignore-user-config --ignore-rules --ephemeral`, `-s read-only` / `-s workspace-write` (on Windows, all sandboxed `read-only` and `workspace-write` runs also pass `-c windows.sandbox="unelevated"` since `--ignore-user-config` ignores user config; keep repos and `AI_BRIDGE_WORKTREE_ROOT` outside `%LOCALAPPDATA%`/`%TEMP%` because Codex's Windows sandbox refuses writable roots there—either ignore `local/` in the repo or set a dedicated operator-owned `AI_BRIDGE_WORKTREE_ROOT` outside `%LOCALAPPDATA%`/`%TEMP%`; **offline by default**; opt in to `sandbox_workspace_write.network_access=true` via `AI_BRIDGE_CODEX_WRITE_NETWORK=1` only when needed for local loopback tests—note this also permits outbound network inside the Codex sandbox), prompt via stdin; native review runs via `codex exec ... review` so sealed config flags apply |
+| **`codex`** | `codex` | `gpt-6.1-sol` | `high` | `--ignore-user-config --ignore-rules --ephemeral`, `-s read-only` / `-s workspace-write` (on Windows, all sandboxed `read-only` and `workspace-write` runs also pass `-c windows.sandbox="unelevated"` since `--ignore-user-config` ignores user config; keep repos and `AI_BRIDGE_WORKTREE_ROOT` outside `%LOCALAPPDATA%`/`%TEMP%` because Codex's Windows sandbox refuses writable roots there—either ignore `local/` in the repo or set a dedicated operator-owned `AI_BRIDGE_WORKTREE_ROOT` outside `%LOCALAPPDATA%`/`%TEMP%`; **offline by default**; opt in to `sandbox_workspace_write.network_access=true` via `AI_BRIDGE_CODEX_WRITE_NETWORK=1` only when needed for local loopback tests—note this also permits outbound network inside the Codex sandbox), prompt via stdin; structured detached reviews run read-only `codex exec` (`-s read-only`) and standalone `codex_review_exec` uses `codex exec ... review`, both under sealed config flags |
 | **`claude`** (Claude Code) | `claude` | `claude-opus-5-5` | `high` | `--strict-mcp-config --disable-slash-commands --no-session-persistence --permission-prompts none`, prompt via stdin; read-only uses `--restricted --settings '{"disableAllHooks":true}' --tools Read,Glob,Grep --permission-mode dontAsk`; write uses `--setting-sources "" --permission-mode acceptEdits` plus `--settings '{"disableAllHooks":true,"sandbox":{"enabled":true,"failIfUnavailable":true,"allowUnsandboxedCommands":false,"autoAllowBashIfSandboxed":true}}'` (OS shell sandbox is distinct from built-in file tool permissions) |
 
 ### Tier 1.5 — OS-Sandboxed with Unsealed Workspace/User Hooks (Trusted Repos Only)
@@ -46,9 +55,9 @@ Routine execution recommends at least `gpt-6.1-sol medium`; qualified medium nee
 
 ### Register as an MCP Server
 
-Step 1 — These commands pin the `v2.1.4` release commit `b83aa9a259e19db144d079790c40019186e1da0d`. Only the unpinned instructions in the tag require exporting `GO_WORK_SHA` in Bash or zsh, or setting `$env:GO_WORK_SHA` in PowerShell, from an independent trusted source. The scripts verify the tag against that SHA before checkout. Choose the fresh install or upgrade block for [POSIX](#macos-and-linux-posix) or [Windows](#windows-powershell-install-upgrade-shims--registration).
+Step 1 — Verify the 40-character commit SHA for `v2.2.0` through an independent trusted source. Export it as `GO_WORK_SHA` in Bash or zsh, or set `$env:GO_WORK_SHA` in PowerShell. Each script checks the tag against that SHA before checkout. Choose the fresh install or upgrade block for [POSIX](#macos-and-linux-posix) or [Windows](#windows-powershell-install-upgrade-shims--registration).
 
-**From `v2.1.x` / `v2.0.x`.** Stop dispatch, drain jobs and settle pending releases. Stop the server and helpers, keep the existing `state/v2` directory and follow steps 3–4 below. If an existing `AI_BRIDGE_ALLOW_FULL_ACCESS=1` registration uses `--mode both` (`codex+agy`) or `--mode all`, recheck your `--mode` and Host engine choice before restarting because `v2.1.4` exposes `agy_land_full_access` / `opencode_land_full_access`. Before rolling back from `v2.1.2`–`v2.1.4` to `v2.1.0`/`v2.1.1`, settle pending approvals bound to bracketless all-zero `GO` reviews. To downgrade from `v2.1.x` back to `v2.0.2`, restore a preserved separate `v2.0.2`-compatible state directory (draining alone is insufficient because `v2.0.2` rejects non-adjacent delta receipts and `v2.1.x` review contract echoes).
+**From `v2.1.x` / `v2.0.x`.** [Settle pending reviews](#whats-new-in-v220) before switching versions. Stop dispatch, drain jobs and settle pending releases. Stop the server and helpers, keep the existing `state/v2` directory and follow steps 3–4 below. If upgrading directly from pre-`v2.1.4` with `AI_BRIDGE_ALLOW_FULL_ACCESS=1`, `--mode both` newly exposes `agy_land_full_access` and `--mode all` additionally exposes `opencode_land_full_access`—recheck your `--mode` and Host engine selection before restarting. Before rolling back to `v2.1.0`/`v2.1.1`, settle pending approvals bound to bracketless all-zero `GO` reviews. To downgrade from `v2.2.0`/`v2.1.x` back to `v2.0.2`, restore a preserved separate `v2.0.2`-compatible state directory (draining alone is insufficient because `v2.0.2` rejects non-adjacent delta receipts and `v2.1.x+` review contract echoes).
 
 **Breaking upgrade from `state/v1.11` to `state/v2`.** Never run v1.11 and v2 concurrently on the same repository. Their separate state directories cannot coordinate active jobs or leases.
 
@@ -59,15 +68,15 @@ Step 1 — These commands pin the `v2.1.4` release commit `b83aa9a259e19db144d07
 
 #### macOS and Linux (POSIX)
 
-Fresh install in Bash or zsh (pinned to `v2.1.4` commit `b83aa9a259e19db144d079790c40019186e1da0d`).
+Fresh install in Bash or zsh.
 
 ```bash
 ( set -euo pipefail
-  EXPECTED_SHA="b83aa9a259e19db144d079790c40019186e1da0d"
+  EXPECTED_SHA="${GO_WORK_SHA:?Set GO_WORK_SHA to the verified v2.2.0 release commit SHA}"
   test "${#EXPECTED_SHA}" -eq 40
   test -z "${EXPECTED_SHA//[0123456789abcdef]/}"
-  git clone --no-checkout --branch v2.1.4 --depth 1 https://github.com/AiTaste/go-work.git "$HOME/.local/share/go-work"
-  test "$(git -C "$HOME/.local/share/go-work" rev-parse 'v2.1.4^{commit}')" = "$EXPECTED_SHA"
+  git clone --no-checkout --branch v2.2.0 --depth 1 https://github.com/AiTaste/go-work.git "$HOME/.local/share/go-work"
+  test "$(git -C "$HOME/.local/share/go-work" rev-parse 'v2.2.0^{commit}')" = "$EXPECTED_SHA"
   git -C "$HOME/.local/share/go-work" checkout --detach "$EXPECTED_SHA"
   mkdir -p "$HOME/.local/bin"
   chmod +x "$HOME/.local/share/go-work/mcp/ai-bridge-mcp/watch.py" "$HOME/.local/share/go-work/mcp/ai-bridge-mcp/wait.py"
@@ -76,17 +85,17 @@ Fresh install in Bash or zsh (pinned to `v2.1.4` commit `b83aa9a259e19db144d0797
 )
 ```
 
-To upgrade a clean checkout to `v2.1.4` (`b83aa9a259e19db144d079790c40019186e1da0d`), run this block.
+To upgrade a clean checkout to `v2.2.0`, run this block.
 
 ```bash
 ( set -euo pipefail
-  EXPECTED_SHA="b83aa9a259e19db144d079790c40019186e1da0d"
+  EXPECTED_SHA="${GO_WORK_SHA:?Set GO_WORK_SHA to the verified v2.2.0 release commit SHA}"
   test "${#EXPECTED_SHA}" -eq 40
   test -z "${EXPECTED_SHA//[0123456789abcdef]/}"
   dirty="$(git -C "$HOME/.local/share/go-work" status --short)"
   test -z "$dirty"
-  git -C "$HOME/.local/share/go-work" fetch --tags --depth 1 origin tag v2.1.4
-  test "$(git -C "$HOME/.local/share/go-work" rev-parse 'v2.1.4^{commit}')" = "$EXPECTED_SHA"
+  git -C "$HOME/.local/share/go-work" fetch --tags --depth 1 origin tag v2.2.0
+  test "$(git -C "$HOME/.local/share/go-work" rev-parse 'v2.2.0^{commit}')" = "$EXPECTED_SHA"
   git -C "$HOME/.local/share/go-work" checkout --detach "$EXPECTED_SHA"
   mkdir -p "$HOME/.local/bin"
   chmod +x "$HOME/.local/share/go-work/mcp/ai-bridge-mcp/watch.py" "$HOME/.local/share/go-work/mcp/ai-bridge-mcp/wait.py"
@@ -147,18 +156,19 @@ python3 "$HOME/.local/share/go-work/mcp/ai-bridge-mcp/server.py" --mode all
 
 #### Windows (PowerShell) Install, Upgrade, Shims & Registration
 
-**Step 1 — Fresh install.** Pins the `v2.1.4` release commit `b83aa9a259e19db144d079790c40019186e1da0d`. This creates two relocatable shims and excludes only those generated files in the local clone so future upgrades can check for a clean tree.
+**Step 1 — Fresh install.** Set `$env:GO_WORK_SHA` to the verified `v2.2.0` commit SHA. This creates two relocatable shims and excludes only those generated files in the local clone so future upgrades can check for a clean tree.
 
 ```powershell
 & {
     $ErrorActionPreference = 'Stop'
-    $expectedSha = 'b83aa9a259e19db144d079790c40019186e1da0d'
-    if ($expectedSha -cnotmatch '\A[0-9a-f]{40}\z') { throw 'Invalid pinned v2.1.4 release commit SHA' }
+    $expectedSha = [string]$env:GO_WORK_SHA
+    if (-not $expectedSha) { throw 'Set GO_WORK_SHA to the verified v2.2.0 release commit SHA' }
+    if ($expectedSha -cnotmatch '\A[0-9a-f]{40}\z') { throw 'Invalid pinned v2.2.0 release commit SHA' }
     if (-not $env:LOCALAPPDATA) { throw 'LOCALAPPDATA is required' }
     $repo = "$env:LOCALAPPDATA\go-work"
-    git clone -c core.autocrlf=false --no-checkout --branch v2.1.4 --depth 1 https://github.com/AiTaste/go-work.git "$env:LOCALAPPDATA\go-work"
+    git clone -c core.autocrlf=false --no-checkout --branch v2.2.0 --depth 1 https://github.com/AiTaste/go-work.git "$env:LOCALAPPDATA\go-work"
     if ($LASTEXITCODE -ne 0) { throw 'Clone failed' }
-    $actualSha = git -C $repo rev-parse 'v2.1.4^{commit}'
+    $actualSha = git -C $repo rev-parse 'v2.2.0^{commit}'
     if ($LASTEXITCODE -ne 0 -or $actualSha -cne $expectedSha) { throw 'Release SHA mismatch' }
     git -C $repo -c core.autocrlf=false checkout --detach $expectedSha
     if ($LASTEXITCODE -ne 0) { throw 'Checkout failed' }
@@ -176,21 +186,22 @@ python3 "$HOME/.local/share/go-work/mcp/ai-bridge-mcp/server.py" --mode all
 }
 ```
 
-**Step 1 — Upgrade.** Pins the `v2.1.4` release commit `b83aa9a259e19db144d079790c40019186e1da0d`. The script stops if Git cannot confirm a clean checkout and refreshes both shims after verification.
+**Step 1 — Upgrade.** Set `$env:GO_WORK_SHA` to the verified `v2.2.0` commit SHA. The script stops if Git cannot confirm a clean checkout and refreshes both shims after verification.
 
 ```powershell
 & {
     $ErrorActionPreference = 'Stop'
-    $expectedSha = 'b83aa9a259e19db144d079790c40019186e1da0d'
-    if ($expectedSha -cnotmatch '\A[0-9a-f]{40}\z') { throw 'Invalid pinned v2.1.4 release commit SHA' }
+    $expectedSha = [string]$env:GO_WORK_SHA
+    if (-not $expectedSha) { throw 'Set GO_WORK_SHA to the verified v2.2.0 release commit SHA' }
+    if ($expectedSha -cnotmatch '\A[0-9a-f]{40}\z') { throw 'Invalid pinned v2.2.0 release commit SHA' }
     if (-not $env:LOCALAPPDATA) { throw 'LOCALAPPDATA is required' }
     $repo = "$env:LOCALAPPDATA\go-work"
     if (-not (Test-Path -LiteralPath "$repo\.git" -PathType Container)) { throw 'Missing go-work checkout' }
     $dirty = git -C $repo status --short
     if ($LASTEXITCODE -ne 0 -or $dirty) { throw 'A clean checkout is required' }
-    git -C $repo fetch --tags --depth 1 origin tag v2.1.4
+    git -C $repo fetch --tags --depth 1 origin tag v2.2.0
     if ($LASTEXITCODE -ne 0) { throw 'Fetch failed' }
-    $actualSha = git -C $repo rev-parse 'v2.1.4^{commit}'
+    $actualSha = git -C $repo rev-parse 'v2.2.0^{commit}'
     if ($LASTEXITCODE -ne 0 -or $actualSha -cne $expectedSha) { throw 'Release SHA mismatch' }
     git -C $repo -c core.autocrlf=false checkout --detach $expectedSha
     if ($LASTEXITCODE -ne 0) { throw 'Checkout failed' }
@@ -228,7 +239,7 @@ Add `"$env:LOCALAPPDATA\go-work\bin"` to your user `PATH` and restart your AI se
 
 The [4 Core Ledgers + Optional Tier-R Hosts](../../skills/go-work/references/handoff-and-tables.md) guide explains where to save bridge receipts. Keep dispatches, review digests and outcomes in the ignored handoff. Bind milestone evidence in the local criteria file. Use one repo-wide Regression Matrix (`docs/REGRESSION-MATRIX.md` or ignored `local/regression-matrix.md`). Verify leaves the matrix unchanged and queues updates in the handoff. Saved Tier-R Hosts permissions never authorize `mcp-full` `authorized_actions`. Require explicit user authorization this turn.
 
-Check `serverInfo.version` for `2.1.4` and compare the live `tools/list` schemas with the table below. Each single-engine registration exposes nine standard tools, four per engine and five shared across engines. Confirm `workspace_status.lock_owner_token`, `candidate_inspect.since_snapshot`, `worktree_prepare_patch.allowed_paths`, all three `worktree_seal_patch.action` values and `worktree_cleanup.merged_only`.
+Check `serverInfo.version` for `2.2.0` and compare the live `tools/list` schemas with the table below. Each single-engine registration exposes nine standard tools, four per engine and five shared across engines. Confirm `workspace_status.lock_owner_token`, `candidate_inspect.since_snapshot`, `worktree_prepare_patch.allowed_paths`, all three `worktree_seal_patch.action` values and `worktree_cleanup.merged_only`.
 
 - `<engine>_read` requires `kind` (both `ask` and `review` must be available) and `cwd`. Check `prompt` for ask and `review_mode` (`primary` or `delta`), `instructions`, `expected_digest`, `uncommitted`, `base`, `commit` and `since_snapshot` for review.
 - `<engine>_write` requires `prompt` and `repo_path`. Check `base_ref`, `branch_name`, `worktree_root`, `keep_worktree`, `allowed_paths`, `resume_worktree`, `expected_digest`, `allow_extra_rework` and `extra_rework_reason`. Both start tools support `model`, `reasoning_effort` (Codex) or `effort` (other engines), `title` and `timeout_sec`.
@@ -312,7 +323,7 @@ For an orphaned `state='active'` manifest, check ownership and all five disappea
 
 If any proof is missing or uncertain, preserve the record for investigation. With all five proofs, explicit `worktree_cleanup` with `merged_only=false` reconciles the vanished candidate's manifest to `removed` and removes its `.checkout` sidecar. With `merged_only=true`, cleanup fails closed when the branch is absent because merged ancestry cannot be verified. Never edit private bridge state by hand.
 
-### Tool Parameters & v2.1.4 Micro-Rework
+### Tool Parameters & v2.2.0 Micro-Rework
 
 All tools reject unknown arguments and validate nested arrays and objects recursively. Input directories `repo_path`, `cwd`, `worktree_path`, and `resume_worktree` must already exist and be absolute (except `worktree_cleanup` when reconciling an orphaned vanished `state='active'` manifest). `worktree_root` must be absolute but is created privately (`0700` on POSIX) if absent, subject to the existing ownership/placement checks. POSIX paths use lossless JSON-safe serialization (`non-utf8:hex:...` for non-UTF-8 paths); `allowed_paths` scope matching uses strict raw bytes, never lossy replacement decoding. Detached receipts never slice inside an individual path entry; when bounded by producer item caps (200 paths / 20 ignored) or the aggregate serialized-byte budget, whole entries are omitted with explicit `<field>_truncated: true` indicators while preserving exact `*_count` totals (including `allowed_paths_count` / `resume_allowed_paths_count` when scope lists exceed byte limits), and `candidate_inspect(..., since_snapshot=..., list_offset=..., list_limit=...)` provides complete lossless pagination over every current candidate inventory (plus `delta_files` from an owned `since_snapshot` to the current worktree state; it does not reconstruct earlier historical receipts after subsequent resumes). Engine calls accept `model` and `reasoning_effort` (Codex) or `effort` (other engines), using the configured engine defaults above; effort values are `low`/`medium`/`high`/`xhigh`. Timeout values below are positive seconds. The table shows shipped limits. Check live schemas and the [operator limits](#operator-limits) before dispatch.
 
@@ -339,6 +350,12 @@ All tools reject unknown arguments and validate nested arrays and objects recurs
 
 **Review evidence.** At the owned candidate root, `review_mode="primary"` covers the original base and forbids `since_snapshot`. A `delta` review requires `since_snapshot` and a chain of settled reviews back to a primary review covering the exact prior bytes. For standalone milestone Round 2 closure, verify ancestry and use `review_mode="primary"` with `base=<round1_sha>` and scoped closure instructions. End a structured review immediately after the standalone gate line. If the verdict is unknown, check for a missing, malformed or conflicting gate and for trailing text. Check the terminal verdict and coverage. Echoed instructions, truncated reports and unresolved blockers cannot establish GO.
 
+**Shell-less reviews.** Outside the dispatch lock, the detached `review_worker` builds read-only evidence under shared leases for `base`, `since_snapshot`, `commit` and `uncommitted`. Delta covers raw worktree bytes, staged changes and commits separately. If the snapshot cannot be reconstructed exactly, rerun Primary. Codex uses native `-s read-only` review without this scan.
+
+The 524,288-byte limit counts the complete UTF-8 stdin payload, including AGY NDJSON escaping. Incomplete or oversized mandatory evidence yields `status=failed`, `ok=false` and `review_verdict=unknown` without spilling to disk or setting `review_truncated`. Broken input pipes and explicit CLI overflow or input-truncation diagnostics also prevent GO.
+
+AGY uses `--no-server --input-format stream-json --output-format stream-json -p=` without fallback. Only ordinary `agy_write` adds `--add-dir <progress_dir>` after validation. Auxiliary `agy_read` search stays inside `cwd`, skips credential paths and searches only tracked files for up to 3 seconds and 64 KiB within the remaining budget. Non-Git Ask skips search. The prompt-only `auxiliary_search_truncated=true` flag is advisory. OpenCode keeps `--standalone` and denies both `bash` and `external_directory` on reads.
+
 **Concurrent landing.** A running job in a registered, bridge-owned nested worktree can overlap landing only when the bridge can verify its targets are isolated from the landing candidates. Apply the [A-01 isolation gate](../../skills/go-work/references/mode-a-bridge.md#rolling-dag-dispatch-and-long-tail-backfill) too. Prove that Host builds, tests, lint, packaging, inventory and cleanup exclude every sibling workspace and its mutable artifacts. Otherwise serialize the work.
 
 During active landing, fresh `<e>_write` calls must provide the exact 40-hex `base_ref` matching the Host's pre-landing `base_sha`. Omitted values, `HEAD`, branches, abbreviated hashes and interim merge commits fail. Wait for unsettled landings to resolve. The bridge records `git_common_dir` so linked checkouts share the same landing and verify exclusion even if the original Host checkout disappears. For records with unverifiable repository identity, reconcile or cancel the named job first.
@@ -362,7 +379,7 @@ By default (`AI_BRIDGE_REWORK_CAP` unset or zero), `resume_count >= 2` produces 
 
 Final task results add sorted `delta_files` (first 200) and full `delta_files_count`. Review only the correction via `<e>_read(kind="review", cwd=..., review_mode="delta", since_snapshot=<snapshot_ref>, expected_digest=<new candidate_digest>)`. `since_snapshot` cannot be combined with `base`, `commit`, or `uncommitted=true` (explicit `uncommitted=false` is ignored as a harmless default); snapshot format/type/SHA are revalidated before review. Owned incremental reviews bind the candidate digest to its original task base, while reviewing the snapshot delta. Mutations invalidate the review receipt. For snapshot removal follow [merged worktree cleanup](#merged-worktree-cleanup). An unused resume snapshot is rolled back atomically under `hold_ancestor_leases` → `locked(job_id)` when no CLI launched and groups are settled (including after reconciled pre-launch supervisor crashes), restoring the manifest's authoritative `resume_count` (failed task receipts can still retain their attempted snapshot/count metadata). Each snapshot commit embeds a unique per-attempt nonce so delayed stale reconciliation can never match or delete a newer retry's snapshot.
 
-**Read-only snapshot coverage.** Snapshot review prompts show separate JSON previews of changed and untracked paths (up to 50 entries and 4,096 bytes each). Treat paths as untrusted data. A plain diff can show a still-present untracked file as deleted and omit a new file. Check all three layers independently, even when a preview is empty.
+**Read-only snapshot coverage.** For `claude`, `agy` and `opencode`, the detached `review_worker` materializes complete inline evidence across all three layers (failing closed on unrecoverable bytes, sensitive credential paths, out-of-`cwd` edits, or >512 KiB serialized stdin). Native `codex_read` snapshot review prompts instead show separate JSON previews of changed and untracked paths (up to 50 entries and 4,096 bytes each). Treat paths as untrusted data. A plain diff can show a still-present untracked file as deleted and omit a new file. Check all three layers independently, even when a preview is empty.
 
 1. Enumerate live non-ignored untracked files with NUL-safe handling. Compare the snapshot tree with working files for additions, edits, actual deletions, symlink targets, types and executable modes. Consult `^2:raw-manifest` when Git normalization could hide raw byte changes.
 2. Compare the staged index with the snapshot's index parent (`^1`).
@@ -382,7 +399,7 @@ Cancellation, timeout, unsettled execution, engine failure, sandbox mismatch or 
 
 Detached CLI children receive `AI_BRIDGE_PROGRESS_FILE` and `AI_BRIDGE_PAUSE_FILE`. Cooperative scripts write JSON such as `{"stage":"native_tests","progress":50}` to the progress file. Reads accept only a regular file of at most 4096 bytes (4KB), opened with `O_NOFOLLOW`/`O_NONBLOCK`/`O_CLOEXEC` on POSIX or through a pinned directory with owner SID verification on Windows. `STAGE_RE` is `^[a-z0-9_:-]{1,40}$`; optional `progress` must be an integer `0..100` (booleans rejected). Invalid data is ignored. Status exposes `stage` and `stage_progress`.
 
-`AI_BRIDGE_PROGRESS_FILE` points to `progress/<job_id>/progress.json` under the state root selected by `AI_BRIDGE_STATE_DIR` or its platform default. The private per-job directory (`0700` on POSIX) is separate from `jobs/`. Sandboxed write tasks (`codex_write` / `claude_write`) receive a narrow `--add-dir` write grant for only that job's progress directory, never the state root or `jobs/`; read-only calls receive no such write grant. On Windows, the default state root is `%LOCALAPPDATA%\ai-bridge-mcp\v2` (fallback `~/AppData/Local/ai-bridge-mcp/v2`); operators who also want per-job progress directories outside `%LOCALAPPDATA%`/`%TEMP%` can set `AI_BRIDGE_STATE_DIR` to a dedicated private directory there too. The progress directory is automatically cleaned up on finish/reconcile. `AI_BRIDGE_PAUSE_FILE` stays at `jobs/<job_id>.pause`, outside the sandbox write scope, so a child cannot modify cancellation flags or job receipts through the progress grant.
+`AI_BRIDGE_PROGRESS_FILE` points to `progress/<job_id>/progress.json` under the state root selected by `AI_BRIDGE_STATE_DIR` or its platform default. The private per-job directory (`0700` on POSIX) is separate from `jobs/`. Sandboxed write tasks (`codex_write` / `claude_write` / `agy_write`) receive a narrow `--add-dir` write grant for only that job's progress directory, never the state root or `jobs/`; read-only calls receive no such write grant. On Windows, the default state root is `%LOCALAPPDATA%\ai-bridge-mcp\v2` (fallback `~/AppData/Local/ai-bridge-mcp/v2`); operators who also want per-job progress directories outside `%LOCALAPPDATA%`/`%TEMP%` can set `AI_BRIDGE_STATE_DIR` to a dedicated private directory there too. The progress directory is automatically cleaned up on finish/reconcile. `AI_BRIDGE_PAUSE_FILE` stays at `jobs/<job_id>.pause`, outside the sandbox write scope, so a child cannot modify cancellation flags or job receipts through the progress grant.
 
 `command_category` classifies the first executable into `test`, `build`, `lint`, `git`, `python`, `node`, `go`, `rust`, `shell`, or `other`; only this allowlisted category and `command_elapsed_sec` are exposed, with zero argument/path/command-text leakage from command telemetry. This does not redact arbitrary user-authored final summaries or stage names.
 
@@ -488,7 +505,7 @@ Windows launches native executables directly. For `.cmd` and `.bat` wrappers, th
 
 Within `key="value"` config tokens, Windows `.cmd` and `.bat` wrappers accept safe `MODEL_PATTERN` characters including `/`, `:` and `#`. Values still reject `..`, `//`, spaces, embedded quotes, all cmd metacharacters and control characters. Categorized, secret-free `BridgeError` diagnostics distinguish rejected batch arguments, invalid Windows executable paths and invalid `COMSPEC` without echoing sensitive input.
 
-On Windows, `codex`, `claude`, `agy` (stream JSON) and `opencode` receive prompts on stdin. `agy` and `claude` receive temporary JSON files via `--settings` under the private `runtime` directory. The bridge removes these files in `finally`. `deepseek` still passes the prompt via argv and fails closed above 30,000 characters on Windows. Batch restrictions and command-line limits can reject shorter prompts too.
+On POSIX and Windows, `codex`, `claude`, `agy` (stream JSON) and `opencode` receive prompts on stdin. On Windows, `agy` and `claude` receive temporary JSON files via `--settings` under the private `runtime` directory. The bridge removes these files in `finally`. `deepseek` still passes the prompt via argv and fails closed above 30,000 characters on Windows. Batch restrictions and command-line limits can reject shorter prompts too.
 
 `AI_BRIDGE_<ENGINE>_BIN` may select an executable wrapper. It must forward the bridge's arguments, stdin, selected environment, exit status, and output formats without weakening isolation or injecting user configuration. Trusted wrappers must have side-effect-free `--help` and passthrough behavior, respect explicit `HOME` / `CODEX_HOME`, and avoid hidden proxy/config mutations before `exec`. Wrappers are trusted executable code; prefer direct official binaries over custom wrappers on high-risk repos. Output-stream downgrade detection is defense-in-depth, NOT proof of OS kernel sandbox enforcement.
 
@@ -616,7 +633,7 @@ Observe a named local app or IPC endpoint read-only once locality is proven. Loc
 | External LAN discovery or broadcast | No `LAND_ACTIONS` grant covers discovery, including multicast, mDNS or link-local probes. Obtain separate current-turn LAN consent outside Auto via manual execution or Block 2. In local-only runs mark tests requiring real external peers/devices `skipped_env`. |
 | Portmapper or gateway mutation | Verify forbids changing gateway state, including creating, renewing or removing port mappings, even with grants. |
 
-For each v2.1.4 `mcp-full` run, inspect the loaded tool schema for both arrays and the action names you need. If the bridge lacks a required capability, stop the affected operation. Do not strip fields to make a request fit an older bridge.
+For each v2.2.0 `mcp-full` run, inspect the loaded tool schema for both arrays and the action names you need. If the bridge lacks a required capability, stop the affected operation. Do not strip fields to make a request fit an older bridge.
 
 - `required_actions` lists the job's needs. Use `[]` for uncredentialed local-only checks. Although optional on the wire, always pass this array in the workflow. Omission does not declare local-only work. Require `required_actions` to be a subset of `authorized_actions` before dispatch. Duplicate requirements are invalid.
 - `authorized_actions` lists only actions explicitly authorized by the user this turn. Declaring a need cannot grant permission. The bridge deduplicates repeated grants. Each list accepts at most six entries before deduplication.
@@ -710,7 +727,7 @@ The [Host receipt](../../skills/go-work/references/host-local.md#4-receipt) requ
 
 Running tests or builds is running the repository's code. For third-party PRs, unfamiliar open-source repositories, or code you are auditing, use this setup:
 
-- **Engines**: expose only Tier 1 (`--mode codex,claude`). `agy` cannot seal workspace hooks from the command line, and other users on a shared machine may see argv prompts (`dsh` on both platforms, plus ordinary non-full-access `agy` and `opencode` runs on POSIX; full-access `agy` and `opencode` Host runs pass prompts over `stdin`).
+- **Engines** — Register only Tier 1 (`--mode codex,claude`) and use only sealed read-only calls. AGY cannot seal workspace hooks. OpenCode relies on application policy.
 - **No host execution by default**: set `"host_integrator": "manual"` in `~/.config/go-work/config.json`, or keep to read-only `<e>_read`. The `go-work` skill also asks before running repository code on the host when it judges the repository untrusted.
 - **Keep both opt-ins off**: `AI_BRIDGE_CODEX_WRITE_NETWORK` and `AI_BRIDGE_ALLOW_FULL_ACCESS`. Workers keep the real `HOME` so CLIs can read their own auth stores; with network or full access enabled, a prompt injection could exfiltrate readable files under `HOME` or use a forwarded SSH agent.
 - **Install from a trusted source**: release tags are convenient, not cryptographically immutable. High-assurance setups can install from a locally audited checkout or verify the commit SHA reported by setup.
@@ -727,7 +744,7 @@ Running tests or builds is running the repository's code. For third-party PRs, u
 - **POSIX lifecycle.** Detached jobs (`<e>_read`, `<e>_write` and full-access landing/verify) hand off prompts to the detached worker via an immediately unlinked anonymous `0600` file descriptor inherited as `stdin` (zero named-file residue even on `SIGKILL`, and no pipe-buffer deadlock under the global dispatch lock), settle BOTH supervisor and any already-spawned independent CLI process group on launch failure (keeping the job `unsettled` and blocking cleanup unless all processes are confirmed dead), intentionally survive MCP client EOF, reserve concurrency slots atomically via a dispatch lock, and are settled by their timeout or explicit `*_cancel`. If a background supervisor dies unexpectedly, `cli_group_state()` classifies the CLI process group into three states: **`dead`** (no live members or leader PID reused with mismatched birth identity — never signaled), **`owned`** (exact leader identity match or live UID-owned descendant carrying this job's `AI_BRIDGE_JOB_ID` in its real kernel environment via `/proc/<pid>/environ` on Linux or `sysctl KERN_PROCARGS2` `envp` on macOS, never `argv` — marked `unsettled`, blocking cleanup until `*_cancel` settles the group via `SIGTERM` → 3s → `SIGKILL`), or **`unknown`** (missing birth identity on a live group, unverifiable members, or `ps` failure — stays `unsettled`, blocking BOTH automatic signals and cleanup).
 - **Metadata & CLI-storage boundary**:
   - Bridge logs (`logs/` under the state root, `0700`/`0600` on POSIX) store safe metadata only. Ordinary logs, watch and the recent index (`recent.json`) exclude prompts, answers and raw CLI output. If the background task fallback log fails, the terminal result includes `log_warning`. Keep explicit titles and stages non-sensitive. Default job titles are neutral, and POSIX process identity records use UID, PGID, and birth timestamp (`ps -o stat=,uid=,pgid=,lstart=`, never argv/prompts). Private `<job_id>.result.json` receipts (`0600` on POSIX) retain final answers, review text or task and Host summaries (summaries bounded to 8,000 chars) after completion. These results can contain sensitive excerpts even when clipped. Protect the state directory, backups and any exported results. Reading status does not erase history. The bridge maintains a bounded `recent.json` index (latest 64 job IDs) so the default reconciling `watch.py` reads the index directly without scanning the jobs directory (when `recent.json` is absent, scans job receipts in the state directory). `-n N` above 64 or `--all` deliberately scans the full jobs directory for history.
-  - `codex` and `claude` pass prompts over `stdin` and disable session persistence (`--ephemeral` / `--no-session-persistence`); full-access `agy` and `opencode` Host runs also pass prompts over `stdin`. Upstream CLIs that take prompts via argv (`dsh`, plus ordinary `agy` and `opencode` runs on POSIX) or persist their own local session history follow their respective CLI storage behavior; `HOME` is still passed so CLIs can read their own auth stores.
+  - All four full-role engines use `stdin`. Codex and Claude disable session persistence (`--ephemeral` / `--no-session-persistence`). Other CLIs may retain local history. Shared-machine users may see `dsh` prompts in argv. CLIs retain `HOME` for their own auth stores.
 
 ## Run Unit Tests
 
@@ -741,8 +758,8 @@ CI sets `core.autocrlf=false` during checkout on all three platforms. In PowerSh
 python3 -m unittest discover -s mcp/ai-bridge-mcp -p 'test_*.py'
 ```
 
-Discovery covers 16 suites — `test_api.py`, `test_bridge.py`, `test_wait.py`, `test_resume_review.py`, `test_stage_verify.py`, `test_watch.py`, `test_runner_v160.py`, `test_platform_compat.py`, `test_worktree_win.py`, `test_skill_consistency.py`, `test_ask.py`, `test_doctor.py`, `test_state_inspect.py`, `test_native.py`, `test_resources.py` and `test_ci_scope.py`. To run them explicitly from the repository root:
+Discovery covers 17 suites — `test_api.py`, `test_bridge.py`, `test_wait.py`, `test_resume_review.py`, `test_review_evidence.py`, `test_stage_verify.py`, `test_watch.py`, `test_runner_v160.py`, `test_platform_compat.py`, `test_worktree_win.py`, `test_skill_consistency.py`, `test_ask.py`, `test_doctor.py`, `test_state_inspect.py`, `test_native.py`, `test_resources.py` and `test_ci_scope.py`. To run them explicitly from the repository root:
 
 ```bash
-(cd mcp/ai-bridge-mcp && python3 -m unittest test_api test_bridge test_wait test_resume_review test_stage_verify test_watch test_runner_v160 test_platform_compat test_worktree_win test_skill_consistency test_ask test_doctor test_state_inspect test_native test_resources test_ci_scope)
+(cd mcp/ai-bridge-mcp && python3 -m unittest test_api test_bridge test_wait test_resume_review test_review_evidence test_stage_verify test_watch test_runner_v160 test_platform_compat test_worktree_win test_skill_consistency test_ask test_doctor test_state_inspect test_native test_resources test_ci_scope)
 ```

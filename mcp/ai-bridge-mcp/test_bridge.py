@@ -205,7 +205,7 @@ class BridgeTests(unittest.TestCase):
         for version in ('2025-11-25', '2025-06-18'):
             s, sink = self.handshake(version=version)
             self.assertEqual(json.loads(sink.getvalue())['result']['protocolVersion'], version)
-            self.assertEqual(json.loads(sink.getvalue())['result']['serverInfo']['version'], '2.1.4')
+            self.assertEqual(json.loads(sink.getvalue())['result']['serverInfo']['version'], '2.2.0')
             self.assertTrue(s.ready)
 
     def test_contracts_are_single_line_and_strip_cleanly(self):

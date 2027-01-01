@@ -14,6 +14,10 @@ import threading
 import unittest
 from unittest import mock
 
+# Support unittest file paths from the repository root as well as discovery.
+if __package__ and str(Path(__file__).resolve().parent) not in sys.path:
+    sys.path.insert(0, str(Path(__file__).resolve().parent))
+
 import jobs
 import platform_compat as pc
 import runner
@@ -78,6 +82,36 @@ class WorktreeTests(unittest.TestCase):
                 mock.patch.object(wt, '_FILE_MODE', 'core.fileMode=false'):
             yield platform
 
+
+    def test_windows_review_scope_and_modes(self):
+        folder = self.repo / 'Src'
+        folder.mkdir()
+        script = folder / 'run'
+        script.write_bytes(b'first\n')
+        wt.git(self.repo, 'add', '--chmod=+x', 'Src/run')
+        script.write_bytes(b'next\n')
+        (folder / 'new').write_bytes(b'new\n')
+        with self.windows_git():
+            result = wt.build_review_evidence(folder, 'uncommitted')
+            self.assertEqual(result['cwd_rel'], 'Src')
+            self.assertEqual(result['changed_paths'], ['Src/new', 'Src/run'])
+            live = result['evidence_text'].split('LAYER working-tree')[1]
+            self.assertIn('100755 -> 100755', live)
+            self.assertIn('000000 -> 100644', live)
+            wt._review_scope('src', [b'SRC/run'])
+            (self.repo / 'outside').write_bytes(b'blocked')
+            with self.assertRaisesRegex(wt.ReviewEvidenceError, 'outside cwd'):
+                wt.build_review_evidence(folder, 'uncommitted')
+
+    def test_windows_review_rejects_reparse_entries(self):
+        (self.repo / 'junction').mkdir()
+        (self.repo / 'junction' / 'file').write_bytes(b'outside')
+        for leaf in ('base.txt', 'junction'):
+            with self.subTest(leaf=leaf), self.windows_git() as platform:
+                platform.is_reparse_point.side_effect = lambda path: Path(path).name == leaf
+                platform.inspect_directory_junction.return_value = True
+                with self.assertRaises(wt.ReviewEvidenceError):
+                    wt.build_review_evidence(self.repo, 'base', value=self.base)
 
     def test_line_metrics_across_platforms(self):
         (self.repo / 'base.txt').write_bytes(b'a\nb\n')

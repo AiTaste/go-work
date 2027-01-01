@@ -604,7 +604,7 @@ def stop_group(proc, grace=3, *, job_handle=None, identity=None):
 
 
 def _execute(argv, cwd, timeout, env, stdin='', cancel=None, progress=None, on_spawn=None, job_name=None,
-             *, nice=0, stdout_observer=None, check_banners=False, full_access=False, child_umask=None):
+             *, nice=0, stdout_observer=None, stderr_observer=None, check_banners=False, full_access=False, child_umask=None):
     """Internal seam for tests; public callers execute only validated engine binaries."""
     child_umask = _validated_child_umask(child_umask, full_access)
     if cancel is not None and cancel.is_set():
@@ -626,7 +626,8 @@ def _execute(argv, cwd, timeout, env, stdin='', cancel=None, progress=None, on_s
                 if pc.IS_WINDOWS else stop_group)
         pipes_started = True
         return _communicate(proc, stop, start, timeout, stdin, cancel, progress,
-                            stdout_observer=stdout_observer, diag_limit=diag_limit, check_banners=check_banners)
+                            stdout_observer=stdout_observer, stderr_observer=stderr_observer,
+                            diag_limit=diag_limit, check_banners=check_banners)
     except BaseException:
         if job_handle is not None:
             pc.terminate_job_object(job_handle)
@@ -737,18 +738,23 @@ def _read_final(path, result, field):
     return answer.finish(result, field)
 
 
-def _communicate(proc, stop, start, timeout, stdin, cancel, progress, *, stdout_observer=None,
+_STDIN_ERROR = 'failed to write complete prompt to subprocess stdin'
+
+
+def _communicate(proc, stop, start, timeout, stdin, cancel, progress, *, stdout_observer=None, stderr_observer=None,
                  diag_limit=None, check_banners=False):
     limit = max_diag_bytes() if diag_limit is None else diag_limit
     chunks = {key: _BoundedBytes(limit) for key in ('stdout', 'stderr')}
     mismatch = threading.Event()
     read_error = threading.Event()
+    stdin_error = threading.Event()
 
     def drain(stream, name):
         # Scan the full stream before eviction, including stderr and non-progress reviews.
         scanner = _CrBannerScanner() if check_banners else None
         decoder = codecs.getincrementaldecoder('utf-8')('replace')
-        callbacks = [fn for fn in (stdout_observer, progress) if fn is not None] if name == 'stdout' else []
+        hooks = (stdout_observer, progress) if name == 'stdout' else (stderr_observer,)
+        callbacks = [fn for fn in hooks if fn is not None]
         with stream:
             while True:
                 try:
@@ -776,10 +782,17 @@ def _communicate(proc, stop, start, timeout, stdin, cancel, progress, *, stdout_
         try:
             with proc.stdin:
                 if stdin:
-                    proc.stdin.write(stdin.encode('utf-8'))
+                    remaining = memoryview(stdin.encode('utf-8'))
+                    while remaining:
+                        count = proc.stdin.write(remaining)
+                        if not count or count < 0:
+                            stdin_error.set()
+                            return
+                        remaining = remaining[count:]
                     proc.stdin.flush()
-        except (BrokenPipeError, OSError):
-            pass
+        except (OSError, UnicodeEncodeError):
+            if stdin:
+                stdin_error.set()
 
     threads = [(threading.Thread(target=drain, args=(stream, name), daemon=True), stream)
                for stream, name in ((proc.stdout, 'stdout'), (proc.stderr, 'stderr'))]
@@ -826,6 +839,10 @@ def _communicate(proc, stop, start, timeout, stdin, cancel, progress, *, stdout_
         result['error'] = 'request cancelled'
     elif read_error.is_set():
         result['error'] = 'subprocess output read failed'
+    if stdin_error.is_set() and not cancelled and not timed_out:
+        result.update(ok=False, stdin_error=True)
+        if proc.returncode == 0 and not settle_error:
+            result['error'] = _STDIN_ERROR
     if mismatch.is_set():
         result['sandbox_banner'] = True
     for name, buf in chunks.items():
@@ -973,7 +990,7 @@ def resource_controls(active_jobs=None):
 
 
 def run_cli(engine, args, cwd, timeout, stdin='', cancel=None, progress=None, extra_env=None,
-            on_spawn=None, job_name=None, *, stdin_text=None, active_jobs=None, stdout_observer=None,
+            on_spawn=None, job_name=None, *, stdin_text=None, active_jobs=None, stdout_observer=None, stderr_observer=None,
             full_access=False, child_umask=None):
     current_depth = depth()
     child_umask = _validated_child_umask(child_umask, full_access)
@@ -1000,6 +1017,8 @@ def run_cli(engine, args, cwd, timeout, stdin='', cancel=None, progress=None, ex
         env.update(GIT_TERMINAL_PROMPT='0', SSH_ASKPASS_REQUIRE='never')
     if engine == 'codex':
         kw['check_banners'] = True
+    if stderr_observer is not None:
+        kw['stderr_observer'] = stderr_observer
     if stdout_observer is not None:
         kw['stdout_observer'] = stdout_observer
     if progress:
@@ -1479,6 +1498,12 @@ def _strip_prompt_echo_spans(text, prompt=None, *, explicit_error_field=False, p
     return _apply_remove_spans(out, spans)
 
 
+def _diagnostic_label(obj):
+    return (any(str(obj.get(k, '')).strip().lower() in ('warn', 'warning') for k in ('type', 'event'))
+            or any(str(obj.get(k, '')).strip().lower() in ('warn', 'warning', 'error', 'fatal')
+                   for k in ('level', 'severity')))
+
+
 def _has_diagnostic_content(obj):
     if not isinstance(obj, dict):
         return False
@@ -1489,6 +1514,8 @@ def _has_diagnostic_content(obj):
         return False
     if kind in ('turn.started', 'thread.started', 'config') or kind.startswith(('session.', 'config.', 'thread.')):
         return False
+    if _diagnostic_label(obj):
+        return True
     if not kind:
         return _is_failed_envelope(obj) or any(str(k).lower() in _JSON_DIAG_KEYS for k in obj)
     return _is_failed_envelope(obj)
@@ -1502,7 +1529,7 @@ def _collect_json_diagnostics_typed(obj, text_out, http_out, in_error=False):
         cur, err_ctx = stack.pop()
         visited += 1
         if isinstance(cur, dict):
-            is_err_obj = err_ctx or _is_failed_envelope(cur)
+            is_err_obj = err_ctx or _is_failed_envelope(cur) or _diagnostic_label(cur)
             for k, v in cur.items():
                 kl = str(k).lower()
                 if kl in _JSON_PROMPT_KEYS:
@@ -1682,6 +1709,105 @@ _NETWORK_PHRASES = (
 )
 
 
+_CONTEXT_ERROR = 'CLI reported context overflow or truncated input'
+_CONTEXT_RE = re.compile(
+    r'\b(?:maximum context length|(?:model )?context (?:length|window) (?:exceeded|overflow|limit exceeded)|'
+    r'(?:prompt|input) (?:is )?too long|'
+    r'(?:prompt|input|context) (?:(?:was|is|were|has been|have been|will be) )?truncated|'
+    r'truncated (?:the )?(?:prompt|input|context)|'
+    r'exceeds? (?:the )?(?:maximum )?context (?:length|window)|'
+    r'(?:request|payload) (?:is )?too large|context overflow)\b'.replace(' ', r'[\s_-]+'), re.I)
+_CONTEXT_KEYS = {'input_truncated', 'prompt_truncated', 'stop_reason', 'finish_reason',
+                 'stopReason', 'finishReason', 'reason'}
+_CONTEXT_STOP_REASONS = frozenset({
+    'context_length', 'context_window', 'max_tokens', 'max_output_tokens',
+    'length', 'model_context_window_exceeded',
+})
+_CONTEXT_CONTAINERS = ('metadata', 'usage', 'message', 'part', 'result', 'response', 'error', 'delta')
+
+
+def _is_context_stop_reason(reason):
+    return isinstance(reason, str) and (reason.lower() in _CONTEXT_STOP_REASONS
+                                        or bool(_CONTEXT_RE.search(reason)))
+
+
+def _context_event(event, prompt=None, *, prompt_seqs=None, depth=0):
+    # Follow protocol metadata only. Never search successful answer text or tool input.
+    if not isinstance(event, dict):
+        return False
+    if event.get('input_truncated') is True or event.get('prompt_truncated') is True:
+        return True
+    for key in ('stop_reason', 'finish_reason', 'stopReason', 'finishReason'):
+        if _is_context_stop_reason(event.get(key)):
+            return True
+    kind = str(event.get('type', '')).strip().lower()
+    if kind in ('step_finish', 'step-finish'):
+        if _is_context_stop_reason(event.get('reason')):
+            return True
+        part = event.get('part')
+        if isinstance(part, dict) and _is_context_stop_reason(part.get('reason')):
+            return True
+    if kind == 'agent_message' or kind.startswith('item.'):
+        return False
+    if _is_failed_envelope(event) or event.get('event') == 'error' or _diagnostic_label(event):
+        items = []
+        _collect_json_diagnostics_typed(event, items, [], in_error=True)
+        for item in items:
+            if _CONTEXT_RE.search(item) and _CONTEXT_RE.search(_strip_prompt_echo_spans(
+                    item, prompt, explicit_error_field=True, prompt_seqs=prompt_seqs)):
+                return True
+    return depth < 4 and any(
+        _context_event(event[key], prompt, prompt_seqs=prompt_seqs, depth=depth + 1)
+        for key in _CONTEXT_CONTAINERS if isinstance(event.get(key), dict))
+
+
+def _buffered_context(raw, prompt, prompt_seqs):
+    # Some CLIs send protocol records on stderr. Ignore quoted examples in prose.
+    if '{' not in raw:
+        return False
+    if not any(key in raw for key in _CONTEXT_KEYS) and not _CONTEXT_RE.search(raw):
+        return False
+    seqs = _prompt_token_sequences(prompt) if prompt_seqs is None else prompt_seqs
+    stripped = raw.strip()
+    if stripped.startswith('{') and stripped.endswith('}'):
+        try:
+            obj = _strict_json_loads(stripped)
+            return not _echoed_line_indices([raw], seqs) and _context_event(obj, prompt_seqs=seqs)
+        except (ValueError, RecursionError):
+            pass
+    lines = _split_ndjson_lines(raw)
+    echoed = _echoed_line_indices(lines, seqs)
+    fence = None
+    for idx, line in enumerate(lines):
+        previous, fence = fence, _next_fence(fence, line)
+        if previous or fence or idx in echoed or not line.lstrip().startswith('{'):
+            continue
+        try:
+            if _context_event(_strict_json_loads(line), prompt_seqs=seqs):
+                return True
+        except (ValueError, RecursionError):
+            continue
+    return False
+
+
+def _check_context(result, output, detected, prompt=None, *, prompt_seqs=None, observer=None, answer=''):
+    stderr = output.get('stderr', '')
+    if not detected:
+        if observer is None:
+            observer = _StderrContextObserver(_prompt_token_sequences(prompt))
+        detected = observer.finish(stderr, answer, result.get('ok'))
+        # Pretty-printed protocol documents need the complete buffer. Never reparse
+        # a spliced tail without its original fence and prompt history.
+        if not detected and not result.get('stderr_truncated') and stderr.strip().startswith('{'):
+            detected = _buffered_context(stderr, prompt, observer.prompt_seqs)
+    if not detected and not result.get('ok') and _CONTEXT_RE.search(stderr):
+        texts, _ = _extract_diagnostic_stream_typed(stderr, prompt, prompt_seqs=prompt_seqs)
+        detected = any(_CONTEXT_RE.search(item) for item in texts)
+    if detected and not result.get('timed_out') and not result.get('unsettled'):
+        result.update(ok=False, error_kind='context-overflow')
+        result.setdefault('error', _CONTEXT_ERROR)
+
+
 def _failure_kind(engine, result, output, prompt=None, observer=None, *, prompt_seqs=None):
     """Classify transient CLI diagnostics in memory; return only a fixed vocabulary."""
     seqs = _prompt_token_sequences(prompt) if prompt_seqs is None else prompt_seqs
@@ -1699,12 +1825,16 @@ def _failure_kind(engine, result, output, prompt=None, observer=None, *, prompt_
     has_soft_metadata = bool(_SOFT_MODEL_METADATA_RE.search(text))
     # Mask soft metadata warning spans so model identifiers like `tls-model` never trip unrelated network/auth checks.
     scan_text = _SOFT_MODEL_METADATA_RE.sub(' ', text)
+    if result.get('error_kind') == 'context-overflow':
+        return 'context-overflow'
     if engine == 'codex' and (result.get('timed_out') or any(w in scan_text for w in _TIMEOUT_PHRASES)):
         return 'timeout'
+    if _CONTEXT_RE.search(scan_text):
+        return 'context-overflow'
     if engine == 'claude' and (any(word in scan_text for word in _CLAUDE_SANDBOX_WORDS)
             and any(word in scan_text for word in ('unavailable', 'not found', 'required', 'failed'))):
         return 'sandbox-unavailable'
-    if engine in ('codex', 'opencode') and any(word in scan_text for word in _FLAG_CONFLICT_PHRASES):
+    if engine in ('codex', 'opencode', 'agy') and any(word in scan_text for word in _FLAG_CONFLICT_PHRASES):
         return 'flag-conflict'
     if engine == 'opencode' and 'variant' in scan_text and any(word in scan_text for word in (
             'unavailable', 'not available', 'not found', 'unsupported', 'not supported', 'invalid', 'unknown')):
@@ -1728,6 +1858,11 @@ def _failure_kind(engine, result, output, prompt=None, observer=None, *, prompt_
 
 def _classify_failure(engine, result, output, prompt=None, observer=None, *, prompt_seqs=None):
     result['error_kind'] = _failure_kind(engine, result, output, prompt, observer=observer, prompt_seqs=prompt_seqs)
+    if not result.get('unsettled') and not result.get('timed_out'):
+        if result['error_kind'] == 'context-overflow' and not result.get('stdin_error'):
+            result.setdefault('error', _CONTEXT_ERROR)
+        if result.get('stdin_error') and result['error_kind'] == 'cli-error':
+            result['error'] = _STDIN_ERROR
     result.setdefault('error', engine.capitalize() + ' failed; raw CLI output intentionally not persisted (credential safety)')
 
 
@@ -1935,6 +2070,7 @@ class _SandboxObserver:
         self.header = bytearray()
         self.detected = False
         self._seq = 0
+        self.context_overflow = False
         self._prompt_seqs = prompt_seqs
         self._terminal_transitions = []  # [seq, is_failed_bool, online_echoed_bool]
         self._evicted_failed = False
@@ -2159,6 +2295,9 @@ class _SandboxObserver:
                 self._record_diag(seq, s, structured=False, online_echoed=online_echoed)
                 return
             kind = str(event.get('type', '')).strip().lower()
+            if (not online_echoed and _context_event(event, prompt_seqs=self._prompt_seqs)
+                    and not _echoed_line_indices([s], self._prompt_seqs)):
+                self.context_overflow = True
             if not kind.startswith('item.') and kind != 'agent_message':
                 self._record_stream_line(seq, s)
             else:
@@ -2512,6 +2651,8 @@ def codex_exec(prompt, cwd, timeout, model=None, reasoning_effort=None, write=Fa
             kw['stdout_observer'] = terminal
         if full_access:
             kw['extra_env'] = {**(extra_env or {}), **full_access_env_extra()}
+        stderr = _StderrContextObserver(prompt_seqs)
+        kw['stderr_observer'] = stderr
         result, output = run_cli('codex', args, cwd, timeout, prompt, cancel, **kw)
         answer_text = _read_final(output_path, result, 'answer')
         has_prose_answer = bool(answer_text.strip()) and not answer_text.lstrip().startswith('{')
@@ -2521,11 +2662,17 @@ def codex_exec(prompt, cwd, timeout, model=None, reasoning_effort=None, write=Fa
                 result['ok'] = False
         elif result['ok'] and terminal.failed(output, allow_untyped=not has_prose_answer):
             result['ok'] = False
+        # Also cover pretty-printed JSON and buffered output without observer callbacks.
+        detected = (observer or terminal).context_overflow or _buffered_context(
+            output.get('stdout', ''), prompt, prompt_seqs)
+        _check_context(result, output, detected, prompt, prompt_seqs=prompt_seqs, observer=stderr, answer=answer_text)
         result['answer'] = answer_text if result['ok'] else ''
         result.update(model=model, reasoning_effort=effort)
         if not full_access:
             _check_codex_sandbox(result, output, 'answer', observer.detected if observer is not None else False)
-        if not result['ok'] and 'error' not in result:
+        classify_stdin = (result.get('stdin_error') and result.get('exit_code')
+                          and not result.get('unsettled') and result.get('error_kind') != 'sandbox-mismatch')
+        if not result['ok'] and ('error' not in result or classify_stdin):
             _classify_failure('codex', result, output, prompt, observer=observer, prompt_seqs=prompt_seqs)
         return result
     finally:
@@ -2549,6 +2696,8 @@ def codex_review_exec(cwd, timeout, target, value=None, model=None, reasoning_ef
         kw = _spawn_kwargs(on_spawn, job_name)
         fallback = _AnswerBuffer()
         terminal = _CodexTerminalObserver()
+        stderr = _StderrContextObserver(None)
+        kw['stderr_observer'] = stderr
 
         def observe(data):
             fallback.feed(data)
@@ -2563,6 +2712,8 @@ def codex_review_exec(cwd, timeout, target, value=None, model=None, reasoning_ef
             if not fallback.total:
                 fallback.append(output['stdout'])
             text = fallback.finish(result, 'review').strip()
+        detected = terminal.context_overflow or _buffered_context(output['stdout'], None, None)
+        _check_context(result, output, detected, observer=stderr, answer=text)
         result['review'] = text if result['ok'] else ''
         result.update(model=model, reasoning_effort=effort)
         if result['ok'] and not result['review']:
@@ -2597,8 +2748,8 @@ class _LargeEvent:
     Used for records that outgrow the diagnostic buffer and multiline JSON.
     Skip nested tool payloads without retaining them, even inside one huge string.
     """
-    FIELDS = {'type', 'event', 'status', 'is_error', 'error', 'part', 'text',
-              'response', 'answer', 'result'} | _HTTP_NUMERIC_KEYS
+    FIELDS = {'type', 'event', 'level', 'severity', 'status', 'is_error', 'error', 'part', 'text',
+              'response', 'answer', 'result'} | _HTTP_NUMERIC_KEYS | _CONTEXT_KEYS | set(_CONTEXT_CONTAINERS)
     STRING_RUN = re.compile(r'[^"\\]+')
     ATOM = re.compile(r'[^,\]}\s]+')
 
@@ -2694,7 +2845,7 @@ class _LargeEvent:
         if ch in ('{', '['):
             self.pos += 1
             close = '}' if ch == '{' else ']'
-            project = depth == 0 or (depth <= 2 and key in ('part', 'result', 'response', 'answer'))
+            project = depth == 0 or (depth <= 4 and key in _CONTEXT_CONTAINERS + ('answer',))
             obj = {}
             if (yield from self._peek()) == close:
                 self.pos += 1
@@ -2717,7 +2868,8 @@ class _LargeEvent:
                 sep = yield from self._peek()
                 self.pos += 1
                 if sep == close:
-                    return obj if project else True
+                    # A nonempty error object must stay truthy even if all its fields were skipped.
+                    return obj if project and (obj or key != 'error') else True
                 if sep != ',':
                     raise ValueError
         atom = ''
@@ -2748,6 +2900,7 @@ class _RecordStream:
 
     def __init__(self):
         self.limit = max_diag_bytes()
+        self.context_overflow = False
         self._reset_record()
 
     def _reset_record(self):
@@ -2777,7 +2930,111 @@ class _RecordStream:
 
 
 class _CodexEvent(_LargeEvent):
-    FIELDS = {'type', 'status', 'is_error', 'error'} | _HTTP_NUMERIC_KEYS
+    FIELDS = {'type', 'event', 'level', 'severity', 'status', 'is_error', 'error'} | _HTTP_NUMERIC_KEYS | _CONTEXT_KEYS | set(_CONTEXT_CONTAINERS)
+
+
+_CLI_LABEL = re.compile(
+    r'^(?:\[?\d{4}-\d{2}-\d{2}[T ]\d{2}:\d{2}:\d{2}(?:\.\d+)?(?:Z|[+-]\d{2}:?\d{2})?\]?\s+)?'
+    r'(?:(?i:\[(?:error|err|warning|warn|fatal|api error|cli error|413)\])(?:\s*[:-]\s*|\s+)'
+    r'|(?i:(?:error|err|warning|warn|fatal|api error|cli error|413))\s*[:-]\s*'
+    r'|(?:ERROR|ERR|WARNING|WARN|FATAL)\s+)'
+)
+_QUOTED_CONTEXT = re.compile(r'''"[^"]*"|(?<!\w)'[^']*'|`[^`]*`|“[^”]*”|‘[^’]*’''')
+
+
+def _explicit_context(line):
+    label = _CLI_LABEL.match(line)
+    if label:
+        return bool(_CONTEXT_RE.search(_QUOTED_CONTEXT.sub('…', line[label.end():])))
+    return bool(_CONTEXT_RE.match(line))
+
+
+class _StderrContextObserver(_RecordStream):
+    """Keep protocol evidence and a bounded set of possible final-answer echoes."""
+    large_event = _CodexEvent
+
+    def __init__(self, prompt_seqs):
+        super().__init__()
+        self.limit = _SandboxObserver.LIMIT
+        self.prompt_seqs = prompt_seqs
+        self.pairs = getattr(prompt_seqs, 'adj_line_pairs', ())
+        self.previous = self.pending = self.fence = None
+        self.seen = self.failed_context = False
+        self.candidates = set()
+        self.skip_tail = False
+
+    def __call__(self, data):
+        self.seen = True
+        for index, part in enumerate(data.split(b'\n')):
+            if index:
+                self._end_line()
+                self.skip_tail = False
+            if self.skip_tail:
+                continue
+            if not self.large and len(self.line) + len(part) > self.limit:
+                # Project oversized JSON, but keep the anchored diagnostic prefix
+                # of oversized plaintext until its physical newline.
+                if not self.line.lstrip().startswith(b'{'):
+                    self.line.extend(part[:self.limit - len(self.line)])
+                    self.skip_tail = True
+                    continue
+            self._feed((part,))
+
+    def _commit_pending(self):
+        if self.pending is None:
+            return
+        structured, explicit, digest = self.pending
+        self.pending = None
+        self.failed_context = True
+        if structured:
+            self.context_overflow = True
+        elif explicit:
+            self.candidates.add(digest)
+            if len(self.candidates) > 16:
+                # More distinct diagnostics than we can safely reconcile.
+                self.context_overflow = True
+
+    def _end_line(self):
+        try:
+            line = self.line.decode('utf-8', errors='replace')
+            s = line.strip()
+            if not s and not self.large:
+                return
+            # Delay one record so either half of an adjacent prompt pair is ignored.
+            digest = _line_digest(s) if self.pairs else None
+            echoed = (self.previous, digest) in self.pairs
+            self.previous = digest
+            before, self.fence = self.fence, _next_fence(self.fence, line)
+            if echoed:
+                self.pending = None
+                return
+            self._commit_pending()
+            if before or self.fence or self.invalid or self.context_overflow:
+                return
+            if self.large or s.startswith('{'):
+                obj = self.large.finish() if self.large else _strict_json_loads(s)
+                if _context_event(obj, prompt_seqs=self.prompt_seqs) and not _echoed_line_indices([s], self.prompt_seqs):
+                    self.pending = (True, False, None)
+            elif _CONTEXT_RE.search(s):
+                cleaned = _strip_prompt_echo_spans(s, prompt_seqs=self.prompt_seqs)
+                if _CONTEXT_RE.search(cleaned):
+                    self.pending = (False, _explicit_context(s), digest or _line_digest(s))
+        except (ValueError, RecursionError):
+            pass
+        finally:
+            self._reset_record()
+
+    def finish(self, raw, answer, ok):
+        if not self.seen and raw:
+            self(raw.encode('utf-8', errors='replace'))
+        self._end_line()
+        self._commit_pending()
+        if not ok:
+            return self.failed_context
+        if self.candidates:
+            for line in answer.split('\n'):
+                self.candidates.discard(_line_digest(line))
+        return self.context_overflow or bool(self.candidates)
 
 
 class _CodexTerminalObserver(_RecordStream):
@@ -2824,6 +3081,8 @@ class _CodexTerminalObserver(_RecordStream):
             if not isinstance(obj, dict):
                 return
             kind = str(obj.get('type', '')).strip().lower()
+            if _context_event(obj, prompt_seqs=self.prompt_seqs) and not _echoed_line_indices([s], self.prompt_seqs):
+                self.context_overflow = True
             if kind not in _FAILED_TYPES and kind not in ('', 'result', 'turn.completed'):
                 return
             if not kind and not _is_failed_envelope(obj):
@@ -2849,8 +3108,10 @@ class _CodexTerminalObserver(_RecordStream):
 
 class _EngineStream(_RecordStream):
     """Collect answers independently of the retained diagnostics."""
-    def __init__(self, engine):
+    def __init__(self, engine, prompt=None):
         super().__init__()
+        self.prompt = prompt
+        self.stderr = _StderrContextObserver(_prompt_token_sequences(prompt))
         self.engine = engine
         self.answer = _AnswerBuffer()
         self.seen = False
@@ -2925,6 +3186,8 @@ class _EngineStream(_RecordStream):
             if self.engine == 'opencode':
                 self.error = 'OpenCode emitted non-object JSON event'
             return
+        if _context_event(event, self.prompt):
+            self.context_overflow = True
         if _is_failed_envelope(event) or event.get('event') == 'error':
             self.error = 'OpenCode reported an error event' if self.engine == 'opencode' else 'engine reported an error'
         if self.engine == 'deepseek':
@@ -2964,11 +3227,7 @@ class _EngineStream(_RecordStream):
         if not self.seen and raw:
             self(raw.encode('utf-8', errors='replace'))
         self._end_line(final=True)
-        if self.engine == 'opencode':
-            if self.event is None and not self.error:
-                self.error = 'OpenCode returned no JSON events'
-            return '' if self.error else self.answer.finish(result)
-        if (self.engine != 'deepseek' and not result.get('stdout_truncated')
+        if (self.engine not in ('deepseek', 'opencode') and not result.get('stdout_truncated')
                 and self.records != 1 and self.event is None and raw.strip().startswith('{')):
             try:
                 document = json.loads(raw.strip())
@@ -2976,6 +3235,22 @@ class _EngineStream(_RecordStream):
                 self._accept(document)
             except (ValueError, RecursionError):
                 pass
+        try:
+            answer = self._final_answer(result)
+        except (ValueError, TypeError, AttributeError, RecursionError):
+            _check_context(result, output, self.context_overflow, self.prompt, observer=self.stderr)
+            raise
+        _check_context(result, output, self.context_overflow, self.prompt, observer=self.stderr, answer=answer)
+        if result.get('error_kind') == 'context-overflow':
+            self.error = _CONTEXT_ERROR
+            return ''
+        return answer
+
+    def _final_answer(self, result):
+        if self.engine == 'opencode':
+            if self.event is None and not self.error:
+                self.error = 'OpenCode returned no JSON events'
+            return '' if self.error else self.answer.finish(result)
         if self.engine == 'agy' and self.records == 1 and self.event is None:
             self.event = self.legacy
         if self.error:
@@ -3001,6 +3276,21 @@ class _EngineStream(_RecordStream):
         return answer.finish(result)
 
 
+def _agy_stdin_payload(prompt):
+    return json.dumps({'event': 'user', 'message': {'content': prompt}}, ensure_ascii=False) + '\n'
+
+
+def serialized_stdin_bytes(engine, prompt, *, write=False, full_access=False):
+    if engine not in ENGINES:
+        raise BridgeError('unknown engine')
+    if not isinstance(prompt, str):
+        raise BridgeError('prompt must be a string')
+    if engine == 'deepseek':
+        return 0
+    payload = _agy_stdin_payload(prompt) if engine == 'agy' else prompt
+    return len(payload.encode('utf-8'))
+
+
 def agy_exec(prompt, cwd, timeout, model=None, effort=None, write=False, cancel=None, on_spawn=None,
              full_access=False, job_name=None, extra_env=None, *, child_umask=None):
     depth()
@@ -3011,9 +3301,7 @@ def agy_exec(prompt, cwd, timeout, model=None, effort=None, write=False, cancel=
     requested_model = model if model is not None else os.environ.get('AI_BRIDGE_AGY_MODEL', DEFAULT_MODELS['agy'])
     model, effort = selection('agy', model, effort)
     preflight_engine('agy', prompt, write=write, full_access=full_access)
-    use_stream = pc.IS_WINDOWS or full_access
-    formats = (['--input-format', 'stream-json', '--output-format', 'stream-json']
-               if use_stream else ['--output-format', 'json'])
+    formats = ['--input-format', 'stream-json', '--output-format', 'stream-json']
     if full_access:
         args = ['--no-server', '--mode', 'auto', '--dangerously-skip-permissions'] + formats + [
             '--disable-slash-commands', '--log-file', pc.DEVNULL_PATH]
@@ -3022,8 +3310,12 @@ def agy_exec(prompt, cwd, timeout, model=None, effort=None, write=False, cancel=
                     'allowNonWorkspaceAccess': True,
                     'enableTerminalSandbox': False}
     else:
-        args = ['--mode', 'accept-edits' if write else 'plan'] + formats + [
+        args = ['--no-server', '--mode', 'accept-edits' if write else 'plan'] + formats + [
             '--disable-slash-commands', '--log-file', pc.DEVNULL_PATH, '--sandbox']
+        if write:
+            pdir = _validated_progress_dir()
+            if pdir is not None:
+                args += ['--add-dir', str(pdir)]
         deny = ['mcp(*)', 'execute_url(*)', 'read_url(*)']
         if not write:
             deny += ['write_file(*)', 'command(*)']
@@ -3036,13 +3328,11 @@ def agy_exec(prompt, cwd, timeout, model=None, effort=None, write=False, cancel=
     kw = _spawn_kwargs(on_spawn, job_name, full_access=full_access, child_umask=child_umask)
     if full_access:
         kw['extra_env'] = {**(extra_env or {}), **full_access_env_extra()}
-    if use_stream:
-        args.append('-p=')
-        kw['stdin_text'] = json.dumps({'event': 'user', 'message': {'content': prompt}}, ensure_ascii=False) + '\n'
-    else:
-        args.append('-p=' + prompt)
-    stream = _EngineStream('agy')
+    args.append('-p=')
+    kw['stdin_text'] = _agy_stdin_payload(prompt)
+    stream = _EngineStream('agy', prompt)
     kw['stdout_observer'] = stream
+    kw['stderr_observer'] = stream.stderr
     result, output = _run_with_settings('agy', args, cwd, timeout, cancel=cancel, **kw)
     result.update(model=model, effort=effort)
     if requested_model != model:
@@ -3053,7 +3343,8 @@ def agy_exec(prompt, cwd, timeout, model=None, effort=None, write=False, cancel=
             result.update(ok=False, error='AGY JSON contained no answer')
     except (ValueError, AttributeError, TypeError, RecursionError):
         message = 'AGY reported an error' if stream.error else 'AGY returned no valid JSON result'
-        result.update(ok=False, answer='', error=message)
+        result.update(ok=False, answer='')
+        result.setdefault('error', message)
     if not result['ok']:
         _classify_failure('agy', result, output, prompt)
         result['answer'] = ''
@@ -3096,8 +3387,9 @@ def claude_exec(prompt, cwd, timeout, model=None, effort=None, write=False, canc
     kw = _spawn_kwargs(on_spawn, job_name, full_access=full_access, child_umask=child_umask)
     if full_access:
         kw['extra_env'] = {**(extra_env or {}), **full_access_env_extra()}
-    stream = _EngineStream('claude')
+    stream = _EngineStream('claude', prompt)
     kw['stdout_observer'] = stream
+    kw['stderr_observer'] = stream.stderr
     result, output = _run_with_settings('claude', args, cwd, timeout, stdin=prompt, cancel=cancel, **kw)
     result.update(model=model, effort=effort)
     try:
@@ -3201,8 +3493,9 @@ def opencode_exec(prompt, cwd, timeout, model=None, effort=None, write=False, ca
     standalone = [] if os.environ.get('AI_BRIDGE_OPENCODE_OMIT_STANDALONE') == '1' else ['--standalone']
     args = ['run'] + standalone + args
     kw = _spawn_kwargs(on_spawn, job_name, full_access=full_access, child_umask=child_umask)
-    stream = _EngineStream('opencode')
+    stream = _EngineStream('opencode', prompt)
     kw['stdout_observer'] = stream
+    kw['stderr_observer'] = stream.stderr
     if full_access:
         if extra_env and 'OPENCODE_CONFIG_CONTENT' in extra_env:
             raise BridgeError('extra_env cannot override OPENCODE_CONFIG_CONTENT')
@@ -3210,10 +3503,7 @@ def opencode_exec(prompt, cwd, timeout, model=None, effort=None, write=False, ca
                            'OPENCODE_CONFIG_CONTENT': json.dumps(config, separators=(',', ':'))}
     else:
         kw['extra_env'] = {'OPENCODE_CONFIG_CONTENT': json.dumps(config)}
-    if pc.IS_WINDOWS or full_access:
-        result, output = run_cli('opencode', args, cwd, timeout, prompt, cancel=cancel, **kw)
-    else:
-        result, output = run_cli('opencode', args + [prompt], cwd, timeout, cancel=cancel, **kw)
+    result, output = run_cli('opencode', args, cwd, timeout, prompt, cancel=cancel, **kw)
     result.update(model=effective_model, effort=effort)
     text = stream.finish(result, output)
     parse_err = stream.error
@@ -3251,7 +3541,7 @@ def deepseek_exec(prompt, cwd, timeout, model=None, effort=None, write=False, ca
     if model != CLI_DEFAULT:
         extra_env['DEEPSEEK_MODEL'] = model
     kw = _spawn_kwargs(on_spawn, job_name)
-    stream = _EngineStream('deepseek')
+    stream = _EngineStream('deepseek', prompt)
     kw['stdout_observer'] = stream
     result, output = run_cli('deepseek', args, cwd, timeout, cancel=cancel, extra_env=extra_env, **kw)
     result.update(model=model, effort=effort)

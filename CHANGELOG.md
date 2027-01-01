@@ -4,6 +4,25 @@ All notable changes to `go-work` (`skills/go-work/` and `mcp/ai-bridge-mcp/`) ar
 
 ---
 
+## v2.2.0 — 2027-01-01
+
+### Bridge (`ai-bridge-mcp`)
+
+- AGY and OpenCode send prompts via stdin in all modes on POSIX and Windows. AGY requires `--no-server` and stream JSON. Only ordinary AGY writes add the validated progress directory. Broken stdin writes and explicit CLI context overflow or input truncation fail closed.
+- The detached `review_worker` builds read-only, `cwd`-bounded Git evidence for Claude, AGY and OpenCode outside the dispatch lock. It covers base, snapshot, commit and uncommitted reviews. Delta checks worktree, index and commits separately. Text diffs include UTF-8 and lossless BOM-marked UTF-16 even under `-diff`. Binary files carry metadata. Codex retains native read-only review.
+- Missing mandatory evidence or more than 512 KiB of serialized stdin (including AGY escaping) fails before CLI launch with an unknown verdict. No spill path or partial review. Auxiliary AGY search uses only tracked files, filters credential paths and consumes at most 3 seconds and 64 KiB of remaining space. Non-Git Ask skips search.
+
+### Skill & Docs (`go-work`)
+
+- Documented Worker, Primary and Delta Review, Milestone Final, Ask, Landing and Blind Verify across four CLIs. AGY hooks remain unsealed and OpenCode retains Tier 2 opt-ins. Only sealed Codex and Claude read-only calls are appropriate for untrusted repositories. DeepSeek is outside this matrix.
+- The 11-file Skill totals **127,556 UTF-8 bytes**. The Git Mode A hot read set totals **71,057 bytes**. Both shrank by 22 bytes from v2.1.4 with all per-file ceilings unchanged.
+
+**Upgrade and rollback.** Approve and land pending candidates reviewed by `claude`, `agy` or `opencode` before switching, or run a fresh `primary` review after upgrading. These engines require `review_evidence_mode='materialized_v1'` for `GO` and `dismissed_contrived` approval bindings and each applicable ancestor back to Primary. Legacy `NO-GO` remains blocking. All legacy receipts remain readable and Codex binding is unchanged.
+
+Stop dispatch, drain jobs and settle pending releases before changing versions. Preserve a backup of `state/v2`, upgrade the bridge, helpers and Skill together using an independently verified `GO_WORK_SHA`, then verify `serverInfo.version == "2.2.0"` and the live tool schemas. For rollback, settle active candidates first and restore matching components together. Older versions lack the evidence gate. Settle bracketless all-zero GO approvals before returning to v2.1.0/v2.1.1. Use a separate preserved compatible state directory for v2.0.2.
+
+---
+
 ## v2.1.4 — 2026-12-31
 
 ### Bridge (`ai-bridge-mcp`)

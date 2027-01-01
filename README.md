@@ -4,9 +4,9 @@
 
 Turn your AI coding agent into a disciplined parallel engineering team — isolated Git worktrees & SVN workspaces, 60-second-class micro-rework via Leader Patch Lease, cross-model flagship review, managed post-merge cleanup, and seamless cross-session continuity.
 
-English · [简体中文](README.zh-CN.md) · [Quick Start](#quick-start) · [🔥 Full-Power Setup](#full-power-setup-recommended-for-trusted-local-repos) · [What's New in v2.1.4](#whats-new-in-v214)
+English · [简体中文](README.zh-CN.md) · [Quick Start](#quick-start) · [🔥 Full-Power Setup](#full-power-setup-recommended-for-trusted-local-repos) · [What's New in v2.2.0](#whats-new-in-v220)
 
-[![Release](https://img.shields.io/badge/release-v2.1.4-blue)](CHANGELOG.md)
+[![Release](https://img.shields.io/badge/release-v2.2.0-blue)](CHANGELOG.md)
 [![License: MIT](https://img.shields.io/badge/license-MIT-green)](LICENSE)
 [![Platforms](https://img.shields.io/badge/platforms-macOS%20%7C%20Linux%20%7C%20Windows-lightgrey)](mcp/ai-bridge-mcp/README.md)
 [![Python](https://img.shields.io/badge/MCP%20bridge-Python%203.9%2B%20%7C%20zero--deps-informational)](mcp/ai-bridge-mcp/README.md)
@@ -28,13 +28,20 @@ Start in 10 seconds with zero dependencies, or unlock the full parallel engineer
 
 ---
 
-## What's New in `v2.1.4`
+## What's New in `v2.2.0`
 
-- **Full-access Host for AGY & OpenCode.** `agy` and `opencode` now join `codex` and `claude` as `mcp-full` Host engines (`agy_land_full_access`, `opencode_land_full_access`, and `candidate_approve` under `AI_BRIDGE_ALLOW_FULL_ACCESS=1`), passing Host prompts over `stdin` on both POSIX and Windows and restoring POSIX startup `umask`.
-- **Clean Host preflight & boundaries.** OpenCode Host runs require only `AI_BRIDGE_ALLOW_FULL_ACCESS=1` (keeping ordinary `opencode_write` / `opencode_read` opt-ins intact), allow `external_directory` while keeping `webfetch` denied, and reject `OPENCODE_CONFIG_CONTENT` passthrough conflicts. Verify now runs engine preflight before job launch.
-- **Honest unsealed caveats.** AGY workspace/user hooks and inherited MCP tools and OpenCode inherited agent/MCP configs remain unsealed during `mcp-full` runs (for trusted local repos only); untrusted repositories and external PRs stay strictly Tier-1 `codex`/`claude` read-only.
+On POSIX and Windows, AGY and OpenCode now take prompts over `stdin` for reads, writes and full-access runs. AGY requires `--no-server` and `stream-json` in both directions. The bridge supplies review diffs to Claude, AGY and OpenCode without granting shell access. Missing mandatory evidence or serialized input over 512 KiB stops the review before CLI launch.
 
-Drain jobs and settle pending releases before upgrading all components together from `v2.1.x` or `v2.0.x`. Keep `state/v2`. **If an existing `AI_BRIDGE_ALLOW_FULL_ACCESS=1` registration uses `--mode both` (`codex+agy`) or `--mode all`, upgrading newly exposes `agy_land_full_access` / `opencode_land_full_access` — recheck your `--mode` and Host engine selection before restarting.** Compatibility and rollback rules are unchanged from `v2.1.3` (settle approvals tied to bracketless all-zero `GO` reviews before returning to `v2.1.0`/`v2.1.1`; downgrading to `v2.0.2` requires a separate compatible state directory).
+| CLI | Worker | Primary & Delta Review | Milestone Final | Ask | Landing & Blind Verify |
+|---|---|---|---|---|---|
+| `codex` | OS sandbox | Native read-only | Native review | Read-only | Opt-in |
+| `claude` | Shell sandbox | Bridge evidence | Bridge evidence | Read, Glob, Grep | Opt-in |
+| `agy` | Sandbox + progress directory | Bridge evidence | Bridge evidence | Bounded static search in Git | Opt-in |
+| `opencode` | Tier 2 opt-in, unsandboxed | Bridge evidence, opt-in | Bridge evidence, opt-in | App policy, opt-in | Opt-in |
+
+Use only sealed `codex` or `claude` read-only runs for untrusted repositories and external PRs. AGY cannot seal workspace or user hooks. OpenCode can inherit agent and MCP settings, and `opencode_write` gets no `progress_dir`. Landing and Blind Verify require explicit full-access authorization on trusted repositories. Independent reviewers still need flagship high/xhigh models. `deepseek` remains outside this four-CLI matrix.
+
+**Upgrading to v2.2.0** — Approve and land pending candidates reviewed by `claude`, `agy` or `opencode` before upgrading, or run a fresh `primary` review afterward. For these engines, binding a `GO` or `dismissed_contrived` decision and validating ancestry back to Primary require `review_evidence_mode='materialized_v1'`. All legacy receipts remain readable, legacy `NO-GO` still blocks approval, and Codex binding is unchanged. Stop dispatch, drain jobs, and settle pending releases before restarting. **If upgrading directly from pre-`v2.1.4` with `AI_BRIDGE_ALLOW_FULL_ACCESS=1`, `--mode both` newly exposes `agy_land_full_access` and `--mode all` additionally exposes `opencode_land_full_access` — recheck your `--mode` and Host engine selection before restarting.**
 
 > [!IMPORTANT]
 > **Upgrading from v1.17.x (`state/v1.11`)?** Stop dispatch and use your running v1.11 bridge to drain all jobs, settle leases/pending lock releases, and resolve unmerged candidates before switching. Never run v1.11 and v2 concurrently on the same repository. See the [upgrade procedure](mcp/ai-bridge-mcp/README.md#register-as-an-mcp-server) and [CHANGELOG](CHANGELOG.md).
@@ -99,17 +106,17 @@ Invoke `/go-work` in your AI coding session. On first run, it asks **at most 2 p
 - **Prerequisites**: macOS, Linux (POSIX), or native Windows (no WSL2); Python >= 3.9 (stdlib only); authenticated CLI(s) for enabled engines; Git >= 2.30 recommended (>= 2.20 supported; Windows uses Git for Windows + `py -3`).
 - **Not using Antigravity (`agy`)?** Replace the `agy mcp add ...` line below with your host's registration command from the collapsible block right underneath (otherwise `set -e` stops before creating `watch`/`wait` symlinks). Want Full-Power right away? Install here first or swap in the registration command from [Full-Power Setup](#full-power-setup-recommended-for-trusted-local-repos).
 
-These commands pin the `v2.1.4` release commit `b83aa9a259e19db144d079790c40019186e1da0d`. Only the unpinned instructions in the tag require exporting `GO_WORK_SHA` in Bash or zsh, or setting `$env:GO_WORK_SHA` in PowerShell, from an independent trusted source. The scripts verify the tag against that SHA before checkout.
+Verify the 40-character commit SHA for `v2.2.0` through an independent trusted source. Export it as `GO_WORK_SHA` in Bash or zsh, or set `$env:GO_WORK_SHA` in PowerShell. Each script checks the tag against that SHA before checkout.
 
 **Fresh install · macOS and Linux (Bash / zsh)** — Put `~/.local/bin` on `PATH` and restart your AI session after installation.
 
 ```bash
 ( set -euo pipefail
-  EXPECTED_SHA="b83aa9a259e19db144d079790c40019186e1da0d"
+  EXPECTED_SHA="${GO_WORK_SHA:?Set GO_WORK_SHA to the verified v2.2.0 release commit SHA}"
   test "${#EXPECTED_SHA}" -eq 40
   test -z "${EXPECTED_SHA//[0123456789abcdef]/}"
-  git clone --no-checkout --branch v2.1.4 --depth 1 https://github.com/AiTaste/go-work.git "$HOME/.local/share/go-work"
-  test "$(git -C "$HOME/.local/share/go-work" rev-parse 'v2.1.4^{commit}')" = "$EXPECTED_SHA"
+  git clone --no-checkout --branch v2.2.0 --depth 1 https://github.com/AiTaste/go-work.git "$HOME/.local/share/go-work"
+  test "$(git -C "$HOME/.local/share/go-work" rev-parse 'v2.2.0^{commit}')" = "$EXPECTED_SHA"
   git -C "$HOME/.local/share/go-work" checkout --detach "$EXPECTED_SHA"
   agy mcp add ai-codex -- python3 "$HOME/.local/share/go-work/mcp/ai-bridge-mcp/server.py" --mode codex
   mkdir -p "$HOME/.local/bin"
@@ -147,18 +154,19 @@ See [`mcp/ai-bridge-mcp/README.md`](mcp/ai-bridge-mcp/README.md#quick-setup) for
 <details>
 <summary><strong>Fresh install · Windows (PowerShell)</strong> — click to expand SHA-verified install &amp; shim script</summary>
 
-This block pins the `v2.1.4` release commit `b83aa9a259e19db144d079790c40019186e1da0d`. Add `"$env:LOCALAPPDATA\go-work\bin"` to your user `PATH` and restart your AI session once. If using Claude Code, Codex CLI, or OpenCode instead of `agy`, swap only the `agy mcp add` prefix and `--mode` flag on the last line while keeping `py -3 "$env:LOCALAPPDATA\go-work\mcp\ai-bridge-mcp\server.py"`:
+Set `$env:GO_WORK_SHA` to the verified `v2.2.0` commit SHA. Add `"$env:LOCALAPPDATA\go-work\bin"` to your user `PATH` and restart your AI session once. If using Claude Code, Codex CLI, or OpenCode instead of `agy`, swap only the `agy mcp add` prefix and `--mode` flag on the last line while keeping `py -3 "$env:LOCALAPPDATA\go-work\mcp\ai-bridge-mcp\server.py"`:
 
 ```powershell
 & {
     $ErrorActionPreference = 'Stop'
-    $expectedSha = 'b83aa9a259e19db144d079790c40019186e1da0d'
-    if ($expectedSha -cnotmatch '\A[0-9a-f]{40}\z') { throw 'Invalid pinned v2.1.4 release commit SHA' }
+    $expectedSha = [string]$env:GO_WORK_SHA
+    if (-not $expectedSha) { throw 'Set GO_WORK_SHA to the verified v2.2.0 release commit SHA' }
+    if ($expectedSha -cnotmatch '\A[0-9a-f]{40}\z') { throw 'Invalid pinned v2.2.0 release commit SHA' }
     if (-not $env:LOCALAPPDATA) { throw 'LOCALAPPDATA is required' }
     $repo = "$env:LOCALAPPDATA\go-work"
-    git clone -c core.autocrlf=false --no-checkout --branch v2.1.4 --depth 1 https://github.com/AiTaste/go-work.git "$env:LOCALAPPDATA\go-work"
+    git clone -c core.autocrlf=false --no-checkout --branch v2.2.0 --depth 1 https://github.com/AiTaste/go-work.git "$env:LOCALAPPDATA\go-work"
     if ($LASTEXITCODE -ne 0) { throw 'Clone failed' }
-    $actualSha = git -C $repo rev-parse 'v2.1.4^{commit}'
+    $actualSha = git -C $repo rev-parse 'v2.2.0^{commit}'
     if ($LASTEXITCODE -ne 0 -or $actualSha -cne $expectedSha) { throw 'Release SHA mismatch' }
     git -C $repo -c core.autocrlf=false checkout --detach $expectedSha
     if ($LASTEXITCODE -ne 0) { throw 'Checkout failed' }
@@ -183,21 +191,21 @@ This block pins the `v2.1.4` release commit `b83aa9a259e19db144d079790c40019186e
 <details>
 <summary><strong>Upgrade an existing installation (clean checkout only)</strong></summary>
 
-**From `v2.1.x` / `v2.0.x`.** Stop dispatch, drain jobs and stop the server. Keep `state/v2` and upgrade the bridge, Skill and helpers together before restarting (settle pending approvals bound to bracketless all-zero `GO` reviews before rolling back to `v2.1.0`/`v2.1.1`; downgrading from `v2.1.x` to `v2.0.2` requires a preserved separate compatible state directory because `v2.0.2` rejects non-adjacent delta receipts and `v2.1.x` review contract echoes).
+**From `v2.1.x` / `v2.0.x`.** [Settle pending reviews](#whats-new-in-v220) before switching versions. Stop dispatch, drain jobs, settle pending releases and stop the server. Keep `state/v2` and upgrade the bridge, Skill and helpers together before restarting. If upgrading from pre-`v2.1.4` with `AI_BRIDGE_ALLOW_FULL_ACCESS=1`, recheck `--mode both` (newly exposes `agy_land_full_access`) and `--mode all` (also exposes `opencode_land_full_access`) and your Host engine selection before restarting. Settle pending approvals bound to bracketless all-zero `GO` reviews before rolling back to `v2.1.0`/`v2.1.1`; downgrading from `v2.2.0`/`v2.1.x` to `v2.0.2` requires a preserved separate compatible state directory because `v2.0.2` rejects non-adjacent delta receipts and `v2.1.x+` review contract echoes.
 
 **Breaking upgrade from `state/v1.11` to `state/v2`.** Stop dispatch. With the old bridge still using `v1.11` state, drain all jobs and child processes, settle leases and pending releases, and resolve every unmerged candidate. If any remain unresolved, pause the upgrade and preserve the worktrees. Stop the old server and helpers. Never run v1.11 and v2 concurrently on the same repository. Keep the old state separate and follow the [upgrade procedure](mcp/ai-bridge-mcp/README.md#register-as-an-mcp-server).
 
-**macOS / Linux (Bash / zsh)** — Pins the `v2.1.4` release commit `b83aa9a259e19db144d079790c40019186e1da0d`.
+**macOS / Linux (Bash / zsh)** — Set `GO_WORK_SHA` to the verified `v2.2.0` commit SHA.
 
 ```bash
 ( set -euo pipefail
-  EXPECTED_SHA="b83aa9a259e19db144d079790c40019186e1da0d"
+  EXPECTED_SHA="${GO_WORK_SHA:?Set GO_WORK_SHA to the verified v2.2.0 release commit SHA}"
   test "${#EXPECTED_SHA}" -eq 40
   test -z "${EXPECTED_SHA//[0123456789abcdef]/}"
   dirty="$(git -C "$HOME/.local/share/go-work" status --short)"
   test -z "$dirty"
-  git -C "$HOME/.local/share/go-work" fetch --tags --depth 1 origin tag v2.1.4
-  test "$(git -C "$HOME/.local/share/go-work" rev-parse 'v2.1.4^{commit}')" = "$EXPECTED_SHA"
+  git -C "$HOME/.local/share/go-work" fetch --tags --depth 1 origin tag v2.2.0
+  test "$(git -C "$HOME/.local/share/go-work" rev-parse 'v2.2.0^{commit}')" = "$EXPECTED_SHA"
   git -C "$HOME/.local/share/go-work" checkout --detach "$EXPECTED_SHA"
   mkdir -p "$HOME/.local/bin"
   chmod +x "$HOME/.local/share/go-work/mcp/ai-bridge-mcp/watch.py" "$HOME/.local/share/go-work/mcp/ai-bridge-mcp/wait.py"
@@ -206,21 +214,22 @@ This block pins the `v2.1.4` release commit `b83aa9a259e19db144d079790c40019186e
 )
 ```
 
-**Windows (PowerShell)** — Pins the `v2.1.4` release commit `b83aa9a259e19db144d079790c40019186e1da0d`.
+**Windows (PowerShell)** — Set `$env:GO_WORK_SHA` to the verified `v2.2.0` commit SHA.
 
 ```powershell
 & {
     $ErrorActionPreference = 'Stop'
-    $expectedSha = 'b83aa9a259e19db144d079790c40019186e1da0d'
-    if ($expectedSha -cnotmatch '\A[0-9a-f]{40}\z') { throw 'Invalid pinned v2.1.4 release commit SHA' }
+    $expectedSha = [string]$env:GO_WORK_SHA
+    if (-not $expectedSha) { throw 'Set GO_WORK_SHA to the verified v2.2.0 release commit SHA' }
+    if ($expectedSha -cnotmatch '\A[0-9a-f]{40}\z') { throw 'Invalid pinned v2.2.0 release commit SHA' }
     if (-not $env:LOCALAPPDATA) { throw 'LOCALAPPDATA is required' }
     $repo = "$env:LOCALAPPDATA\go-work"
     if (-not (Test-Path -LiteralPath "$repo\.git" -PathType Container)) { throw 'Missing go-work checkout' }
     $dirty = git -C $repo status --short
     if ($LASTEXITCODE -ne 0 -or $dirty) { throw 'A clean checkout is required' }
-    git -C $repo fetch --tags --depth 1 origin tag v2.1.4
+    git -C $repo fetch --tags --depth 1 origin tag v2.2.0
     if ($LASTEXITCODE -ne 0) { throw 'Fetch failed' }
-    $actualSha = git -C $repo rev-parse 'v2.1.4^{commit}'
+    $actualSha = git -C $repo rev-parse 'v2.2.0^{commit}'
     if ($LASTEXITCODE -ne 0 -or $actualSha -cne $expectedSha) { throw 'Release SHA mismatch' }
     git -C $repo -c core.autocrlf=false checkout --detach $expectedSha
     if ($LASTEXITCODE -ne 0) { throw 'Checkout failed' }
@@ -246,7 +255,7 @@ After updating the checkout and `watch`/`wait` shims, upgrade the Skill (includi
 
 ## Full-Power Setup (Recommended for Trusted Local Repos)
 
-This is how `go-work` v2.1.4 is meant to fly on your own trusted local repositories. Instead of manually copying patches, running Host merges by hand, or cleaning worktrees one by one, Full-Power unlocks:
+This is how `go-work` v2.2.0 is meant to fly on your own trusted local repositories. Instead of manually copying patches, running Host merges by hand, or cleaning worktrees one by one, Full-Power unlocks:
 
 - **Delegated Host Landing & Blind Verification (`mcp-full`)** — `candidate_approve` + `<e>_land_full_access` (`codex`, `claude`, `agy`, `opencode`) merge reviewed slices, run real Host integration suites, and execute full-access mutation-checked blind Verify with zero manual handoff prompts.
 - **One-Step Managed Auto-Cleanup** — Ready candidates land cleanly and self-clean under the managed landing lock (`auto_cleanup_merged=true` with `landing_confirmed` crash recovery).
@@ -324,7 +333,7 @@ All variables use the `AI_BRIDGE_` prefix. See [Operator Limits](mcp/ai-bridge-m
 
 ### Step 3 · Restart, Verify & Launch
 
-1. **Restart** your AI client session once and confirm `initialize` reports `serverInfo.version == "2.1.4"` and `tools/list` exposes `worktree_prepare_patch`, `worktree_seal_patch`, `candidate_approve` (with `dismissed_contrived`), and `<e>_land_full_access` for your enabled Host engine (`codex`, `claude`, `agy`, or `opencode`).
+1. **Restart** your AI client session once and confirm `initialize` reports `serverInfo.version == "2.2.0"` and `tools/list` exposes `worktree_prepare_patch`, `worktree_seal_patch`, `candidate_approve` (with `dismissed_contrived`), and `<e>_land_full_access` for your enabled Host engine (`codex`, `claude`, `agy`, or `opencode`).
 2. **Run `/go-work auto <your goal>`** in any trusted local Git repo on a named branch (with `local/` git-ignored and untracked). `auto_cleanup_merged=true` is passed automatically by the Skill during managed landings — no extra env var required.
 
 ---
@@ -359,7 +368,7 @@ Routine Worker floor: `gpt-6.1-sol medium` (qualified medium needs no warning); 
 
 ## Documentation Map
 
-The 11 Skill files total 127,578 UTF-8 bytes (71,079 bytes for the Git Mode A hot read set). Tests enforce a 138,000-byte package budget, per-file limits, and seven read-set limits.
+The 11 Skill files total 127,556 UTF-8 bytes (71,057 bytes for the Git Mode A hot read set). Tests enforce a 138,000-byte package budget, per-file limits, and seven read-set limits.
 
 | Guide | What it covers |
 |---|---|

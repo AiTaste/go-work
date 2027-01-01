@@ -1,9 +1,13 @@
 """Owned Git worktrees: private manifests, UID-owned roots, no push or main-tree writes."""
+import codecs
+from collections import Counter
 import contextlib
 import contextvars
+import difflib
 import functools
 import hashlib
 import json
+import math
 import os
 from pathlib import Path
 import re
@@ -164,18 +168,169 @@ def _git_binary():
     return binary
 
 
+class ReviewEvidenceError(BridgeError):
+    pass
+
+
+class ReviewCancelledError(ReviewEvidenceError):
+    pass
+
+
+class ReviewTimeoutError(ReviewEvidenceError):
+    pass
+
+
+# Also bound plumbing invoked indirectly by observations and snapshot validation.
+_review_limit = contextvars.ContextVar('review_limit', default=None)
+_review_control = contextvars.ContextVar('review_control', default=None)
+
+
+def _check_review_control(timeout=None):
+    control = _review_control.get()
+    if control is None:
+        return timeout
+    cancel, deadline = control
+    if cancel is not None and cancel():
+        raise ReviewCancelledError('review evidence materialization cancelled')
+    if deadline is not None:
+        remaining = deadline - time.monotonic()
+        if remaining <= 0:
+            raise ReviewTimeoutError('review evidence materialization timed out')
+        if timeout is not None:
+            return min(timeout, remaining)
+    return timeout
+
+
+class _BinarySummary(NamedTuple):
+    size: int
+    sha256: str
+
+
+def _read_review_bytes(stream, limit, text_cap=None, *, blob_size=None):
+    """Classify oversized blobs without buffering even their text-like prefix."""
+    size = limit if blob_size is None else blob_size
+    if size > limit:
+        raise ReviewEvidenceError('review evidence exceeds max_bytes or Git read limit')
+    if text_cap is None or size <= text_cap:
+        chunks = []
+        remaining = size + 1 if blob_size is None else size
+        while remaining:
+            _check_review_control()
+            chunk = stream.read(min(65536, remaining))
+            if not chunk:
+                break
+            chunks.append(chunk)
+            remaining -= len(chunk)
+        if blob_size is None and not remaining:
+            raise ReviewEvidenceError('review evidence exceeds max_bytes or Git read limit')
+        return b''.join(chunks)
+
+    digest = hashlib.sha256()
+    decoder = None
+    remaining = size
+    while remaining:
+        _check_review_control()
+        chunk = stream.read(min(65536, remaining))
+        if not chunk:
+            _check_review_control()
+            raise ReviewEvidenceError('incomplete review blob')
+        if remaining == size:
+            encoding = 'utf-16' if chunk.startswith((b'\xff\xfe', b'\xfe\xff')) else 'utf-8'
+            decoder = codecs.getincrementaldecoder(encoding)()
+        remaining -= len(chunk)
+        digest.update(chunk)
+        if decoder:
+            try:
+                if '\0' in decoder.decode(chunk, final=not remaining):
+                    decoder = None
+            except UnicodeError:
+                decoder = None
+    if blob_size is None and stream.read(1):
+        raise ReviewEvidenceError('working-tree size changed during review')
+    if decoder:
+        raise ReviewEvidenceError('mandatory review evidence exceeds max_bytes')
+    return _BinarySummary(size, digest.hexdigest())
+
+
+def _bounded_git_output(command, limit, timeout, env=None, text_cap=None, blob_oid=None):
+    eff_timeout = _check_review_control(timeout)
+    control = _review_control.get()
+    cancel_fn, ctrl_deadline = control if control is not None else (None, None)
+    stdin = subprocess.PIPE if blob_oid is not None else subprocess.DEVNULL
+    with subprocess.Popen(command, stdin=stdin, stdout=subprocess.PIPE,
+                          stderr=subprocess.DEVNULL, env=env or safe_git_env()) as proc:
+        done = threading.Event()
+        kill_at = time.monotonic() + eff_timeout
+        if ctrl_deadline is not None:
+            kill_at = min(kill_at, ctrl_deadline)
+        watcher = timer = None
+        if cancel_fn is not None:
+            def _watch():
+                while not done.is_set():
+                    if cancel_fn():
+                        with contextlib.suppress(OSError):
+                            proc.kill()
+                        return
+                    rem = kill_at - time.monotonic()
+                    if rem <= 0:
+                        with contextlib.suppress(OSError):
+                            proc.kill()
+                        return
+                    done.wait(min(0.05, rem))
+            watcher = threading.Thread(target=_watch, name='git-review-watch', daemon=True)
+            watcher.start()
+        else:
+            timer = threading.Timer(max(0.0, kill_at - time.monotonic()), proc.kill)
+            timer.start()
+        try:
+            try:
+                if blob_oid is None:
+                    raw = _read_review_bytes(proc.stdout, limit)
+                else:
+                    # One cat-file --batch request supplies size and content atomically.
+                    proc.stdin.write(blob_oid + b'\n')
+                    proc.stdin.close()
+                    header = proc.stdout.readline(128).split()
+                    if len(header) != 3 or header[:2] != [blob_oid, b'blob'] or not header[2].isdigit():
+                        _check_review_control()
+                        raise ReviewEvidenceError('invalid review blob header')
+                    size = int(header[2])
+                    raw = _read_review_bytes(proc.stdout, limit, text_cap, blob_size=size)
+                    if proc.stdout.read(2) != b'\n' or (isinstance(raw, bytes) and len(raw) != size):
+                        _check_review_control()
+                        raise ReviewEvidenceError('incomplete review blob')
+                code = proc.wait()
+            except OSError:
+                _check_review_control()
+                raise
+            _check_review_control()
+            return code, raw
+        finally:
+            done.set()
+            if timer is not None:
+                timer.cancel()
+            if watcher is not None:
+                watcher.join(1)
+            if proc.poll() is None:
+                with contextlib.suppress(OSError):
+                    proc.kill()
+
+
 def git_config_args(repo=None):
     """Return SAFE_GIT_CONFIG plus explicit CLI overrides neutralizing any repo/included filter/diff/merge executors."""
     args = list(_safe_git_config())
     if repo is None:
         return args
     try:
-        probe = subprocess.run(
-            [_git_binary(), *args, '-C', str(repo), 'config', '--includes', '--name-only',
-             '--get-regexp', UNSAFE_GIT_EXEC_KEYS],
-            text=True, encoding='utf-8' if pc.IS_WINDOWS else None,
-            stdin=subprocess.DEVNULL, stdout=subprocess.PIPE, stderr=subprocess.PIPE,
-            env=safe_git_env(), timeout=10)
+        command = [_git_binary(), *args, '-C', str(repo), 'config', '--includes',
+                   '--name-only', '--get-regexp', UNSAFE_GIT_EXEC_KEYS]
+        if _review_limit.get() is not None:
+            code, raw = _bounded_git_output(command, _review_limit.get(), 10)
+            probe = subprocess.CompletedProcess(command, code, raw.decode('utf-8'))
+        else:
+            probe = subprocess.run(command, text=True, encoding='utf-8' if pc.IS_WINDOWS else None,
+                                   stdin=subprocess.DEVNULL, stdout=subprocess.PIPE, stderr=subprocess.PIPE,
+                                   env=safe_git_env(), timeout=10)
     except (OSError, subprocess.TimeoutExpired):
         raise BridgeError('unable to inspect repository git config safely')
     if probe.returncode not in (0, 1):
@@ -239,6 +394,8 @@ def _can_reuse_git_config(args):
             break
         opts.append(arg)
     if cmd == 'cat-file':
+        if opts == ['--batch']:
+            return True
         return bool(opts) and opts[0] in ('-t', '-s', 'blob') and all(
             not a.startswith('-') or a in ('-t', '-s') for a in opts)
     if cmd == 'diff-tree':
@@ -276,6 +433,8 @@ class _RemovalLockError(BridgeError):
 
 
 def git(repo, *args):
+    if _review_limit.get() is not None:
+        return _git_bytes(repo, args).decode('utf-8').removesuffix('\n')
     result = subprocess.run([_git_binary(), *_read_config_args(repo, args), '-C', str(repo)] + list(args),
                             text=True, encoding='utf-8' if pc.IS_WINDOWS else None,
                             stdin=subprocess.DEVNULL, stdout=subprocess.PIPE, stderr=subprocess.PIPE,
@@ -1020,7 +1179,15 @@ def path_in_allowed(rel_path, allowed_paths):
     return any(norm == rule or norm.startswith(rule + '/') for rule in allowed_paths)
 
 
-def _git_bytes(repo, args, timeout=30, env=None):
+def _git_bytes(repo, args, timeout=30, env=None, *, limit=None, text_cap=None, blob_oid=None):
+    if limit is None:
+        limit = _review_limit.get()
+    if limit is not None:
+        command = [_git_binary(), *_read_config_args(repo, args), '-C', str(repo), *args]
+        code, raw = _bounded_git_output(command, limit, timeout, env, text_cap, blob_oid)
+        if code:
+            raise ReviewEvidenceError('Git could not read mandatory review evidence')
+        return raw
     result = subprocess.run([_git_binary(), *_read_config_args(repo, args), '-C', str(repo)] + list(args),
                             stdin=subprocess.DEVNULL, stdout=subprocess.PIPE, stderr=subprocess.PIPE,
                             env=env if env is not None else safe_git_env(), timeout=timeout)
@@ -1043,6 +1210,7 @@ def _hash_file(fd, size, used, limit, name, *hashers):
     _check_limit(name, limit, used + size)
     written = 0
     while True:
+        _check_review_control()
         chunk = os.read(fd, 65536)
         if not chunk:
             break
@@ -1630,6 +1798,10 @@ def _matching_observation(root, base_sha=None):
 
 @contextlib.contextmanager
 def observe_worktree(path, base_sha):
+    # Git listings from a subdirectory omit siblings. Observations always
+    # describe the whole worktree, including for a scoped review caller.
+    if not os.path.lexists(Path(path) / '.git'):
+        path = _git_root(path)
     with scoped_git_config(path):
         current = _WorktreeObservation(path, base_sha)
         token = _observation.set(current)
@@ -2256,7 +2428,7 @@ def _assert_not_symbolic_ref(repo_root, ref):
     # symbolic-ref also detects dangling symrefs omitted by for-each-ref.
     proc = subprocess.run([_git_binary(), *_read_config_args(repo_root, ('symbolic-ref', '--quiet', ref)),
                            '-C', str(repo_root), 'symbolic-ref', '--quiet', ref], env=safe_git_env(),
-                          stdin=subprocess.DEVNULL, stdout=subprocess.PIPE, stderr=subprocess.PIPE, timeout=30)
+                          stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, timeout=30)
     if proc.returncode == 0:
         raise BridgeError('symbolic snapshot ref is forbidden')
     if proc.returncode != 1:
@@ -4082,3 +4254,587 @@ def cleanup(repo_path, worktree_path, branch_name, allow_active_job=False, exclu
         if merged_only:
             result.update(merged_only=True, removed_snapshot_refs=removed_refs)
         return result
+
+
+_ABSENT = (b'000000', b'')
+_REVIEW_DIFF = ('--no-ext-diff', '--no-textconv', '--no-color', '--no-renames',
+                '--ignore-submodules=none', '--no-abbrev', '--raw', '-z')
+_EMPTY_TREE = '4b825dc642cb6eb9a060e54bf8d69288fbee4904'
+_RECOVERY_ERROR = ('snapshot working-tree raw bytes cannot be losslessly reconstructed; '
+                   'run a primary review')
+_SENSITIVE_PATH_ERROR = 'mandatory review evidence refuses sensitive credential path'
+_SENSITIVE_DIRS = frozenset({'.ssh', '.aws', '.gnupg', '.kube', '.docker', '.secrets', 'secrets'})
+_SENSITIVE_NAMES = frozenset({
+    '.env', '.envrc', '.netrc', '.npmrc', '.pypirc', '.pgpass', '.htpasswd', '.dockercfg',
+    '.git-credentials', 'id_rsa', 'id_dsa', 'id_ecdsa', 'id_ed25519', 'credentials', 'kubeconfig',
+    'auth.json', 'secrets.json', 'secrets.yaml', 'secrets.yml', 'secrets.toml',
+})
+_SENSITIVE_SUFFIXES = ('.pem', '.key', '.p8', '.p12', '.pfx', '.ppk', '.jks', '.keystore', '.kdbx',
+                       '.secret', '.secrets', '.env', '.credentials', '.token', '.kubeconfig')
+_SENSITIVE_PREFIXES = ('.env.', '.env-', '.env_', 'id_rsa.', 'id_dsa.', 'id_ecdsa.', 'id_ed25519.')
+_SENSITIVE_JSON_SUBSTRINGS = (
+    'credential', 'service-account', 'service_account', 'serviceaccount',
+    'client_secret', 'client-secret', 'kubeconfig',
+)
+_NON_CREDENTIAL_SOURCE_EXTS = (
+    '.py', '.pyi', '.java', '.kt', '.kts', '.scala', '.groovy',
+    '.js', '.jsx', '.mjs', '.cjs', '.ts', '.tsx', '.mts', '.cts',
+    '.go', '.rs', '.c', '.h', '.cc', '.cpp', '.cxx', '.hpp', '.hh',
+    '.cs', '.fs', '.rb', '.php', '.swift', '.m', '.mm', '.dart', '.lua',
+    '.pl', '.pm', '.r', '.jl', '.ex', '.exs', '.erl', '.clj', '.cljs',
+    '.hs', '.ml', '.mli', '.zig', '.nim', '.v', '.sv', '.vhd',
+    '.sql', '.graphql', '.gql', '.proto', '.thrift', '.avsc',
+    '.sh', '.bash', '.zsh', '.fish', '.ps1', '.psm1', '.psd1', '.bat', '.cmd',
+    '.md', '.markdown', '.rst', '.adoc', '.html', '.htm', '.css', '.scss', '.sass', '.less',
+    '.vue', '.svelte', '.astro',
+)
+
+
+def is_sensitive_path(path):
+    """Return True for credential-bearing paths excluded from automated prompt inclusion."""
+    if isinstance(path, (bytes, bytearray)):
+        name = path.decode('utf-8', 'replace')
+    else:
+        name = str(path)
+        if name.startswith('non-utf8:hex:'):
+            try:
+                name = bytes.fromhex(name[13:]).decode('utf-8', 'replace')
+            except ValueError:
+                return True
+    parts = [part.lower() for part in name.replace('\\', '/').split('/') if part]
+    if not parts:
+        return True
+    if any(part in _SENSITIVE_DIRS for part in parts[:-1]):
+        return True
+    base = parts[-1]
+    return (base in _SENSITIVE_NAMES
+            or base.startswith(_SENSITIVE_PREFIXES)
+            or base.endswith(_SENSITIVE_SUFFIXES)
+            or (base.endswith('.json') and any(token in base for token in _SENSITIVE_JSON_SUBSTRINGS))
+            or (not base.endswith(_NON_CREDENTIAL_SOURCE_EXTS)
+                and ('credential' in base
+                     or 'kubeconfig' in base
+                     or base == 'secrets'
+                     or base.startswith(('secrets.', 'secrets-', 'secrets_'))
+                     or any(sep in base for sep in ('.secrets.', '-secrets.', '_secrets.')))))
+
+
+def _review_changes(root, old, new=None):
+    args = (('diff-tree', '-r', '--no-commit-id', *_REVIEW_DIFF, old, new, '--')
+            if new else ('diff-index', '--cached', *_REVIEW_DIFF, old, '--'))
+    rows = iter(_git_bytes(root, args).split(b'\0'))
+    changes = {}
+    for meta in rows:
+        if not meta:
+            break
+        before, after, a, b, status = meta[1:].split()
+        path = next(rows)
+        if not meta.startswith(b':') or status not in (b'A', b'D', b'M', b'T') or not path:
+            raise ReviewEvidenceError('unsupported Git change')
+        changes[path] = ((before, a), (after, b))
+    return changes
+
+
+def _review_entries(raw, *, index=False):
+    entries = {}
+    for row in raw.split(b'\0'):
+        if row:
+            meta, path = row.split(b'\t', 1)
+            mode, a, b = meta.split()
+            if index and b != b'0':
+                raise ReviewEvidenceError('unmerged index')
+            entries[path] = (mode, a if index else b)
+    return entries
+
+
+def _review_blob(root, entry, text_cap=None):
+    mode, oid = entry
+    if mode == b'000000':
+        return mode, b''
+    if mode not in (b'100644', b'100755', b'120000'):
+        raise ReviewEvidenceError('unsupported Git mode or gitlink')
+    if not re.fullmatch(rb'[0-9a-f]{40}', oid):
+        raise ReviewEvidenceError('invalid review blob ID')
+    return mode, _git_bytes(root, ['cat-file', '--batch'], blob_oid=oid,
+                            text_cap=text_cap if mode != b'120000' else None)
+
+
+def _snapshot_review_blob(root, entry, fingerprint, text_cap):
+    if fingerprint in (None, 'missing', 'dir'):
+        return b'000000', b''
+    try:
+        if entry:
+            mode, blob = _review_blob(root, entry, text_cap)
+            if mode == b'120000':
+                if _raw_nonfile_value('symlink', blob) == fingerprint:
+                    return mode, blob
+            elif fingerprint.startswith('file:'):
+                _, executable, digest = fingerprint.split(':')
+                mode = {'0': b'100644', '1': b'100755'}[executable]
+                if _binary_summary(blob).sha256 == digest:
+                    return mode, blob
+                if isinstance(blob, _BinarySummary):
+                    raise ReviewEvidenceError(_RECOVERY_ERROR)
+                for mixed in (False, True):
+                    if mixed and b'\r\n' not in blob:
+                        break
+                    recovered = (re.sub(rb'(?<!\r)\n', b'\r\n', blob) if mixed
+                                 else blob.replace(b'\n', b'\r\n'))
+                    if hashlib.sha256(recovered).hexdigest() == digest:
+                        return mode, recovered
+    except ReviewEvidenceError:
+        raise
+    except (BridgeError, ValueError, KeyError):
+        pass
+    raise ReviewEvidenceError(_RECOVERY_ERROR)
+
+
+def _live_review_blob(root, path, dirs, obs, expected, text_cap):
+    with _digest_entry(root, path, dirs, obs.index_modes, allow_missing=True) as (kind, data, size, mode):
+        if kind == 'file':
+            if size > _review_limit.get() or mode not in (b'100644', b'100755'):
+                raise ReviewEvidenceError('unsupported or oversized working-tree file')
+            with os.fdopen(data, 'rb', closefd=False) as stream:
+                raw = _read_review_bytes(stream, size, text_cap)
+            summary = _binary_summary(raw)
+            actual = ('file:1:' if mode == b'100755' else 'file:0:') + summary.sha256
+            if summary.size != size:
+                raise ReviewEvidenceError('working-tree size changed during review')
+        elif kind == 'symlink':
+            raw = data
+            actual = _raw_nonfile_value(kind, raw)
+        elif kind in ('missing', 'dir'):
+            actual, mode, raw = kind, b'000000', b''
+        else:
+            raise ReviewEvidenceError('unsupported special file')
+        if expected is None and kind == 'dir':
+            return _ABSENT
+        if actual != (expected or 'missing'):
+            raise ReviewEvidenceError('working tree changed during review')
+        return mode, raw
+
+
+def _binary_summary(raw):
+    if isinstance(raw, _BinarySummary):
+        return raw
+    return _BinarySummary(len(raw), hashlib.sha256(raw).hexdigest())
+
+
+def _review_text(raw):
+    if isinstance(raw, _BinarySummary):
+        return 'binary', None
+    if len(raw) % 2 == 0 and not raw.startswith(b'\xff\xfe\x00\x00'):
+        for bom, encoding in ((b'\xff\xfe', 'utf-16-le'), (b'\xfe\xff', 'utf-16-be')):
+            if raw.startswith(bom):
+                with contextlib.suppress(UnicodeError):
+                    text = raw[2:].decode(encoding)
+                    if '\0' not in text and bom + text.encode(encoding) == raw:
+                        return encoding + '-bom', text
+    if b'\0' not in raw:
+        with contextlib.suppress(UnicodeError):
+            return 'utf-8', raw.decode('utf-8')
+    return 'binary', None
+
+
+def _review_window(left, right, remaining):
+    # Only LF separates lines. Keep CR and the final LF in the comparison.
+    start = prefix = 0
+    while True:
+        if (prefix & 255) == 0:
+            _check_review_control()
+        end = left.find('\n', start) + 1
+        if not end or not right.startswith(left[start:end], start):
+            break
+        start = end
+        prefix += 1
+    a, b = len(left), len(right)
+    suffix = 0
+    while a > start and b > start:
+        if (suffix & 255) == 0:
+            _check_review_control()
+        i = left.rfind('\n', start, a - 1) + 1 or start
+        j = right.rfind('\n', start, b - 1) + 1 or start
+        if left[i:a] != right[j:b]:
+            break
+        a, b = i, j
+        suffix += 1
+    for _ in range(min(prefix, 3)):
+        start = left.rfind('\n', 0, start - 1) + 1
+        prefix -= 1
+    for _ in range(min(suffix, 3)):
+        a = left.find('\n', a) + 1 or len(left)
+        b = right.find('\n', b) + 1 or len(right)
+
+    # Bound permutations too, before allocating one object per line.
+    limit = min(100000, max(1024, remaining))
+    if left and right and left.count('\n', start, a) + right.count('\n', start, b) > limit:
+        raise ReviewEvidenceError('mandatory review evidence exceeds max_bytes')
+    _check_review_control()
+    old, new = (re.findall(r'[^\n]*\n|[^\n]+\Z', text[start:end])
+                for text, end in ((left, a), (right, b)))
+    counts = Counter(old)
+    counts.subtract(new)
+    unmatched = 0
+    for idx, (line, count) in enumerate(counts.items()):
+        if (idx & 255) == 0:
+            _check_review_control()
+        unmatched += abs(count) * (len(line.encode('utf-8')) + 1)
+        if unmatched > remaining:
+            raise ReviewEvidenceError('mandatory review evidence exceeds max_bytes')
+    return old, new, prefix
+
+
+def _review_range(start, stop, offset):
+    count = stop - start
+    first = offset + start + (count != 0)
+    return str(first) if count == 1 else f'{first},{count}'
+
+
+class _ControlledMatcher(difflib.SequenceMatcher):
+    def find_longest_match(self, alo=0, ahi=None, blo=0, bhi=None):
+        _check_review_control()
+        a, b, b2j, isbjunk = self.a, self.b, self.b2j, self.bjunk.__contains__
+        if ahi is None:
+            ahi = len(a)
+        if bhi is None:
+            bhi = len(b)
+        besti, bestj, bestsize = alo, blo, 0
+        j2len = {}
+        nothing = []
+        for idx, i in enumerate(range(alo, ahi)):
+            if (idx & 255) == 0:
+                _check_review_control()
+            j2lenget = j2len.get
+            newj2len = {}
+            for j in b2j.get(a[i], nothing):
+                if j < blo:
+                    continue
+                if j >= bhi:
+                    break
+                k = newj2len[j] = j2lenget(j - 1, 0) + 1
+                if k > bestsize:
+                    besti, bestj, bestsize = i - k + 1, j - k + 1, k
+            j2len = newj2len
+        while besti > alo and bestj > blo and not isbjunk(b[bestj - 1]) and a[besti - 1] == b[bestj - 1]:
+            besti, bestj, bestsize = besti - 1, bestj - 1, bestsize + 1
+        while besti + bestsize < ahi and bestj + bestsize < bhi and not isbjunk(b[bestj + bestsize]) and a[besti + bestsize] == b[bestj + bestsize]:
+            bestsize += 1
+        while besti > alo and bestj > blo and isbjunk(b[bestj - 1]) and a[besti - 1] == b[bestj - 1]:
+            besti, bestj, bestsize = besti - 1, bestj - 1, bestsize + 1
+        while besti + bestsize < ahi and bestj + bestsize < bhi and isbjunk(b[bestj + bestsize]) and a[besti + bestsize] == b[bestj + bestsize]:
+            bestsize += 1
+        return difflib.Match(besti, bestj, bestsize)
+
+
+def _review_matcher(old, new):
+    if _review_control.get() is None:
+        return difflib.SequenceMatcher(None, old, new)
+    return _ControlledMatcher(None, old, new)
+
+
+def _review_diff(left, right, quoted, remaining):
+    old, new, offset = _review_window(left, right, remaining)
+    yield '--- ' + quoted
+    yield '+++ ' + quoted
+    for group in _review_matcher(old, new).get_grouped_opcodes(3):
+        _check_review_control()
+        before = _review_range(group[0][1], group[-1][2], offset)
+        after = _review_range(group[0][3], group[-1][4], offset)
+        yield f'@@ -{before} +{after} @@'
+        for tag, i, j, k, l in group:
+            if tag == 'equal':
+                yield from (' ' + line for line in old[i:j])
+            if tag in ('replace', 'delete'):
+                yield from ('-' + line for line in old[i:j])
+            if tag in ('replace', 'insert'):
+                yield from ('+' + line for line in new[k:l])
+
+
+class _ReviewPacket:
+    def __init__(self, limit):
+        self.remaining = limit
+        self.parts = []
+        self.paths = set()
+        self.layers = []
+        self.binary = 0
+        self.nonce = uuid.uuid4().hex
+        self.emit('BEGIN UNTRUSTED REVIEW DATA ' + self.nonce)
+
+    def emit(self, line):
+        self.remaining -= len(line.encode('utf-8')) + 1
+        if self.remaining < 0:
+            raise ReviewEvidenceError('mandatory review evidence exceeds max_bytes')
+        self.parts.append(line + '\n')
+
+    def layer(self, name):
+        self.layers.append(name)
+        self.emit('LAYER ' + name + ' ' + self.nonce)
+
+    def text_cap(self, whole):
+        # Allow small changes in moderately large files. Full additions and
+        # deletions must fit even after decoding a UTF-16 BOM and ASCII text.
+        return 2 * self.remaining + 2 if whole else max(4 * 1024 * 1024, 4 * self.remaining + 2)
+
+    def change(self, path, before, after):
+        if is_sensitive_path(path):
+            raise ReviewEvidenceError(_SENSITIVE_PATH_ERROR)
+        self.paths.add(path)
+        quoted = json.dumps(encode_path_json(path), ensure_ascii=True)
+        old, a = before
+        new, b = after
+        status = 'A' if old == b'000000' else 'D' if new == b'000000' else 'M'
+        self.emit(f'path={quoted} status={status} mode={old.decode()} -> {new.decode()}')
+        for side, mode, raw in (('old', old, a), ('new', new, b)):
+            if mode == b'120000':
+                self.emit(f'{side}_symlink=' + json.dumps(encode_path_json(raw), ensure_ascii=True))
+        enc_a, left = ('symlink', '') if old == b'120000' else _review_text(a)
+        enc_b, right = ('symlink', '') if new == b'120000' else _review_text(b)
+        if left is None or right is None:
+            self.binary += 1
+            sa, sb = _binary_summary(a), _binary_summary(b)
+            self.emit(f'binary=true old_size={sa.size} new_size={sb.size} '
+                      f'old_sha256={sa.sha256} new_sha256={sb.sha256}')
+            if left is None and right is not None and new not in (b'000000', b'120000'):
+                self.emit(f'transition=binary-to-text new_encoding={enc_b}')
+                left = ''
+            elif right is None and left is not None and old not in (b'000000', b'120000'):
+                self.emit(f'transition=text-to-binary old_encoding={enc_a}')
+                right = ''
+            else:
+                return
+        else:
+            self.emit(f'encoding={enc_a} -> {enc_b}')
+        if left == right:
+            return
+        if abs(len(left) - len(right)) > self.remaining:
+            raise ReviewEvidenceError('mandatory review evidence exceeds max_bytes')
+        diff = _review_diff(left, right, quoted, self.remaining)
+        for i, line in enumerate(diff):
+            if i < 2 or line.startswith('@@'):
+                self.emit(line)
+            elif line.endswith('\n'):
+                self.emit(line[:-1].replace('\r', r'\r'))
+            else:
+                self.emit(line.replace('\r', r'\r'))
+                self.emit(r'\ No newline at end of file')
+
+    def result(self, root, prefix):
+        self.emit('END UNTRUSTED REVIEW DATA ' + self.nonce)
+        text = ''.join(self.parts)
+        return dict(evidence_text=text, evidence_bytes=len(text.encode('utf-8')),
+                    git_root=str(root), cwd_rel=prefix, changed_paths=sorted(map(encode_path_json, self.paths)),
+                    file_count=len(self.paths), binary_count=self.binary, layers=self.layers)
+
+
+def _review_scope(prefix, paths):
+    if not prefix:
+        return
+    folder = os.fsencode(prefix)
+    if pc.IS_WINDOWS:
+        folder = prefix.lower().encode()
+    for path in paths:
+        name = path.decode().lower().encode() if pc.IS_WINDOWS else path
+        if name != folder and not name.startswith(folder + b'/'):
+            raise ReviewEvidenceError('mandatory changes exist outside cwd; '
+                                      'pass the repository/worktree root as cwd')
+
+
+def _review_pairs(packet, root, changes):
+    for path, (old, new) in sorted(changes.items()):
+        _check_review_control()
+        if is_sensitive_path(path):
+            raise ReviewEvidenceError(_SENSITIVE_PATH_ERROR)
+        text_cap = packet.text_cap(_ABSENT[0] in (old[0], new[0]))
+        packet.change(path, _review_blob(root, old, text_cap), _review_blob(root, new, text_cap))
+
+
+def _review_commit(packet, root, prefix, sha):
+    raw = _git_bytes(root, ['cat-file', 'commit', sha], limit=min(packet.remaining, _review_limit.get()))
+    headers, message = raw.split(b'\n\n', 1)
+    parents = [row[7:].decode('ascii') for row in headers.split(b'\n') if row.startswith(b'parent ')]
+    if any(not re.fullmatch('[0-9a-f]{40}', parent) for parent in parents):
+        raise ReviewEvidenceError('invalid commit parent')
+    author = next(row for row in headers.split(b'\n') if row.startswith(b'author '))
+    changes = _review_changes(root, parents[0] if parents else _EMPTY_TREE, sha)
+    _review_scope(prefix, changes)
+    packet.layer('committed')
+    packet.emit(f'commit {sha} parents={" ".join(parents)}')
+    packet.emit('author/date=' + json.dumps(encode_path_json(author[7:])))
+    packet.emit('BEGIN UNTRUSTED COMMIT MESSAGE ' + packet.nonce)
+    packet.emit(json.dumps(encode_path_json(message)))
+    packet.emit('END UNTRUSTED COMMIT MESSAGE ' + packet.nonce)
+    _review_pairs(packet, root, changes)
+
+
+def _review_history(packet, root, start, head):
+    packet.layer('committed')
+    packet.emit(f'commits {start}..{head}')
+    if start == head:
+        return
+    behind = _git_bytes(root, ['rev-list', '-1', start, '--not', head, '--'])
+    if behind:
+        packet.emit('non-ancestor base / rewritten history')
+    summary = _git_bytes(root, ['log', '--no-patch', '--no-show-signature', '--no-color', '--format=%H %s',
+                                start + '..' + head, '--'], limit=min(packet.remaining, _review_limit.get()))
+    packet.emit('BEGIN UNTRUSTED COMMIT SUMMARIES ' + packet.nonce)
+    for line in summary.splitlines():
+        packet.emit(json.dumps(encode_path_json(line)))
+    packet.emit('END UNTRUSTED COMMIT SUMMARIES ' + packet.nonce)
+
+
+def _advanced_checkout(root, head, base, index):
+    """Carry clean bytes across commits only for unchanged tree and index entries."""
+    mp = manifest_path(root, create=False)
+    record = _read_manifest_file(mp) if mp else None
+    original = (record or {}).get('base_sha')
+    if original == head or not re.fullmatch('[0-9a-f]{40}', original or ''):
+        return {}
+    digests = _load_checkout_raw_digests(root, original)
+    if not digests:
+        return {}
+    initial = _review_entries(_git_bytes(root, ['ls-tree', '-r', '-z', original]))
+    return {path: digests[encode_path_json(path)] for path, entry in initial.items()
+            if entry == base.get(path) == index.get(path) and encode_path_json(path) in digests}
+
+
+def _review_live(packet, root, prefix, obs, target, snapshot, oid, pre_head):
+    head = obs.head_sha
+    delta = snapshot is not None
+    if delta:
+        cache = {}
+        _, names, _ = _live_delta_bytes(root, snapshot, expected_oid=oid, pre_head=pre_head,
+                                        snapshot_cache=cache)
+        idx_parent, raw_a, bound = cache[oid]
+        if pre_head != bound:
+            raise ReviewEvidenceError('snapshot HEAD binding mismatch')
+        live = obs.raw_manifest
+        changed = _diff_raw_manifests(raw_a, live)
+        absent = (None, 'missing', 'dir')
+        both_absent = {p for p in changed if raw_a.get(p) in absent and live.get(p) in absent}
+        working = changed - both_absent
+        start = pre_head
+    else:
+        idx_parent = head
+        start = obs.base_sha if target == 'base' else head
+        drifts = obs.base_raw_drifts.copy()
+        live = obs.raw_manifest
+        if any(live[p] != fp for p, (fp, _) in obs._base_live_entries.items() if p in live):
+            raise ReviewEvidenceError('working tree changed during review')
+        index = _review_entries(obs.state.staged, index=True)
+        base = _review_entries(obs.state.base)
+        base_checkout = _load_checkout_raw_digests(root, obs.base_sha)
+        checkout = {}
+        if target == 'uncommitted' and obs.base_sha == head:
+            checkout = _advanced_checkout(root, head, base, index)
+            for path, fp in checkout.items():
+                if live.get(path) == 'file:' + fp:
+                    drifts.discard(path)
+                else:
+                    drifts.add(path)
+        # Clean checkout fingerprints apply only while the index still names
+        # the same blob and mode. Compare every other entry against the index.
+        working = {p for p in live if p in drifts or index.get(p) != base.get(p) or p not in index}
+        _review_scope(prefix, (p for p in working if p not in index or index[p] == base.get(p)))
+
+    committed = _review_changes(root, start, head) if start != head else {}
+    staged = _review_changes(root, idx_parent)
+    _review_scope(prefix, committed)
+    _review_scope(prefix, staged)
+    if delta:
+        if set(names) != working | both_absent | staged.keys() | committed.keys():
+            raise ReviewEvidenceError('delta changed during review')
+        _review_scope(prefix, working)
+        tree = _review_entries(_git_bytes(root, ['ls-tree', '-r', '-z', oid]))
+    if delta or start != head:
+        _review_history(packet, root, start, head)
+        _review_pairs(packet, root, committed)
+    packet.layer('staged')
+    _review_pairs(packet, root, staged)
+    packet.layer('working-tree')
+    with _windows_dirs(root) as dirs:
+        for path in sorted(working):
+            _check_review_control()
+            if is_sensitive_path(path):
+                raise ReviewEvidenceError(_SENSITIVE_PATH_ERROR)
+            added = raw_a.get(path) in (None, 'missing', 'dir') if delta else path not in index
+            after = _live_review_blob(root, path, dirs, obs, live.get(path),
+                                      packet.text_cap(added))
+            if delta:
+                before = _snapshot_review_blob(root, tree.get(path), raw_a.get(path),
+                                               packet.text_cap(after == _ABSENT))
+            else:
+                entry = index.get(path, _ABSENT)
+                cap = packet.text_cap(after == _ABSENT)
+                fp = None
+                if entry == base.get(path) and entry[0] in (b'100644', b'100755'):
+                    fp = checkout.get(path) or base_checkout.get(encode_path_json(path))
+                before = (_snapshot_review_blob(root, entry, 'file:' + fp, cap) if fp
+                          else _review_blob(root, entry, cap))
+                if before == after:
+                    if entry != base.get(path) or path not in drifts:
+                        continue
+                    if not fp:
+                        raise ReviewEvidenceError('cannot reconstruct clean checkout')
+                    raise ReviewEvidenceError('clean checkout changed during review')
+                _review_scope(prefix, (path,))
+            packet.change(path, before, after)
+    if (_git_bytes(root, ['ls-files', '--stage', '-z']) != obs.state.staged or
+            git(root, 'rev-parse', '--verify', 'HEAD') != head or
+            (delta and git(root, 'rev-parse', '--verify', snapshot) != oid)):
+        raise ReviewEvidenceError('repository changed during review')
+
+
+def build_review_evidence(cwd, target, *, value=None, since_snapshot=None, snapshot_sha=None,
+                          snapshot_head=None, max_bytes=None, cancel=None, deadline=None):
+    """Build complete, nonce-framed mandatory evidence without refreshing the index."""
+    if max_bytes is not None and (type(max_bytes) is not int or max_bytes <= 0):
+        raise ReviewEvidenceError('max_bytes must be a positive integer')
+    cancel_fn = None
+    if cancel is not None:
+        if callable(cancel):
+            cancel_fn = cancel
+        elif callable(getattr(cancel, 'is_set', None)):
+            cancel_fn = cancel.is_set
+        else:
+            raise ReviewEvidenceError('invalid review cancel hook')
+    if deadline is not None and (isinstance(deadline, bool) or not isinstance(deadline, (int, float))
+                                 or not math.isfinite(deadline)):
+        raise ReviewEvidenceError('invalid review deadline')
+    if target not in ('base', 'uncommitted', 'commit'):
+        raise ReviewEvidenceError('invalid review target')
+    delta = since_snapshot is not None
+    required = (snapshot_sha, snapshot_head) if delta else (() if target == 'uncommitted' else (value,))
+    if any(not isinstance(v, str) or not re.fullmatch('[0-9a-f]{40}', v) for v in required):
+        raise ReviewEvidenceError('review requires resolved commit OIDs')
+    token = _review_limit.set(max_digest_bytes())
+    ctrl_token = (_review_control.set((cancel_fn, deadline))
+                  if cancel_fn is not None or deadline is not None else None)
+    try:
+        _check_review_control()
+        packet = _ReviewPacket(max_bytes or _review_limit.get())
+        if not Path(cwd).is_absolute():
+            raise ReviewEvidenceError('cwd must be absolute')
+        directory = _reject_symlink_components(cwd).resolve(strict=True)
+        with _scoped_git_root(directory) as root:
+            root = Path(root).resolve(strict=True)
+            prefix = '/'.join(directory.relative_to(root).parts)
+            if target == 'commit' and not delta:
+                _review_commit(packet, root, prefix, value)
+            else:
+                base = value if target == 'base' and not delta else None
+                current = _matching_observation(root, base)
+                if not current:
+                    base = base or git(root, 'rev-parse', '--verify', 'HEAD^{commit}')
+                context = contextlib.nullcontext(current) if current else observe_worktree(root, base)
+                with context as obs:
+                    _review_live(packet, root, prefix, obs, target, since_snapshot, snapshot_sha, snapshot_head)
+            return packet.result(root, prefix)
+    except ReviewEvidenceError:
+        raise
+    except (BridgeError, OSError, ValueError, TypeError, KeyError, StopIteration, subprocess.SubprocessError):
+        _check_review_control()
+        raise ReviewEvidenceError('cannot safely materialize mandatory review evidence') from None
+    finally:
+        if ctrl_token is not None:
+            _review_control.reset(ctrl_token)
+        _review_limit.reset(token)

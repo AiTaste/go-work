@@ -4,9 +4,9 @@
 
 把你的 AI 编程工具变成一支有纪律的并行工程团队——Git Worktree / 大型 SVN 隔离并行、Leader Patch Lease 极速微返工、跨模型旗舰独立复审、合入托管自动清理与跨会话无缝续干。
 
-[English](README.md) · 简体中文 · [快速上手](#快速上手) · [🔥 满血配置](#满血配置受信任本地仓库推荐) · [v2.1.4 核心更新](#v214-核心更新)
+[English](README.md) · 简体中文 · [快速上手](#快速上手) · [🔥 满血配置](#满血配置受信任本地仓库推荐) · [v2.2.0 核心更新](#v220-核心更新)
 
-[![Release](https://img.shields.io/badge/release-v2.1.4-blue)](CHANGELOG.md)
+[![Release](https://img.shields.io/badge/release-v2.2.0-blue)](CHANGELOG.md)
 [![License: MIT](https://img.shields.io/badge/license-MIT-green)](LICENSE)
 [![Platforms](https://img.shields.io/badge/platforms-macOS%20%7C%20Linux%20%7C%20Windows-lightgrey)](mcp/ai-bridge-mcp/README.md)
 [![Python](https://img.shields.io/badge/MCP%20bridge-Python%203.9%2B%20%7C%20zero--deps-informational)](mcp/ai-bridge-mcp/README.md)
@@ -26,16 +26,23 @@
 
 ---
 
-## `v2.1.4` 核心更新
+## `v2.2.0` 核心更新
 
-- **开放 AGY 与 OpenCode 全权限 Host 落地与盲验。** `agy` 与 `opencode` 现已与 `codex`、`claude` 一同支持 `mcp-full`（开启 `AI_BRIDGE_ALLOW_FULL_ACCESS=1` 后暴露 `agy_land_full_access`、`opencode_land_full_access` 与 `candidate_approve`），全平台统一通过 `stdin` 传递 Host 提示词并在 POSIX 恢复启动 `umask`。
-- **精细化预检与配置边界。** OpenCode Host 仅需 `AI_BRIDGE_ALLOW_FULL_ACCESS=1`（普通 `opencode_write`/`opencode_read` 仍保留原 opt-in），放开 `external_directory` 同时保持 `webfetch` 默认拒绝，并拒绝经 `AI_BRIDGE_FULL_ACCESS_PASS_ENV` 覆盖 `OPENCODE_CONFIG_CONTENT`。`verify` 现也在派发前执行引擎预检，提前暴露配置问题。
-- **如实标注未封口边界。** AGY 的工作区/用户 hooks 与继承 MCP、OpenCode 的继承 agent/MCP 在 `mcp-full` 下仍未封口（仅限受信任本地仓库）；陌生仓库与外部 PR 保持仅限 Tier 1 封闭 `codex`/`claude` 只读。
+在 POSIX 和 Windows 上，AGY 与 OpenCode 的读、写及全权限调用都通过 `stdin` 接收提示词。AGY 必须使用 `--no-server` 和双向 `stream-json`。桥接服务直接为 Claude、AGY 和 OpenCode 提供审查差异，无需开放 Shell。必要证据不全或序列化输入超过 512 KiB 时，审查直接失败，CLI 不会启动。
 
-从 `v2.1.x` 或 `v2.0.x` 升级前，先排空任务并完成待释放操作，再沿用 `state/v2` 同步升级所有组件。**若既有 `AI_BRIDGE_ALLOW_FULL_ACCESS=1` 注册使用 `--mode both`（`codex+agy`）或 `--mode all`，升级后会新增暴露 `agy_land_full_access` / `opencode_land_full_access`，重启前请复核 `--mode` 与 Host 引擎选择。** 状态兼容性与回退规则与 `v2.1.3` 一致（回退至 `v2.1.0`/`v2.1.1` 前结清省略 `[]` 的全零 `GO` 绑定审批；降级到 `v2.0.2` 需切回单独保留的兼容状态目录）。
+| CLI | Worker | Primary 与 Delta 审查 | 里程碑终审 | Ask | 落地与盲验 |
+|---|---|---|---|---|---|
+| `codex` | 系统沙箱 | 原生只读审查 | 原生审查 | 只读 | 需授权 |
+| `claude` | Shell 沙箱 | 桥接证据 | 桥接证据 | Read、Glob、Grep | 需授权 |
+| `agy` | 沙箱及进度目录 | 桥接证据 | 桥接证据 | 仅在 Git 仓库内做限量静态搜索 | 需授权 |
+| `opencode` | Tier 2，需显式启用，无沙箱 | 桥接证据，需启用 | 桥接证据，需启用 | 应用策略，需启用 | 需授权 |
+
+对不受信任的仓库及外部 PR，仅使用已封闭配置的 `codex` 或 `claude` 只读模式。AGY 无法禁用工作区和用户 hooks。OpenCode 可能继承 agent 和 MCP 配置，`opencode_write` 不开放 `progress_dir`。落地与盲验仅限受信任仓库，须明确授权全权限运行。独立审查仍要求旗舰模型及 high/xhigh 推理强度。`deepseek` 不在本次四款 CLI 的全角色支持范围内。
+
+**升级至 v2.2.0** — 对由 `claude`、`agy` 或 `opencode` 审查的待批候选，请在升级前完成审批并落地，或在升级后重新执行完整的 `primary` 审查。这三个引擎在绑定 `GO` 或 `dismissed_contrived` 审批、回溯至 Primary 的审查链时，都要求 `review_evidence_mode='materialized_v1'`。所有旧回执仍可读取，旧 `NO-GO` 仍阻止审批，Codex 绑定规则不变。切换前先停止派发、排空任务并结清待完成释放。**若从 `v2.1.4` 之前直接升级且已开启 `AI_BRIDGE_ALLOW_FULL_ACCESS=1`，`--mode both` 会新增暴露 `agy_land_full_access`，`--mode all` 还会额外暴露 `opencode_land_full_access` —— 重启前请重新核对 `--mode` 与 Host 引擎配置。**
 
 > [!IMPORTANT]
-> **从 v1.17.x（`state/v1.11`）升级？** 先停止派发，用旧版 `v1.11` 桥接排空所有在途任务、结清租约与待释放锁并处理完未合并候选，再切换到 `v2.1.4`。严禁在同一仓库并行运行 v1.11 和 v2。详见[完整升级流程](mcp/ai-bridge-mcp/README.md#register-as-an-mcp-server)与 [CHANGELOG](CHANGELOG.md)。
+> **从 v1.17.x（`state/v1.11`）升级？** 先停止派发，用旧版 `v1.11` 桥接排空所有在途任务、结清租约与待释放锁并处理完未合并候选，再切换到 `v2.2.0`。严禁在同一仓库并行运行 v1.11 和 v2。详见[完整升级流程](mcp/ai-bridge-mcp/README.md#register-as-an-mcp-server)与 [CHANGELOG](CHANGELOG.md)。
 
 ---
 
@@ -97,17 +104,17 @@ flowchart LR
 - **环境要求**：macOS、Linux（POSIX）或原生 Windows（免 WSL2）；Python >= 3.9（零第三方依赖）；已登录目标引擎 CLI；推荐 Git >= 2.30（核心 worktree 支持 >= 2.20；Windows 使用 Git for Windows 与 `py -3`）。
 - **不是用 Antigravity（`agy`）？** 把下方脚本里的 `agy mcp add ...` 一行替换为紧随其后折叠块里的对应宿主命令（否则 `set -e` 会在创建 `watch`/`wait` 链接前中断）。想一步到位直接上满血？装完这里再按下方[满血配置](#满血配置受信任本地仓库推荐)注册，或直接替换其中的注册命令。
 
-以下命令已固定 `v2.1.4` 发布提交 `b83aa9a259e19db144d079790c40019186e1da0d`。仅标签中未固定版本的说明需要通过独立可信来源核实并在 Bash/zsh 中导出 `GO_WORK_SHA` 或在 PowerShell 中设置 `$env:GO_WORK_SHA`。脚本会在检出前核对标签指向的提交。
+请通过独立可信来源核实 `v2.2.0` 的 40 位提交 SHA，在 Bash/zsh 中将其导出为 `GO_WORK_SHA`，或在 PowerShell 中设置 `$env:GO_WORK_SHA`。脚本会在检出前核对标签指向的提交。
 
 **全新安装 · macOS / Linux（Bash / zsh）** —— 将 `~/.local/bin` 加入 `PATH`，安装完成后重启 AI 会话。
 
 ```bash
 ( set -euo pipefail
-  EXPECTED_SHA="b83aa9a259e19db144d079790c40019186e1da0d"
+  EXPECTED_SHA="${GO_WORK_SHA:?Set GO_WORK_SHA to the verified v2.2.0 release commit SHA}"
   test "${#EXPECTED_SHA}" -eq 40
   test -z "${EXPECTED_SHA//[0123456789abcdef]/}"
-  git clone --no-checkout --branch v2.1.4 --depth 1 https://github.com/AiTaste/go-work.git "$HOME/.local/share/go-work"
-  test "$(git -C "$HOME/.local/share/go-work" rev-parse 'v2.1.4^{commit}')" = "$EXPECTED_SHA"
+  git clone --no-checkout --branch v2.2.0 --depth 1 https://github.com/AiTaste/go-work.git "$HOME/.local/share/go-work"
+  test "$(git -C "$HOME/.local/share/go-work" rev-parse 'v2.2.0^{commit}')" = "$EXPECTED_SHA"
   git -C "$HOME/.local/share/go-work" checkout --detach "$EXPECTED_SHA"
   agy mcp add ai-codex -- python3 "$HOME/.local/share/go-work/mcp/ai-bridge-mcp/server.py" --mode codex
   mkdir -p "$HOME/.local/bin"
@@ -145,18 +152,19 @@ opencode mcp add --global ai-codex -- python3 "$HOME/.local/share/go-work/mcp/ai
 <details>
 <summary><strong>全新安装 · Windows（PowerShell）</strong> —— 点击展开 SHA 校验安装与启动脚本</summary>
 
-该脚本已固定 `v2.1.4` 发布提交 `b83aa9a259e19db144d079790c40019186e1da0d`。将 `"$env:LOCALAPPDATA\go-work\bin"` 加入用户 `PATH`，安装后重启一次 AI 会话。如使用 Claude Code、Codex CLI 或 OpenCode 而非 `agy`，仅替换最后一行开头的 `agy mcp add` 及 `--mode` 参数，保留 `py -3 "$env:LOCALAPPDATA\go-work\mcp\ai-bridge-mcp\server.py"`：
+请将 `$env:GO_WORK_SHA` 设为已核实的 `v2.2.0` 提交 SHA。将 `"$env:LOCALAPPDATA\go-work\bin"` 加入用户 `PATH`，安装后重启一次 AI 会话。如使用 Claude Code、Codex CLI 或 OpenCode 而非 `agy`，仅替换最后一行开头的 `agy mcp add` 及 `--mode` 参数，保留 `py -3 "$env:LOCALAPPDATA\go-work\mcp\ai-bridge-mcp\server.py"`：
 
 ```powershell
 & {
     $ErrorActionPreference = 'Stop'
-    $expectedSha = 'b83aa9a259e19db144d079790c40019186e1da0d'
-    if ($expectedSha -cnotmatch '\A[0-9a-f]{40}\z') { throw 'Invalid pinned v2.1.4 release commit SHA' }
+    $expectedSha = [string]$env:GO_WORK_SHA
+    if (-not $expectedSha) { throw 'Set GO_WORK_SHA to the verified v2.2.0 release commit SHA' }
+    if ($expectedSha -cnotmatch '\A[0-9a-f]{40}\z') { throw 'Invalid pinned v2.2.0 release commit SHA' }
     if (-not $env:LOCALAPPDATA) { throw 'LOCALAPPDATA is required' }
     $repo = "$env:LOCALAPPDATA\go-work"
-    git clone -c core.autocrlf=false --no-checkout --branch v2.1.4 --depth 1 https://github.com/AiTaste/go-work.git "$env:LOCALAPPDATA\go-work"
+    git clone -c core.autocrlf=false --no-checkout --branch v2.2.0 --depth 1 https://github.com/AiTaste/go-work.git "$env:LOCALAPPDATA\go-work"
     if ($LASTEXITCODE -ne 0) { throw 'Clone failed' }
-    $actualSha = git -C $repo rev-parse 'v2.1.4^{commit}'
+    $actualSha = git -C $repo rev-parse 'v2.2.0^{commit}'
     if ($LASTEXITCODE -ne 0 -or $actualSha -cne $expectedSha) { throw 'Release SHA mismatch' }
     git -C $repo -c core.autocrlf=false checkout --detach $expectedSha
     if ($LASTEXITCODE -ne 0) { throw 'Checkout failed' }
@@ -181,21 +189,21 @@ opencode mcp add --global ai-codex -- python3 "$HOME/.local/share/go-work/mcp/ai
 <details>
 <summary><strong>升级已有安装（仅限干净的工作区）</strong></summary>
 
-**从 `v2.1.x` / `v2.0.x` 升级。** 停止派发，排空任务并停止服务，保留 `state/v2`。一并升级桥接服务、Skill 和配套工具后再重启（回退至 `v2.1.0`/`v2.1.1` 前须结清无 `[]` 全零 `GO` 绑定审批；从 `v2.1.x` 降级回 `v2.0.2` 需切回升级前单独保留的兼容状态目录）。
+**从 `v2.1.x` / `v2.0.x` 升级。** 先按[升级提示](#v220-核心更新)处理待批候选。停止派发，排空任务、结清待完成释放并停止服务，保留 `state/v2`。一并升级桥接服务、Skill 和配套工具后再重启；若从 `v2.1.4` 之前升级且开启了 `AI_BRIDGE_ALLOW_FULL_ACCESS=1`，重启前请复核 `--mode both`（新增暴露 `agy_land_full_access`）与 `--mode all`（额外暴露 `opencode_land_full_access`）及 Host 引擎选择。回退至 `v2.1.0`/`v2.1.1` 前须结清无 `[]` 全零 `GO` 绑定审批；从 `v2.2.0`/`v2.1.x` 降级回 `v2.0.2` 需切回升级前单独保留的兼容状态目录。
 
 **从 `state/v1.11` 升级到 `state/v2` 不迁移旧状态。** 先停止派发，用仍在使用 `v1.11` 状态的旧版桥接服务排空任务和子进程，结清租约与待释放的锁和审批，处理完所有未合并候选。若有遗留，暂停升级并保留工作树。随后停止旧服务及辅助工具，单独保留旧状态。严禁在同一仓库并行运行 v1.11 和 v2。请按[完整升级流程](mcp/ai-bridge-mcp/README.md#register-as-an-mcp-server)操作。
 
-**macOS / Linux (Bash / zsh)** — 已固定 `v2.1.4` 发布提交 `b83aa9a259e19db144d079790c40019186e1da0d`。
+**macOS / Linux (Bash / zsh)** — 请将 `GO_WORK_SHA` 设为已核实的 `v2.2.0` 提交 SHA。
 
 ```bash
 ( set -euo pipefail
-  EXPECTED_SHA="b83aa9a259e19db144d079790c40019186e1da0d"
+  EXPECTED_SHA="${GO_WORK_SHA:?Set GO_WORK_SHA to the verified v2.2.0 release commit SHA}"
   test "${#EXPECTED_SHA}" -eq 40
   test -z "${EXPECTED_SHA//[0123456789abcdef]/}"
   dirty="$(git -C "$HOME/.local/share/go-work" status --short)"
   test -z "$dirty"
-  git -C "$HOME/.local/share/go-work" fetch --tags --depth 1 origin tag v2.1.4
-  test "$(git -C "$HOME/.local/share/go-work" rev-parse 'v2.1.4^{commit}')" = "$EXPECTED_SHA"
+  git -C "$HOME/.local/share/go-work" fetch --tags --depth 1 origin tag v2.2.0
+  test "$(git -C "$HOME/.local/share/go-work" rev-parse 'v2.2.0^{commit}')" = "$EXPECTED_SHA"
   git -C "$HOME/.local/share/go-work" checkout --detach "$EXPECTED_SHA"
   mkdir -p "$HOME/.local/bin"
   chmod +x "$HOME/.local/share/go-work/mcp/ai-bridge-mcp/watch.py" "$HOME/.local/share/go-work/mcp/ai-bridge-mcp/wait.py"
@@ -204,21 +212,22 @@ opencode mcp add --global ai-codex -- python3 "$HOME/.local/share/go-work/mcp/ai
 )
 ```
 
-**Windows (PowerShell)** — 已固定 `v2.1.4` 发布提交 `b83aa9a259e19db144d079790c40019186e1da0d`。
+**Windows (PowerShell)** — 请将 `$env:GO_WORK_SHA` 设为已核实的 `v2.2.0` 提交 SHA。
 
 ```powershell
 & {
     $ErrorActionPreference = 'Stop'
-    $expectedSha = 'b83aa9a259e19db144d079790c40019186e1da0d'
-    if ($expectedSha -cnotmatch '\A[0-9a-f]{40}\z') { throw 'Invalid pinned v2.1.4 release commit SHA' }
+    $expectedSha = [string]$env:GO_WORK_SHA
+    if (-not $expectedSha) { throw 'Set GO_WORK_SHA to the verified v2.2.0 release commit SHA' }
+    if ($expectedSha -cnotmatch '\A[0-9a-f]{40}\z') { throw 'Invalid pinned v2.2.0 release commit SHA' }
     if (-not $env:LOCALAPPDATA) { throw 'LOCALAPPDATA is required' }
     $repo = "$env:LOCALAPPDATA\go-work"
     if (-not (Test-Path -LiteralPath "$repo\.git" -PathType Container)) { throw 'Missing go-work checkout' }
     $dirty = git -C $repo status --short
     if ($LASTEXITCODE -ne 0 -or $dirty) { throw 'A clean checkout is required' }
-    git -C $repo fetch --tags --depth 1 origin tag v2.1.4
+    git -C $repo fetch --tags --depth 1 origin tag v2.2.0
     if ($LASTEXITCODE -ne 0) { throw 'Fetch failed' }
-    $actualSha = git -C $repo rev-parse 'v2.1.4^{commit}'
+    $actualSha = git -C $repo rev-parse 'v2.2.0^{commit}'
     if ($LASTEXITCODE -ne 0 -or $actualSha -cne $expectedSha) { throw 'Release SHA mismatch' }
     git -C $repo -c core.autocrlf=false checkout --detach $expectedSha
     if ($LASTEXITCODE -ne 0) { throw 'Checkout failed' }
@@ -244,7 +253,7 @@ opencode mcp add --global ai-codex -- python3 "$HOME/.local/share/go-work/mcp/ai
 
 ## 满血配置（受信任本地仓库推荐）
 
-这是 `go-work` v2.1.4 在你自己的**受信任本地仓库**上最爽的打开方式——不再需要手工粘补丁、手工切窗口跑合入测试，也不用每轮写脚本清 worktree。开启满血后直接解锁：
+这是 `go-work` v2.2.0 在你自己的**受信任本地仓库**上最爽的打开方式——不再需要手工粘补丁、手工切窗口跑合入测试，也不用每轮写脚本清 worktree。开启满血后直接解锁：
 
 - **全权限托管落地与需求优先盲测（`mcp-full`）**：`candidate_approve` + `<e>_land_full_access`（`codex` / `claude` / `agy` / `opencode`）自动合并审查通过的切片、跑真实 Host 集成测试与带变更检测的盲测，全程无需手动接管。
 - **合入一步自动清理**：托管落地确认成功后在托管锁内自动清理已合并 worktree 与快照引用（`auto_cleanup_merged=true` + `landing_confirmed` 断点恢复）。
@@ -322,7 +331,7 @@ agy mcp add \
 
 ### 第 3 步 · 重启自检并开跑
 
-1. **重启 AI 会话**一次，确认 `initialize` 返回 `serverInfo.version == "2.1.4"`，且 `tools/list` 已暴露 `worktree_prepare_patch`、`worktree_seal_patch`、`candidate_approve`（含 `dismissed_contrived`）与所用后端对应的 `<e>_land_full_access`（`codex`/`claude`/`agy`/`opencode`）。
+1. **重启 AI 会话**一次，确认 `initialize` 返回 `serverInfo.version == "2.2.0"`，且 `tools/list` 已暴露 `worktree_prepare_patch`、`worktree_seal_patch`、`candidate_approve`（含 `dismissed_contrived`）与所用后端对应的 `<e>_land_full_access`（`codex`/`claude`/`agy`/`opencode`）。
 2. **输入 `/go-work auto <你的需求>`**（在受信任本地 Git 仓库的命名分支上，确保 `local/` 已被 git 忽略且零跟踪文件）。托管落地时 Skill 会自动带上 `auto_cleanup_merged=true`，无需额外环境变量。
 
 ---
@@ -357,7 +366,7 @@ agy mcp add \
 
 ## 文档导航
 
-Skill 共 11 个文件，UTF-8 总计 127,578 字节（Git Mode A 常规热读集 71,079 字节）。测试强制校验 138,000 字节包体预算、单文件上限与 7 种读取集合上限。
+Skill 共 11 个文件，UTF-8 总计 127,556 字节（Git Mode A 常规热读集 71,057 字节）。测试强制校验 138,000 字节包体预算、单文件上限与 7 种读取集合上限。
 
 | 文档 | 内容说明 |
 |---|---|

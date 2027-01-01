@@ -1,4 +1,5 @@
 """C4/C5 local fixtures. AsyncReviewTests require Host process inspection."""
+from concurrent.futures import ThreadPoolExecutor
 import hashlib
 import io
 import json
@@ -186,6 +187,314 @@ class PatchLeaseTests(Fixture):
         (self.path / name).write_text('initial')
         sealed = jobs.seal_patch(self.finish)
         return dict(self.target, expected_digest=sealed['candidate_digest'], note='GO')
+
+    def detached(self, engine, **args):
+        args.setdefault('cwd', str(self.path))
+        with mock.patch.object(jobs, '_launch_worker') as launch, \
+                mock.patch.object(worktree, 'build_review_evidence', side_effect=AssertionError), \
+                mock.patch.object(jobs, '_agy_prompt', side_effect=AssertionError):
+            jid = jobs.start_review(engine, args, server.CONTRACT)['job_id']
+        _, meta, payload, _ = launch.call_args.args
+        jobs.atomic(jobs.job_path(jid), dict(meta, worker_pid=12345, worker_identity='fixture'))
+        return jid, payload
+
+    def finish_detached(self, job, stop=None):
+        jid, payload = job
+        jobs.review_worker(jid, payload, stop or threading.Event())
+        return jobs.view(jobs.load(jid))
+
+    @mock.patch.dict(os.environ, AI_BRIDGE_ALLOW_FULL_ACCESS='1', AI_BRIDGE_ALLOW_OPENCODE_APP_POLICY='1')
+    @mock.patch.object(jobs, 'worker_state', return_value='alive')
+    def test_shared_materialized_primary_delta_and_approval(self, _worker):
+        args = self.patch_for_review()
+        engines = ('claude', 'agy', 'opencode')
+        barrier = threading.Barrier(len(engines), timeout=15)
+        build = worktree.build_review_evidence
+
+        def concurrent_build(cwd, target, **kw):
+            self.assertIsNotNone(worktree._matching_observation(cwd, kw['value']))
+            barrier.wait()
+            return build(cwd, target, **kw)
+
+        def run(engine, prompt, *a, **kw):
+            self.assertIn('BEGIN UNTRUSTED REVIEW DATA', prompt)
+            self.assertIn('initial', prompt)
+            return dict(ok=True, answer='GATE: GO')
+
+        pending = [self.detached(engine, review_mode='primary') for engine in engines]
+        with mock.patch.object(worktree, 'build_review_evidence', side_effect=concurrent_build), \
+                mock.patch.object(runner, 'run_engine', side_effect=run), ThreadPoolExecutor(3) as pool:
+            rows = list(pool.map(self.finish_detached, pending))
+        for row in rows:
+            self.assertEqual(row.get('review_verdict'), 'GO', row)
+        snap = self.resumed(self.target_record())
+        (self.path / 'module.py').write_text('updated')
+        args.update(expected_digest=self.digest(snap))
+        for engine, primary in zip(engines, pending):
+            job = self.detached(engine, review_mode='delta', since_snapshot=snap['snapshot_ref'])
+            self.assertNotIn('snapshot_head', job[1]['context']['extra'])
+            with mock.patch.object(runner, 'run_engine', side_effect=run), \
+                    mock.patch.object(worktree, 'observe_worktree', wraps=worktree.observe_worktree) as scan:
+                row = self.finish_detached(job)
+            self.assertEqual(row.get('review_verdict'), 'GO', row)
+            self.assertEqual(scan.call_count, 2)  # shared before/evidence, independent after
+            for jid in (primary[0], job[0]):
+                meta = jobs.load(jid)
+                receipt = worktree.read_state_json(jobs.job_path(jid).with_suffix('.result.json'))
+                for data in (meta, receipt):
+                    self.assertEqual(data['review_evidence_mode'], 'materialized_v1')
+                receipt.pop('review_evidence_mode')
+                self.assertFalse(jobs._receipt_pair_valid(meta, receipt))
+            self.assertTrue(jobs.approve_candidate(dict(args, review_job_id=job[0]))['approved'])
+        with mock.patch.object(worktree, 'build_review_evidence', side_effect=AssertionError):
+            self.assertNotIn('review_evidence_mode', jobs.load(self.review()))
+
+    def test_materialization_fails_closed_before_launch(self):
+        self.path = self.source
+        (self.path / 'sub').mkdir()
+        with mock.patch.object(runner, 'run_engine') as run:
+            for engine, contents, cwd, diagnostic in (
+                    ('agy', '"' * 270000, self.path, '512 KiB'),
+                    ('claude', 'x' * 525000, self.path, '512 KiB'),
+                    ('claude', 'private body', self.path / 'sub', 'outside cwd')):
+                (self.path / 'sensitive-name').write_text(contents)
+                row = self.finish_detached(self.detached(engine, cwd=str(cwd)))
+                self.assertEqual((row['status'], row['ok'], row['review_verdict']), ('failed', False, 'unknown'))
+                self.assertIn(diagnostic, row['error'])
+                self.assertNotIn('sensitive-name', str(row))
+                self.assertFalse(row.get('review_truncated'))
+                self.assertNotIn('review_evidence_mode', row)
+            job = self.detached('claude')
+            with mock.patch.object(runner, 'preflight_engine', side_effect=runner.BridgeError('private body')):
+                row = self.finish_detached(job)
+            self.assertIn('preflight', row['error'])
+            self.assertNotIn('private body', str(row))
+            run.assert_not_called()
+
+    def test_delta_recovery_failure_and_materialization_interrupts(self):
+        self.patch_for_review()
+        self.review()
+        snap = self.resumed(self.target_record())
+        (self.path / 'module.py').write_text('changed')
+        with mock.patch.object(runner, 'run_engine') as run:
+            for case in ('failed', 'cancelled', 'timed_out'):
+                job = self.detached('claude', review_mode='delta', since_snapshot=snap['snapshot_ref'])
+                stop = threading.Event()
+                clock = time.monotonic
+                offset = [0]
+
+                def interrupt(*a, **kw):
+                    if case == 'failed':
+                        raise worktree.ReviewEvidenceError(worktree._RECOVERY_ERROR)
+                    if case == 'cancelled':
+                        stop.set()
+                    else:
+                        offset[0] = 5000
+                    return {}
+
+                with mock.patch.object(worktree, 'build_review_evidence', side_effect=interrupt), \
+                        mock.patch.object(time, 'monotonic', side_effect=lambda: clock() + offset[0]):
+                    row = self.finish_detached(job, stop)
+                self.assertEqual(row['status'], case, row)
+                self.assertEqual(row['review_verdict'], 'unknown')
+                self.assertFalse(row.get('review_truncated'))
+                self.assertNotIn('review_evidence_mode', row)
+                if case == 'failed':
+                    self.assertIn('raw bytes', row['error'])
+            run.assert_not_called()
+
+    def test_real_materialization_aborts_mid_loop_on_cancel_and_deadline(self):
+        self.path = self.source
+        for i in range(6):
+            (self.path / f'item_{i}.py').write_text(f'v = {i}\n')
+        self.git('add', '.')
+        real_blob = worktree._review_blob
+        with mock.patch.object(runner, 'run_engine') as run:
+            for case in ('cancelled', 'timed_out'):
+                job = self.detached('claude')
+                stop = threading.Event()
+                seen = []
+                clock = time.monotonic
+                offset = [0]
+
+                def trigger(*a, **kw):
+                    seen.append(a[1])
+                    if len(seen) >= 2:
+                        if case == 'cancelled':
+                            stop.set()
+                        else:
+                            offset[0] = 5000
+                    return real_blob(*a, **kw)
+
+                with mock.patch.object(worktree, '_review_blob', side_effect=trigger), \
+                        mock.patch.object(time, 'monotonic', side_effect=lambda: clock() + offset[0]):
+                    row = self.finish_detached(job, stop)
+                self.assertEqual(row['status'], case, row)
+                self.assertEqual(row['review_verdict'], 'unknown')
+                self.assertFalse(row.get('review_truncated'))
+                self.assertNotIn('review_evidence_mode', row)
+                self.assertLess(len(seen), 6)
+            run.assert_not_called()
+
+    @mock.patch.dict(os.environ, AI_BRIDGE_ALLOW_FULL_ACCESS='1', AI_BRIDGE_ALLOW_OPENCODE_APP_POLICY='1')
+    def test_legacy_reviews_readable_but_only_block(self):
+        def legacy(jid):
+            for path in (jobs.job_path(jid), jobs.job_path(jid).with_suffix('.result.json')):
+                data = worktree.read_state_json(path)
+                data.pop('review_evidence_mode')
+                jobs.atomic(path, data)
+            self.assertTrue(jobs.status(jid)['ok'])
+            self.assertTrue(jobs.view(jobs.load(jid))['ok'])
+            return jid
+
+        for engine in jobs.MATERIALIZED_REVIEW_ENGINES:
+            rec = worktree.create(str(self.source), worktree_root=str(self.root / 'trees'))
+            self.path = Path(rec['worktree_path'])
+            (self.path / 'new.py').write_text('initial')
+            args = dict(repo_path=str(self.source), worktree_path=str(self.path),
+                        expected_digest=self.digest(rec), note='GO')
+            go = legacy(self.review(engine=engine))
+            with self.assertRaisesRegex(runner.BridgeError, 'materialized primary'):
+                jobs.approve_candidate(dict(args, review_job_id=go))
+            nogo = legacy(self.review('BLOCKERS: P0=0, P1=1, NEEDS_EVIDENCE=0 [P1-1]\nGATE: NO-GO', engine=engine))
+            with self.assertRaisesRegex(runner.BridgeError, 'unresolved independent NO-GO'):
+                jobs.approve_candidate(args)
+            override = dict(review_job_id=nogo, severity='dismissed', disposition='dismissed_contrived',
+                            finding_ref='P1-1', rationale='unreachable with supported inputs')
+            with self.assertRaisesRegex(runner.BridgeError, 'materialized primary'):
+                jobs.approve_candidate(dict(args, review_job_id=nogo, triage_overrides=[override]))
+            fresh = self.review(engine=engine)
+            self.assertTrue(jobs.approve_candidate(dict(args, review_job_id=fresh))['approved'])
+            snap = self.resumed(rec)
+            legacy(fresh)
+            with self.assertRaisesRegex(runner.BridgeError, 'primary review chain'):
+                jobs._require_primary_chain(snap, snap['snapshot_ref'])
+
+    def test_agy_scoped_review_prioritizes_external_references(self):
+        self.path = self.source / 'src'
+        self.path.mkdir()
+        (self.source / 'outside.py').write_text('WidgetLookup(OUTSIDE)')
+        (self.path / 'test_widget.py').write_text('WidgetLookup(TEST)')
+        (self.path / 'caller.py').write_text('WidgetLookup(CALLER)')
+        self.git('add', '.')
+        self.git('commit', '-m', 'callers')
+        (self.path / 'ignored').mkdir()
+        (self.path / 'ignored/private.py').write_text('WidgetLookup(IGNORED)')
+        (self.path / '.env').write_text('WidgetLookup(TRACKED_ENV_SECRET)\n')
+        (self.path / 'widget.py').write_text('def WidgetLookup(key): return None\n')
+        self.git('add', 'src/.env', 'src/widget.py')
+        self.git('commit', '-m', 'tracked env and widget')
+        (self.path / 'unrelated.py').write_text('WidgetLookup(UNRELATED_COMMIT)\n')
+        self.git('add', 'src/unrelated.py')
+        self.git('commit', '-m', 'unrelated commit')
+        (self.path / 'local_global_ignored.txt').write_text('WidgetLookup(UNTRACKED_SECRET)\n')
+        job = self.detached('agy', commit=self.git('rev-parse', 'HEAD'))
+        with mock.patch.object(runner, 'run_engine', return_value=dict(ok=True, answer='GATE: GO')) as run:
+            row = self.finish_detached(job)
+        self.assertEqual(row['review_verdict'], 'GO', row)
+        commit_prompt = run.call_args.args[1]
+        self.assertNotIn('UNTRACKED_SECRET', commit_prompt)
+        self.assertNotIn('TRACKED_ENV_SECRET', commit_prompt)
+        # Auxiliary search excludes tracked .env on working-tree review too; changed widget.py ranks after callers.
+        (self.path / 'local_global_ignored.txt').unlink()
+        (self.path / 'widget.py').write_text('def WidgetLookup(key): pass')
+        job = self.detached('agy')
+        with mock.patch.object(runner, 'run_engine', return_value=dict(ok=True, answer='GATE: GO')) as run:
+            row = self.finish_detached(job)
+        self.assertEqual(row['review_verdict'], 'GO', row)
+        prompt = run.call_args.args[1]
+        self.assertNotIn('OUTSIDE', prompt)
+        self.assertNotIn('IGNORED', prompt)
+        self.assertNotIn('TRACKED_ENV_SECRET', prompt)
+        self.assertLess(prompt.index('test_widget.py:1'), prompt.index('caller.py:1'))
+        self.assertLess(prompt.index('caller.py:1'), prompt.index('widget.py:1 def'))
+        # Sensitive directory prefix is preserved for both mandatory fail-closed review and auxiliary search.
+        self.git('checkout', '--', 'src/widget.py')
+        sec_dir = self.path / 'secrets'
+        sec_dir.mkdir()
+        (sec_dir / 'production.yaml').write_text('WidgetLookup(SECRETS_SUBDIR_VALUE)\n')
+        (sec_dir / 'helper.py').write_text('def WidgetLookup(x): return x\n')
+        self.git('add', 'src/secrets/production.yaml', 'src/secrets/helper.py')
+        self.git('commit', '-m', 'add secrets subdir')
+        (sec_dir / 'helper.py').write_text('def WidgetLookup(x): return x + 1\n')
+        sec_job = self.detached('agy', cwd=str(sec_dir))
+        with mock.patch.object(runner, 'run_engine', return_value=dict(ok=True, answer='GATE: GO')) as run:
+            sec_row = self.finish_detached(sec_job)
+        self.assertFalse(sec_row['ok'], sec_row)
+        self.assertEqual(sec_row['review_verdict'], 'unknown', sec_row)
+        self.assertIn('sensitive credential path', sec_row['error'])
+        run.assert_not_called()
+        self.git('checkout', '--', 'src/secrets/helper.py')
+        # Unchanged files inside src/secrets/ (and non-UTF-8 sensitive paths) remain excluded from auxiliary search.
+        (self.path / 'widget.py').write_text('def WidgetLookup(key): return 1\n')
+        real_bounded = worktree._bounded_git_output
+
+        def inject_nonutf8_env(cmd, *a, **kw):
+            code, out = real_bounded(cmd, *a, **kw)
+            if 'ls-files' in cmd and '--cached' in cmd and code == 0:
+                out += b'legacy\xff/.env\0'
+            return code, out
+
+        real_agy_file = jobs._agy_file
+        opened_paths = []
+
+        def track_agy_file(cwd, rel, dirs):
+            opened_paths.append(rel)
+            return real_agy_file(cwd, rel, dirs)
+
+        sib_job = self.detached('agy')
+        with mock.patch.object(worktree, '_bounded_git_output', side_effect=inject_nonutf8_env), \
+                mock.patch.object(jobs, '_agy_file', side_effect=track_agy_file), \
+                mock.patch.object(runner, 'run_engine', return_value=dict(ok=True, answer='GATE: GO')) as run:
+            sib_row = self.finish_detached(sib_job)
+        self.assertEqual(sib_row['review_verdict'], 'GO', sib_row)
+        self.assertNotIn('SECRETS_SUBDIR_VALUE', run.call_args.args[1])
+        self.assertNotIn(b'legacy\xff/.env', opened_paths)
+        # Untracked .env in uncommitted review fails closed before invoking any CLI engine.
+        (self.path / '.env.local').write_text('TOKEN=UNTRACKED_ENV_SECRET\n')
+        env_job = self.detached('claude')
+        with mock.patch.object(runner, 'run_engine', return_value=dict(ok=True, answer='GATE: GO')) as run:
+            env_row = self.finish_detached(env_job)
+        self.assertFalse(env_row['ok'], env_row)
+        self.assertEqual(env_row['review_verdict'], 'unknown', env_row)
+        self.assertIn('sensitive credential path', env_row['error'])
+        self.assertNotIn('UNTRACKED_ENV_SECRET', json.dumps(env_row))
+        run.assert_not_called()
+        (self.path / '.env.local').unlink()
+        self.git('checkout', '--', 'src/widget.py')
+        (self.path / 'widget.py').write_text('def WidgetLookup(key): pass')
+        (self.path / 'many.py').write_text(('WidgetLookup(' + '"' * 180 + ')\n') * 500)
+        self.git('add', 'src/many.py')
+        self.git('commit', '-m', 'references')
+        for padding in (0, 520000):
+            job = self.detached('agy', instructions='x' * padding)
+            with mock.patch.object(runner, 'run_engine', return_value=dict(ok=True, answer='GATE: GO')) as run:
+                row = self.finish_detached(job)
+            self.assertEqual(row['review_verdict'], 'GO', row)
+            prompt = run.call_args.args[1]
+            self.assertIn('auxiliary_search_truncated=true', prompt)
+            self.assertIn('+def WidgetLookup(key): pass', prompt)
+            self.assertLessEqual(runner.serialized_stdin_bytes('agy', prompt), 524288)
+            block = prompt[prompt.index('BEGIN UNTRUSTED AUXILIARY'):prompt.index('END UNTRUSTED AUXILIARY')]
+            self.assertLessEqual(runner.serialized_stdin_bytes('agy', block), 65536)
+
+    @mock.patch.dict(os.environ, AI_BRIDGE_ALLOW_FULL_ACCESS='1')
+    def test_agy_review_auxiliary_truncation_preserves_gate(self):
+        args = self.patch_for_review()
+        for timeout in (False, True):
+            job = self.detached('agy', review_mode='primary')
+            with mock.patch.object(runner, 'run_engine', return_value=dict(ok=True, answer='GATE: GO')) as run, \
+                    mock.patch.object(jobs, 'AGY_STATIC_SEARCH_TIMEOUT_SEC', 0 if timeout else 3):
+                row = self.finish_detached(job)
+            prompt = run.call_args.args[1]
+            self.assertIn('+initial', prompt)
+            self.assertLessEqual(runner.serialized_stdin_bytes('agy', prompt), 524288)
+            if timeout:
+                self.assertIn('auxiliary_search_truncated=true', prompt)
+            else:
+                self.assertIn('path="original.txt"', prompt)
+            self.assertEqual(row['review_verdict'], 'GO')
+            self.assertTrue(jobs.approve_candidate(dict(args, review_job_id=job[0]))['approved'])
 
     def test_modeless_snapshot_review_shares_scan_and_keeps_preview_private(self):
         self.patch_for_review()
@@ -820,25 +1129,31 @@ class PatchLeaseTests(Fixture):
     @mock.patch.dict(os.environ, AI_BRIDGE_ALLOW_FULL_ACCESS='1')
     def test_reconciled_review_after_result_publication(self):
         args = self.patch_for_review()
-        jid = self.review()
-        job = jobs.job_path(jid)
-        result = worktree.read_state_json(job.with_suffix('.result.json'))
-        self.assertEqual(result['review_verdict'], 'GO')
-        meta = jobs.load(jid)
-        meta.pop('review_verdict')
-        meta.update(status='failed', phase='failed', ok=False, reconciled_crash=True)
-        jobs.atomic(job, meta)
-        self.assertTrue(jobs._receipt_pair_valid(meta, result))
-        self.assertFalse(jobs._receipt_pair_valid(dict(meta, review_verdict='unknown'), result))
-        self.assertFalse(jobs._receipt_pair_valid(dict(meta, reconciled_crash=False), result))
-        self.assertEqual(jobs.view(meta)['review_verdict'], 'unknown')
-        workspace = jobs.workspace_status(dict(repo_path=str(self.source)))
-        self.assertEqual(workspace['reasons'], ['owned_worktree'])
-        self.assertIsNone(jobs.active_job_for_worktree(self.path, reject_pending_recovery=True))
-        self.assertIsNone(jobs._readonly_active_job_for_worktree(self.path, repo_path=str(self.source)))
-        with self.assertRaisesRegex(runner.BridgeError, 'settled'):
-            jobs.approve_candidate(dict(args, review_job_id=jid))
-        self.assertTrue(jobs.approve_candidate(dict(args, review_job_id=self.review()))['approved'])
+        for engine in ('codex', 'claude'):
+            with self.subTest(engine=engine):
+                jid = self.review(engine=engine)
+                job = jobs.job_path(jid)
+                result = worktree.read_state_json(job.with_suffix('.result.json'))
+                self.assertEqual(result['review_verdict'], 'GO')
+                meta = jobs.load(jid)
+                meta.pop('review_verdict')
+                meta.pop('review_evidence_mode', None)
+                meta.update(status='failed', phase='failed', ok=False, reconciled_crash=True)
+                jobs.atomic(job, meta)
+                self.assertTrue(jobs._receipt_pair_valid(meta, result))
+                self.assertFalse(jobs._receipt_pair_valid(dict(meta, review_verdict='unknown'), result))
+                self.assertFalse(jobs._receipt_pair_valid(dict(meta, reconciled_crash=False), result))
+                if engine == 'claude':
+                    self.assertEqual(result['review_evidence_mode'], 'materialized_v1')
+                    self.assertFalse(jobs._receipt_pair_valid(dict(meta, review_evidence_mode='legacy'), result))
+                self.assertEqual(jobs.view(meta)['review_verdict'], 'unknown')
+                workspace = jobs.workspace_status(dict(repo_path=str(self.source)))
+                self.assertEqual(workspace['reasons'], ['owned_worktree'])
+                self.assertIsNone(jobs.active_job_for_worktree(self.path, reject_pending_recovery=True))
+                self.assertIsNone(jobs._readonly_active_job_for_worktree(self.path, repo_path=str(self.source)))
+                with self.assertRaisesRegex(runner.BridgeError, 'settled'):
+                    jobs.approve_candidate(dict(args, review_job_id=jid))
+                self.assertTrue(jobs.approve_candidate(dict(args, review_job_id=self.review(engine=engine)))['approved'])
 
     @mock.patch.dict(os.environ, AI_BRIDGE_ALLOW_FULL_ACCESS='1')
     def test_docs_exemption_and_audit_first(self):

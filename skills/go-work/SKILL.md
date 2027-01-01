@@ -13,7 +13,7 @@ Load active/triggered files only.
 
 | Condition | Load |
 |---|---|
-| Git + Mode A | [mode-a-bridge.md](./references/mode-a-bridge.md) for the 2.1.4 contract |
+| Git + Mode A | [mode-a-bridge.md](./references/mode-a-bridge.md) for the 2.2.0 contract |
 | Mode B | [mode-b-native.md](./references/mode-b-native.md#1-generic-native-execution-and-cli-capability-matrix) §1 generic; Git only: §2 |
 | SVN only | [vcs-svn.md](./references/vcs-svn.md) plus native §1 only; never §2 |
 
