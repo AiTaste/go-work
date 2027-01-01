@@ -55,7 +55,7 @@ Routine execution recommends at least `gpt-6.1-sol medium`; qualified medium nee
 
 ### Register as an MCP Server
 
-Step 1 — Verify the 40-character commit SHA for `v2.2.0` through an independent trusted source. Export it as `GO_WORK_SHA` in Bash or zsh, or set `$env:GO_WORK_SHA` in PowerShell. Each script checks the tag against that SHA before checkout. Choose the fresh install or upgrade block for [POSIX](#macos-and-linux-posix) or [Windows](#windows-powershell-install-upgrade-shims--registration).
+Step 1 — These commands pin the `v2.2.0` release commit `1ab8abb65967fadf14e2380b7c37d0823e18ebcd`. Only the unpinned instructions in the tag require exporting `GO_WORK_SHA` in Bash or zsh, or setting `$env:GO_WORK_SHA` in PowerShell, from an independent trusted source. Each script checks the tag against that SHA before checkout. Choose the fresh install or upgrade block for [POSIX](#macos-and-linux-posix) or [Windows](#windows-powershell-install-upgrade-shims--registration).
 
 **From `v2.1.x` / `v2.0.x`.** [Settle pending reviews](#whats-new-in-v220) before switching versions. Stop dispatch, drain jobs and settle pending releases. Stop the server and helpers, keep the existing `state/v2` directory and follow steps 3–4 below. If upgrading directly from pre-`v2.1.4` with `AI_BRIDGE_ALLOW_FULL_ACCESS=1`, `--mode both` newly exposes `agy_land_full_access` and `--mode all` additionally exposes `opencode_land_full_access`—recheck your `--mode` and Host engine selection before restarting. Before rolling back to `v2.1.0`/`v2.1.1`, settle pending approvals bound to bracketless all-zero `GO` reviews. To downgrade from `v2.2.0`/`v2.1.x` back to `v2.0.2`, restore a preserved separate `v2.0.2`-compatible state directory (draining alone is insufficient because `v2.0.2` rejects non-adjacent delta receipts and `v2.1.x+` review contract echoes).
 
@@ -68,11 +68,11 @@ Step 1 — Verify the 40-character commit SHA for `v2.2.0` through an independen
 
 #### macOS and Linux (POSIX)
 
-Fresh install in Bash or zsh.
+Fresh install in Bash or zsh (pinned to `v2.2.0` commit `1ab8abb65967fadf14e2380b7c37d0823e18ebcd`).
 
 ```bash
 ( set -euo pipefail
-  EXPECTED_SHA="${GO_WORK_SHA:?Set GO_WORK_SHA to the verified v2.2.0 release commit SHA}"
+  EXPECTED_SHA="1ab8abb65967fadf14e2380b7c37d0823e18ebcd"
   test "${#EXPECTED_SHA}" -eq 40
   test -z "${EXPECTED_SHA//[0123456789abcdef]/}"
   git clone --no-checkout --branch v2.2.0 --depth 1 https://github.com/AiTaste/go-work.git "$HOME/.local/share/go-work"
@@ -85,11 +85,11 @@ Fresh install in Bash or zsh.
 )
 ```
 
-To upgrade a clean checkout to `v2.2.0`, run this block.
+To upgrade a clean checkout to `v2.2.0` (`1ab8abb65967fadf14e2380b7c37d0823e18ebcd`), run this block.
 
 ```bash
 ( set -euo pipefail
-  EXPECTED_SHA="${GO_WORK_SHA:?Set GO_WORK_SHA to the verified v2.2.0 release commit SHA}"
+  EXPECTED_SHA="1ab8abb65967fadf14e2380b7c37d0823e18ebcd"
   test "${#EXPECTED_SHA}" -eq 40
   test -z "${EXPECTED_SHA//[0123456789abcdef]/}"
   dirty="$(git -C "$HOME/.local/share/go-work" status --short)"
@@ -156,13 +156,12 @@ python3 "$HOME/.local/share/go-work/mcp/ai-bridge-mcp/server.py" --mode all
 
 #### Windows (PowerShell) Install, Upgrade, Shims & Registration
 
-**Step 1 — Fresh install.** Set `$env:GO_WORK_SHA` to the verified `v2.2.0` commit SHA. This creates two relocatable shims and excludes only those generated files in the local clone so future upgrades can check for a clean tree.
+**Step 1 — Fresh install.** Pins the `v2.2.0` release commit `1ab8abb65967fadf14e2380b7c37d0823e18ebcd`. This creates two relocatable shims and excludes only those generated files in the local clone so future upgrades can check for a clean tree.
 
 ```powershell
 & {
     $ErrorActionPreference = 'Stop'
-    $expectedSha = [string]$env:GO_WORK_SHA
-    if (-not $expectedSha) { throw 'Set GO_WORK_SHA to the verified v2.2.0 release commit SHA' }
+    $expectedSha = '1ab8abb65967fadf14e2380b7c37d0823e18ebcd'
     if ($expectedSha -cnotmatch '\A[0-9a-f]{40}\z') { throw 'Invalid pinned v2.2.0 release commit SHA' }
     if (-not $env:LOCALAPPDATA) { throw 'LOCALAPPDATA is required' }
     $repo = "$env:LOCALAPPDATA\go-work"
@@ -186,13 +185,12 @@ python3 "$HOME/.local/share/go-work/mcp/ai-bridge-mcp/server.py" --mode all
 }
 ```
 
-**Step 1 — Upgrade.** Set `$env:GO_WORK_SHA` to the verified `v2.2.0` commit SHA. The script stops if Git cannot confirm a clean checkout and refreshes both shims after verification.
+**Step 1 — Upgrade.** Pins the `v2.2.0` release commit `1ab8abb65967fadf14e2380b7c37d0823e18ebcd`. The script stops if Git cannot confirm a clean checkout and refreshes both shims after verification.
 
 ```powershell
 & {
     $ErrorActionPreference = 'Stop'
-    $expectedSha = [string]$env:GO_WORK_SHA
-    if (-not $expectedSha) { throw 'Set GO_WORK_SHA to the verified v2.2.0 release commit SHA' }
+    $expectedSha = '1ab8abb65967fadf14e2380b7c37d0823e18ebcd'
     if ($expectedSha -cnotmatch '\A[0-9a-f]{40}\z') { throw 'Invalid pinned v2.2.0 release commit SHA' }
     if (-not $env:LOCALAPPDATA) { throw 'LOCALAPPDATA is required' }
     $repo = "$env:LOCALAPPDATA\go-work"

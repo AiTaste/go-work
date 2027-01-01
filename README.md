@@ -106,13 +106,13 @@ Invoke `/go-work` in your AI coding session. On first run, it asks **at most 2 p
 - **Prerequisites**: macOS, Linux (POSIX), or native Windows (no WSL2); Python >= 3.9 (stdlib only); authenticated CLI(s) for enabled engines; Git >= 2.30 recommended (>= 2.20 supported; Windows uses Git for Windows + `py -3`).
 - **Not using Antigravity (`agy`)?** Replace the `agy mcp add ...` line below with your host's registration command from the collapsible block right underneath (otherwise `set -e` stops before creating `watch`/`wait` symlinks). Want Full-Power right away? Install here first or swap in the registration command from [Full-Power Setup](#full-power-setup-recommended-for-trusted-local-repos).
 
-Verify the 40-character commit SHA for `v2.2.0` through an independent trusted source. Export it as `GO_WORK_SHA` in Bash or zsh, or set `$env:GO_WORK_SHA` in PowerShell. Each script checks the tag against that SHA before checkout.
+These commands pin the `v2.2.0` release commit `1ab8abb65967fadf14e2380b7c37d0823e18ebcd`. Only the unpinned instructions in the tag require exporting `GO_WORK_SHA` in Bash or zsh, or setting `$env:GO_WORK_SHA` in PowerShell, from an independent trusted source. Each script checks the tag against that SHA before checkout.
 
 **Fresh install · macOS and Linux (Bash / zsh)** — Put `~/.local/bin` on `PATH` and restart your AI session after installation.
 
 ```bash
 ( set -euo pipefail
-  EXPECTED_SHA="${GO_WORK_SHA:?Set GO_WORK_SHA to the verified v2.2.0 release commit SHA}"
+  EXPECTED_SHA="1ab8abb65967fadf14e2380b7c37d0823e18ebcd"
   test "${#EXPECTED_SHA}" -eq 40
   test -z "${EXPECTED_SHA//[0123456789abcdef]/}"
   git clone --no-checkout --branch v2.2.0 --depth 1 https://github.com/AiTaste/go-work.git "$HOME/.local/share/go-work"
@@ -154,13 +154,12 @@ See [`mcp/ai-bridge-mcp/README.md`](mcp/ai-bridge-mcp/README.md#quick-setup) for
 <details>
 <summary><strong>Fresh install · Windows (PowerShell)</strong> — click to expand SHA-verified install &amp; shim script</summary>
 
-Set `$env:GO_WORK_SHA` to the verified `v2.2.0` commit SHA. Add `"$env:LOCALAPPDATA\go-work\bin"` to your user `PATH` and restart your AI session once. If using Claude Code, Codex CLI, or OpenCode instead of `agy`, swap only the `agy mcp add` prefix and `--mode` flag on the last line while keeping `py -3 "$env:LOCALAPPDATA\go-work\mcp\ai-bridge-mcp\server.py"`:
+This block pins the `v2.2.0` release commit `1ab8abb65967fadf14e2380b7c37d0823e18ebcd`. Add `"$env:LOCALAPPDATA\go-work\bin"` to your user `PATH` and restart your AI session once. If using Claude Code, Codex CLI, or OpenCode instead of `agy`, swap only the `agy mcp add` prefix and `--mode` flag on the last line while keeping `py -3 "$env:LOCALAPPDATA\go-work\mcp\ai-bridge-mcp\server.py"`:
 
 ```powershell
 & {
     $ErrorActionPreference = 'Stop'
-    $expectedSha = [string]$env:GO_WORK_SHA
-    if (-not $expectedSha) { throw 'Set GO_WORK_SHA to the verified v2.2.0 release commit SHA' }
+    $expectedSha = '1ab8abb65967fadf14e2380b7c37d0823e18ebcd'
     if ($expectedSha -cnotmatch '\A[0-9a-f]{40}\z') { throw 'Invalid pinned v2.2.0 release commit SHA' }
     if (-not $env:LOCALAPPDATA) { throw 'LOCALAPPDATA is required' }
     $repo = "$env:LOCALAPPDATA\go-work"
@@ -195,11 +194,11 @@ Set `$env:GO_WORK_SHA` to the verified `v2.2.0` commit SHA. Add `"$env:LOCALAPPD
 
 **Breaking upgrade from `state/v1.11` to `state/v2`.** Stop dispatch. With the old bridge still using `v1.11` state, drain all jobs and child processes, settle leases and pending releases, and resolve every unmerged candidate. If any remain unresolved, pause the upgrade and preserve the worktrees. Stop the old server and helpers. Never run v1.11 and v2 concurrently on the same repository. Keep the old state separate and follow the [upgrade procedure](mcp/ai-bridge-mcp/README.md#register-as-an-mcp-server).
 
-**macOS / Linux (Bash / zsh)** — Set `GO_WORK_SHA` to the verified `v2.2.0` commit SHA.
+**macOS / Linux (Bash / zsh)** — Pins the `v2.2.0` release commit `1ab8abb65967fadf14e2380b7c37d0823e18ebcd`.
 
 ```bash
 ( set -euo pipefail
-  EXPECTED_SHA="${GO_WORK_SHA:?Set GO_WORK_SHA to the verified v2.2.0 release commit SHA}"
+  EXPECTED_SHA="1ab8abb65967fadf14e2380b7c37d0823e18ebcd"
   test "${#EXPECTED_SHA}" -eq 40
   test -z "${EXPECTED_SHA//[0123456789abcdef]/}"
   dirty="$(git -C "$HOME/.local/share/go-work" status --short)"
@@ -214,13 +213,12 @@ Set `$env:GO_WORK_SHA` to the verified `v2.2.0` commit SHA. Add `"$env:LOCALAPPD
 )
 ```
 
-**Windows (PowerShell)** — Set `$env:GO_WORK_SHA` to the verified `v2.2.0` commit SHA.
+**Windows (PowerShell)** — Pins the `v2.2.0` release commit `1ab8abb65967fadf14e2380b7c37d0823e18ebcd`.
 
 ```powershell
 & {
     $ErrorActionPreference = 'Stop'
-    $expectedSha = [string]$env:GO_WORK_SHA
-    if (-not $expectedSha) { throw 'Set GO_WORK_SHA to the verified v2.2.0 release commit SHA' }
+    $expectedSha = '1ab8abb65967fadf14e2380b7c37d0823e18ebcd'
     if ($expectedSha -cnotmatch '\A[0-9a-f]{40}\z') { throw 'Invalid pinned v2.2.0 release commit SHA' }
     if (-not $env:LOCALAPPDATA) { throw 'LOCALAPPDATA is required' }
     $repo = "$env:LOCALAPPDATA\go-work"
